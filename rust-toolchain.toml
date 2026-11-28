@@ -1,2 +1,6 @@
+# Development toolchain: floats on the latest stable release. Rust is
+# forward-compatible, so anything a new release breaks (a new lint under
+# `-Dwarnings`, say) is fixed here when it lands rather than held back by a
+# pin. The MSRV is `rust-version` in Cargo.toml, proven by CI's `msrv` job.
 [toolchain]
-channel = "1.92.0"
+channel = "stable"
