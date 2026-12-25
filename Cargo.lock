@@ -1418,7 +1418,6 @@ dependencies = [
  "gamut-ifd",
  "rawshift-image-core",
  "rawshift-image-ifd",
- "rawshift-image-ljpeg",
 ]
 
 [[package]]

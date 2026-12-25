@@ -3,12 +3,16 @@
 //! This module provides parsing for Nikon Electronic Format (NEF) files,
 //! which are based on the TIFF container format with Nikon-specific extensions.
 //!
+//! Only unpacked samples are decoded, one per 16-bit word. Which storage a file
+//! uses follows from the size of its sensor data, because `Compression` 34713
+//! covers uncompressed files too. See `references/nikon-nef/README.md`.
+//!
 //! IFD structure walking is backed by [`gamut_ifd`].
 
 use std::io::{Read, Seek};
 use std::marker::PhantomData;
 
-use gamut_ifd::{Ifd, Value};
+use gamut_ifd::{ByteOrder, Ifd, Value};
 
 use rawshift_image_core::image::{
     CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
@@ -16,6 +20,11 @@ use rawshift_image_core::image::{
 use rawshift_image_core::{FormatError, ParseError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
 use rawshift_image_ifd::tags;
+
+/// Compression value of uncompressed data.
+const COMPRESSION_NONE: u16 = 1;
+/// Nikon's compression value, which some bodies also write for uncompressed data.
+const COMPRESSION_NIKON: u16 = 34713;
 
 /// Metadata extracted from a Nikon NEF file.
 #[derive(Debug, Clone)]
@@ -36,9 +45,9 @@ pub struct NefMetadata {
     pub black_levels: [u16; 4],
     /// White/saturation level
     pub white_level: u16,
-    /// Offset to raw data
+    /// Offset to raw data, or 0 if it is not one contiguous range
     pub raw_data_offset: u64,
-    /// Size of raw data in bytes
+    /// Size of raw data in bytes, or 0 if it is not one contiguous range
     pub raw_data_size: u64,
     /// Compression type used
     pub compression: u16,
@@ -48,6 +57,8 @@ pub struct NefMetadata {
 pub struct NefFile<R> {
     /// The whole file, read into memory (IFD offsets are absolute).
     data: Vec<u8>,
+    /// The byte order of the file, unpacked samples included.
+    order: ByteOrder,
     /// The main IFD chain (with SubIFDs/Exif/GPS pointer groups resolved)
     ifds: Vec<Ifd>,
     /// Index into the IFD list (main IFD index, sub IFD index within the
@@ -70,6 +81,7 @@ impl<R: Read + Seek> NefFile<R> {
 
         let mut nef = NefFile {
             data,
+            order: tree.order,
             ifds: tree.ifds,
             raw_ifd_index,
             metadata: None,
@@ -193,15 +205,13 @@ impl<R: Read + Seek> NefFile<R> {
         // Extract white level: (1 << bit_depth) - 1
         let white_level = white_level_from_bit_depth(bit_depth);
 
-        // Get raw data location from strips
-        let (raw_data_offset, raw_data_size) = if let (Some(offsets), Some(counts)) = (
-            raw_ifd.get(tags::STRIP_OFFSETS),
-            raw_ifd.get(tags::STRIP_BYTE_COUNTS),
-        ) {
-            (offsets.as_u64().unwrap_or(0), counts.as_u64().unwrap_or(0))
-        } else {
-            (0, 0)
-        };
+        // The sensor data may span several strips. They are read if they follow
+        // each other without a gap.
+        let strips = |tag| raw_ifd.get(tag).and_then(Value::as_u64_vec);
+        let (raw_data_offset, raw_data_size) = strips(tags::STRIP_OFFSETS)
+            .zip(strips(tags::STRIP_BYTE_COUNTS))
+            .and_then(|(offsets, counts)| contiguous(&offsets, &counts))
+            .unwrap_or((0, 0));
 
         self.metadata = Some(NefMetadata {
             make,
@@ -268,91 +278,87 @@ impl<R: Read + Seek> NefFile<R> {
     }
 
     /// Decode the raw image data into a RawImage.
+    ///
+    /// # Errors
+    /// [`RawError::Unsupported`] for every storage variant but unpacked samples:
+    /// Nikon's own compression, packed samples, sNEF, and High Efficiency.
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
-        let metadata = self
-            .metadata
-            .as_ref()
-            .ok_or_else(|| {
-                RawError::Format(FormatError::Nef("Metadata not available".to_string()))
-            })?
-            .clone();
+        let metadata = self.metadata.as_ref().ok_or_else(|| {
+            RawError::Format(FormatError::Nef("Metadata not available".to_string()))
+        })?;
+        check_unpacked(metadata)?;
 
-        match metadata.compression {
-            // Uncompressed: raw u16 values directly in the strip
-            1 => {
-                let data = self.read_raw_data()?;
-                let width = metadata.sensor_size.width() as usize;
-                let height = metadata.sensor_size.height() as usize;
-                let expected_pixels = width * height;
+        let bytes = ifd::read_range(
+            &self.data,
+            metadata.raw_data_offset,
+            metadata.raw_data_size as usize,
+        )?;
+        let sample = match self.order {
+            ByteOrder::LittleEndian => u16::from_le_bytes,
+            ByteOrder::BigEndian => u16::from_be_bytes,
+        };
+        let pixels = bytes.as_chunks().0.iter().map(|&b| sample(b)).collect();
 
-                // Parse as u16 values (little-endian for most Nikon)
-                let mut pixels = Vec::with_capacity(expected_pixels);
-                let chunk_size = 2;
-                for chunk in data.chunks(chunk_size) {
-                    if chunk.len() == 2 {
-                        let val = u16::from_le_bytes([chunk[0], chunk[1]]);
-                        pixels.push(val);
-                    }
-                }
+        Ok(RawImage::builder(
+            metadata.sensor_size,
+            metadata.active_area,
+            metadata.bit_depth,
+            metadata.cfa_pattern,
+        )
+        .black_levels(metadata.black_levels)
+        .white_level(metadata.white_level)
+        .data(pixels)
+        .build())
+    }
+}
 
-                if pixels.len() != expected_pixels {
-                    return Err(RawError::Format(FormatError::Decompression(format!(
-                        "Uncompressed decode: got {} pixels, expected {}",
-                        pixels.len(),
-                        expected_pixels
-                    ))));
-                }
-
-                Ok(RawImage::builder(
-                    metadata.sensor_size,
-                    metadata.active_area,
-                    metadata.bit_depth,
-                    metadata.cfa_pattern,
-                )
-                .black_levels(metadata.black_levels)
-                .white_level(metadata.white_level)
-                .data(pixels)
-                .build())
-            }
-
-            // LJPEG compressed (6 = old JPEG/LJPEG, 34713 = Nikon LJPEG)
-            6 | 34713 => {
-                use rawshift_image_ljpeg::LjpegDecoder;
-
-                let data = self.read_raw_data()?;
-                let mut decoder = LjpegDecoder::new();
-                decoder.set_dimensions(metadata.sensor_size.width(), metadata.sensor_size.height());
-                let output = decoder.decode(&data)?;
-
-                let expected_pixels = metadata
-                    .sensor_size
-                    .num_pixels()
-                    .expect("sensor pixel count overflows usize");
-                if output.len() != expected_pixels {
-                    return Err(RawError::Format(FormatError::Decompression(format!(
-                        "LJPEG decoded {} pixels, expected {}",
-                        output.len(),
-                        expected_pixels
-                    ))));
-                }
-
-                Ok(RawImage::builder(
-                    metadata.sensor_size,
-                    metadata.active_area,
-                    metadata.bit_depth,
-                    metadata.cfa_pattern,
-                )
-                .black_levels(metadata.black_levels)
-                .white_level(metadata.white_level)
-                .data(output)
-                .build())
-            }
-
-            other => Err(RawError::Unsupported(format!(
-                "Nikon compression type {} not yet supported (supported: 1=Uncompressed, 6/34713=LJPEG)",
-                other
-            ))),
+/// The one range that strips lying back to back cover.
+fn contiguous(offsets: &[u64], counts: &[u64]) -> Option<(u64, u64)> {
+    if offsets.len() != counts.len() {
+        return None;
+    }
+    let start = *offsets.first()?;
+    let mut end = start;
+    for (&offset, &count) in offsets.iter().zip(counts) {
+        if offset != end {
+            return None;
         }
+        end = end.checked_add(count)?;
+    }
+    Some((start, end - start))
+}
+
+/// Checks that the sensor data holds one sample per 16-bit word, and names the
+/// storage variant otherwise.
+fn check_unpacked(metadata: &NefMetadata) -> RawResult<()> {
+    let unsupported = |variant: &str| Err(RawError::Unsupported(format!("NEF {variant}")));
+    let compression = metadata.compression;
+    if !matches!(compression, COMPRESSION_NONE | COMPRESSION_NIKON) {
+        return unsupported(&format!("compression {compression}"));
+    }
+    let size = u128::from(metadata.raw_data_size);
+    if size == 0 {
+        return unsupported("sensor data in separate strips, or none");
+    }
+    let width = u128::from(metadata.sensor_size.width());
+    let height = u128::from(metadata.sensor_size.height());
+    // Packed rows may be padded, by less than 16 bytes.
+    let packed = |bits: u128| {
+        let row = (width * bits).div_ceil(8);
+        size % height == 0 && (row..row + 16).contains(&(size / height))
+    };
+    if size == width * height * 2 {
+        Ok(())
+    } else if size == width * height * 3 {
+        unsupported("small RAW (sNEF)")
+    } else if packed(12) || packed(14) || size == width.div_ceil(10) * 16 * height {
+        unsupported("packed samples")
+    } else if compression == COMPRESSION_NIKON {
+        unsupported("compressed sensor data")
+    } else {
+        Err(RawError::Format(FormatError::Nef(format!(
+            "{size} bytes of uncompressed data do not fit {width}x{height}"
+        ))))
     }
 }
 
@@ -489,25 +495,110 @@ mod tests {
         assert_eq!(pattern_bggr, CfaPattern::Bggr);
     }
 
-    #[test]
-    fn test_compression_type_identification() {
-        // Test that compression types are correctly identified by matching what
-        // decode_raw would handle
-        let uncompressed: u16 = 1;
-        let ljpeg_old: u16 = 6;
-        let nikon_ljpeg: u16 = 34713;
-        let unsupported: u16 = 7;
+    /// A NEF whose raw SubIFD states `width` x `height` and `compression`, with
+    /// `strips` stored back to back after `gap` bytes each.
+    fn build_nef(
+        order: ByteOrder,
+        (width, height): (u32, u32),
+        compression: u16,
+        strips: &[&[u8]],
+        gap: u32,
+    ) -> Vec<u8> {
+        use gamut_ifd::{TiffFile, Variant, write};
 
-        // Compression 1 (uncompressed) should be handled
-        assert_eq!(uncompressed, 1);
-        // Compression 6 (old JPEG/LJPEG) should be handled
-        assert_eq!(ljpeg_old, 6);
-        // Compression 34713 (Nikon LJPEG) should be handled
-        assert_eq!(nikon_ljpeg, 34713);
-        // Compression 7 (standard JPEG) should not be handled by NEF decoder
-        assert_ne!(unsupported, 1);
-        assert_ne!(unsupported, 6);
-        assert_ne!(unsupported, 34713);
+        let build = |start: u32| {
+            let mut offset = start;
+            let mut offsets = Vec::new();
+            for strip in strips {
+                offset += gap;
+                offsets.push(offset);
+                offset += strip.len() as u32;
+            }
+            let counts = strips.iter().map(|strip| strip.len() as u32).collect();
+            let mut raw = Ifd::new();
+            raw.set(tags::IMAGE_WIDTH, Value::Long(vec![width]));
+            raw.set(tags::IMAGE_LENGTH, Value::Long(vec![height]));
+            raw.set(tags::BITS_PER_SAMPLE, Value::Short(vec![14]));
+            raw.set(tags::COMPRESSION, Value::Short(vec![compression]));
+            raw.set(tags::PHOTOMETRIC_INTERPRETATION, Value::Short(vec![32803]));
+            raw.set(tags::STRIP_OFFSETS, Value::Long(offsets));
+            raw.set(tags::STRIP_BYTE_COUNTS, Value::Long(counts));
+            let mut ifd0 = Ifd::new();
+            ifd0.set(tags::MAKE, Value::Ascii("NIKON CORPORATION".into()));
+            ifd0.set_sub_ifd(tags::SUB_IFDS, vec![raw]);
+            write(&TiffFile::new(order, Variant::Classic, vec![ifd0])).unwrap()
+        };
+        let mut data = build(0);
+        data = build(data.len() as u32);
+        for strip in strips {
+            data.resize(data.len() + gap as usize, 0);
+            data.extend(*strip);
+        }
+        data
+    }
+
+    fn decode(data: Vec<u8>) -> RawResult<RawImage> {
+        NefFile::parse(Cursor::new(data)).unwrap().decode_raw()
+    }
+
+    #[test]
+    fn unpacked_samples_use_the_byte_order_of_the_file() {
+        let samples: Vec<u16> = (0..8).map(|i| 0x0102 * i).collect();
+        for compression in [COMPRESSION_NONE, COMPRESSION_NIKON] {
+            let le: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+            let be: Vec<u8> = samples.iter().flat_map(|s| s.to_be_bytes()).collect();
+            for (order, bytes) in [(ByteOrder::LittleEndian, le), (ByteOrder::BigEndian, be)] {
+                let (top, bottom) = bytes.split_at(8);
+                for strips in [&[&bytes[..]][..], &[top, bottom]] {
+                    let data = build_nef(order, (4, 2), compression, strips, 0);
+                    assert_eq!(decode(data).unwrap().data, samples, "{order:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn other_storage_variants_are_unsupported() {
+        let nikon = COMPRESSION_NIKON;
+        for (name, compression, size) in [
+            ("compressed", nikon, 1234),
+            ("packed 12 bits", nikon, 20 * 4 * 3 / 2),
+            (
+                "packed 12 bits, uncompressed",
+                COMPRESSION_NONE,
+                20 * 4 * 3 / 2,
+            ),
+            ("packed 12 bits, rows of 32 bytes", COMPRESSION_NONE, 32 * 4),
+            ("packed 14 bits", COMPRESSION_NONE, 20 * 4 * 14 / 8),
+            ("sNEF", nikon, 20 * 4 * 3),
+            ("lossless JPEG", 6, 20 * 4 * 2),
+            ("no data", nikon, 0),
+        ] {
+            let strip = vec![0; size];
+            let data = build_nef(ByteOrder::BigEndian, (20, 4), compression, &[&strip], 0);
+            let error = decode(data).unwrap_err();
+            assert!(error.is_unsupported(), "{name}: {error}");
+        }
+        let separate = [&[0; 80][..], &[0; 80]];
+        let data = build_nef(ByteOrder::BigEndian, (20, 4), nikon, &separate, 6);
+        assert!(decode(data).unwrap_err().is_unsupported());
+    }
+
+    /// The stated size asks for 2^64 samples, or the strip lies past the file.
+    #[test]
+    fn data_that_does_not_fit_is_malformed() {
+        let le = ByteOrder::LittleEndian;
+        let huge = build_nef(le, (u32::MAX, u32::MAX), COMPRESSION_NONE, &[&[0; 16]], 0);
+        assert!(matches!(
+            decode(huge),
+            Err(RawError::Format(FormatError::Nef(_)))
+        ));
+        let mut short = build_nef(le, (4, 2), COMPRESSION_NONE, &[&[0; 16]], 0);
+        short.truncate(short.len() - 1);
+        assert!(matches!(
+            decode(short),
+            Err(RawError::Parse(ParseError::OffsetOutOfBounds { .. }))
+        ));
     }
 
     #[test]
