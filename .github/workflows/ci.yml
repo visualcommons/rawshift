@@ -87,9 +87,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       # `rawshift-image/full` enables `avif` and `heic` (pure-Rust gamut-avif /
-      # gamut-heic container/pipeline — no system library; pixel decode goes
-      # through rawshift-hwdec via `full`'s `hw` flag, and the AVIF/HEIC
-      # hardware tests skip gracefully on GPU-less runners) and `jxl-encode`
+      # gamut-heic — no system library; AVIF pixels decode in software, HEIC pixels
+      # need rawshift-hwdec via `full`'s `hw` flag, and the AVIF/HEIC hardware
+      # tests skip gracefully on GPU-less runners) and `jxl-encode`
       # (builds libjxl hermetically through gamut-jxl-sys — cmake + clang for
       # its bindings). libdav1d-dev is no longer needed: the `image` crate's
       # avif-native decoder (its consumer) left with #33.

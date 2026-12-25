@@ -34,11 +34,15 @@ impl rawshift_image_core::ImageDecoder for WebP {
 /// Decode a WebP still image into 16-bit RGB samples.
 #[cfg(feature = "decode")]
 pub fn decode(data: &[u8], _config: &WebpDecodeConfig) -> RawResult<RgbImage> {
+    use gamut_core::convert::{AlphaPolicy, ConvertPolicy};
     use gamut_core::{DecodeImage, ImageBuf, Rgb8};
     use gamut_webp::WebpDecoder;
     use rawshift_image_core::FormatError;
 
-    let decoded: ImageBuf<Rgb8> = WebpDecoder::new().decode_image(data).map_err(|error| {
+    // RGB output: an alpha channel is dropped, never refused.
+    let decoder = WebpDecoder::new()
+        .with_convert_policy(ConvertPolicy::lossless().with_alpha(AlphaPolicy::Drop));
+    let decoded: ImageBuf<Rgb8> = decoder.decode_image(data).map_err(|error| {
         RawError::Format(FormatError::ImageDecode {
             format: "WebP",
             message: error.to_string(),
@@ -50,7 +54,7 @@ pub fn decode(data: &[u8], _config: &WebpDecodeConfig) -> RawResult<RgbImage> {
         .iter()
         .map(|&value| u16::from(value) * 257)
         .collect();
-    RgbImage::new(dimensions.width, dimensions.height, samples)
+    RgbImage::new(dimensions.width(), dimensions.height(), samples)
 }
 
 #[cfg(feature = "encode")]
@@ -89,7 +93,7 @@ impl rawshift_image_core::ImageEncoder for WebP {
             encoder = encoder.with_exif(&exif);
         }
         if let Some(xmp) = metadata.xmp.as_deref()
-            && gamut_xmp::XmpMeta::from_packet(xmp).is_ok()
+            && gamut_xmp::XmpMeta::parse(xmp).is_ok()
         {
             encoder = encoder.with_xmp(xmp);
         }
@@ -105,7 +109,7 @@ impl rawshift_image_core::ImageEncoder for WebP {
 pub fn read_metadata(data: &[u8]) -> rawshift_image_core::ImageMetadata {
     use gamut_metadata::{Metadata, MetadataBlock};
 
-    let Ok(metadata) = gamut_webp::metadata(data) else {
+    let Ok(metadata) = gamut_webp::WebpDecoder::new().metadata(data) else {
         return rawshift_image_core::ImageMetadata::default();
     };
     let mut blocks = Vec::with_capacity(3);
@@ -118,7 +122,7 @@ pub fn read_metadata(data: &[u8]) -> rawshift_image_core::ImageMetadata {
     if let Some(icc) = metadata.icc.as_deref() {
         blocks.push(MetadataBlock::Icc(icc));
     }
-    let Ok(model) = Metadata::from_blocks(&blocks) else {
+    let Ok(model) = Metadata::parse_blocks(&blocks) else {
         return rawshift_image_core::ImageMetadata::default();
     };
     rawshift_image_metadata::bridge::from_gamut(&model)
@@ -155,5 +159,33 @@ mod tests {
         assert_eq!((decoded.width(), decoded.height()), (2, 2));
         assert_eq!(decoded.data().len(), image.data().len());
         assert!(read_metadata(&encoded).icc_profile.is_some());
+    }
+
+    #[cfg(feature = "decode")]
+    #[test]
+    fn decode_drops_an_alpha_channel() {
+        use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgba8};
+        use gamut_webp::WebpEncoder;
+
+        let samples = [255, 0, 16, 128, 0, 255, 1, 64];
+        let dimensions = Dimensions::new(2, 1).expect("valid dimensions");
+        let image = ImageRef::<Rgba8>::new(&samples, dimensions).expect("valid image");
+
+        let mut lossless = Vec::new();
+        WebpEncoder::lossless()
+            .encode_image(image, &mut lossless)
+            .expect("encode lossless WebP");
+        let decoded = decode(&lossless, &WebpDecodeConfig::default()).expect("decode lossless");
+        assert_eq!((decoded.width(), decoded.height()), (2, 1));
+        assert_eq!(decoded.data(), [65535, 0, 16 * 257, 0, 65535, 257]);
+
+        // Lossy files carry alpha in a separate `ALPH` chunk.
+        let mut lossy = Vec::new();
+        WebpEncoder::lossy(75)
+            .encode_image(image, &mut lossy)
+            .expect("encode lossy WebP");
+        assert!(lossy.windows(4).any(|chunk| chunk == b"ALPH"));
+        let decoded = decode(&lossy, &WebpDecodeConfig::default()).expect("decode lossy");
+        assert_eq!((decoded.width(), decoded.height()), (2, 1));
     }
 }

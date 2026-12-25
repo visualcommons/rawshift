@@ -44,8 +44,8 @@ fn test_arw_raw_frame_dimensions_jic7790() {
 
     // The decoder must find the raw SubIFD (CFA photometric interpretation)
     // and read its dimensions and bit depth.
-    assert_eq!(metadata.sensor_size.width, gt.primary_raw_frame.width);
-    assert_eq!(metadata.sensor_size.height, gt.primary_raw_frame.height);
+    assert_eq!(metadata.sensor_size.width(), gt.primary_raw_frame.width);
+    assert_eq!(metadata.sensor_size.height(), gt.primary_raw_frame.height);
     assert_eq!(metadata.bit_depth, gt.primary_raw_frame.bit_depth);
 }
 
@@ -63,8 +63,8 @@ fn test_arw_raw_frame_dimensions_jic7792() {
     };
     let metadata = arw.metadata().expect("metadata extracted");
 
-    assert_eq!(metadata.sensor_size.width, gt.primary_raw_frame.width);
-    assert_eq!(metadata.sensor_size.height, gt.primary_raw_frame.height);
+    assert_eq!(metadata.sensor_size.width(), gt.primary_raw_frame.width);
+    assert_eq!(metadata.sensor_size.height(), gt.primary_raw_frame.height);
 }
 
 #[test]

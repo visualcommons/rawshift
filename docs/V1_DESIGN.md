@@ -72,10 +72,11 @@ pub struct RgbImage { buf: ImageBuf<Rgb16>, color: ColorDescription,
 - Errors: `RawError` gains `Gamut { context, source: gamut_core::Error }` and
   `HwDecoderUnavailable { codec, reason }`; backend-specific variants deleted.
 - Registry: `available_decoders/encoders()` report the compiled backends with
-  hand-maintained pinned versions. The AVIF/HEIC entries report the
+  hand-maintained pinned versions. The HEIC entry reports the
   container/pipeline decoder (always compiled with the feature); whether the
   codestream can be decoded on this machine is runtime-conditional — probe
-  with `avif_hw_decode_available()` / `heic_hw_decode_available()`.
+  with `heic_hw_decode_available()`. AVIF always decodes in software;
+  `avif_hw_decode_available()` reports whether hardware is tried first.
 
 Options are **format-keyed** (the backend-selection axis is gone — gamut is
 the backend). Every variant is format-named; where a non-gamut backend
@@ -99,7 +100,7 @@ rawshift-owned mirrors of committed gamut knobs; see the tables below.
 | `Png` | `common`, `compression` (Default), `filter` (MinSumAbs), `auto_reduce` (false) |
 | `Jpeg` | `common`, `quality: u8` (90), `subsampling` (4:2:0), `progressive` (false), `restart_interval: u16` (0), `density` (1:1 aspect ratio) |
 | `WebP` | `common`, `mode` (Lossy), `quality: u8` (75, lossy only) |
-| `Avif` | `common`, `lossless: bool` (true), `quality: u8` (80, lossy only); 10/12-bit output pending gamut#251 |
+| `Avif` | `common`, `lossless: bool` (true), `quality: u8` (80, lossy only); 10/12-bit output is rawshift#13 |
 | `Jxl` | `common`, `lossless: bool` (true), `distance: f32` (1.0), `effort: u8` (7), `use_container` (false), `coded_bit_depth` (None) |
 | `Dng` | `software`, `embed_exif` (true), `embed_gps` (own config shape; LinearRaw 16-bit uncompressed) |
 
@@ -118,7 +119,7 @@ BitDepth (Sixteen where supported) }`.
 | WebP | ✅ | ✅ | gamut-webp (pure Rust VP8/VP8L) |
 | JXL | ✅ (pure Rust) | ✅ (libjxl via gamut-jxl-sys) | gamut-jxl |
 | TIFF | ✅ | — | `tiff` crate — gamut-tiff migration (incl. new encode) blocked upstream (gamut#299/#300, tracked by rawshift#22) |
-| AVIF | ✅ hardware | ✅ (Rgb8 lossless now; 10/12-bit upstream) | gamut-avif container + rawshift-hwdec AV1 |
+| AVIF | ✅ software, hardware first under `hw` | ✅ (Rgb8, lossless or lossy; 10/12-bit is rawshift#13) | gamut-avif, plus rawshift-hwdec AV1 under `hw` |
 | HEIC | ✅ hardware | — | gamut-heic container + rawshift-hwdec HEVC |
 | DNG | ✅ | ✅ | gamut-dng |
 | GIF / SVG / PPM | ✅ | — | `gif` / `resvg` / `zune-ppm` (permanent exceptions) |
@@ -142,8 +143,9 @@ Hardware backends are **verified feature flags**:
   warning and compiles the stub.
 - `hw-videotoolbox` / `hw-vaapi` / `hw-mediacodec` — pin one explicit
   backend; **`compile_error!` on any other target.**
-- `heic`/`avif` without any hw feature = container/metadata-only build
-  (valid; pixel decode returns `HwDecoderUnavailable`).
+- `heic` without any hw feature = container/metadata-only build (valid; pixel
+  decode returns `HwDecoderUnavailable`). `avif` without one decodes in
+  software.
 
 CI compiles the invalid combinations expecting failure and `full` on every
 tier-1 target expecting success. Deleted feature axes: the per-implementation
@@ -176,8 +178,9 @@ pub fn available_codecs() -> &'static [HwCodec];
   decodes items → tile stitch + irot/imir/clap in safe Rust → YCbCr→RGB via
   gamut-color CICP → `RgbImage`.
 - AVIF: same pipeline (landed upstream in gamut#250): gamut-avif parses the
-  container → hwdec decodes items via av1C + OBU payload → grid stitch +
-  alpha merge + irot/imir/clap in gamut-avif → `RgbImage`.
+  container → hwdec decodes items via av1C + OBU payload, or gamut's software
+  AV1 decoder where no hardware takes them → grid stitch + alpha merge +
+  irot/imir/clap in gamut-avif → `RgbImage`.
 - Safety: all platform unsafe lives in this crate;
   `#![deny(unsafe_op_in_unsafe_fn)]`; safe public items; VAAPI is dlopen'd.
 - Platform/API commitments and exclusion justifications: [SUPPORT.md](./SUPPORT.md).

@@ -22,8 +22,8 @@ pub struct Markesteijn;
 
 impl Demosaic for Markesteijn {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -196,8 +196,8 @@ pub struct Markesteijn3Pass;
 
 impl Demosaic for Markesteijn3Pass {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -361,8 +361,8 @@ pub struct XTransFast;
 
 impl Demosaic for XTransFast {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -447,7 +447,7 @@ mod tests {
     /// standard Fujifilm pattern so the Markesteijn algorithm can identify
     /// which colour each sensor site carries.
     fn create_xtrans_raw(width: u32, height: u32, value: u16) -> RawImage {
-        let size = Dimensions { width, height };
+        let size = Dimensions::new(width, height).unwrap();
         let active_area = Rect::new(Point::ORIGIN, size);
         let pixel_count = (width * height) as usize;
         RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
@@ -577,10 +577,7 @@ mod tests {
     fn markesteijn_uses_default_pattern_when_xtrans_is_none() {
         // When xtrans_pattern is None the algorithm must still succeed
         // (falling back to XTransPattern::standard()).
-        let size = Dimensions {
-            width: 12,
-            height: 12,
-        };
+        let size = Dimensions::new(12, 12).unwrap();
         let active_area = Rect::new(Point::ORIGIN, size);
         // xtrans_pattern deliberately absent — algorithm should fall back to standard()
         let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)

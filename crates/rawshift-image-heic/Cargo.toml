@@ -12,8 +12,8 @@ description = "HEIC and HEIF decoding for rawshift"
 rawshift-image-core = { workspace = true }
 rawshift-image-metadata = { workspace = true, features = ["exif"] }
 gamut-heic = { workspace = true }
+gamut-codec-abi = { workspace = true }
 gamut-core = { workspace = true }
-gamut-isobmff = { workspace = true }
 rawshift-hwdec = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 

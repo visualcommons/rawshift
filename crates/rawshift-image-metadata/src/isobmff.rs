@@ -1,10 +1,10 @@
 //! Minimal ISOBMFF (HEIF/AVIF) box helpers and item-level metadata surgery.
 //!
-//! Shared by the ICC (`colr` box splicing) and EXIF (`Exif` item
-//! insertion/extraction) embedding paths. This container-side surgery is
-//! transitional: it moves behind the gamut codec boundaries when the per-format
-//! codec migrations land (the codecs then exchange metadata as codec-side
-//! `MetadataBlock`s instead of splicing boxes here).
+//! Used by the EXIF embedding path (`Exif` item insertion/extraction). This
+//! container-side surgery is transitional: it moves behind the gamut codec
+//! boundaries when the per-format codec migrations land (the codecs then
+//! exchange metadata as codec-side `MetadataBlock`s instead of splicing boxes
+//! here).
 //!
 //! Scope: exactly what the AVIF files rawshift produces/reads need. Extent
 //! offsets are treated as absolute file offsets (`construction_method` 0);
@@ -139,7 +139,6 @@ pub(crate) fn patch_iloc_extents(
 // ── Item-level surgery (used by the EXIF paths) ───────────────────────────────
 
 /// The decoded header of an `iloc` box.
-#[cfg(feature = "exif")]
 struct IlocInfo {
     size: usize,
     version: u8,
@@ -152,7 +151,6 @@ struct IlocInfo {
 }
 
 /// One decoded `iloc` entry.
-#[cfg(feature = "exif")]
 struct IlocEntry {
     item_id: u32,
     // `construction_method` and `extents` are consumed only by the test-only
@@ -165,7 +163,6 @@ struct IlocEntry {
     extents: Vec<(u64, u64)>,
 }
 
-#[cfg(feature = "exif")]
 fn parse_iloc_header(data: &[u8], iloc_start: usize) -> Result<IlocInfo, String> {
     if iloc_start + 16 > data.len() {
         return Err("iloc box too small".into());
@@ -202,7 +199,6 @@ fn parse_iloc_header(data: &[u8], iloc_start: usize) -> Result<IlocInfo, String>
 }
 
 /// Decode every `iloc` entry, or `None` if the box is malformed/truncated.
-#[cfg(feature = "exif")]
 fn iloc_entries(data: &[u8], info: &IlocInfo) -> Option<Vec<IlocEntry>> {
     let mut entries = Vec::with_capacity(info.item_count);
     let mut pos = info.entries_start;
@@ -255,7 +251,6 @@ fn iloc_entries(data: &[u8], info: &IlocInfo) -> Option<Vec<IlocEntry>> {
 
 /// The `(item_id, item_type)` of an `infe` box at `pos`, or `None` for the
 /// pre-v2 layouts (which HEIF/AVIF item-info boxes do not use).
-#[cfg(feature = "exif")]
 fn parse_infe(data: &[u8], pos: usize, size: usize) -> Option<(u32, [u8; 4])> {
     let version = *data.get(pos + 8)?;
     let (item_id, type_at) = match version {
@@ -277,7 +272,6 @@ fn parse_infe(data: &[u8], pos: usize, size: usize) -> Option<(u32, [u8; 4])> {
 }
 
 /// Walk the `infe` boxes of an `iinf` box, yielding each `(pos, size)`.
-#[cfg(feature = "exif")]
 fn infe_boxes(data: &[u8], iinf_start: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
     let iinf_size = read_u32_be(data, iinf_start) as usize;
     let iinf_end = (iinf_start + iinf_size).min(data.len());
@@ -309,7 +303,7 @@ fn infe_boxes(data: &[u8], iinf_start: usize) -> impl Iterator<Item = (usize, us
 /// Production AVIF reads go through gamut-avif's item surface
 /// (`formats::avif`) since #33; this reader is kept as the independent oracle
 /// the [`insert_item`] tests verify the write path against.
-#[cfg(all(test, feature = "exif"))]
+#[cfg(test)]
 pub(crate) fn extract_item(data: &[u8], item_type: [u8; 4]) -> Option<Vec<u8>> {
     let meta_start = find_box(data, 0, data.len(), b"meta")?;
     let meta_end = meta_start + read_u32_be(data, meta_start) as usize;
@@ -346,7 +340,6 @@ pub(crate) fn extract_item(data: &[u8], item_type: [u8; 4]) -> Option<Vec<u8>> {
 /// The payload is appended as a trailing `mdat` box; the `iinf`/`iloc`/`iref`
 /// boxes gain the matching entries and every existing extent offset is shifted
 /// by the growth of the `meta` box.
-#[cfg(feature = "exif")]
 pub(crate) fn insert_item(
     mut data: Vec<u8>,
     item_type: [u8; 4],
@@ -493,7 +486,6 @@ pub(crate) fn insert_item(
 }
 
 /// Increment a big-endian item count (`u16` when `narrow`, `u32` otherwise).
-#[cfg(feature = "exif")]
 fn bump_count(data: &mut [u8], pos: usize, narrow: bool) -> Result<(), String> {
     if narrow {
         let raw: [u8; 2] = data
@@ -520,7 +512,6 @@ fn bump_count(data: &mut [u8], pos: usize, narrow: bool) -> Result<(), String> {
 }
 
 /// Build an `infe` box (v2 for 16-bit ids, v3 otherwise) with an empty name.
-#[cfg(feature = "exif")]
 fn build_infe(item_id: u32, item_type: [u8; 4]) -> Vec<u8> {
     let version: u8 = if item_id <= u32::from(u16::MAX) { 2 } else { 3 };
     let id_len = if version == 2 { 2 } else { 4 };
@@ -542,7 +533,6 @@ fn build_infe(item_id: u32, item_type: [u8; 4]) -> Vec<u8> {
 }
 
 /// Build a `cdsc` SingleItemTypeReferenceBox (`from_id` describes `to_id`).
-#[cfg(feature = "exif")]
 fn build_reference(iref_version: u8, from_id: u32, to_id: u32) -> Vec<u8> {
     let id_len = if iref_version == 0 { 2 } else { 4 };
     let size = 8 + id_len + 2 + id_len;
@@ -562,7 +552,6 @@ fn build_reference(iref_version: u8, from_id: u32, to_id: u32) -> Vec<u8> {
 }
 
 /// The on-disk length of a single-extent `iloc` entry under `info`'s widths.
-#[cfg(feature = "exif")]
 fn iloc_entry_len(info: &IlocInfo) -> usize {
     let id_len = if info.version < 2 { 2 } else { 4 };
     let method_len = if info.version >= 1 { 2 } else { 0 };
@@ -582,7 +571,6 @@ fn iloc_entry_len(info: &IlocInfo) -> usize {
 }
 
 /// Build a single-extent `iloc` entry (absolute offset, zero base offset).
-#[cfg(feature = "exif")]
 fn build_iloc_entry(info: &IlocInfo, item_id: u32, offset: u64, length: u64) -> Vec<u8> {
     fn push_uint_be(out: &mut Vec<u8>, size: usize, value: u64) {
         match size {
@@ -615,7 +603,7 @@ fn build_iloc_entry(info: &IlocInfo, item_id: u32, offset: u64, length: u64) -> 
     b
 }
 
-#[cfg(all(test, feature = "exif"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -46,8 +46,7 @@ pub enum RawError {
     /// codec-independent invariants).
     ///
     /// `context` names the rawshift operation that invoked gamut, since the
-    /// upstream error alone rarely identifies the call site (structured
-    /// diagnostic context upstream is visualcommons/gamut#254).
+    /// upstream error alone rarely identifies the call site.
     #[error("{context}: {source}")]
     Gamut {
         /// The rawshift operation that invoked gamut.
@@ -57,8 +56,8 @@ pub enum RawError {
         source: gamut_core::Error,
     },
 
-    /// Pixel decode was requested for a hardware-decoded codec (HEVC/HEIC,
-    /// AV1/AVIF) but no hardware decoder is available — none compiled in
+    /// Pixel decode was requested for a codec only hardware decodes
+    /// (HEVC/HEIC) but no hardware decoder is available — none compiled in
     /// (build without `hw`/`hw-*`), the target has no hardware decode API
     /// (see `docs/SUPPORT.md`), or the runtime probe failed.
     ///

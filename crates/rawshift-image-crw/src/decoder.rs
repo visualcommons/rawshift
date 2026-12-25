@@ -17,9 +17,10 @@
 //! ```
 
 use std::io::{Read, Seek};
+use std::num::NonZeroU32;
 
 use rawshift_image_core::image::{
-    CfaPattern, Dimensions, RawImage, Rect, white_level_from_bit_depth,
+    CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
 };
 use rawshift_image_core::{FormatError, RawError, RawResult};
 
@@ -30,6 +31,12 @@ const CIFF_SIGNATURE: &[u8; 8] = b"HEAPCCDR";
 
 /// CIFF type field value.
 const CIFF_TYPE: u16 = 0x0001;
+
+/// Sensor size assumed until the CIFF heap is parsed (20 MP, 5D era).
+const DEFAULT_SIZE: Dimensions = Dimensions::from_nonzero(
+    NonZeroU32::new(5616).unwrap(),
+    NonZeroU32::new(3744).unwrap(),
+);
 
 // ── Metadata ──────────────────────────────────────────────────────────────────
 
@@ -129,11 +136,8 @@ impl<R: Read + Seek> CrwFile<R> {
 
         // Full CIFF heap parsing is not yet implemented.
         // Provide default metadata: Canon, typical 20 MP 5D-era sensor, 12-bit, RGGB.
-        let sensor_size = Dimensions {
-            width: 5616,
-            height: 3744,
-        };
-        let active_area = Rect::from_coords(0, 0, 5616, 3744);
+        let sensor_size = DEFAULT_SIZE;
+        let active_area = Rect::new(Point::ORIGIN, sensor_size);
         let bit_depth: u8 = 12;
         let white_level: u16 = white_level_from_bit_depth(bit_depth);
 
@@ -248,7 +252,8 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for CrwFile<R> {
                     .unwrap_or_default(),
                 white_level: m.map(|x| x.white_level as u32),
                 default_crop_origin: m.map(|x| (x.active_area.origin.x, x.active_area.origin.y)),
-                default_crop_size: m.map(|x| (x.active_area.size.width, x.active_area.size.height)),
+                default_crop_size: m
+                    .map(|x| (x.active_area.size.width(), x.active_area.size.height())),
             },
             xmp: None,
             icc_profile: None,
@@ -352,11 +357,8 @@ mod tests {
         let meta = CrwMetadata {
             make: "Canon".to_string(),
             model: "Canon PowerShot G2".to_string(),
-            sensor_size: Dimensions {
-                width: 2272,
-                height: 1704,
-            },
-            active_area: Rect::from_coords(0, 0, 2272, 1704),
+            sensor_size: Dimensions::new(2272, 1704).unwrap(),
+            active_area: Rect::from_coords(0, 0, 2272, 1704).unwrap(),
             bit_depth: 12,
             cfa_pattern: CfaPattern::Rggb,
             black_levels: [0; 4],
@@ -367,7 +369,7 @@ mod tests {
 
         assert_eq!(meta.make, "Canon");
         assert_eq!(meta.model, "Canon PowerShot G2");
-        assert_eq!(meta.sensor_size.width, 2272);
+        assert_eq!(meta.sensor_size.width(), 2272);
         assert_eq!(meta.bit_depth, 12);
         assert_eq!(meta.cfa_pattern, CfaPattern::Rggb);
         assert_eq!(meta.white_level, 4095);

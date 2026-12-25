@@ -1,13 +1,12 @@
 //! AVIF inspection example.
 //!
 //! Enumerates auxiliary images (thumbnails, alpha plane, depth maps) and
-//! dumps all extracted metadata — all of which works with **no hardware
-//! decoder** — then attempts pixel decode, which needs a hardware AV1
-//! backend (`hw` feature + a usable platform decoder) and otherwise reports
-//! `HwDecoderUnavailable`.
+//! dumps all extracted metadata, then decodes the primary image and every
+//! auxiliary. Pixels decode in software unless the `hw` feature is on and the
+//! machine has a hardware AV1 decoder that takes the stream.
 //!
 //! Usage:
-//!   cargo run --example avif_inspect --features "avif hw" -- <input.avif>
+//!   cargo run --example avif_inspect --features avif -- <input.avif>
 
 use rawshift_image::formats::{AvifFile, avif_hw_decode_available};
 
@@ -26,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let file = AvifFile::open(data)?;
 
-    // ── Auxiliary images (backend-less enumeration) ──────────────────────────
+    // ── Auxiliary images ────────────────────────────────────────────────────
     let aux = file.aux_images();
     println!("Auxiliary images: {}", aux.len());
     for (i, a) in aux.iter().enumerate() {
@@ -37,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!();
     }
 
-    // ── Metadata (backend-less) ──────────────────────────────────────────────
+    // ── Metadata ─────────────────────────────────────────────────────────────
     let md = file.metadata();
     println!("\nMetadata:");
     println!("  camera:        {} {}", md.camera.make, md.camera.model);
@@ -57,19 +56,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // ── Pixel decode (needs a hardware AV1 decoder) ──────────────────────────
+    // ── Pixel decode ─────────────────────────────────────────────────────────
     println!(
         "\nHardware AV1 decode available: {}",
         avif_hw_decode_available()
     );
     match file.decode_primary() {
         Ok(primary) => println!("Primary image: {}x{}", primary.width(), primary.height()),
-        Err(e) => println!("Primary decode unavailable: {e}"),
+        Err(e) => println!("Primary decode failed: {e}"),
     }
     for (i, a) in aux.iter().enumerate() {
         match file.decode_aux(a) {
             Ok(img) => println!("  aux [{i}] decoded {}x{}", img.width(), img.height()),
-            Err(e) => println!("  aux [{i}] decode unavailable: {e}"),
+            Err(e) => println!("  aux [{i}] decode failed: {e}"),
         }
     }
 

@@ -31,7 +31,7 @@ pub fn available_encoders() -> Vec<CodecInfo> {
     #[cfg(feature = "png-encode")]
     encoders.push(CodecInfo::new(
         CodecId::new("png/gamut"),
-        "0.1",
+        "1.0",
         CodecDirection::Encode,
     ));
     // Version tracks the gamut-jpeg crate. Hand-maintained — update together
@@ -39,13 +39,13 @@ pub fn available_encoders() -> Vec<CodecInfo> {
     #[cfg(feature = "jpeg-encode")]
     encoders.push(CodecInfo::new(
         CodecId::new("jpeg/gamut"),
-        "0.1",
+        "1.0",
         CodecDirection::Encode,
     ));
     #[cfg(feature = "webp-encode")]
     encoders.push(CodecInfo::new(
         CodecId::new("webp/gamut"),
-        "0.3",
+        "1.0",
         CodecDirection::Encode,
     ));
     // Version tracks the gamut-avif crate. Hand-maintained — update together
@@ -53,7 +53,7 @@ pub fn available_encoders() -> Vec<CodecInfo> {
     #[cfg(feature = "avif-encode")]
     encoders.push(CodecInfo::new(
         CodecId::new("avif/gamut"),
-        "1.1",
+        "3.0",
         CodecDirection::Encode,
     ));
     // Version tracks the gamut-jxl crate (which wraps libjxl 0.12 via
@@ -62,7 +62,7 @@ pub fn available_encoders() -> Vec<CodecInfo> {
     #[cfg(feature = "jxl-encode")]
     encoders.push(CodecInfo::new(
         CodecId::new("jxl/gamut"),
-        "0.4",
+        "1.0",
         CodecDirection::Encode,
     ));
     #[cfg(feature = "dng-encode")]
@@ -84,7 +84,7 @@ pub fn available_decoders() -> Vec<CodecInfo> {
     #[cfg(feature = "jpeg-decode")]
     decoders.push(CodecInfo::new(
         CodecId::new("jpeg/gamut"),
-        "0.1",
+        "1.0",
         CodecDirection::Decode,
     ));
     // Version tracks the gamut-png crate. Hand-maintained — update together
@@ -92,13 +92,13 @@ pub fn available_decoders() -> Vec<CodecInfo> {
     #[cfg(feature = "png-decode")]
     decoders.push(CodecInfo::new(
         CodecId::new("png/gamut"),
-        "0.1",
+        "1.0",
         CodecDirection::Decode,
     ));
     #[cfg(feature = "webp-decode")]
     decoders.push(CodecInfo::new(
         CodecId::new("webp/gamut"),
-        "0.3",
+        "1.0",
         CodecDirection::Decode,
     ));
     // Version tracks the gamut-jxl crate (pure-Rust jxl-rs decode).
@@ -106,7 +106,7 @@ pub fn available_decoders() -> Vec<CodecInfo> {
     #[cfg(feature = "jxl-decode")]
     decoders.push(CodecInfo::new(
         CodecId::new("jxl/gamut"),
-        "0.4",
+        "1.0",
         CodecDirection::Decode,
     ));
     #[cfg(feature = "gif-decode")]
@@ -122,15 +122,11 @@ pub fn available_decoders() -> Vec<CodecInfo> {
         CodecDirection::Decode,
     ));
     // Version tracks the gamut-avif crate. Hand-maintained — update together
-    // with the workspace dependency. The
-    // entry reports the container/pipeline decoder, which is always compiled
-    // with `avif-decode`; whether the AV1 codestream can actually be decoded
-    // on this machine is runtime-conditional — probe it with
-    // `formats::avif_hw_decode_available()`.
+    // with the workspace dependency.
     #[cfg(feature = "avif-decode")]
     decoders.push(CodecInfo::new(
         CodecId::new("avif/gamut"),
-        "1.1",
+        "3.0",
         CodecDirection::Decode,
     ));
     // Version tracks the gamut-heic crate. Hand-maintained — update together
@@ -142,7 +138,7 @@ pub fn available_decoders() -> Vec<CodecInfo> {
     #[cfg(feature = "heic-decode")]
     decoders.push(CodecInfo::new(
         CodecId::new("heic/gamut"),
-        "0.2",
+        "0.3",
         CodecDirection::Decode,
     ));
     #[cfg(feature = "svg-decode")]

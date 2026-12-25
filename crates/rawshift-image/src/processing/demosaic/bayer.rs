@@ -28,8 +28,8 @@ pub struct Amaze;
 
 impl Demosaic for Amaze {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -479,8 +479,8 @@ pub struct Lmmse;
 
 impl Demosaic for Lmmse {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -787,8 +787,8 @@ pub struct Rcd;
 
 impl Demosaic for Rcd {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -1047,7 +1047,7 @@ mod tests {
     use crate::core::image::{Dimensions, Point, Rect};
 
     fn create_test_raw(width: u32, height: u32, pattern: CfaPattern, value: u16) -> RawImage {
-        let size = Dimensions { width, height };
+        let size = Dimensions::new(width, height).unwrap();
         let active_area = Rect::new(Point::ORIGIN, size);
         RawImage::builder(size, active_area, 14, pattern)
             .white_level(16383)
@@ -1056,7 +1056,7 @@ mod tests {
     }
 
     fn create_gradient_raw(width: u32, height: u32, pattern: CfaPattern) -> RawImage {
-        let size = Dimensions { width, height };
+        let size = Dimensions::new(width, height).unwrap();
         let active_area = Rect::new(Point::ORIGIN, size);
         let mut data = vec![0u16; (width * height) as usize];
         for y in 0..height {
@@ -1207,11 +1207,8 @@ mod tests {
 
     #[test]
     fn test_amaze_with_active_area() {
-        let size = Dimensions {
-            width: 30,
-            height: 30,
-        };
-        let active_area = Rect::from_coords(5, 5, 20, 20);
+        let size = Dimensions::new(30, 30).unwrap();
+        let active_area = Rect::from_coords(5, 5, 20, 20).unwrap();
         let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])
@@ -1356,11 +1353,8 @@ mod tests {
 
     #[test]
     fn test_lmmse_with_active_area() {
-        let size = Dimensions {
-            width: 30,
-            height: 30,
-        };
-        let active_area = Rect::from_coords(5, 5, 20, 20);
+        let size = Dimensions::new(30, 30).unwrap();
+        let active_area = Rect::from_coords(5, 5, 20, 20).unwrap();
         let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])
@@ -1487,11 +1481,8 @@ mod tests {
 
     #[test]
     fn test_rcd_with_active_area() {
-        let size = Dimensions {
-            width: 30,
-            height: 30,
-        };
-        let active_area = Rect::from_coords(5, 5, 20, 20);
+        let size = Dimensions::new(30, 30).unwrap();
+        let active_area = Rect::from_coords(5, 5, 20, 20).unwrap();
         let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])

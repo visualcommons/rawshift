@@ -11,8 +11,13 @@ This is the **only** crate in the workspace where platform FFI may live
 on every unsafe block). The **VAAPI backend is implemented**; VideoToolbox
 and MediaCodec land as separate issues. On builds/targets with no backend the
 crate compiles a no-backend stub: `decoder()` returns `None`, `backend()`
-returns `None`, `available_codecs()` is empty, and dependants surface
-`HwDecoderUnavailable`.
+returns `None`, and `available_codecs()` is empty; HEIC decode then surfaces
+`HwDecoderUnavailable`, while AVIF decodes in software.
+
+A `StillDecodeRequest` carries the caller's `gamut_core::DecodeLimits`, and a
+backend refuses a picture over them before allocating a surface. A backend
+that cannot take a stream at all answers `HwDecodeError::Unavailable`, which
+tells a caller with a software decoder to use it.
 
 ## VAAPI backend (linux-gnu)
 

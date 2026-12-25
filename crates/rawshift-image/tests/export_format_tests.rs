@@ -345,7 +345,7 @@ mod webp_tests {
         let mut xmp = gamut_xmp::XmpMeta::new();
         xmp.set_text(gamut_xmp::WellKnownNs::Xmp.uri(), "CreatorTool", "rawshift");
         let meta = ImageMetadata {
-            xmp: Some(xmp.to_packet()),
+            xmp: Some(xmp.to_bytes()),
             ..Default::default()
         };
 
@@ -375,7 +375,7 @@ mod webp_tests {
                 iso: Some(320),
                 ..Default::default()
             },
-            xmp: Some(xmp.to_packet()),
+            xmp: Some(xmp.to_bytes()),
             ..Default::default()
         };
         let encoded = encode_rgb_image_to_vec(
@@ -611,9 +611,8 @@ mod avif_tests {
         }
     }
 
-    /// 10/12-bit AVIF output is temporarily unavailable — gamut-avif is 8-bit
-    /// only until visualcommons/gamut#251 lands — and must be reported, not
-    /// silently degraded.
+    /// 10/12-bit AVIF output (visualcommons/rawshift#13) is not available and
+    /// must be reported, not silently degraded.
     #[test]
     fn rejects_10_and_12_bit() {
         let img = synthetic_image();
@@ -629,27 +628,18 @@ mod avif_tests {
                 .expect_err("10/12-bit AVIF encode must be rejected");
             let msg = err.to_string();
             assert!(
-                msg.contains("visualcommons/gamut#251"),
-                "error must reference the upstream issue, got: {msg}"
+                msg.contains("visualcommons/rawshift#13"),
+                "error must reference the tracking issue, got: {msg}"
             );
         }
     }
 
-    /// Strongest in-scope proof the AV1 bitstream + container are valid:
-    /// parse it back through gamut-avif (backend-less container + metadata
-    /// surface, which validates the primary item and its av1C), then attempt
-    /// pixel decode. rawshift's lossless output is identity 4:4:4 — AV1
-    /// **Profile 1** — while today's hardware backends decode Profile 0 only
-    /// (docs/SUPPORT.md), so the pixel step is asserted adaptively: real
-    /// pixels where the machine's decoder covers Profile 1, and the honest,
-    /// matchable scope error (or `HwDecoderUnavailable` with no decoder at
-    /// all) elsewhere. The dedicated hardware end-to-end suite lives in
-    /// `tests/avif_hw_decode.rs`.
+    /// The encoded file decodes back, with no hardware needed: lossless output
+    /// is exact at 8 bits, with and without the embedded ICC profile.
     #[cfg(feature = "avif-decode")]
     #[test]
     fn round_trips_through_decoder() {
         use rawshift_image::core::{MetadataNamespace, MetadataValue};
-        use rawshift_image::error::RawError;
         use rawshift_image::formats::{AvifFile, StandardFormat, decode_standard_image};
         let img = synthetic_image();
         let data = encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &avif(false, false))
@@ -667,18 +657,14 @@ mod avif_tests {
         );
         assert_eq!(md.image.bit_depth, 8);
 
-        match decode_standard_image(&data, StandardFormat::Avif) {
-            Ok(decoded) => assert_eq!((decoded.width(), decoded.height()), (4, 4)),
-            Err(RawError::HwDecoderUnavailable { codec: "AV1", .. }) => {}
-            Err(err @ RawError::Format(_)) => {
-                let msg = err.to_string();
-                assert!(
-                    msg.to_lowercase().contains("profile"),
-                    "a hardware decoder rejecting rawshift's Profile 1 output must \
-                     name its profile scope, got: {msg}"
-                );
-            }
-            Err(other) => panic!("unexpected AVIF decode error: {other}"),
+        let expected: Vec<u16> = img.data().iter().map(|&v| (v >> 8) * 257).collect();
+        for icc in [false, true] {
+            let data = encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &avif(false, icc))
+                .expect("AVIF encode");
+            let decoded = decode_standard_image(&data, StandardFormat::Avif)
+                .unwrap_or_else(|e| panic!("AVIF decode (icc={icc}) failed: {e}"));
+            assert_eq!((decoded.width(), decoded.height()), (4, 4));
+            assert_eq!(decoded.data(), expected, "icc={icc}");
         }
     }
 
@@ -876,6 +862,46 @@ mod jxl_tests {
             "lossy distance 0.0 must be rejected (lossless is a mode, not a distance)"
         );
     }
+
+    #[test]
+    fn jxl_rejects_an_unsupported_coded_bit_depth() {
+        let img = RgbImage::new(4, 4, vec![200u16; 4 * 4 * 3]).expect("valid RGB buffer");
+        let encode = |bits, storage| {
+            let options = EncodeOptions::Jxl(JxlEncodeConfig {
+                common: CommonEncodeOptions {
+                    bit_depth: storage,
+                    ..common(false, false, false)
+                },
+                coded_bit_depth: Some(bits),
+                ..JxlEncodeConfig::default()
+            });
+            encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &options)
+        };
+        for bits in [0, 9, 14, 17] {
+            let error = encode(bits, BitDepth::Sixteen)
+                .expect_err("unsupported depth")
+                .to_string();
+            assert!(
+                error.contains(&format!("invalid JXL coded bit depth {bits}")),
+                "{error}"
+            );
+        }
+        for (bits, storage) in [
+            (8, BitDepth::Eight),
+            (10, BitDepth::Sixteen),
+            (12, BitDepth::Sixteen),
+            (16, BitDepth::Sixteen),
+        ] {
+            encode(bits, storage).unwrap_or_else(|error| panic!("{bits} bits: {error}"));
+        }
+        // A supported depth still has to match the sample width.
+        for (bits, storage) in [(8, BitDepth::Sixteen), (10, BitDepth::Eight)] {
+            assert!(
+                encode(bits, storage).is_err(),
+                "{bits} bits with {storage:?} samples must be rejected"
+            );
+        }
+    }
 }
 
 // ============================================================================
@@ -1015,7 +1041,7 @@ mod in_memory_tests {
             .iter()
             .find(|codec| codec.id.id == "webp/gamut")
             .expect("gamut WebP encoder");
-        assert_eq!(webp_encoder.version, "0.3");
+        assert_eq!(webp_encoder.version, "1.0");
 
         let decoders = available_decoders();
         assert!(!decoders.is_empty(), "default build has decoders");
@@ -1023,7 +1049,7 @@ mod in_memory_tests {
             .iter()
             .find(|codec| codec.id.id == "webp/gamut")
             .expect("gamut WebP decoder");
-        assert_eq!(webp_decoder.version, "0.3");
+        assert_eq!(webp_decoder.version, "1.0");
         assert_eq!(
             rawshift_image::formats::DecodeOptions::default_for(StandardFormat::WebP)
                 .expect("default WebP decoder")
@@ -1056,8 +1082,8 @@ mod in_memory_tests {
         .expect("encode PNG");
         let probe = probe_standard_image(&bytes).expect("probe");
         assert_eq!(probe.format, StandardFormat::Png);
-        assert_eq!(probe.size.width, 4);
-        assert_eq!(probe.size.height, 4);
+        assert_eq!(probe.size.width(), 4);
+        assert_eq!(probe.size.height(), 4);
     }
 
     #[test]

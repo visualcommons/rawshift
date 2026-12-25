@@ -47,8 +47,8 @@ use std::os::fd::AsRawFd;
 use std::sync::OnceLock;
 
 use crate::{
-    CodecConfig, ColorRange, DecodedFrame, HwBackend, HwCodec, HwDecodeError, HwStillDecoder,
-    PixelFormat, Plane, StillDecodeRequest,
+    CodecConfig, ColorRange, DecodeLimits, DecodedFrame, HwBackend, HwCodec, HwDecodeError,
+    HwStillDecoder, PixelFormat, Plane, StillDecodeRequest,
 };
 
 // ── Public backend surface (called from lib.rs) ─────────────────────────────
@@ -310,6 +310,23 @@ fn decode_err(codec: HwCodec, message: impl Into<String>) -> HwDecodeError {
         codec,
         message: message.into(),
     }
+}
+
+/// Refuses a picture whose bitstream states a size past the caller's `limits`,
+/// before any surface is allocated for it.
+fn check_limits(
+    codec: HwCodec,
+    limits: &DecodeLimits,
+    width: u32,
+    height: u32,
+) -> Result<(), HwDecodeError> {
+    if limits.admits_dimensions(width, height) {
+        return Ok(());
+    }
+    Err(decode_err(
+        codec,
+        format!("the {width}x{height} picture exceeds the configured decode limits"),
+    ))
 }
 
 impl VaapiStillDecoder {
@@ -770,6 +787,7 @@ impl VaapiStillDecoder {
             fourcc,
             num_surfaces: 1,
         };
+        check_limits(codec, &request.limits, key.width, key.height)?;
         let (context, surface) = {
             let session = self.session(key).map_err(|m| decode_err(codec, m))?;
             (session.context, session.surfaces[0])
@@ -872,8 +890,13 @@ impl VaapiStillDecoder {
             // picture into a second display surface.
             num_surfaces: if apply_grain { 2 } else { 1 },
         };
+        check_limits(codec, &request.limits, width, height)?;
         let (context, decode_surface, display_surface) = {
-            let session = self.session(key).map_err(|m| decode_err(codec, m))?;
+            // A driver that opens no session for this geometry has not taken
+            // the stream: callers may hand it to a software decoder.
+            let session = self
+                .session(key)
+                .map_err(|reason| HwDecodeError::Unavailable { codec, reason })?;
             let decode = session.surfaces[0];
             let display = if apply_grain {
                 session.surfaces[1]
@@ -983,6 +1006,16 @@ mod tests {
         assert_eq!(plane.data, vec![0x11, 0x12, 0x21, 0x22]);
         assert_eq!(plane.stride, 2);
         assert!(copy_plane(&data, 1, 6, 1, 1, 2, 2).is_none(), "row overrun");
+    }
+
+    #[test]
+    fn oversized_pictures_are_refused_before_allocation() {
+        let limits = DecodeLimits::new().with_max_width(64).with_max_pixels(2048);
+        assert!(check_limits(HwCodec::Av1, &limits, 64, 32).is_ok());
+        for (width, height) in [(65, 1), (64, 33)] {
+            let err = check_limits(HwCodec::Hevc, &limits, width, height).unwrap_err();
+            assert!(matches!(err, HwDecodeError::Decode { .. }), "got: {err}");
+        }
     }
 
     #[test]

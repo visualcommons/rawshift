@@ -13,8 +13,9 @@
 //! All multi-byte values in the RAF header are **big-endian**.
 
 use std::io::{Read, Seek, SeekFrom};
+use std::num::NonZeroU32;
 
-use rawshift_image_core::image::{CfaPattern, Dimensions, RawImage, Rect, XTransPattern};
+use rawshift_image_core::image::{CfaPattern, Dimensions, Point, RawImage, Rect, XTransPattern};
 use rawshift_image_core::{FormatError, RawError, RawResult};
 use tracing::instrument;
 
@@ -42,8 +43,10 @@ const MODEL_OFFSET: usize = 28;
 const MODEL_LEN: usize = 32;
 
 /// Default sensor dimensions for Fujifilm cameras (26MP X-T5 etc.).
-const DEFAULT_WIDTH: u32 = 6240;
-const DEFAULT_HEIGHT: u32 = 4168;
+const DEFAULT_SIZE: Dimensions = Dimensions::from_nonzero(
+    NonZeroU32::new(6240).unwrap(),
+    NonZeroU32::new(4168).unwrap(),
+);
 
 /// Metadata extracted from a Fujifilm RAF file.
 #[derive(Debug, Clone)]
@@ -132,15 +135,13 @@ impl<R: Read + Seek> RafFile<R> {
         let xtrans = is_xtrans_model(&model);
 
         // Attempt to get dimensions from the embedded JPEG EXIF
-        let (width, height) = if jpeg_size > 0 {
+        let sensor_size = if jpeg_size > 0 {
             extract_dimensions_from_jpeg(&mut reader, jpeg_offset, jpeg_size)
-                .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT))
+                .unwrap_or(DEFAULT_SIZE)
         } else {
-            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
+            DEFAULT_SIZE
         };
-
-        let sensor_size = Dimensions { width, height };
-        let active_area = Rect::from_coords(0, 0, width, height);
+        let active_area = Rect::new(Point::ORIGIN, sensor_size);
 
         // Fujifilm default calibration values
         let bit_depth: u8 = 14;
@@ -247,8 +248,8 @@ impl<R: Read + Seek> RafFile<R> {
                 "Pixel count mismatch: got {} pixels, expected {} ({}×{})",
                 pixels.len(),
                 expected,
-                metadata.sensor_size.width,
-                metadata.sensor_size.height,
+                metadata.sensor_size.width(),
+                metadata.sensor_size.height(),
             ))));
         }
 
@@ -375,7 +376,7 @@ fn extract_dimensions_from_jpeg<R: Read + Seek>(
     reader: &mut R,
     jpeg_offset: u64,
     jpeg_size: u64,
-) -> Option<(u32, u32)> {
+) -> Option<Dimensions> {
     // Read the JPEG data (cap at 64 KiB to avoid excessive I/O for large previews)
     let read_size = jpeg_size.min(65536) as usize;
     reader.seek(SeekFrom::Start(jpeg_offset)).ok()?;
@@ -429,7 +430,7 @@ fn extract_dimensions_from_jpeg<R: Read + Seek>(
 /// Parse ImageWidth and ImageLength from a TIFF header embedded in EXIF data.
 ///
 /// Supports both little-endian ("II") and big-endian ("MM") TIFF byte orders.
-fn parse_tiff_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+fn parse_tiff_dimensions(data: &[u8]) -> Option<Dimensions> {
     if data.len() < 8 {
         return None;
     }
@@ -507,7 +508,7 @@ fn parse_tiff_dimensions(data: &[u8]) -> Option<(u32, u32)> {
     }
 
     match (width, height) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
+        (Some(w), Some(h)) => Dimensions::new(w, h).ok(),
         _ => None,
     }
 }
@@ -600,11 +601,8 @@ mod tests {
         let meta = RafMetadata {
             make: "FUJIFILM".to_string(),
             model: "X-T5".to_string(),
-            sensor_size: Dimensions {
-                width: 6240,
-                height: 4168,
-            },
-            active_area: Rect::from_coords(0, 0, 6240, 4168),
+            sensor_size: Dimensions::new(6240, 4168).unwrap(),
+            active_area: Rect::from_coords(0, 0, 6240, 4168).unwrap(),
             bit_depth: 14,
             cfa_pattern: CfaPattern::Rggb,
             xtrans_pattern: Some(XTransPattern::standard()),
@@ -618,8 +616,8 @@ mod tests {
 
         assert_eq!(meta.make, "FUJIFILM");
         assert_eq!(meta.model, "X-T5");
-        assert_eq!(meta.sensor_size.width, 6240);
-        assert_eq!(meta.sensor_size.height, 4168);
+        assert_eq!(meta.sensor_size.width(), 6240);
+        assert_eq!(meta.sensor_size.height(), 4168);
         assert_eq!(meta.bit_depth, 14);
         assert_eq!(meta.cfa_pattern, CfaPattern::Rggb);
         assert!(meta.xtrans_pattern.is_some());
@@ -723,7 +721,7 @@ mod tests {
     fn test_parse_xtrans_model_sets_xtrans_pattern() {
         // Build a header for an X-T5 with raw data starting right after the header
         let raw_offset = RAF_HEADER_SIZE as u32;
-        let pixel_count = DEFAULT_WIDTH * DEFAULT_HEIGHT;
+        let pixel_count = DEFAULT_SIZE.width() * DEFAULT_SIZE.height();
         // pixel data: 32 bytes sub-header + pixel_count * 2 bytes
         let raw_size = 32 + pixel_count * 2;
 
@@ -749,7 +747,7 @@ mod tests {
     #[test]
     fn test_parse_bayer_model_no_xtrans_pattern() {
         let raw_offset = RAF_HEADER_SIZE as u32;
-        let pixel_count = DEFAULT_WIDTH * DEFAULT_HEIGHT;
+        let pixel_count = DEFAULT_SIZE.width() * DEFAULT_SIZE.height();
         let raw_size = 32 + pixel_count * 2;
 
         let mut data = make_minimal_raf_header("S5 Pro", raw_offset, raw_size);
@@ -809,14 +807,14 @@ mod tests {
     fn test_parse_tiff_dimensions_le() {
         let tiff = make_tiff_ifd(true, 6240, 4168);
         let result = parse_tiff_dimensions(&tiff);
-        assert_eq!(result, Some((6240, 4168)));
+        assert_eq!(result, Dimensions::new(6240, 4168).ok());
     }
 
     #[test]
     fn test_parse_tiff_dimensions_be() {
         let tiff = make_tiff_ifd(false, 5640, 3760);
         let result = parse_tiff_dimensions(&tiff);
-        assert_eq!(result, Some((5640, 3760)));
+        assert_eq!(result, Dimensions::new(5640, 3760).ok());
     }
 
     #[test]

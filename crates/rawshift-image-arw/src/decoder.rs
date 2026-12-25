@@ -12,7 +12,7 @@ use std::marker::PhantomData;
 use gamut_ifd::{ByteOrder, Ifd, IfdReader, Value, Variant};
 
 use rawshift_image_core::image::{
-    CfaPattern, Dimensions, RawImage, Rect, white_level_from_bit_depth,
+    CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
 };
 use rawshift_image_core::{FormatError, ParseError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
@@ -187,13 +187,7 @@ impl<R: Read + Seek> ArwFile<R> {
             .ok_or_else(|| RawError::Unsupported("Could not find raw SubIFD".to_string()))?;
 
         // Extract dimensions from raw SubIFD
-        let width = ifd::first_u32(raw_ifd, tags::IMAGE_WIDTH)
-            .ok_or(RawError::Parse(ParseError::MissingTag(tags::IMAGE_WIDTH)))?;
-
-        let height = ifd::first_u32(raw_ifd, tags::IMAGE_LENGTH)
-            .ok_or(RawError::Parse(ParseError::MissingTag(tags::IMAGE_LENGTH)))?;
-
-        let sensor_size = Dimensions { width, height };
+        let sensor_size = ifd::dimensions(raw_ifd)?;
 
         // Extract bit depth
         let bit_depth = raw_ifd
@@ -212,19 +206,16 @@ impl<R: Read + Seek> ArwFile<R> {
             .and_then(|bytes| CfaPattern::from_array([bytes[0], bytes[1], bytes[2], bytes[3]]))
             .unwrap_or(CfaPattern::Rggb);
 
-        // Extract crop/active area
-        let active_area = if let (Some(origin_vec), Some(size_vec)) = (
-            raw_ifd.get_u32_vec(tags::DEFAULT_CROP_ORIGIN),
-            raw_ifd.get_u32_vec(tags::DEFAULT_CROP_SIZE),
+        // Extract crop/active area: the DNG-style default crop, or the full
+        // sensor when it is absent, short, or empty.
+        let default_crop = match (
+            raw_ifd.get_u32_vec(tags::DEFAULT_CROP_ORIGIN).as_deref(),
+            raw_ifd.get_u32_vec(tags::DEFAULT_CROP_SIZE).as_deref(),
         ) {
-            if origin_vec.len() >= 2 && size_vec.len() >= 2 {
-                Rect::from_coords(origin_vec[0], origin_vec[1], size_vec[0], size_vec[1])
-            } else {
-                Rect::from_coords(0, 0, width, height)
-            }
-        } else {
-            Rect::from_coords(0, 0, width, height)
+            (Some([x, y, ..]), Some([w, h, ..])) => Rect::from_coords(*x, *y, *w, *h),
+            _ => None,
         };
+        let active_area = default_crop.unwrap_or(Rect::new(Point::ORIGIN, sensor_size));
 
         // Extract black levels
         let black_levels = if let Some(entry) = raw_ifd.get(tags::BLACK_LEVEL) {
@@ -556,14 +547,6 @@ impl<R: Read + Seek> ArwFile<R> {
             )));
         }
 
-        // Check for valid dimensions
-        if metadata.sensor_size.width == 0 || metadata.sensor_size.height == 0 {
-            return Err(RawError::Parse(ParseError::InvalidDimensions {
-                width: metadata.sensor_size.width,
-                height: metadata.sensor_size.height,
-            }));
-        }
-
         // Verify Model name (per Sony ARW specs)
         let model = metadata.model.to_uppercase();
         if !model.contains("ILCE")
@@ -619,8 +602,8 @@ impl<R: Read + Seek> ArwFile<R> {
         if metadata.compression == 7 {
             use rawshift_image_ljpeg::LjpegDecoder;
 
-            let width = metadata.sensor_size.width as usize;
-            let height = metadata.sensor_size.height as usize;
+            let width = metadata.sensor_size.width() as usize;
+            let height = metadata.sensor_size.height() as usize;
             let mut output = vec![0u16; width * height];
 
             // Check if tiled or strip-based
@@ -687,7 +670,7 @@ impl<R: Read + Seek> ArwFile<R> {
                 // Strip-based - single LJPEG stream
                 let data = self.read_raw_data()?;
                 let mut decoder = LjpegDecoder::new();
-                decoder.set_dimensions(metadata.sensor_size.width, metadata.sensor_size.height);
+                decoder.set_dimensions(metadata.sensor_size.width(), metadata.sensor_size.height());
                 output = decoder.decode(&data)?;
             }
 
@@ -762,7 +745,8 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for ArwFile<R> {
                     .unwrap_or_default(),
                 white_level: m.map(|x| x.white_level as u32),
                 default_crop_origin: m.map(|x| (x.active_area.origin.x, x.active_area.origin.y)),
-                default_crop_size: m.map(|x| (x.active_area.size.width, x.active_area.size.height)),
+                default_crop_size: m
+                    .map(|x| (x.active_area.size.width(), x.active_area.size.height())),
             },
             xmp: None,
             icc_profile: None,
@@ -809,8 +793,8 @@ mod tests {
         assert!(metadata.model.contains("ILCE"));
 
         // Validate dimensions from ground truth
-        assert_eq!(metadata.sensor_size.width, 6656);
-        assert_eq!(metadata.sensor_size.height, 4608);
+        assert_eq!(metadata.sensor_size.width(), 6656);
+        assert_eq!(metadata.sensor_size.height(), 4608);
 
         // Validate bit depth
         assert_eq!(metadata.bit_depth, 14);

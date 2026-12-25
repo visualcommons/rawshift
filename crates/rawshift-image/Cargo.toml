@@ -66,14 +66,13 @@ gamut-metadata = { workspace = true, optional = true }
 # strategy + lossless auto-reduce, and eXIf/iCCP/XMP-iTXt chunk embedding).
 gamut-png      = { workspace = true, optional = true }
 gamut-webp     = { workspace = true, optional = true }
-# gamut-avif backs both AVIF halves. Encode: AvifEncoder (8-bit RGB, lossless
-# or lossy AV1 intra at identity 4:4:4 — pure Rust, no C toolchain); 10/12-bit
-# and alpha encode are pending upstream (visualcommons/gamut#251). Decode:
-# container parsing, item/metadata enumeration, grid/iden/iovl derivation,
-# colour conversion, alpha merge, and the clap/irot/imir transforms. The AV1
-# codestream itself is decoded through the pluggable Av1StillDecoder seam,
-# which rawshift plugs with a rawshift-hwdec hardware decoder (the `hw`
-# feature). Container and metadata paths work with no hardware backend at all.
+# gamut-avif backs both AVIF halves, pure Rust with no C toolchain or system
+# AV1 library. Encode: AvifEncoder, fed 8-bit RGB (lossless identity 4:4:4 or
+# lossy 4:2:0 AV1 intra); 10/12-bit output is rawshift#13. Decode: container
+# parsing, item/metadata enumeration, grid/iden/iovl derivation, colour
+# conversion, alpha merge, the clap/irot/imir transforms, and software AV1
+# (gamut-av1) for every item that no backend takes. With the `hw` feature a
+# rawshift-hwdec hardware decoder is offered each item first.
 gamut-avif     = { workspace = true, optional = true }
 gamut-xmp      = { workspace = true, optional = true }
 # gamut-jpeg backs JPEG decode (baseline + progressive, grayscale/YCbCr/RGB/
@@ -88,15 +87,10 @@ gamut-jpeg     = { workspace = true, optional = true }
 # hardware decoder (the `hw` feature). Container and metadata paths work with
 # no hardware backend at all.
 gamut-heic     = { workspace = true, optional = true }
-# gamut-isobmff surfaces in gamut-heic's and gamut-avif's public APIs
-# (`HeifItem::colour()` / `AvifItem::colour()` return its `ColourInformation`),
-# so the HEIC/AVIF ICC-extraction paths need the crate directly. Its workspace
-# version stays aligned with the other gamut container crates.
-gamut-isobmff  = { workspace = true, optional = true }
 # rawshift-hwdec provides hardware HEVC/AV1 still-frame decode. Optional and
-# pulled only by the `hw`/`hw-*` features: a `heic`- or `avif`-only build is a
-# valid container/metadata-only configuration whose pixel decode reports
-# `RawError::HwDecoderUnavailable`.
+# pulled only by the `hw`/`hw-*` features: without it AVIF decodes in software
+# and a `heic`-only build is a valid container/metadata-only configuration
+# whose pixel decode reports `RawError::HwDecoderUnavailable`.
 rawshift-hwdec = { workspace = true, optional = true }
 # gamut-jxl backs JPEG XL decode (a pure-Rust jxl-rs wrapper — no C toolchain)
 # and encode (the reference libjxl, vendored, cmake-built, and statically
@@ -124,7 +118,7 @@ gamut-ifd = { workspace = true, features = ["bigtiff"] }
 # codestream (`JxlDecoder::embedded_icc_profile`) — a box-scan cannot see it.
 gamut-jxl = { workspace = true, features = ["decode"] }
 # heic/avif tests construct synthetic HEIF/AVIF containers (gamut-isobmff
-# `write`) so the backend-less enumeration/metadata/decode-pipeline paths
+# writer) so the backend-less enumeration/metadata/decode-pipeline paths
 # always run, with or without an on-disk fixture; gamut-color's ycbcr module
 # supplies the expected values for the YCbCr→RGB conversion assertions.
 gamut-isobmff = { workspace = true }
@@ -220,30 +214,25 @@ jxl-decode  = ["dep:gamut-jxl", "gamut-jxl/decode", "rawshift-image-jxl/decode"]
 jxl-encode  = ["dep:gamut-jxl", "gamut-jxl/encode", "exif", "rawshift-image-jxl/encode"]
 gif-decode  = ["gif-decode-gif"]
 tiff-decode = ["tiff-decode-tiff"]
-# AVIF decode is backed directly by gamut-avif (no tier-4 layer): container
-# parsing, metadata, and auxiliary-image enumeration always work; pixel decode
-# additionally needs a hardware AV1 decoder (`hw`/`hw-*`, see below) and
-# reports `RawError::HwDecoderUnavailable` without one. 10/12-bit content
-# hardware-decodes but its RGBA presentation is pending upstream
-# (visualcommons/gamut#303); software AV1 decode is post-v1
-# (visualcommons/gamut#259). `exif` supplies the parser for the container's
-# Exif item; `gamut-isobmff` surfaces in the ICC-extraction path
-# (`AvifItem::colour()`).
-avif-decode = ["dep:gamut-avif", "dep:gamut-isobmff", "exif", "rawshift-image-avif/decode"]
+# AVIF decode is backed directly by gamut-avif (no tier-4 layer): 8-, 10- and
+# 12-bit pixels decode in software, after a hardware AV1 decoder where one is
+# compiled in (`hw`/`hw-*`, see below) and takes the stream. `exif` supplies
+# the parser for the container's Exif item.
+avif-decode = ["dep:gamut-avif", "exif", "rawshift-image-avif/decode"]
 # AVIF encode is backed directly by gamut-avif (no tier-4 layer): like
 # PNG and the RAW direction features, it has a single gamut-backed
 # implementation, so the format-direction feature itself pulls the dependency.
 # Pure Rust (gamut-av1 AV1 intra + gamut-isobmff container) — 8-bit RGB,
-# lossless or lossy; 10/12-bit output is pending visualcommons/gamut#251.
+# lossless or lossy; 10/12-bit output is rawshift#13.
 # `exif` supplies the ExifBuilder and the `gamut-xmp` validation used when
-# splicing EXIF/ICC/XMP items into the encoded container.
+# splicing EXIF/XMP items into the encoded container.
 avif-encode = ["dep:gamut-avif", "exif", "rawshift-image-metadata/avif-encode", "rawshift-image-avif/encode"]
 # HEIC decode is backed directly by gamut-heic (no tier-4 layer): container
 # parsing, metadata, and auxiliary-image enumeration always work; pixel decode
 # additionally needs a hardware HEVC decoder (`hw`/`hw-*`, see below) and
 # reports `RawError::HwDecoderUnavailable` without one. `exif` supplies the
 # parser for the container's Exif item.
-heic-decode = ["dep:gamut-heic", "dep:gamut-isobmff", "exif", "rawshift-image-heic/decode"]
+heic-decode = ["dep:gamut-heic", "exif", "rawshift-image-heic/decode"]
 svg-decode  = ["svg-decode-resvg"]
 ppm-decode  = ["ppm-decode-zune"]
 arw-decode  = ["ifd-parser", "dep:rawshift-image-ljpeg", "rawshift-image-arw/decode"]
@@ -302,8 +291,9 @@ exif          = ["dep:gamut-exif", "dep:gamut-metadata", "dep:gamut-xmp", "rawsh
 #            (build-script warning + no-backend stub on targets with no
 #            hardware decode API).
 #   `hw-*` — pin one explicit backend; `compile_error!` on any other target.
-# Without any of them, `heic`/`avif` are valid container/metadata-only builds
-# whose pixel decode returns `RawError::HwDecoderUnavailable`.
+# Without any of them, AVIF decodes in software and `heic` is a valid
+# container/metadata-only build whose pixel decode returns
+# `RawError::HwDecoderUnavailable`.
 hw              = ["dep:rawshift-hwdec", "rawshift-hwdec/hw", "rawshift-image-avif/hw", "rawshift-image-heic/hw"]
 hw-videotoolbox = ["hw", "rawshift-hwdec/videotoolbox", "rawshift-image-avif/hw-videotoolbox", "rawshift-image-heic/hw-videotoolbox"]
 hw-vaapi        = ["hw", "rawshift-hwdec/vaapi", "rawshift-image-avif/hw-vaapi", "rawshift-image-heic/hw-vaapi"]

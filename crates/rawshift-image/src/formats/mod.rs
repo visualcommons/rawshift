@@ -421,8 +421,8 @@ impl<R: Read + Seek> RawFile<R> {
         if let Some(crop) = rgb_image.default_crop() {
             tracing::trace!(
                 "Cropping to default crop: {}x{} at {},{}",
-                crop.size.width,
-                crop.size.height,
+                crop.size.width(),
+                crop.size.height(),
                 crop.origin.x,
                 crop.origin.y
             );

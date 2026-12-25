@@ -154,7 +154,7 @@ fn encode_png(
     };
 
     let mut encoder = PngEncoder::new()
-        .with_compression(level)
+        .with_level(level)
         .with_filter(filter)
         .with_auto_reduce(cfg.auto_reduce);
 
@@ -163,7 +163,9 @@ fn encode_png(
     let m = &cfg.common.metadata;
     if m.embed_icc {
         // "ICC Profile" is the conventional iCCP profile name.
-        encoder = encoder.with_icc_profile("ICC Profile", IccProfile::srgb().as_bytes());
+        encoder = encoder
+            .with_icc_profile_name("ICC Profile")
+            .with_icc_profile(IccProfile::srgb().as_bytes());
     }
     if m.embed_exif {
         match ExifBuilder::new(metadata).build_bytes() {
@@ -175,7 +177,7 @@ fn encode_png(
         && let Some(xmp_data) = &metadata.xmp
     {
         match std::str::from_utf8(xmp_data) {
-            Ok(xmp) => encoder = encoder.with_xmp(xmp),
+            Ok(_) => encoder = encoder.with_xmp(xmp_data).map_err(encoding_error)?,
             Err(e) => tracing::warn!("Failed to embed XMP in PNG (not valid UTF-8): {e}"),
         }
     }
@@ -220,7 +222,7 @@ fn encode_jpeg(
     use crate::metadata::exif::ExifBuilder;
     use crate::metadata::icc::IccProfile;
     use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
-    use gamut_jpeg::{ChromaSubsampling, DensityUnit, JpegEncoder};
+    use gamut_jpeg::{ChromaSubsampling, DensityUnit, JpegEncoder, Process, ProgressiveScript};
 
     let encoding_error = |e: gamut_core::Error| {
         RawError::Encode(EncodeError::Encoding {
@@ -238,11 +240,15 @@ fn encode_jpeg(
     let mut encoder = JpegEncoder::new()
         .with_quality(cfg.quality)
         .with_subsampling(match cfg.subsampling {
-            JpegSubsampling::Yuv420 => ChromaSubsampling::Ycbcr420,
-            JpegSubsampling::Yuv422 => ChromaSubsampling::Ycbcr422,
-            JpegSubsampling::Yuv444 => ChromaSubsampling::Ycbcr444,
+            JpegSubsampling::Yuv420 => ChromaSubsampling::Cs420,
+            JpegSubsampling::Yuv422 => ChromaSubsampling::Cs422,
+            JpegSubsampling::Yuv444 => ChromaSubsampling::Cs444,
         })
-        .with_progressive(cfg.progressive)
+        .with_process(if cfg.progressive {
+            Process::Progressive(ProgressiveScript::Libjpeg)
+        } else {
+            Process::Baseline
+        })
         .with_restart_interval(cfg.restart_interval)
         .with_density(
             match cfg.density.unit {
@@ -273,7 +279,7 @@ fn encode_jpeg(
         // Validate the packet with gamut-xmp before embedding, so a malformed
         // payload is skipped (with a warning) instead of spliced into the
         // output — the same contract the previous muxer enforced.
-        match gamut_xmp::XmpMeta::from_packet(xmp_data) {
+        match gamut_xmp::XmpMeta::parse(xmp_data) {
             Ok(_) => encoder = encoder.with_xmp(xmp_data),
             Err(e) => tracing::warn!("Failed to embed XMP in JPEG (invalid packet): {e}"),
         }
@@ -323,7 +329,7 @@ fn encode_webp(
         None
     };
 
-    let blocks = model.encode().map_err(|e| {
+    let blocks = model.to_blocks().map_err(|e| {
         RawError::Encode(EncodeError::Encoding {
             format: "WebP",
             message: format!("WebP metadata encoding error: {e}"),
@@ -369,16 +375,15 @@ fn encode_avif(
     use gamut_avif::AvifEncoder;
     use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
 
-    // gamut-avif takes 8-bit RGB: `Eight` and `Sixteen` are accepted
-    // (`Sixteen` is down-converted, as with every 8-bit-only backend).
-    // 10/12-bit AVIF output is temporarily unavailable — it is pending
-    // high-bit-depth support in gamut-avif (visualcommons/gamut#251) — so those
-    // requests are reported rather than silently degraded.
+    // This path codes 8-bit RGB: `Eight` and `Sixteen` are accepted
+    // (`Sixteen` is down-converted, as with every 8-bit-only path). 10/12-bit
+    // output (visualcommons/rawshift#13) is reported rather than silently
+    // degraded.
     match cfg.common.bit_depth {
         BitDepth::Eight | BitDepth::Sixteen => {}
         other => {
             return Err(RawError::Encode(EncodeError::UnsupportedBitDepth {
-                format: "AVIF (10/12-bit output pending visualcommons/gamut#251)",
+                format: "AVIF (10/12-bit output pending visualcommons/rawshift#13)",
                 requested: other,
             }));
         }
@@ -395,11 +400,17 @@ fn encode_avif(
     let samples = pack_rgb8(image);
     let img = ImageRef::<Rgb8>::new(&samples, dims).map_err(encoding_error)?;
 
-    let encoder = if cfg.lossless {
+    let m = &cfg.common.metadata;
+    let mut encoder = if cfg.lossless {
         AvifEncoder::lossless()
     } else {
         AvifEncoder::lossy(cfg.quality)
     };
+    // The encoder writes the profile beside the `nclx` colour box, which
+    // decoders need to pick the YCbCr matrix.
+    if m.embed_icc {
+        encoder = encoder.with_icc_profile(IccProfile::srgb().as_bytes());
+    }
 
     // Encode failures are domain errors, never panics — this runs on a worker
     // pool and a failed target must be reported, not crash the process.
@@ -408,16 +419,8 @@ fn encode_avif(
         .encode_image(img, &mut avif_bytes)
         .map_err(encoding_error)?;
 
-    // gamut-avif does not emit metadata items yet (deferred upstream), so
-    // EXIF / ICC / XMP are spliced into the encoded container as ISOBMFF
-    // items by rawshift's own muxer (`metadata::isobmff::insert_item`).
-    let m = &cfg.common.metadata;
-    if m.embed_icc {
-        match IccProfile::srgb().append_to_avif(avif_bytes.clone()) {
-            Ok(data) => avif_bytes = data,
-            Err(e) => tracing::warn!("Failed to embed ICC in AVIF: {e}"),
-        }
-    }
+    // EXIF / XMP are spliced into the encoded container as ISOBMFF items by
+    // rawshift's own muxer (`rawshift_image_metadata::isobmff`).
     if m.embed_exif {
         match ExifBuilder::new(metadata).append_to_avif(avif_bytes.clone()) {
             Ok(data) => avif_bytes = data,
@@ -447,7 +450,7 @@ fn encode_jxl(
     use crate::metadata::exif::ExifBuilder;
     use crate::metadata::icc::IccProfile;
     use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8, Rgb16};
-    use gamut_jxl::{ColorSpec, Container, Distance, Effort, JxlEncoder};
+    use gamut_jxl::{BitDepth as CodedBitDepth, Container, Distance, Effort, JxlEncoder};
 
     let encoding_error = |e: gamut_core::Error| {
         RawError::Encode(EncodeError::Encoding {
@@ -471,7 +474,13 @@ fn encode_jxl(
     })?;
     encoder = encoder.with_effort(effort);
     if let Some(bits) = cfg.coded_bit_depth {
-        encoder = encoder.with_bit_depth(bits);
+        let depth = CodedBitDepth::from_bits(bits.into()).ok_or_else(|| {
+            RawError::Encode(EncodeError::Encoding {
+                format: "JXL",
+                message: format!("invalid JXL coded bit depth {bits} (expected 8, 10, 12 or 16)"),
+            })
+        })?;
+        encoder = encoder.with_bit_depth(depth);
     }
 
     // Metadata is written by the encoder itself: EXIF and XMP become container
@@ -480,7 +489,7 @@ fn encode_jxl(
     // colour metadata rather than a sidecar box.
     let m = &cfg.common.metadata;
     if m.embed_icc {
-        encoder = encoder.with_color(ColorSpec::Icc(IccProfile::srgb().as_bytes().to_vec()));
+        encoder = encoder.with_icc_profile(IccProfile::srgb().as_bytes());
     }
     let mut needs_container = cfg.use_container;
     if m.embed_exif {
@@ -496,8 +505,8 @@ fn encode_jxl(
         && let Some(xmp_data) = &metadata.xmp
     {
         match std::str::from_utf8(xmp_data) {
-            Ok(xmp) => {
-                encoder = encoder.with_xmp(xmp);
+            Ok(_) => {
+                encoder = encoder.with_xmp(xmp_data);
                 needs_container = true;
             }
             Err(e) => tracing::warn!("Failed to embed XMP in JXL (not valid UTF-8): {e}"),

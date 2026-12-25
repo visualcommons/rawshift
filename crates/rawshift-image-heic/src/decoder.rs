@@ -4,9 +4,10 @@
 //! [`gamut_heic`], which owns everything around the coded picture: item roles,
 //! grid/`iden`/`iovl` derivation, colour conversion, alpha merge, and the
 //! `clap`/`irot`/`imir` transforms. The HEVC codestream itself is decoded
-//! through gamut-heic's pluggable [`HevcDecoder`](gamut_heic::HevcDecoder)
-//! seam, which rawshift plugs with a [`rawshift-hwdec`] hardware decoder when
-//! the `hw` feature is enabled.
+//! through gamut-heic's pluggable
+//! [`HevcCodestreamDecoder`](gamut_heic::HevcCodestreamDecoder) seam, which
+//! rawshift plugs with a [`rawshift-hwdec`] hardware decoder when the `hw`
+//! feature is enabled.
 //!
 //! **Container parsing, metadata, and auxiliary-image enumeration always work
 //! with no hardware backend at all.** Only pixel decode
@@ -22,8 +23,7 @@
 //!
 //! [`rawshift-hwdec`]: https://docs.rs/rawshift-hwdec
 
-use gamut_heic::{HeifContainer, HeifImage, HeifItem};
-use gamut_isobmff::ColourInformation;
+use gamut_heic::{HeifContainer, HeifImage, HeifItem, HevcConfig};
 
 use rawshift_image_core::RgbImage;
 use rawshift_image_core::metadata::{ImageMetadata, MetadataKey, MetadataNamespace, MetadataValue};
@@ -116,7 +116,8 @@ impl HeicFile {
     ///
     /// Grid (tiled) stitching, overlay compositing, and the container's
     /// `clap`/`irot`/`imir` geometric transforms are applied by gamut-heic's
-    /// decode pipeline; 8-bit output is scaled to the full 16-bit range.
+    /// decode pipeline; samples of every coded depth are scaled to the full
+    /// 16-bit range.
     ///
     /// # Errors
     /// Returns [`RawError::HwDecoderUnavailable`] when no hardware HEVC
@@ -173,11 +174,7 @@ impl HeicFile {
                  on this target (see docs/SUPPORT.md)",
             ));
         };
-        let mut adapter = hw::HwHevcAdapter::new(decoder);
-        match self.image.decode_item_rgba8(id, &mut adapter) {
-            Ok(rgba) => rgba8_to_rgb_image(&rgba),
-            Err(source) => Err(adapter.into_raw_error(source)),
-        }
+        hw::decode_item(&self.image, id, decoder)
     }
 
     /// Without the `hw` feature there is no decoder to route to: pixel decode
@@ -255,7 +252,7 @@ fn classify_aux(aux_type: Option<&str>) -> HeicAuxKind {
 /// The stored dimensions of an item, `(0, 0)` when it has no `ispe`.
 fn item_dims(item: &HeifItem<'_>) -> (u32, u32) {
     item.dimensions()
-        .map(|d| (d.width, d.height))
+        .map(|d| (d.width(), d.height()))
         .unwrap_or((0, 0))
 }
 
@@ -317,7 +314,9 @@ fn primary_bit_depth(image: &HeifImage) -> u8 {
     {
         return first;
     }
-    if let Some(Ok(config)) = primary.hevc_config() {
+    if let Some((b"hvcC", record)) = primary.codec_configuration()
+        && let Ok(config) = HevcConfig::parse(record)
+    {
         return config.bit_depth_luma();
     }
     8
@@ -341,12 +340,8 @@ fn metadata_from_image(image: &HeifImage) -> ImageMetadata {
     md.xmp = image
         .xmp()
         .map(|item| item.as_isobmff_item().payload.clone());
-    md.icc_profile = primary.colour().and_then(|colour| match colour {
-        ColourInformation::RestrictedIcc(bytes) | ColourInformation::UnrestrictedIcc(bytes) => {
-            Some(bytes.clone())
-        }
-        _ => None,
-    });
+    // An ICC `colr` may sit on either side of an `nclx` one.
+    md.icc_profile = primary.icc_profile().map(<[u8]>::to_vec);
 
     let bit_depth = primary_bit_depth(image);
     if md.image.bit_depth == 0 {
@@ -376,82 +371,97 @@ fn metadata_from_image(image: &HeifImage) -> ImageMetadata {
     md
 }
 
-// ── decoded-frame presentation ───────────────────────────────────────────────
-
-// gamut-heic RGBA8 output → rawshift 16-bit `RgbImage` (shared with the AVIF
-// adapter — see `rawshift_image_core::hw_planes`).
-#[cfg(feature = "hw")]
-use rawshift_image_core::hw_planes::rgba8_to_rgb_image;
-
 // ── rawshift-hwdec adapter ───────────────────────────────────────────────────
 
 /// The adapter that plugs a [`rawshift_hwdec::HwStillDecoder`] into
-/// gamut-heic's [`HevcDecoder`](gamut_heic::HevcDecoder) seam.
+/// gamut-heic's [`HevcCodestreamDecoder`](gamut_heic::HevcCodestreamDecoder)
+/// seam.
 ///
 /// gamut-heic drives the whole decode pipeline (derivation, tiles, colour,
 /// alpha, transforms) and calls
-/// [`decode_intra`](gamut_heic::HevcDecoder::decode_intra) once per coded
-/// picture; the adapter lowers each call to a
+/// [`decode_still`](gamut_heic::HevcCodestreamDecoder::decode_still) once per
+/// coded picture; the adapter lowers each call to a
 /// [`StillDecodeRequest`](rawshift_hwdec::StillDecodeRequest) and lifts the
 /// returned surface back into gamut-heic's planar frame. This module contains
 /// **no** platform code — that lives exclusively in rawshift-hwdec.
 #[cfg(feature = "hw")]
 mod hw {
-    use gamut_core::{Error as GamutError, Result as GamutResult};
-    use gamut_heic::{ChromaFormat, DecodedFrame as PlanarFrame, HevcConfig, HevcDecoder};
+    use std::sync::{Arc, Mutex};
+
+    use gamut_codec_abi::Registry;
+    use gamut_core::convert::{AlphaPolicy, ConvertPolicy, convert};
+    use gamut_core::{Error as GamutError, ImageBuf, Result as GamutResult, Rgb16};
+    use gamut_heic::{
+        ChromaSubsampling, ChromaUpsampling, DecodeLimits, DecodeOptions,
+        DecodedFrame as PlanarFrame, Dimensions, HeifImage, Hevc, HevcCodestreamDecoder,
+        HevcConfig,
+    };
     use rawshift_hwdec::{
-        ChromaSubsampling, CodecConfig, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder,
-        PixelFormat, StillDecodeRequest,
+        CodecConfig, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder, PixelFormat,
+        StillDecodeRequest,
     };
 
     use rawshift_image_core::hw_planes::{
         deinterleave_8, deinterleave_16, read_plane_8, read_plane_16,
     };
-    use rawshift_image_core::{FormatError, RawError};
+    use rawshift_image_core::{RawResult, RgbImage};
 
-    /// A [`HevcDecoder`] over a hardware [`HwStillDecoder`].
-    ///
-    /// gamut errors carry only `&'static str`, so the adapter records the
-    /// last rich [`HwDecodeError`] and [`into_raw_error`](Self::into_raw_error)
-    /// recovers it after the pipeline returns.
-    pub(super) struct HwHevcAdapter {
+    /// The message of the error [`HwHevcAdapter`] returns when the hardware
+    /// turns out not to take the stream, which [`decode_item`] recognises.
+    const HW_UNAVAILABLE: &str = "HEIC: hardware HEVC decoder unavailable";
+
+    /// Decode one item through `decoder`, the only HEVC decoder there is.
+    pub(super) fn decode_item(
+        image: &HeifImage,
+        id: u32,
+        decoder: Box<dyn HwStillDecoder>,
+    ) -> RawResult<RgbImage> {
+        let image = decode_rgb16(image, id, decoder).map_err(|error| {
+            if error.static_message() == Some(HW_UNAVAILABLE) {
+                super::hw_unavailable(error.detail().unwrap_or(HW_UNAVAILABLE))
+            } else {
+                super::heic_err("failed to decode HEIC image", error)
+            }
+        })?;
+        RgbImage::new(image.width(), image.height(), image.into_samples())
+    }
+
+    fn decode_rgb16(
+        image: &HeifImage,
+        id: u32,
+        decoder: Box<dyn HwStillDecoder>,
+    ) -> GamutResult<ImageBuf<Rgb16>> {
+        let mut backends: Registry<dyn HevcCodestreamDecoder + Send> = Registry::new();
+        backends.push(Arc::new(Mutex::new(HwHevcAdapter { inner: decoder })));
+        // Presented as libheif does (gamut-heic's own default): nearest
+        // chroma, and premultiplied colour left as coded.
+        let options = DecodeOptions::default()
+            .with_chroma_upsampling(ChromaUpsampling::Nearest)
+            .with_unpremultiply(false);
+        let rgba = image.decode_item_rgba16::<Hevc>(id, &backends, options)?;
+        convert(
+            rgba.as_ref(),
+            ConvertPolicy::lossless().with_alpha(AlphaPolicy::Drop),
+        )
+    }
+
+    /// An [`HevcCodestreamDecoder`] over a hardware [`HwStillDecoder`].
+    struct HwHevcAdapter {
         inner: Box<dyn HwStillDecoder>,
-        last_error: Option<HwDecodeError>,
     }
 
-    impl HwHevcAdapter {
-        pub(super) fn new(inner: Box<dyn HwStillDecoder>) -> Self {
-            Self {
-                inner,
-                last_error: None,
-            }
+    impl HevcCodestreamDecoder for HwHevcAdapter {
+        /// Accepts every stream: nothing else decodes HEVC, so the hardware's
+        /// own refusal is the most precise error a caller can get.
+        fn supports(&mut self, _config: &HevcConfig) -> bool {
+            true
         }
 
-        /// Map the pipeline's failure to a [`RawError`], preferring the rich
-        /// hardware error captured during the failing `decode_intra` call.
-        pub(super) fn into_raw_error(self, source: GamutError) -> RawError {
-            match self.last_error {
-                Some(HwDecodeError::Unavailable { reason, .. }) => RawError::HwDecoderUnavailable {
-                    codec: super::HEVC,
-                    reason,
-                },
-                Some(other) => RawError::Format(FormatError::ImageDecode {
-                    format: "HEIC",
-                    message: other.to_string(),
-                }),
-                None => RawError::Format(FormatError::ImageDecode {
-                    format: "HEIC",
-                    message: source.to_string(),
-                }),
-            }
-        }
-    }
-
-    impl HevcDecoder for HwHevcAdapter {
-        fn decode_intra(
+        fn decode_still(
             &mut self,
             config: &HevcConfig,
             payload: &[u8],
+            limits: DecodeLimits,
         ) -> GamutResult<PlanarFrame> {
             let hvcc = hvcc_bytes(config)?;
             let request = StillDecodeRequest {
@@ -462,31 +472,22 @@ mod hw {
                 width: 0,
                 height: 0,
                 bit_depth: config.bit_depth_luma(),
-                chroma: chroma_subsampling(config.chroma_format()),
+                chroma: config.chroma_subsampling(),
+                limits,
             };
             match self.inner.decode_still(&request) {
-                Ok(frame) => hw_frame_to_planar(&frame, config.chroma_format()),
-                Err(error) => {
-                    let mapped = match &error {
-                        HwDecodeError::Unavailable { .. } => {
-                            GamutError::Unsupported("HEIC: hardware HEVC decoder unavailable")
-                        }
-                        _ => GamutError::InvalidInput("HEIC: hardware HEVC decode failed"),
-                    };
-                    self.last_error = Some(error);
-                    Err(mapped)
-                }
+                Ok(frame) => hw_frame_to_planar(&frame, config.chroma_subsampling()),
+                Err(HwDecodeError::Unavailable { reason, .. }) => Err(GamutError::unsupported(
+                    env!("CARGO_PKG_NAME"),
+                    HW_UNAVAILABLE,
+                )
+                .with_detail(reason)),
+                Err(error) => Err(GamutError::invalid_input(
+                    env!("CARGO_PKG_NAME"),
+                    "HEIC: hardware HEVC decode failed",
+                )
+                .with_detail(error.to_string())),
             }
-        }
-    }
-
-    /// gamut-heic's chroma format as rawshift-hwdec's advisory subsampling.
-    fn chroma_subsampling(chroma: ChromaFormat) -> ChromaSubsampling {
-        match chroma {
-            ChromaFormat::Monochrome => ChromaSubsampling::Cs400,
-            ChromaFormat::Yuv420 => ChromaSubsampling::Cs420,
-            ChromaFormat::Yuv422 => ChromaSubsampling::Cs422,
-            ChromaFormat::Yuv444 => ChromaSubsampling::Cs444,
         }
     }
 
@@ -505,7 +506,8 @@ mod hw {
     /// possible for a hand-mutated config; parse-produced configs always fit).
     pub(super) fn hvcc_bytes(config: &HevcConfig) -> GamutResult<Vec<u8>> {
         if config.arrays.len() > usize::from(u8::MAX) {
-            return Err(GamutError::InvalidInput(
+            return Err(GamutError::invalid_input(
+                env!("CARGO_PKG_NAME"),
                 "HEIC: hvcC cannot carry more than 255 parameter-set arrays",
             ));
         }
@@ -536,7 +538,8 @@ mod hw {
         out.push(config.arrays.len() as u8);
         for array in &config.arrays {
             if array.nal_units.len() > usize::from(u16::MAX) {
-                return Err(GamutError::InvalidInput(
+                return Err(GamutError::invalid_input(
+                    env!("CARGO_PKG_NAME"),
                     "HEIC: hvcC array cannot carry more than 65535 NAL units",
                 ));
             }
@@ -544,7 +547,8 @@ mod hw {
             out.extend_from_slice(&(array.nal_units.len() as u16).to_be_bytes());
             for nal in &array.nal_units {
                 let Ok(len) = u16::try_from(nal.len()) else {
-                    return Err(GamutError::InvalidInput(
+                    return Err(GamutError::invalid_input(
+                        env!("CARGO_PKG_NAME"),
                         "HEIC: hvcC NAL unit longer than 65535 bytes",
                     ));
                 };
@@ -563,18 +567,19 @@ mod hw {
     /// auxiliary) still comes back from hardware in one of them, with neutral
     /// chroma planes. `coded_chroma` (from the `hvcC`) decides: monochrome
     /// streams drop the surface's chroma planes and present as
-    /// [`ChromaFormat::Monochrome`]; everything else presents as
-    /// [`ChromaFormat::Yuv420`]. `PlanarFrame::new` revalidates the geometry.
+    /// [`ChromaSubsampling::Cs400`]; everything else presents as
+    /// [`ChromaSubsampling::Cs420`]. `PlanarFrame::new` revalidates the geometry.
     pub(super) fn hw_frame_to_planar(
         frame: &HwFrame,
-        coded_chroma: ChromaFormat,
+        coded_chroma: ChromaSubsampling,
     ) -> GamutResult<PlanarFrame> {
         let (w, h) = (frame.width(), frame.height());
+        let dimensions = Dimensions::new(w, h)?;
         let bit_depth = frame.bit_depth();
         let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
         let planes = frame.planes();
 
-        if coded_chroma == ChromaFormat::Monochrome {
+        if coded_chroma == ChromaSubsampling::Cs400 {
             let y = match frame.format() {
                 PixelFormat::I420 | PixelFormat::Nv12 => {
                     read_plane_8(&planes[0], w as usize, h as usize)
@@ -590,7 +595,14 @@ mod hw {
                     bit_depth,
                 ),
             };
-            return PlanarFrame::new(w, h, bit_depth, ChromaFormat::Monochrome, y, vec![], vec![]);
+            return PlanarFrame::new(
+                dimensions,
+                bit_depth,
+                ChromaSubsampling::Cs400,
+                y,
+                vec![],
+                vec![],
+            );
         }
 
         let (y, cb, cr) = match frame.format() {
@@ -623,14 +635,16 @@ mod hw {
             }
         };
 
-        PlanarFrame::new(w, h, bit_depth, ChromaFormat::Yuv420, y, cb, cr)
+        PlanarFrame::new(dimensions, bit_depth, ChromaSubsampling::Cs420, y, cb, cr)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gamut_isobmff::{IsoBmffImage, Item, ItemReference, Property, PropertyKind, write};
+    use gamut_isobmff::{
+        ColourInformation, IsoBmffImage, Item, ItemReference, Property, PropertyKind,
+    };
 
     /// Minimal valid `hvcC`: 23-byte header, 8-bit 4:2:0, lengthSizeMinusOne
     /// = 3 (4-byte NAL length prefixes), no parameter-set arrays.
@@ -654,29 +668,18 @@ mod tests {
     /// A coded hvc1 item: hvcC config + a single IDR_W_RADL NAL payload
     /// (header byte 0x26 = type 19) behind a 4-byte length prefix.
     fn coded_item(id: u32, width: u32, height: u32) -> Item {
-        Item {
-            id,
-            item_type: *b"hvc1",
-            name: String::new(),
-            content_type: None,
-            content_encoding: None,
-            hidden: false,
-            references: vec![],
-            properties: vec![
-                Property {
-                    essential: true,
-                    kind: PropertyKind::CodecConfiguration {
+        Item::new(id, *b"hvc1")
+            .with_properties(vec![
+                Property::new(
+                    true,
+                    PropertyKind::CodecConfiguration {
                         kind: *b"hvcC",
                         data: minimal_hvcc(),
                     },
-                },
-                Property {
-                    essential: false,
-                    kind: PropertyKind::ImageSpatialExtents { width, height },
-                },
-            ],
-            payload: vec![0x00, 0x00, 0x00, 0x03, 0x26, 0x01, 0xDD],
-        }
+                ),
+                Property::new(false, PropertyKind::ImageSpatialExtents { width, height }),
+            ])
+            .with_payload(vec![0x00, 0x00, 0x00, 0x03, 0x26, 0x01, 0xDD])
     }
 
     /// A synthetic iPhone-shaped HEIC: primary image + thumbnail + depth +
@@ -686,85 +689,71 @@ mod tests {
         let mut primary = coded_item(1, 2, 2);
 
         let mut thumb = coded_item(2, 1, 1);
-        thumb.references.push(ItemReference {
-            reference_type: *b"thmb",
-            to_item_ids: vec![1],
-        });
+        thumb.references.push(ItemReference::new(*b"thmb", vec![1]));
 
         let aux = |id: u32, urn: &str| {
             let mut item = coded_item(id, 2, 2);
-            item.references.push(ItemReference {
-                reference_type: *b"auxl",
-                to_item_ids: vec![1],
-            });
-            item.properties.push(Property {
-                essential: false,
-                kind: PropertyKind::AuxiliaryType {
+            item.references.push(ItemReference::new(*b"auxl", vec![1]));
+            item.properties.push(Property::new(
+                false,
+                PropertyKind::AuxiliaryType {
                     aux_type: urn.to_string(),
                     aux_subtype: vec![],
                 },
-            });
+            ));
             item
         };
         let depth = aux(3, "urn:mpeg:hevc:2015:auxid:2");
         let gain = aux(4, "urn:com:apple:photo:2020:aux:hdrgainmap");
         let mut alpha = aux(5, "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha");
         // An alpha plane is coded monochrome.
-        alpha.properties[0] = Property {
-            essential: true,
-            kind: PropertyKind::CodecConfiguration {
+        alpha.properties[0] = Property::new(
+            true,
+            PropertyKind::CodecConfiguration {
                 kind: *b"hvcC",
                 data: mono_hvcc(),
             },
-        };
+        );
 
         // EXIF item: 4-byte exif_tiff_header_offset (0) + a TIFF header stub.
-        let exif = Item {
-            id: 6,
-            item_type: *b"Exif",
-            name: String::new(),
-            content_type: None,
-            content_encoding: None,
-            hidden: false,
-            references: vec![ItemReference {
-                reference_type: *b"cdsc",
-                to_item_ids: vec![1],
-            }],
-            properties: vec![],
-            payload: [&[0u8, 0, 0, 0][..], &tiff_stub()[..]].concat(),
-        };
-        let xmp = Item {
-            id: 7,
-            item_type: *b"mime",
-            name: String::new(),
-            content_type: Some("application/rdf+xml".to_string()),
-            content_encoding: None,
-            hidden: false,
-            references: vec![ItemReference {
-                reference_type: *b"cdsc",
-                to_item_ids: vec![1],
-            }],
-            properties: vec![],
-            payload: b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>".to_vec(),
-        };
+        let exif = Item::new(6, *b"Exif")
+            .with_references(vec![ItemReference::new(*b"cdsc", vec![1])])
+            .with_payload([&[0u8, 0, 0, 0][..], &tiff_stub()[..]].concat());
+        let xmp = Item::new(7, *b"mime")
+            .with_content_type("application/rdf+xml")
+            .with_references(vec![ItemReference::new(*b"cdsc", vec![1])])
+            .with_payload(b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>".to_vec());
 
         // `pixi`: 3 channels of 8 bits.
-        primary.properties.push(Property {
-            essential: false,
-            kind: PropertyKind::PixelInformation {
+        primary.properties.push(Property::new(
+            false,
+            PropertyKind::PixelInformation {
                 bits_per_channel: vec![8, 8, 8],
             },
-        });
+        ));
 
-        let image = IsoBmffImage {
-            major_brand: *b"heic",
-            minor_version: 0,
-            compatible_brands: vec![*b"heic", *b"mif1"],
-            primary_item_id: 1,
-            items: vec![primary, thumb, depth, gain, alpha, exif, xmp],
-            groups: vec![],
-        };
-        write(&image).expect("write synthetic HEIC")
+        // A CICP `colr` with an ICC one after it.
+        for colour in [
+            ColourInformation::Nclx(gamut_core::Cicp {
+                color_primaries: 1,
+                transfer_characteristics: 13,
+                matrix_coefficients: 6,
+                full_range: false,
+            }),
+            ColourInformation::UnrestrictedIcc(b"icc".to_vec()),
+        ] {
+            primary
+                .properties
+                .push(Property::new(false, PropertyKind::Colour(colour)));
+        }
+
+        let image = IsoBmffImage::new(
+            *b"heic",
+            vec![*b"heic", *b"mif1"],
+            1,
+            vec![primary, thumb, depth, gain, alpha, exif, xmp],
+        );
+        image.to_bytes().expect("write synthetic HEIC")
     }
 
     /// A minimal little-endian TIFF stream: header + one empty IFD.
@@ -871,6 +860,7 @@ mod tests {
             md.get(MetadataNamespace::Heic, "has_alpha"),
             Some(&MetadataValue::U64(1))
         );
+        assert_eq!(md.icc_profile.as_deref(), Some(&b"icc"[..]));
     }
 
     /// Pixel decode of the synthetic container is honest about the build and
@@ -910,10 +900,10 @@ mod tests {
 
     #[cfg(feature = "hw")]
     mod hw_adapter {
-        use super::super::hw::{HwHevcAdapter, hvcc_bytes, hw_frame_to_planar};
+        use super::super::hw::{self, hvcc_bytes, hw_frame_to_planar};
         use super::*;
-        use gamut_color::{ColorRange, ycbcr_to_rgb};
-        use gamut_heic::{ChromaFormat, HeifContainer, HevcConfig};
+        use gamut_color::{ColorRange, bt601_ycbcr_to_rgb};
+        use gamut_heic::{ChromaSubsampling, HevcConfig};
         use rawshift_hwdec::{
             CodecConfig, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder, PixelFormat,
             Plane, StillDecodeRequest,
@@ -967,7 +957,7 @@ mod tests {
         #[test]
         fn i420_and_nv12_lift_to_the_same_planar_frame() {
             let i420 = hw_frame_i420(2, 2, 81, 90, 240);
-            let planar = hw_frame_to_planar(&i420, ChromaFormat::Yuv420).unwrap();
+            let planar = hw_frame_to_planar(&i420, ChromaSubsampling::Cs420).unwrap();
             assert_eq!(planar.y(), &[81u16; 4]);
             assert_eq!(planar.cb(), &[90]);
             assert_eq!(planar.cr(), &[240]);
@@ -991,14 +981,14 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                hw_frame_to_planar(&nv12, ChromaFormat::Yuv420).unwrap(),
+                hw_frame_to_planar(&nv12, ChromaSubsampling::Cs420).unwrap(),
                 planar
             );
 
             // A monochrome coded stream (alpha/depth) drops the surface's
             // neutral chroma planes.
-            let mono = hw_frame_to_planar(&i420, ChromaFormat::Monochrome).unwrap();
-            assert_eq!(mono.chroma(), ChromaFormat::Monochrome);
+            let mono = hw_frame_to_planar(&i420, ChromaSubsampling::Cs400).unwrap();
+            assert_eq!(mono.chroma(), ChromaSubsampling::Cs400);
             assert_eq!(mono.y(), &[81u16; 4]);
             assert!(mono.cb().is_empty() && mono.cr().is_empty());
         }
@@ -1028,7 +1018,7 @@ mod tests {
                 ],
             )
             .unwrap();
-            let planar = hw_frame_to_planar(&p010, ChromaFormat::Yuv420).unwrap();
+            let planar = hw_frame_to_planar(&p010, ChromaSubsampling::Cs420).unwrap();
             assert_eq!(planar.y(), &[value, value]);
             assert_eq!((planar.cb(), planar.cr()), (&[value][..], &[value][..]));
             assert_eq!(planar.bit_depth(), 10);
@@ -1055,7 +1045,7 @@ mod tests {
                 ],
             )
             .unwrap();
-            let planar = hw_frame_to_planar(&i010, ChromaFormat::Yuv420).unwrap();
+            let planar = hw_frame_to_planar(&i010, ChromaSubsampling::Cs420).unwrap();
             assert_eq!(planar.y(), &[value, value]);
             assert_eq!(planar.cb(), &[value]);
         }
@@ -1091,55 +1081,60 @@ mod tests {
         #[test]
         fn synthetic_frames_decode_through_the_adapter_to_rgb16() {
             let (y, cb, cr) = (81u8, 90u8, 240u8);
-            let data = synthetic_heic();
-            let container = HeifContainer::parse(&data).unwrap();
-
-            let mut adapter = HwHevcAdapter::new(Box::new(FakeHevcDecoder { y, cb, cr }));
-            let rgba = container
-                .image()
-                .decode_primary_rgba8(&mut adapter)
-                .expect("decode through the adapter");
-            let rgb = rgba8_to_rgb_image(&rgba).expect("present as RgbImage");
+            let file = HeicFile::open(synthetic_heic()).unwrap();
+            let decoder = Box::new(FakeHevcDecoder { y, cb, cr });
+            let rgb = hw::decode_item(&file.image, 1, decoder).expect("decode through the adapter");
 
             // No `colr` in the synthetic container → gamut-heic's documented
-            // BT.601 limited-range default, i.e. gamut-color's ycbcr module.
-            let (r, g, b) = ycbcr_to_rgb(y, cb, cr, ColorRange::Limited);
-            let expected = [u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257];
+            // BT.601 limited-range default.
+            let (r, g, b) = bt601_ycbcr_to_rgb(y, cb, cr, ColorRange::Limited);
+            let expected = [r, g, b].map(|sample| u16::from(sample) * 257);
             assert_eq!((rgb.width(), rgb.height()), (2, 2));
             for &px in rgb.data().as_chunks::<3>().0 {
                 assert_eq!(px, expected);
             }
         }
 
-        /// A backend that accepts and then fails must surface its rich error
-        /// message through `into_raw_error`, not gamut's `&'static str`.
-        #[test]
-        fn adapter_failure_maps_to_rich_error() {
-            struct Failing;
-            impl HwStillDecoder for Failing {
-                fn decode_still(
-                    &mut self,
-                    request: &StillDecodeRequest<'_>,
-                ) -> Result<HwFrame, HwDecodeError> {
-                    Err(HwDecodeError::Decode {
-                        codec: request.codec(),
-                        message: "driver rejected the session".to_string(),
-                    })
-                }
-            }
+        /// A decoder that fails every request with a fixed error.
+        struct Failing(fn(rawshift_hwdec::HwCodec) -> HwDecodeError);
 
-            let data = synthetic_heic();
-            let container = HeifContainer::parse(&data).unwrap();
-            let mut adapter = HwHevcAdapter::new(Box::new(Failing));
-            let err = container
-                .image()
-                .decode_primary_rgba8(&mut adapter)
-                .unwrap_err();
-            let raw = adapter.into_raw_error(err);
-            let text = raw.to_string();
+        impl HwStillDecoder for Failing {
+            fn decode_still(
+                &mut self,
+                request: &StillDecodeRequest<'_>,
+            ) -> Result<HwFrame, HwDecodeError> {
+                Err((self.0)(request.codec()))
+            }
+        }
+
+        /// The backend's own message must reach the caller, and an
+        /// unavailable decoder must stay matchable.
+        #[test]
+        fn adapter_failures_map_to_rich_errors() {
+            let file = HeicFile::open(synthetic_heic()).unwrap();
+            let decode = |decoder| hw::decode_item(&file.image, 1, Box::new(decoder)).unwrap_err();
+
+            let err = decode(Failing(|codec| HwDecodeError::Decode {
+                codec,
+                message: "driver rejected the session".to_string(),
+            }));
+            assert!(matches!(err, RawError::Format(_)), "got: {err}");
             assert!(
-                text.contains("driver rejected the session"),
-                "rich backend message must survive: {text}"
+                err.to_string().contains("driver rejected the session"),
+                "got: {err}"
+            );
+
+            let err = decode(Failing(|codec| HwDecodeError::Unavailable {
+                codec,
+                reason: "the driver lacks Main10".to_string(),
+            }));
+            assert!(
+                matches!(
+                    &err,
+                    RawError::HwDecoderUnavailable { codec: "HEVC", reason }
+                        if reason == "the driver lacks Main10"
+                ),
+                "got: {err}"
             );
         }
     }

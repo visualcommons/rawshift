@@ -11,8 +11,6 @@ pub use rawshift_image_metadata::bridge;
 pub use rawshift_image_metadata::exif;
 #[allow(unused_imports)]
 pub use rawshift_image_metadata::icc;
-#[allow(unused_imports)]
-pub(crate) use rawshift_image_metadata::isobmff;
 // XMP box splicing is only needed by the AVIF encode path — JPEG, PNG, and
 // JXL embed XMP through their gamut encoders.
 #[cfg(feature = "avif-encode")]

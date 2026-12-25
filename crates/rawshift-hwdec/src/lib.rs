@@ -86,6 +86,7 @@ compile_error!(
 use thiserror::Error;
 
 pub use gamut_color::{ChromaSubsampling, ColorRange};
+pub use gamut_core::DecodeLimits;
 
 // ── Codec / backend identity ────────────────────────────────────────────────
 
@@ -216,6 +217,10 @@ pub struct StillDecodeRequest<'a> {
     pub bit_depth: u8,
     /// Advisory chroma subsampling (from the configuration record).
     pub chroma: ChromaSubsampling,
+    /// The size bounds of the calling decode. The coded bitstream is untrusted
+    /// and states its own size, so a backend holds that size to these before
+    /// it allocates a surface.
+    pub limits: DecodeLimits,
 }
 
 impl StillDecodeRequest<'_> {
@@ -582,6 +587,7 @@ mod tests {
             height: 48,
             bit_depth: 8,
             chroma: ChromaSubsampling::Cs420,
+            limits: DecodeLimits::new(),
         };
         assert_eq!(request.codec(), HwCodec::Hevc);
     }

@@ -296,8 +296,7 @@ fn decode_tiff(data: &[u8]) -> RawResult<RgbImage> {
 
 /// Decode an AVIF file: gamut-avif parses the container and drives the
 /// decode pipeline; the AV1 codestream is decoded by a rawshift-hwdec
-/// hardware decoder. Without one (no `hw` feature, or no usable backend on
-/// this machine) this returns [`RawError::HwDecoderUnavailable`].
+/// hardware decoder when one takes it, and in software otherwise.
 #[cfg(feature = "avif-decode")]
 fn decode_avif(data: &[u8]) -> RawResult<RgbImage> {
     crate::formats::avif::AvifFile::open(data.to_vec())?.decode_primary()
@@ -394,7 +393,7 @@ pub use rawshift_image_jpeg::JpegDecodeConfig;
 pub use rawshift_image_jxl::JxlDecodeConfig;
 pub use rawshift_image_tiff::TiffDecodeConfig;
 pub use rawshift_image_webp::WebpDecodeConfig;
-empty_decode_config!(AvifDecodeConfig, "gamut-avif + rawshift-hwdec");
+empty_decode_config!(AvifDecodeConfig, "gamut-avif");
 empty_decode_config!(HeicDecodeConfig, "gamut-heic + rawshift-hwdec");
 pub use rawshift_image_ppm::ZunePpmDecodeConfig;
 
@@ -434,8 +433,8 @@ pub enum DecodeOptions {
     /// TIFF via the `tiff` crate.
     #[cfg(feature = "tiff-decode")]
     Tiff(TiffDecodeConfig),
-    /// AVIF via `gamut-avif` (container/pipeline) + `rawshift-hwdec`
-    /// (hardware AV1 codestream decode).
+    /// AVIF via `gamut-avif` (container/pipeline and software AV1 decode),
+    /// with `rawshift-hwdec` hardware AV1 decode tried first under `hw`.
     #[cfg(feature = "avif-decode")]
     Avif(AvifDecodeConfig),
     /// HEIC/HEIF via `gamut-heic` (container/pipeline) + `rawshift-hwdec`
@@ -722,6 +721,11 @@ pub fn probe_standard_image(data: &[u8]) -> RawResult<ImageProbe> {
     })
 }
 
+/// The probed size as [`Dimensions`], which are never empty.
+fn probe_dims(format: &'static str, width: u32, height: u32) -> RawResult<Dimensions> {
+    Dimensions::new(width, height).map_err(|e| probe_err(format, e.to_string()))
+}
+
 /// PNG: dimensions and bit depth live in the fixed-offset IHDR chunk.
 fn probe_png(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
     if data.len() < 26 || &data[12..16] != b"IHDR" {
@@ -729,19 +733,23 @@ fn probe_png(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
     }
     let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
     let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-    Ok((Dimensions { width, height }, Some(data[24])))
+    Ok((probe_dims("PNG", width, height)?, Some(data[24])))
 }
 
 /// JPEG: read the frame header (gamut-jpeg's header-only `info` — no entropy
 /// decoding).
 #[cfg(any(feature = "jpeg-decode", feature = "jpeg-encode"))]
 fn probe_jpeg(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
-    let info = gamut_jpeg::info(data).map_err(|e| probe_err("JPEG", e.to_string()))?;
+    let info = gamut_jpeg::JpegDecoder::new()
+        .info(data)
+        .map_err(|e| probe_err("JPEG", e.to_string()))?;
+    // T.81 lets a frame header leave the height to a later DNL marker, which
+    // only a decode of the first scan reaches.
+    let height = info
+        .height
+        .ok_or_else(|| probe_err("JPEG", "the frame header defers the height to a DNL marker"))?;
     Ok((
-        Dimensions {
-            width: info.width,
-            height: info.height,
-        },
+        probe_dims("JPEG", info.width, height)?,
         Some(info.precision),
     ))
 }
@@ -778,7 +786,7 @@ fn probe_jpeg(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
             let precision = data[i + 4];
             let height = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
             let width = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
-            return Ok((Dimensions { width, height }, Some(precision)));
+            return Ok((probe_dims("JPEG", width, height)?, Some(precision)));
         }
         // Any other marker carries a big-endian u16 length (incl. the 2 length
         // bytes) — skip past it.
@@ -798,7 +806,7 @@ fn probe_gif(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
     }
     let width = u16::from_le_bytes([data[6], data[7]]) as u32;
     let height = u16::from_le_bytes([data[8], data[9]]) as u32;
-    Ok((Dimensions { width, height }, Some(8)))
+    Ok((probe_dims("GIF", width, height)?, Some(8)))
 }
 
 /// WebP: dimensions live in the first RIFF chunk (`VP8X`, `VP8 ` or `VP8L`).
@@ -811,20 +819,20 @@ fn probe_webp(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
         b"VP8X" => {
             let width = 1 + u32::from_le_bytes([data[24], data[25], data[26], 0]);
             let height = 1 + u32::from_le_bytes([data[27], data[28], data[29], 0]);
-            Ok((Dimensions { width, height }, Some(8)))
+            Ok((probe_dims("WebP", width, height)?, Some(8)))
         }
         b"VP8 " => {
             // Lossy: 3-byte frame tag, 3-byte start code, then 14-bit w/h.
             let width = u16::from_le_bytes([data[26], data[27]]) as u32 & 0x3FFF;
             let height = u16::from_le_bytes([data[28], data[29]]) as u32 & 0x3FFF;
-            Ok((Dimensions { width, height }, Some(8)))
+            Ok((probe_dims("WebP", width, height)?, Some(8)))
         }
         b"VP8L" => {
             // Lossless: 1 signature byte, then 14-bit (w-1) and 14-bit (h-1).
             let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
             let width = (bits & 0x3FFF) + 1;
             let height = ((bits >> 14) & 0x3FFF) + 1;
-            Ok((Dimensions { width, height }, Some(8)))
+            Ok((probe_dims("WebP", width, height)?, Some(8)))
         }
         _ => Err(probe_err("WebP", "unrecognized WebP chunk")),
     }
@@ -881,13 +889,7 @@ fn probe_tiff(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
         }
     }
     match (width, height) {
-        (Some(w), Some(h)) => Ok((
-            Dimensions {
-                width: w,
-                height: h,
-            },
-            None,
-        )),
+        (Some(w), Some(h)) => Ok((probe_dims("TIFF", w, h)?, None)),
         _ => Err(probe_err("TIFF", "ImageWidth/ImageLength not found")),
     }
 }
@@ -911,13 +913,7 @@ fn probe_isobmff(data: &[u8], format: &'static str) -> RawResult<(Dimensions, Op
         i += 1;
     }
     match best {
-        Some((w, h)) => Ok((
-            Dimensions {
-                width: w,
-                height: h,
-            },
-            None,
-        )),
+        Some((w, h)) => Ok((probe_dims(format, w, h)?, None)),
         None => Err(probe_err(format, "no `ispe` box found")),
     }
 }
@@ -957,13 +953,7 @@ fn probe_ppm(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
                 .get(2)
                 .and_then(|&t| parse(t))
                 .map(|maxval| if maxval > 255 { 16u8 } else { 8 });
-            Ok((
-                Dimensions {
-                    width: w,
-                    height: h,
-                },
-                bits,
-            ))
+            Ok((probe_dims("PPM", w, h)?, bits))
         }
         _ => Err(probe_err("PPM", "could not read width/height")),
     }
@@ -996,14 +986,16 @@ mod probe_tests {
         png.extend_from_slice(&[8, 2, 0, 0, 0]); // bit depth 8, color type 2 (RGB)
         let probe = probe_standard_image(&png).expect("probe PNG");
         assert_eq!(probe.format, StandardFormat::Png);
-        assert_eq!(
-            probe.size,
-            Dimensions {
-                width: 640,
-                height: 480
-            }
-        );
+        assert_eq!(probe.size, Dimensions::new(640, 480).unwrap());
         assert_eq!(probe.bit_depth, Some(8));
+    }
+
+    #[test]
+    fn probe_rejects_an_empty_image() {
+        let mut gif = Vec::from(*b"GIF89a");
+        gif.extend_from_slice(&[0, 0, 200, 0, 0, 0, 0]); // 0x200
+        let err = probe_standard_image(&gif).unwrap_err();
+        assert!(matches!(err, RawError::Format(_)), "got: {err}");
     }
 
     #[test]
@@ -1013,13 +1005,7 @@ mod probe_tests {
         gif.extend_from_slice(&200u16.to_le_bytes());
         gif.extend_from_slice(&[0, 0, 0]);
         let probe = probe_standard_image(&gif).expect("probe GIF");
-        assert_eq!(
-            probe.size,
-            Dimensions {
-                width: 320,
-                height: 200
-            }
-        );
+        assert_eq!(probe.size, Dimensions::new(320, 200).unwrap());
     }
 
     #[test]
@@ -1077,8 +1063,8 @@ pub fn read_standard_image_metadata(
         return read_jpeg_metadata(data);
     }
 
-    // PNG goes through gamut-png's rich decode so that ICC and XMP are
-    // extracted alongside EXIF.
+    // PNG goes through gamut-png's chunk reader (no pixel decoding) so that
+    // ICC and XMP are extracted alongside EXIF.
     #[cfg(any(feature = "png-decode", feature = "png-encode"))]
     if format == StandardFormat::Png {
         return read_png_metadata(data);
@@ -1122,7 +1108,7 @@ fn read_webp_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
 fn read_jpeg_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
     use crate::metadata::exif::ExifParser;
 
-    let Ok(meta) = gamut_jpeg::metadata(data) else {
+    let Ok(meta) = gamut_jpeg::JpegDecoder::new().metadata(data) else {
         return crate::core::metadata::ImageMetadata::default();
     };
     let mut md = match &meta.exif {
@@ -1136,11 +1122,8 @@ fn read_jpeg_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
 
 /// Extract EXIF / ICC / XMP from a PNG's ancillary chunks via `gamut-png`.
 ///
-/// gamut-png exposes ancillary metadata only on its rich decode
-/// (`PngDecoder::decode`), so this decodes the pixels as a side effect — there
-/// is no header/metadata-only entry point upstream yet. The decoder's default
-/// resource guards (64 MiB of samples, 16 MiB of inflated metadata) bound the
-/// cost on hostile input.
+/// No pixels are decoded; the decoder's default 16 MiB budget for inflated
+/// metadata bounds the cost on hostile input.
 ///
 /// Returns default (empty) metadata when the stream is malformed or carries
 /// none of the three payloads.
@@ -1148,15 +1131,15 @@ fn read_jpeg_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
 fn read_png_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
     use crate::metadata::exif::ExifParser;
 
-    let Ok(decoded) = gamut_png::PngDecoder::new().decode(data) else {
+    let Ok(png) = gamut_png::metadata(data) else {
         return crate::core::metadata::ImageMetadata::default();
     };
-    let mut md = match &decoded.exif {
+    let mut md = match &png.exif {
         Some(blob) => ExifParser::parse_exif_blob(blob),
         None => crate::core::metadata::ImageMetadata::default(),
     };
-    md.icc_profile = decoded.icc_profile.map(|icc| icc.profile);
-    md.xmp = decoded.xmp;
+    md.xmp = png.xmp().map(<[u8]>::to_vec);
+    md.icc_profile = png.icc_profile.map(|icc| icc.profile);
     md
 }
 

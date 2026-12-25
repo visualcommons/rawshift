@@ -9,7 +9,7 @@ use rawshift_image::transforms::color::compute_camera_to_srgb;
 use rawshift_image::transforms::tonemap::apply_tone_reproduction;
 
 fn create_test_raw(width: u32, height: u32) -> RawImage {
-    let size = Dimensions { width, height };
+    let size = Dimensions::new(width, height).unwrap();
     let area = Rect::new(Point::ORIGIN, size);
     let pixel_count = (width * height) as usize;
     let data = vec![5000u16; pixel_count];

@@ -51,8 +51,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bytes.len(),
             opts.codec_id().to_string(),
             probe.format,
-            probe.size.width,
-            probe.size.height,
+            probe.size.width(),
+            probe.size.height(),
         );
     }
 
