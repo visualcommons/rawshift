@@ -152,7 +152,8 @@ impl<R: Read + Seek> DngFile<R> {
     /// Extract metadata from the decoded DNG and the parsed IFD tree.
     fn extract_metadata(&mut self) {
         let raw = &self.decoded.raw;
-        let profile = &self.decoded.profile;
+        // Absent for a DNG with no colour calibration (a monochrome camera).
+        let profile = self.decoded.profile.as_ref();
         let levels = raw.levels();
 
         // Container-side metadata (tags gamut-dng consumes without exposing,
@@ -172,26 +173,44 @@ impl<R: Read + Seek> DngFile<R> {
         let (compression, photometric_interpretation) = raw_container_codes(&self.ifds);
 
         // Typed camera-profile fields.
-        let color_matrix1 = Some(*profile.color_matrix1());
-        let (color_matrix2, calibration_illuminant_2) = match profile.second_illuminant() {
-            Some((m, ill)) => (Some(*m), Some(ill.code())),
-            None => (None, None),
+        let unique_camera_model = match profile {
+            Some(profile) => profile.unique_camera_model().to_string(),
+            None => ifd0
+                .and_then(|i| ifd::ascii_tag(i, tags::UNIQUE_CAMERA_MODEL))
+                .unwrap_or_default(),
         };
-        let calibration_illuminant_1 = Some(profile.calibration_illuminant1().code());
-        let as_shot_neutral = Some(*profile.as_shot_neutral());
-        let analog_balance = profile.analog_balance().copied();
-        let baseline_exposure = profile.baseline_exposure().map(|v| v as f32);
+        let color_matrix1 = profile.map(|p| *p.color_matrix1());
+        let (color_matrix2, calibration_illuminant_2) =
+            match profile.and_then(|p| p.second_illuminant()) {
+                Some((m, ill)) => (Some(*m), Some(u16::from(*ill))),
+                None => (None, None),
+            };
+        let calibration_illuminant_1 = profile.map(|p| u16::from(p.calibration_illuminant1()));
+        let as_shot_neutral = profile.map(|p| *p.as_shot_neutral());
+        let analog_balance = profile.and_then(|p| p.analog_balance().copied());
+        let baseline_exposure = profile
+            .and_then(|p| p.baseline_exposure())
+            .map(|v| v as f32);
 
-        // DNG tags without a typed gamut-dng surface yet: read them from the
-        // decoder's verbatim extras (raw IFD first, matching the legacy
-        // preference, then IFD0).
-        let noise_profile = extra_value(&self.decoded, tags::NOISE_PROFILE).and_then(value_f64s);
+        let noise_profile = self.decoded.noise_profile.as_ref().map(|noise| {
+            noise
+                .planes
+                .iter()
+                .flat_map(|plane| [plane.scale, plane.offset])
+                .collect()
+        });
+        let profile_tone_curve = self
+            .decoded
+            .color_profile
+            .as_ref()
+            .and_then(|p| p.tone_curve.as_ref())
+            .map(|curve| curve.iter().flat_map(|&(x, y)| [x, y]).collect());
+        // A raw IFD's ProfileName wins over IFD 0's, matching the legacy
+        // preference; gamut-dng types only the latter.
         let profile_name = extra_value(&self.decoded, tags::PROFILE_NAME)
             .and_then(Value::as_str)
             .map(ifd::clean_ascii)
-            .or_else(|| profile.profile_name().map(str::to_string));
-        let profile_tone_curve =
-            extra_value(&self.decoded, tags::PROFILE_TONE_CURVE).and_then(value_f32s);
+            .or_else(|| profile.and_then(|p| p.profile_name()).map(str::to_string));
 
         let photometry = raw.photometry();
         let is_linear_raw = matches!(photometry, RawPhotometry::LinearRaw { .. });
@@ -200,7 +219,7 @@ impl<R: Read + Seek> DngFile<R> {
         self.metadata = Some(DngMetadata {
             make,
             model,
-            unique_camera_model: profile.unique_camera_model().to_string(),
+            unique_camera_model,
             sensor_size: raw.dimensions(),
             active_area: raw.active_area().and_then(active_area_rect),
             default_crop_origin: raw.default_crop().map(|(o, _)| (o[0], o[1])),
@@ -277,8 +296,6 @@ impl<R: Read + Seek> DngFile<R> {
             apply_linearization(&mut samples, table);
         }
 
-        let width = raw.dimensions().width();
-        let height = raw.dimensions().height();
         let active_area = metadata
             .active_area
             .unwrap_or(Rect::new(Point::ORIGIN, raw.dimensions()));
@@ -482,39 +499,6 @@ fn extra_value(decoded: &DecodedDng, tag: u16) -> Option<&Value> {
     find(&decoded.raw_extra, tag).or_else(|| find(&decoded.ifd0_extra, tag))
 }
 
-/// Numeric values of a tag as `f64`s (`DOUBLE`/`FLOAT`/`RATIONAL`/`SRATIONAL`
-/// or integer types).
-fn value_f64s(value: &Value) -> Option<Vec<f64>> {
-    let ratio = |n: f64, d: f64| if d == 0.0 { 0.0 } else { n / d };
-    match value {
-        Value::Double(v) => Some(v.clone()),
-        Value::Float(v) => Some(v.iter().map(|&x| f64::from(x)).collect()),
-        Value::Rational(v) => Some(
-            v.iter()
-                .map(|&(n, d)| ratio(f64::from(n), f64::from(d)))
-                .collect(),
-        ),
-        Value::SRational(v) => Some(
-            v.iter()
-                .map(|&(n, d)| ratio(f64::from(n), f64::from(d)))
-                .collect(),
-        ),
-        Value::Byte(v) => Some(v.iter().map(|&x| f64::from(x)).collect()),
-        Value::Short(v) => Some(v.iter().map(|&x| f64::from(x)).collect()),
-        Value::Long(v) => Some(v.iter().map(|&x| f64::from(x)).collect()),
-        Value::SLong(v) => Some(v.iter().map(|&x| f64::from(x)).collect()),
-        _ => None,
-    }
-}
-
-/// Numeric values of a tag as `f32`s (the `ProfileToneCurve` shape).
-fn value_f32s(value: &Value) -> Option<Vec<f32>> {
-    match value {
-        Value::Float(v) => Some(v.clone()),
-        _ => value_f64s(value).map(|v| v.into_iter().map(|x| x as f32).collect()),
-    }
-}
-
 /// Reads the raw IFD's `Compression` and `PhotometricInterpretation` codes
 /// from the parsed container tree (gamut-dng consumes them during decode
 /// without exposing them). Uses the legacy heuristic: the raw-photometry IFD
@@ -572,7 +556,9 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for DngFile<R> {
             camera: CameraInfo {
                 make: m.map(|x| x.make.clone()).unwrap_or_default(),
                 model: m.map(|x| x.model.clone()).unwrap_or_default(),
-                unique_camera_model: m.map(|x| x.unique_camera_model.clone()),
+                unique_camera_model: m
+                    .map(|x| x.unique_camera_model.clone())
+                    .filter(|model| !model.is_empty()),
                 lens_make: m.and_then(|x| x.lens_make.clone()),
                 lens_model: m.and_then(|x| x.lens_model.clone()),
                 lens_info: None,
@@ -627,8 +613,7 @@ mod tests {
     use std::io::{BufReader, Cursor};
     use std::path::PathBuf;
 
-    use gamut_dng::values::CalibrationIlluminant;
-    use gamut_dng::{CameraProfile, DngEncoder};
+    use gamut_dng::{CalibrationIlluminant, CameraProfile, DngCompression, DngEncoder};
 
     fn test_data_path(filename: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -671,6 +656,7 @@ mod tests {
         .unwrap();
         let mut out = Vec::new();
         DngEncoder::new()
+            .with_compression(DngCompression::Uncompressed)
             .encode(&raw, &test_profile(), &mut out)
             .unwrap();
         out
@@ -699,6 +685,29 @@ mod tests {
         assert_eq!(meta.white_levels, vec![65535]);
         assert_eq!(meta.calibration_illuminant_1, Some(21)); // D65
         assert_eq!(meta.as_shot_neutral, Some([0.5, 1.0, 0.6]));
+    }
+
+    /// Appends the noise model and tone curve gamut-dng's encoder does not
+    /// write, by editing IFD 0 of an encoded DNG.
+    #[test]
+    fn test_typed_noise_profile_and_tone_curve_are_surfaced() {
+        let dng_bytes = build_cfa_dng(8, 6, &[1000u16; 48]);
+        let mut rewrite = gamut_dng::DngRewrite::open(&dng_bytes).unwrap();
+        let ifd0 = &mut rewrite.file_mut().ifds[0];
+        ifd0.set(tags::NOISE_PROFILE, Value::Double(vec![2e-5, 4.5e-7]));
+        ifd0.set(
+            tags::PROFILE_TONE_CURVE,
+            Value::Float(vec![0.0, 0.0, 0.5, 0.6, 1.0, 1.0]),
+        );
+        let dng_bytes = rewrite.write().unwrap().bytes;
+
+        let dng = DngFile::parse(Cursor::new(dng_bytes)).unwrap();
+        let meta = dng.metadata().unwrap();
+        assert_eq!(meta.noise_profile, Some(vec![2e-5, 4.5e-7]));
+        assert_eq!(
+            meta.profile_tone_curve,
+            Some(vec![0.0, 0.0, 0.5, 0.6, 1.0, 1.0])
+        );
     }
 
     #[test]

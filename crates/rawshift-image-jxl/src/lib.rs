@@ -19,20 +19,22 @@ impl rawshift_image_core::ImageDecoder for Jxl {
     type Options = JxlDecodeConfig;
     type Output = rawshift_image_core::RgbImage;
     fn decode(data: &[u8], _: &Self::Options) -> rawshift_image_core::RawResult<Self::Output> {
+        use gamut_core::convert::{AlphaPolicy, ConvertPolicy};
         use gamut_core::{DecodeImage, ImageBuf, Rgb16};
-        let decoded: ImageBuf<Rgb16> =
-            gamut_jxl::JxlDecoder::new()
-                .decode_image(data)
-                .map_err(|error| {
-                    rawshift_image_core::RawError::Format(
-                        rawshift_image_core::FormatError::ImageDecode {
-                            format: "JXL",
-                            message: error.to_string(),
-                        },
-                    )
-                })?;
+        let decoded: ImageBuf<Rgb16> = gamut_jxl::JxlDecoder::new()
+            // RGB output: an alpha channel is dropped, never refused.
+            .with_convert_policy(ConvertPolicy::lossless().with_alpha(AlphaPolicy::Drop))
+            .decode_image(data)
+            .map_err(|error| {
+                rawshift_image_core::RawError::Format(
+                    rawshift_image_core::FormatError::ImageDecode {
+                        format: "JXL",
+                        message: error.to_string(),
+                    },
+                )
+            })?;
         let dims = decoded.dimensions();
-        rawshift_image_core::RgbImage::new(dims.width, dims.height, decoded.into_samples())
+        rawshift_image_core::RgbImage::new(dims.width(), dims.height(), decoded.into_samples())
     }
 }
 
@@ -47,7 +49,7 @@ impl rawshift_image_core::ImageEncoder for Jxl {
         mut writer: W,
     ) -> rawshift_image_core::RawResult<()> {
         use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb16};
-        use gamut_jxl::{ColorSpec, Container, JxlEncoder};
+        use gamut_jxl::{Container, JxlEncoder};
         use rawshift_image_metadata::{exif::ExifBuilder, icc::IccProfile};
         let error = |error: gamut_core::Error| {
             rawshift_image_core::RawError::Encode(rawshift_image_core::EncodeError::Encoding {
@@ -59,7 +61,7 @@ impl rawshift_image_core::ImageEncoder for Jxl {
         let image = ImageRef::<Rgb16>::new(input.data(), dimensions).map_err(error)?;
         let icc = IccProfile::srgb();
         let mut encoder = JxlEncoder::lossless()
-            .with_color(ColorSpec::Icc(icc.as_bytes().to_vec()))
+            .with_icc_profile(icc.as_bytes())
             .with_container(Container::IsoBmff);
         if let Ok(exif) = ExifBuilder::new(metadata).build_bytes() {
             encoder = encoder.with_exif(&exif);
@@ -67,7 +69,7 @@ impl rawshift_image_core::ImageEncoder for Jxl {
         if let Some(xmp) = metadata
             .xmp
             .as_deref()
-            .and_then(|value| std::str::from_utf8(value).ok())
+            .filter(|value| std::str::from_utf8(value).is_ok())
         {
             encoder = encoder.with_xmp(xmp);
         }

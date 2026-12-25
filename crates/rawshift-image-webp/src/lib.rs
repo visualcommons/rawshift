@@ -34,11 +34,15 @@ impl rawshift_image_core::ImageDecoder for WebP {
 /// Decode a WebP still image into 16-bit RGB samples.
 #[cfg(feature = "decode")]
 pub fn decode(data: &[u8], _config: &WebpDecodeConfig) -> RawResult<RgbImage> {
+    use gamut_core::convert::{AlphaPolicy, ConvertPolicy};
     use gamut_core::{DecodeImage, ImageBuf, Rgb8};
     use gamut_webp::WebpDecoder;
     use rawshift_image_core::FormatError;
 
-    let decoded: ImageBuf<Rgb8> = WebpDecoder::new().decode_image(data).map_err(|error| {
+    // RGB output: an alpha channel is dropped, never refused.
+    let decoder = WebpDecoder::new()
+        .with_convert_policy(ConvertPolicy::lossless().with_alpha(AlphaPolicy::Drop));
+    let decoded: ImageBuf<Rgb8> = decoder.decode_image(data).map_err(|error| {
         RawError::Format(FormatError::ImageDecode {
             format: "WebP",
             message: error.to_string(),
@@ -50,7 +54,7 @@ pub fn decode(data: &[u8], _config: &WebpDecodeConfig) -> RawResult<RgbImage> {
         .iter()
         .map(|&value| u16::from(value) * 257)
         .collect();
-    RgbImage::new(dimensions.width, dimensions.height, samples)
+    RgbImage::new(dimensions.width(), dimensions.height(), samples)
 }
 
 #[cfg(feature = "encode")]
@@ -105,7 +109,7 @@ impl rawshift_image_core::ImageEncoder for WebP {
 pub fn read_metadata(data: &[u8]) -> rawshift_image_core::ImageMetadata {
     use gamut_metadata::{Metadata, MetadataBlock};
 
-    let Ok(metadata) = gamut_webp::metadata(data) else {
+    let Ok(metadata) = gamut_webp::WebpDecoder::new().metadata(data) else {
         return rawshift_image_core::ImageMetadata::default();
     };
     let mut blocks = Vec::with_capacity(3);
@@ -118,7 +122,7 @@ pub fn read_metadata(data: &[u8]) -> rawshift_image_core::ImageMetadata {
     if let Some(icc) = metadata.icc.as_deref() {
         blocks.push(MetadataBlock::Icc(icc));
     }
-    let Ok(model) = Metadata::from_blocks(&blocks) else {
+    let Ok(model) = Metadata::parse_blocks(&blocks) else {
         return rawshift_image_core::ImageMetadata::default();
     };
     rawshift_image_metadata::bridge::from_gamut(&model)

@@ -99,11 +99,13 @@ pub mod tags {
     pub const WHITE_LEVEL: u16 = 0xC61D;
     pub const DEFAULT_CROP_ORIGIN: u16 = 0xC61F;
     pub const DEFAULT_CROP_SIZE: u16 = 0xC620;
+    /// DNG `UniqueCameraModel` (read directly when a file has no colour profile).
+    pub const UNIQUE_CAMERA_MODEL: u16 = 0xC614;
     /// DNG 1.2 `ProfileName` (read from gamut-dng's RawTag extras).
     pub const PROFILE_NAME: u16 = 0xC6F8;
-    /// DNG 1.2 `ProfileToneCurve` (read from gamut-dng's RawTag extras).
+    /// DNG `ProfileToneCurve`.
     pub const PROFILE_TONE_CURVE: u16 = 0xC6FC;
-    /// DNG 1.3 `NoiseProfile` (read from gamut-dng's RawTag extras).
+    /// DNG `NoiseProfile`.
     pub const NOISE_PROFILE: u16 = 0xC761;
 
     // ── Sony SR2 private tags (community-documented) ─────────────────────────

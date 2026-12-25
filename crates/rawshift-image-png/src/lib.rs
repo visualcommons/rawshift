@@ -8,6 +8,10 @@ use rawshift_image_core::{FormatId, FormatSniffer};
 use rawshift_image_core::{RawError, RawResult, RgbImage};
 
 /// Hostile-input resource limits for PNG decoding.
+///
+/// A limit left at `None` takes gamut's default: 32768 pixels per side and
+/// 16384 × 16384 pixels in all, no byte budget, and 16 MiB of metadata. Setting
+/// either side replaces the pixel cap with the product of the two sides.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PngDecodeConfig {
@@ -99,23 +103,33 @@ pub fn decode(data: &[u8], config: &PngDecodeConfig) -> RawResult<RgbImage> {
                 })
                 .collect()
         }
+        _ => {
+            return Err(RawError::Format(FormatError::ImageDecode {
+                format: "PNG",
+                message: "unrecognized native pixel layout".to_owned(),
+            }));
+        }
     };
     RgbImage::new(width, height, samples)
 }
 
 #[cfg(feature = "decode")]
 fn decoder(config: &PngDecodeConfig) -> gamut_png::PngDecoder {
-    const SPEC_MAX: u32 = i32::MAX as u32;
-    let mut decoder = gamut_png::PngDecoder::new();
+    let mut limits = gamut_png::DecodeLimits::new();
     if config.max_width.is_some() || config.max_height.is_some() {
-        decoder = decoder.with_max_dimensions(
-            config.max_width.unwrap_or(SPEC_MAX),
-            config.max_height.unwrap_or(SPEC_MAX),
-        );
+        let width = config.max_width.unwrap_or(limits.max_width());
+        let height = config.max_height.unwrap_or(limits.max_height());
+        // The caller's sides are the bound: gamut's default pixel cap must not
+        // refuse an image they admit.
+        limits = limits
+            .with_max_width(width)
+            .with_max_height(height)
+            .with_max_pixels(u64::from(width) * u64::from(height));
     }
     if let Some(bytes) = config.max_image_bytes {
-        decoder = decoder.with_max_image_bytes(bytes);
+        limits = limits.with_max_image_bytes(bytes);
     }
+    let mut decoder = gamut_png::PngDecoder::new().with_limits(limits);
     if let Some(bytes) = config.max_metadata_bytes {
         decoder = decoder.with_max_metadata_bytes(bytes);
     }
@@ -148,17 +162,18 @@ impl rawshift_image_core::ImageEncoder for Png {
         let dimensions = Dimensions::new(input.width(), input.height()).map_err(error)?;
         let image = ImageRef::<Rgb16>::new(input.data(), dimensions).map_err(error)?;
         let icc = IccProfile::srgb();
-        let mut encoder =
-            gamut_png::PngEncoder::new().with_icc_profile("ICC Profile", icc.as_bytes());
+        let mut encoder = gamut_png::PngEncoder::new()
+            .with_icc_profile_name("ICC Profile")
+            .with_icc_profile(icc.as_bytes());
         if let Ok(exif) = ExifBuilder::new(metadata).build_bytes() {
             encoder = encoder.with_exif(&exif);
         }
         if let Some(xmp) = metadata
             .xmp
             .as_deref()
-            .and_then(|value| std::str::from_utf8(value).ok())
+            .filter(|value| std::str::from_utf8(value).is_ok())
         {
-            encoder = encoder.with_xmp(xmp);
+            encoder = encoder.with_xmp(xmp).map_err(error)?;
         }
         let mut output = Vec::new();
         encoder.encode_image(image, &mut output).map_err(error)?;

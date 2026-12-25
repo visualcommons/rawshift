@@ -42,9 +42,10 @@ pub fn decode(data: &[u8], _config: &JpegDecodeConfig) -> RawResult<RgbImage> {
             message: error.to_string(),
         })
     };
-    let info = gamut_jpeg::info(data).map_err(jpeg_err)?;
+    let decoder = JpegDecoder::new();
+    let info = decoder.info(data).map_err(jpeg_err)?;
     if info.components == 4 {
-        let decoded: ImageBuf<Cmyk8> = JpegDecoder::new().decode_image(data).map_err(jpeg_err)?;
+        let decoded: ImageBuf<Cmyk8> = decoder.decode_image(data).map_err(jpeg_err)?;
         let dims = decoded.dimensions();
         let samples = decoded
             .as_samples()
@@ -59,13 +60,13 @@ pub fn decode(data: &[u8], _config: &JpegDecodeConfig) -> RawResult<RgbImage> {
                 ]
             })
             .collect();
-        return RgbImage::new(dims.width, dims.height, samples);
+        return RgbImage::new(dims.width(), dims.height(), samples);
     }
-    let decoded: ImageBuf<Rgb8> = JpegDecoder::new().decode_image(data).map_err(jpeg_err)?;
+    let decoded: ImageBuf<Rgb8> = decoder.decode_image(data).map_err(jpeg_err)?;
     let dims = decoded.dimensions();
     RgbImage::new(
-        dims.width,
-        dims.height,
+        dims.width(),
+        dims.height(),
         decoded.as_samples().iter().map(|&v| scale(v)).collect(),
     )
 }
@@ -111,7 +112,7 @@ impl rawshift_image_core::ImageEncoder for Jpeg {
         let icc = IccProfile::srgb();
         let mut encoder = JpegEncoder::new()
             .with_quality(90)
-            .with_subsampling(ChromaSubsampling::Ycbcr420)
+            .with_subsampling(ChromaSubsampling::Cs420)
             .with_icc_profile(icc.as_bytes());
         if let Some(bytes) = exif.as_deref() {
             encoder = encoder.with_exif(bytes);
