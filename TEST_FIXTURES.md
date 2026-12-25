@@ -24,9 +24,8 @@ deliberately HEIC decode-only.
 > zune-jpeg/jpegli, the `png`/zune-png stack, ravif/libaom, and the libjxl
 > glue; HEIC dropped libheif for gamut-heic + rawshift-hwdec). Encoded bytes
 > differ from pre-migration outputs, so locally generated fixtures from
-> before the migration are stale — re-run
-> `cargo run -p rawshift-image --example generate_test_fixtures --features full`
-> (or `just generate-fixtures`) to refresh them. `expected.json` ground truth
+> before the migration are stale — re-run `mise run fixtures:generate` to
+> refresh them. `expected.json` ground truth
 > is byte-format-independent and remains valid.
 
 ---
@@ -35,19 +34,19 @@ deliberately HEIC decode-only.
 
 ```bash
 # Download + extract all pinned device fixtures
-just fetch-fixtures
+mise run fixtures:fetch
 
 # Also generate the tiny synthetic standard-format images
-just setup-test-data     # fetch-fixtures + generate-fixtures
+mise run fixtures     # fixtures:fetch + fixtures:generate
 
 # Fetch a specific device only
-just fetch-fixtures sony-ilce-6700
+mise run fixtures:fetch sony-ilce-6700
 ```
 
 Or manually:
 ```bash
 bash scripts/fetch_test_fixtures.sh
-cargo run --example generate_test_fixtures
+cargo run -p rawshift-image --example generate_test_fixtures
 ```
 
 The download script is **idempotent** — re-running it is a no-op if you
@@ -139,7 +138,7 @@ Formats without metadata support (GIF, SVG, TIFF) omit the `metadata` block.
 See which decoders have test data and which test aspects are covered:
 
 ```bash
-just coverage-report
+mise run coverage-report
 # or:
 python3 scripts/test_coverage_report.py
 ```
@@ -180,7 +179,7 @@ for the full workflow. Summary:
 
 ```bash
 # Full test suite (fetches fixtures + generates standard ones first)
-just test-fixtures
+mise run test
 
 # Individual test files
 cargo test --features=experimental --test raw_decode_fixtures
