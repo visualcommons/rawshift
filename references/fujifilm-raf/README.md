@@ -123,9 +123,10 @@ Checked at `cf33081`, in `crates/rawshift-image-raf/src/decoder.rs`:
   are not handled.
 - Takes the size from the JPEG preview, or else assumes 6240 x 4168.
 - Decides X-Trans by model name (`is_xtrans_model`), which is wrong in both
-  directions. The X-A series, X-T100, X-T200, X-S1, and original X100 are Bayer but
-  count as X-Trans. The X-M1, X-M5, X20, X30, X70, XQ1, and XQ2 are X-Trans but
-  count as Bayer.
+  directions. The X-A series, X-T100, X-T200, X-S1, original X100, GFX100S,
+  GFX100S II, GFX100 II, and GFX100RF are Bayer but count as X-Trans. The GFX names
+  match because they contain `X100`; `GFX 100`, with a space, does not match. The
+  X-M1, X-M5, X20, X30, X70, XQ1, and XQ2 are X-Trans but count as Bayer.
 - Assumes black 512.
 
 These come from reading the code. There is no RAF sample in the fixtures
