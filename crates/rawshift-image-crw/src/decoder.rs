@@ -379,36 +379,65 @@ mod tests {
         data
     }
 
-    /// Builds one little-endian CIFF block from its tags and values.
-    fn block(values: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    fn u16_bytes(little_endian: bool, value: u16) -> [u8; 2] {
+        if little_endian {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        }
+    }
+
+    fn u32_bytes(little_endian: bool, value: usize) -> [u8; 4] {
+        let value = value as u32;
+        if little_endian {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        }
+    }
+
+    /// Builds one CIFF block from its tags and values.
+    fn block(little_endian: bool, values: &[(u16, Vec<u8>)]) -> Vec<u8> {
         let mut heap = Vec::new();
         let mut entries = Vec::new();
         for (tag, value) in values {
-            entries.extend(tag.to_le_bytes());
+            entries.extend(u16_bytes(little_endian, *tag));
             if tag & 0x4000 != 0 {
                 entries.extend(value);
             } else {
-                entries.extend((value.len() as u32).to_le_bytes());
-                entries.extend((heap.len() as u32).to_le_bytes());
+                entries.extend(u32_bytes(little_endian, value.len()));
+                entries.extend(u32_bytes(little_endian, heap.len()));
                 heap.extend(value);
             }
         }
-        let directory = heap.len() as u32;
-        heap.extend((values.len() as u16).to_le_bytes());
+        let directory = heap.len();
+        heap.extend(u16_bytes(little_endian, values.len() as u16));
         heap.extend(entries);
-        heap.extend(directory.to_le_bytes());
+        heap.extend(u32_bytes(little_endian, directory));
         heap
     }
 
     fn sensor_info(values: [u16; 9]) -> Vec<u8> {
-        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        sensor_info_in(true, values)
+    }
+
+    fn sensor_info_in(little_endian: bool, values: [u16; 9]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|&v| u16_bytes(little_endian, v))
+            .collect()
     }
 
     /// A CRW laid out like a camera's: SensorInfo and the model in nested blocks.
     fn make_crw(info: Vec<u8>) -> Vec<u8> {
+        make_crw_in(true, info)
+    }
+
+    fn make_crw_in(little_endian: bool, info: Vec<u8>) -> Vec<u8> {
+        let block = |values: &[_]| block(little_endian, values);
         let camera = block(&[(TAG_MAKE_MODEL, b"Canon\0Canon EOS D60\0".to_vec())]);
         let properties = block(&[(0x2807, camera), (0x300B, block(&[(0x1031, info)]))]);
-        let mut data = make_crw_magic(true);
+        let mut data = make_crw_magic(little_endian);
         data.extend(block(&[
             (TAG_RAW_DATA, vec![0xAA; 40]),
             (0x300A, properties),
@@ -525,21 +554,24 @@ mod tests {
 
     #[test]
     fn test_parse_reads_nested_blocks() {
-        let data = make_crw(sensor_info([18, 3152, 2068, 0, 0, 72, 16, 3143, 2063]));
-        let file = parse(data.clone()).unwrap();
-        let meta = file.metadata().unwrap();
-        assert_eq!(
-            (meta.make.as_str(), meta.model.as_str()),
-            ("Canon", "Canon EOS D60")
-        );
-        assert_eq!(meta.sensor_size, Dimensions::new(3152, 2068).unwrap());
-        assert_eq!(
-            meta.active_area,
-            Rect::from_coords(72, 16, 3072, 2048).unwrap()
-        );
-        let start = meta.raw_data_offset as usize;
-        assert_eq!(meta.raw_data_size, 40);
-        assert_eq!(data[start..start + 40], [0xAA; 40]);
+        for little_endian in [true, false] {
+            let info = sensor_info_in(little_endian, [18, 3152, 2068, 0, 0, 72, 16, 3143, 2063]);
+            let data = make_crw_in(little_endian, info);
+            let file = parse(data.clone()).unwrap();
+            let meta = file.metadata().unwrap();
+            assert_eq!(
+                (meta.make.as_str(), meta.model.as_str()),
+                ("Canon", "Canon EOS D60")
+            );
+            assert_eq!(meta.sensor_size, Dimensions::new(3152, 2068).unwrap());
+            assert_eq!(
+                meta.active_area,
+                Rect::from_coords(72, 16, 3072, 2048).unwrap()
+            );
+            let start = meta.raw_data_offset as usize;
+            assert_eq!(meta.raw_data_size, 40);
+            assert_eq!(data[start..start + 40], [0xAA; 40]);
+        }
     }
 
     #[test]
