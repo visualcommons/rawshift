@@ -45,11 +45,13 @@ Private tags in that SubIFD [ExifTool]:
 ### Lens correction arrays
 
 Element 0 of `0x7032`, `0x7035`, and `0x7037` is the number of values that
-follow, and the rest of the array is zero-padded. Vignetting and distortion have
+follow. Ignore everything after them: the padding is not always zero. In an
+ILCE-6700 file `0x7037` has count 11 and then repeats its last value, 704, in the
+five spare slots, while `0x7032` is padded with zeros. Vignetting and distortion have
 one value per knot: 11 on APS-C and 16 on full frame. Chromatic aberration has
 two values per knot, all red values and then all blue. The MakerNote copies
 (`0x064a`, `0x066a`, `0x06ca`) omit the count. The count and layout were observed
-in an ILCE-6700 file ([rawshift#63]). How to scale the values is `ARW-3`.
+in that same ILCE-6700 file ([rawshift#63]). How to scale the values is `ARW-3`.
 
 ### Encrypted metadata
 
@@ -73,6 +75,7 @@ How [LibRaw] (`tiff.cpp`) and [rawspeed] (`ArwDecoder.cpp`) pick a decoder:
 | 6 | photometric 6, 3 samples | [Lossless M/S](#lossless-m-and-s-sizes) |
 | 32767 | strip = width x height | [ARW 2 lossy](#arw-2-lossy) |
 | 32767 | strip = width x height x 2 | Unpacked 16-bit [LibRaw] |
+| 32767 | strip x 8 = width x height x 12, 12 bits per sample | Packed 12 bits, two pixels in three bytes, lowest bit first |
 | 32767 | otherwise | [ARW 1](#arw-1) |
 | 32766 | | [Compressed and Compressed HQ](#compressed-and-compressed-hq-arw-6) |
 
