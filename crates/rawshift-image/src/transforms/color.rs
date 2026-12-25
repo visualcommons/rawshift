@@ -332,11 +332,17 @@ mod convert_srgb_tests {
     #[test]
     fn colors_inside_srgb_convert_exactly() {
         // sRGB (0.8, 0.4, 0.2) expressed in each space by an independent
-        // evaluation of the CSS Color 4 and BT.2020 definitions.
+        // evaluation of the CSS Color 4, BT.2020, and H.273 definitions.
+        let color =
+            |primaries, transfer| ColorDescription::from_code_points(primaries, transfer).unwrap();
         let expected = [52428, 26214, 13107];
         for (color, source) in [
             (ColorDescription::DISPLAY_P3, [49054, 27629, 16252]),
             (ColorDescription::REC2020, [42461, 25452, 12412]),
+            // BT.709 with its own transfer, then the two BT.601 primary sets.
+            (color(1, 1), [50904, 22541, 9036]),
+            (color(5, 6), [50046, 22541, 8782]),
+            (color(6, 6), [52245, 21784, 9322]),
         ] {
             let got = converted(color, source);
             assert!(
