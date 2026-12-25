@@ -65,12 +65,12 @@ gamut-metadata = { workspace = true, optional = true }
 gamut-png      = { workspace = true, optional = true }
 gamut-webp     = { workspace = true, optional = true }
 # gamut-avif backs both AVIF halves, pure Rust with no C toolchain or system
-# AV1 library. Encode: AvifEncoder, fed 8-bit RGB (lossless identity 4:4:4 or
-# lossy 4:2:0 AV1 intra); 10/12-bit output is rawshift#13. Decode: container
-# parsing, item/metadata enumeration, grid/iden/iovl derivation, colour
-# conversion, alpha merge, the clap/irot/imir transforms, and software AV1
-# (gamut-av1) for every item that no backend takes. With the `hw` feature a
-# rawshift-hwdec hardware decoder is offered each item first.
+# AV1 library. Encode: AvifEncoder, coding 8-, 10- or 12-bit RGB (lossless
+# identity 4:4:4 or lossy 4:2:0 AV1 intra). Decode: container parsing,
+# item/metadata enumeration, grid/iden/iovl derivation, colour conversion,
+# alpha merge, the clap/irot/imir transforms, and software AV1 (gamut-av1) for
+# every item that no backend takes. With the `hw` feature a rawshift-hwdec
+# hardware decoder is offered each item first.
 gamut-avif     = { workspace = true, optional = true }
 gamut-xmp      = { workspace = true, optional = true }
 # gamut-jpeg backs JPEG decode (baseline + progressive, grayscale/YCbCr/RGB/
@@ -208,6 +208,7 @@ webp-encode = ["dep:gamut-webp", "exif", "rawshift-image-webp/encode"]
 # implementation, so the format-direction feature itself pulls the dependency.
 # Decode wraps the pure-Rust jxl-rs decoder; encode wraps the reference libjxl
 # (statically built and linked by gamut-jxl-sys — cmake + C++ toolchain).
+# Encode also repacks a JPEG losslessly (`recompress_jpeg`).
 # `exif` supplies the ExifBuilder used for the container `Exif` box on encode.
 jxl-decode  = ["dep:gamut-jxl", "gamut-jxl/decode", "rawshift-image-jxl/decode"]
 jxl-encode  = ["dep:gamut-jxl", "gamut-jxl/encode", "exif", "rawshift-image-jxl/encode"]
@@ -225,8 +226,8 @@ avif-decode = ["dep:gamut-avif", "exif", "rawshift-image-avif/decode"]
 # AVIF encode is backed directly by gamut-avif (no tier-4 layer): like
 # PNG and the RAW direction features, it has a single gamut-backed
 # implementation, so the format-direction feature itself pulls the dependency.
-# Pure Rust (gamut-av1 AV1 intra + gamut-isobmff container) — 8-bit RGB,
-# lossless or lossy; 10/12-bit output is rawshift#13.
+# Pure Rust (gamut-av1 AV1 intra + gamut-isobmff container) — 8-, 10-
+# or 12-bit RGB, lossless or lossy.
 # `exif` supplies the ExifBuilder and the XMP validation for the items the
 # encoder writes.
 avif-encode = ["dep:gamut-avif", "exif", "rawshift-image-avif/encode"]
@@ -329,6 +330,10 @@ required-features = ["heic"]
 [[example]]
 name = "avif_inspect"
 required-features = ["avif-decode"]
+
+[[example]]
+name = "recompress_jpeg"
+required-features = ["jxl-encode"]
 
 [[test]]
 name = "raw_decode_fixtures"

@@ -80,6 +80,100 @@ impl rawshift_image_core::ImageEncoder for Jxl {
     }
 }
 
+/// Configuration for [`recompress_jpeg`].
+#[cfg(feature = "encode")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct JpegRecompressConfig {
+    /// Effort / speed-density trade-off, `1` (fastest) ..= `10` (slowest,
+    /// densest). It changes the file size only, never the image. Default: `7`.
+    pub effort: u8,
+}
+
+#[cfg(feature = "encode")]
+impl Default for JpegRecompressConfig {
+    fn default() -> Self {
+        Self { effort: 7 }
+    }
+}
+
+/// Repack a JPEG file as JPEG XL without decoding its pixels.
+///
+/// The JPEG's own DCT coefficients are carried over, so nothing is lost, and the
+/// result holds the reconstruction data (the `jbrd` box) from which libjxl's
+/// `djxl` rebuilds the original file bit for bit. It also decodes as an ordinary
+/// JPEG XL image. The JPEG's EXIF, XMP, and ICC profile are carried over.
+///
+/// The EXIF and XMP are stored Brotli-compressed, in `brob` boxes, where a normal
+/// JPEG XL encode writes plain `Exif` and `xml ` boxes. A reader has to support
+/// `brob` to see them: the metadata reader of `gamut-jxl` 1.0.0 does not, and
+/// refuses the file as unsupported. Decoding the image is not affected.
+///
+/// A JPEG XL decoder applies the EXIF orientation itself, so a JPEG marked as
+/// rotated decodes upright here, where JPEG decode leaves the turning to the
+/// caller. Do not apply the orientation in the EXIF a second time.
+///
+/// # Errors
+///
+/// [`RawError::Unsupported`](rawshift_image_core::RawError::Unsupported) for a
+/// JPEG that libjxl cannot rebuild exactly, and
+/// [`EncodeError::Encoding`](rawshift_image_core::EncodeError::Encoding) for
+/// input that is not a well-formed JPEG or an effort outside `1..=10`.
+#[cfg(feature = "encode")]
+pub fn recompress_jpeg(
+    jpeg: &[u8],
+    config: &JpegRecompressConfig,
+) -> rawshift_image_core::RawResult<Vec<u8>> {
+    use rawshift_image_core::{EncodeError, RawError};
+    let encoding_error = |message| {
+        RawError::Encode(EncodeError::Encoding {
+            format: "JXL",
+            message,
+        })
+    };
+    let effort = gamut_jxl::Effort::from_level(config.effort).ok_or_else(|| {
+        encoding_error(format!(
+            "invalid JXL effort level {} (expected 1..=10)",
+            config.effort
+        ))
+    })?;
+    let mut output = Vec::new();
+    gamut_jxl::JxlEncoder::new()
+        .with_effort(effort)
+        .recompress_jpeg(jpeg, &mut output)
+        .map_err(|error| match error.kind() {
+            gamut_core::ErrorKind::Unsupported => {
+                RawError::Unsupported(format!("JPEG recompression: {error}"))
+            }
+            _ => encoding_error(format!("JPEG recompression error: {error}")),
+        })?;
+    Ok(output)
+}
+
+#[cfg(all(test, feature = "encode"))]
+mod recompress_tests {
+    use super::*;
+
+    #[test]
+    fn refuses_input_that_is_not_a_jpeg_and_a_bad_effort() {
+        let error = |jpeg: &[u8], effort| {
+            recompress_jpeg(jpeg, &JpegRecompressConfig { effort })
+                .expect_err("must be refused")
+                .to_string()
+        };
+        for jpeg in [&b""[..], b"not a jpeg", &[0xff, 0xd8]] {
+            assert!(error(jpeg, 7).contains("JPEG recompression"));
+        }
+        for effort in [0, 11] {
+            assert!(error(b"", effort).contains(&format!("invalid JXL effort level {effort}")));
+        }
+    }
+}
+
 #[cfg(all(test, feature = "decode"))]
 mod tests {
     use super::*;

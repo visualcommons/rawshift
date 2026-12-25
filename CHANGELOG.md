@@ -158,8 +158,8 @@ All entries below are **breaking**, grouped by area.
   Codec id `jxl/gamut`.
 - **AVIF encode** → gamut-avif (pure Rust, lossless default + lossy).
   `EncodeOptions::AvifRavif`/`AvifLibaom` collapse to `Avif(AvifEncodeConfig)`;
-  10/12-bit encode is not available yet (rawshift#13,
-  `EncodeError::UnsupportedBitDepth`). Codec id `avif/gamut`.
+  `BitDepth::Ten` and `Twelve` code 10 and 12 bits; `Eight` and the default
+  `Sixteen` code 8. Codec id `avif/gamut`.
 - **AVIF decode** → gamut-avif, in software, with rawshift-hwdec hardware AV1
   tried first under `hw`/`hw-*`; it replaces the `image` crate's dav1d-backed
   path and needs no system AV1 library.
@@ -296,6 +296,9 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   thumbnail / auxiliary (alpha, depth, gain map) enumeration / decode, plus
   the `avif_hw_decode_available()` / `heic_hw_decode_available()` runtime
   probes and `MetadataNamespace::Avif` container facts.
+- *(image)* `formats::export::recompress_jpeg`, behind `jxl-encode`, repacks a
+  JPEG as JPEG XL without decoding its pixels, so that libjxl's `djxl` can
+  rebuild the original file bit for bit. New example: `recompress_jpeg`.
 - *(image)* gamut consumed as versioned crates.io dependencies managed in the
   workspace `Cargo.toml` (see the upstream-first policy in `AGENTS.md` and the
   update procedure in the README).

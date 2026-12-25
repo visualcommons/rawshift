@@ -77,6 +77,13 @@ fn assert_sample_metadata(read: &ImageMetadata) {
     assert_eq!(read.xmp, written.xmp);
 }
 
+/// The largest difference between two sample buffers of the same length.
+#[allow(dead_code)] // unused when the formats that check it are compiled out
+fn max_difference(a: &[u16], b: &[u16]) -> u16 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+}
+
 /// Check if JPEG data contains an EXIF APP1 marker.
 fn jpeg_has_exif(data: &[u8]) -> bool {
     for i in 0..data.len().saturating_sub(10) {
@@ -649,26 +656,46 @@ mod avif_tests {
         }
     }
 
-    /// 10/12-bit AVIF output (visualcommons/rawshift#13) is not available and
-    /// must be reported, not silently degraded.
+    /// 10- and 12-bit output decodes in software to the source's top bits when
+    /// lossless, and close to the source when lossy.
+    #[cfg(feature = "avif-decode")]
     #[test]
-    fn rejects_10_and_12_bit() {
-        let img = synthetic_image();
+    fn round_trips_at_10_and_12_bits() {
+        use rawshift_image::formats::{AvifFile, StandardFormat, decode_standard_image};
+        // A smooth ramp, so that 4:2:0 chroma costs little, in steps finer than
+        // 8 bits hold.
+        let samples: Vec<u16> = (0..16u16)
+            .flat_map(|y| (0..32u16).map(move |x| (x, y)))
+            .flat_map(|(x, y)| [x * 100 + 20037, y * 90 + 30000, 40000 - (x + y) * 70])
+            .collect();
+        let img = RgbImage::new(32, 16, samples.clone()).expect("valid RGB buffer");
         for depth in [BitDepth::Ten, BitDepth::Twelve] {
-            let opts = EncodeOptions::Avif(AvifEncodeConfig {
-                common: CommonEncodeOptions {
-                    bit_depth: depth,
-                    ..common(false, false, false)
-                },
-                ..AvifEncodeConfig::default()
-            });
-            let err = encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &opts)
-                .expect_err("10/12-bit AVIF encode must be rejected");
-            let msg = err.to_string();
-            assert!(
-                msg.contains("visualcommons/rawshift#13"),
-                "error must reference the tracking issue, got: {msg}"
-            );
+            for lossless in [true, false] {
+                let opts = EncodeOptions::Avif(AvifEncodeConfig {
+                    common: CommonEncodeOptions {
+                        bit_depth: depth,
+                        ..common(true, true, true)
+                    },
+                    lossless,
+                    quality: 90,
+                });
+                let data = encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &opts)
+                    .unwrap_or_else(|e| panic!("{depth:?} lossless={lossless}: {e}"));
+                let file = AvifFile::open(data.clone()).expect("parse AVIF");
+                assert_eq!(file.metadata().image.bit_depth, depth.bits());
+
+                let decoded = decode_standard_image(&data, StandardFormat::Avif)
+                    .unwrap_or_else(|e| panic!("{depth:?} lossless={lossless}: {e}"));
+                assert_eq!((decoded.width(), decoded.height()), (32, 16));
+                if lossless {
+                    let shift = 16 - u32::from(depth.bits());
+                    let top_bits = |v: &[u16]| v.iter().map(|s| s >> shift).collect::<Vec<_>>();
+                    assert_eq!(top_bits(decoded.data()), top_bits(&samples), "{depth:?}");
+                } else {
+                    let worst = max_difference(decoded.data(), &samples);
+                    assert!(worst <= 6 * 257, "{depth:?}: off by {worst}");
+                }
+            }
         }
     }
 
@@ -1045,6 +1072,143 @@ mod jxl_tests {
                 encode(bits, storage).is_err(),
                 "{bits} bits with {storage:?} samples must be rejected"
             );
+        }
+    }
+}
+
+// ============================================================================
+// JPEG to JPEG XL recompression
+// ============================================================================
+
+#[cfg(feature = "jxl-encode")]
+mod recompress_tests {
+    use super::*;
+    use rawshift_image::formats::export::{JpegRecompressConfig, JpegSubsampling, recompress_jpeg};
+
+    /// Every kind of JPEG the encoder writes, with `metadata`, named.
+    fn jpegs(metadata: &ImageMetadata) -> Vec<(String, Vec<u8>)> {
+        // Neither side is a multiple of the 8- or 16-pixel block.
+        let (width, height) = (45u32, 27u32);
+        let samples = (0..height)
+            .flat_map(|y| (0..width).flat_map(move |x| [x * 1400, y * 2300, (x + y) * 700]))
+            .map(|v| v as u16)
+            .collect();
+        let img = RgbImage::new(width, height, samples).expect("valid RGB buffer");
+        let mut jpegs = Vec::new();
+        for subsampling in [JpegSubsampling::Yuv420, JpegSubsampling::Yuv444] {
+            for progressive in [false, true] {
+                let options = EncodeOptions::Jpeg(JpegEncodeConfig {
+                    common: common(true, true, true),
+                    subsampling,
+                    progressive,
+                    ..JpegEncodeConfig::default()
+                });
+                jpegs.push((
+                    format!("{subsampling:?} progressive={progressive}"),
+                    encode_rgb_image_to_vec(&img, metadata, &options).unwrap(),
+                ));
+            }
+        }
+        jpegs
+    }
+
+    /// The types of a container's top-level boxes; for a Brotli-compressed
+    /// (`brob`) box, the type of the box inside.
+    fn box_types(mut data: &[u8]) -> Vec<[u8; 4]> {
+        let mut types = Vec::new();
+        while data.len() >= 8 {
+            let at = if &data[4..8] == b"brob" { 8 } else { 4 };
+            types.push(data[at..at + 4].try_into().unwrap());
+            let size = match u32::from_be_bytes(data[..4].try_into().unwrap()) {
+                0 => data.len(),
+                1 => u64::from_be_bytes(data[8..16].try_into().unwrap()) as usize,
+                size => size as usize,
+            };
+            data = &data[size..];
+        }
+        types
+    }
+
+    #[test]
+    fn output_carries_reconstruction_data_and_metadata() {
+        for (name, jpeg) in jpegs(&sample_metadata()) {
+            let jxl = recompress_jpeg(&jpeg, &JpegRecompressConfig::default())
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(jxl_is_container(&jxl), "{name}");
+            let boxes = box_types(&jxl);
+            for wanted in [b"jbrd", b"Exif", b"xml "] {
+                assert!(boxes.contains(wanted), "{name}: {boxes:?}");
+            }
+            // The documentation says that both are Brotli-compressed.
+            for compressed in [b"brobExif", b"brobxml "] {
+                assert!(
+                    jxl.windows(compressed.len()).any(|w| w == compressed),
+                    "{name}"
+                );
+            }
+            assert!(jxl_has_icc(&jxl), "{name}");
+        }
+    }
+
+    /// The pixels are the JPEG's, turned upright: a JPEG XL decoder applies the
+    /// EXIF orientation, and the JPEG decoder leaves it to the caller.
+    #[cfg(feature = "jxl-decode")]
+    #[test]
+    fn output_decodes_to_the_pixels_of_the_jpeg() {
+        use rawshift_image::formats::{StandardFormat, decode_standard_image};
+        // Orientation 6 is a quarter turn clockwise.
+        for (orientation, rotated) in [(1, false), (6, true)] {
+            let mut metadata = sample_metadata();
+            metadata.image.orientation = Some(orientation);
+            for (name, jpeg) in jpegs(&metadata) {
+                let jxl = recompress_jpeg(&jpeg, &JpegRecompressConfig::default()).unwrap();
+                let source = decode_standard_image(&jpeg, StandardFormat::Jpeg).unwrap();
+                let decoded = decode_standard_image(&jxl, StandardFormat::Jxl).unwrap();
+
+                let (width, height) = (source.width() as usize, source.height() as usize);
+                let pixel = |x: usize, y: usize| &source.data()[(y * width + x) * 3..][..3];
+                let (size, expected): (_, Vec<u16>) = if rotated {
+                    let turned = (0..width)
+                        .flat_map(|y| (0..height).flat_map(move |x| pixel(y, height - 1 - x)))
+                        .copied()
+                        .collect();
+                    ((source.height(), source.width()), turned)
+                } else {
+                    ((source.width(), source.height()), source.data().to_vec())
+                };
+                assert_eq!((decoded.width(), decoded.height()), size, "{name}");
+                // The JPEG decoder rounds luma, chroma, and RGB to 8 bits in turn,
+                // the JPEG XL decoder only once: single samples end up a few
+                // 8-bit levels apart, and the average well under one.
+                let (a, b) = (decoded.data(), &expected);
+                let worst = max_difference(a, b);
+                let total: u64 = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+                let mean = total / a.len() as u64;
+                println!("{name}: off by at most {worst}, on average {mean}");
+                assert!(worst <= 4 * 257 && mean < 257, "{name}: {worst}, {mean}");
+            }
+        }
+    }
+
+    /// libjxl's own `djxl` rebuilds the exact JPEG. Skipped without `djxl`.
+    #[test]
+    fn djxl_rebuilds_the_jpeg_bit_for_bit() {
+        use std::process::Command;
+        if Command::new("djxl").arg("--version").output().is_err() {
+            eprintln!("SKIPPED: djxl is not on PATH, so the bit-exact rebuild was not checked");
+            return;
+        }
+        for (index, (name, jpeg)) in jpegs(&sample_metadata()).into_iter().enumerate() {
+            let input = temp_path(&format!("recompress_{index}.jxl"));
+            let output = temp_path(&format!("recompress_{index}.jpg"));
+            let jxl = recompress_jpeg(&jpeg, &JpegRecompressConfig::default()).unwrap();
+            fs::write(&input, jxl).unwrap();
+            let run = Command::new("djxl").args([&input, &output]).output();
+            let run = run.expect("run djxl");
+            assert!(run.status.success(), "{name}: {run:?}");
+            assert!(fs::read(&output).unwrap() == jpeg, "{name}: not identical");
+            fs::remove_file(&input).ok();
+            fs::remove_file(&output).ok();
         }
     }
 }
