@@ -48,7 +48,9 @@ pub fn decode(data: &[u8], _config: &JpegDecodeConfig) -> RawResult<RgbImage> {
         let dims = decoded.dimensions();
         let samples = decoded
             .as_samples()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|px| {
                 [
                     scale(blinn(px[0], px[3])),

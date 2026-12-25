@@ -52,7 +52,7 @@ pub fn apply_gains_rgb(data: &mut [u16], gains: [f32; 3], max_value: u16) {
 
 fn apply_gains_rgb_scalar(data: &mut [u16], gains: [f32; 3], max_value: u16) {
     let max_f = max_value as f32;
-    for chunk in data.chunks_exact_mut(3) {
+    for chunk in data.as_chunks_mut::<3>().0 {
         for (val, &g) in chunk.iter_mut().zip(gains.iter()) {
             *val = ((*val as f32 * g).clamp(0.0, max_f)) as u16;
         }
@@ -92,7 +92,7 @@ unsafe fn apply_gains_rgb_avx2(data: &mut [u16], gains: [f32; 3], max_value: u16
 /// The scalar loop is written for compiler auto-vectorization.
 pub fn apply_matrix_rgb(data: &mut [u16], matrix: &[[f64; 3]; 3], max_value: u16) {
     let max_f = max_value as f64;
-    for chunk in data.chunks_exact_mut(3) {
+    for chunk in data.as_chunks_mut::<3>().0 {
         let r = chunk[0] as f64;
         let g = chunk[1] as f64;
         let b = chunk[2] as f64;

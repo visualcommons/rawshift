@@ -217,7 +217,7 @@ fn avif_8bit_420_hw_decodes_bit_exact_end_to_end() {
     assert_eq!((image.width(), image.height()), (64, 64));
 
     let expected = expected_rgb16(y, cb, cr);
-    for px in image.data().chunks_exact(3) {
+    for &px in image.data().as_chunks::<3>().0 {
         assert_eq!(px, expected, "lossless 4:2:0 decode must be bit-exact");
     }
 
@@ -301,7 +301,7 @@ fn avif_grid_hw_decodes_bit_exact() {
     let image = file.decode_primary().expect("hardware decode grid");
     assert_eq!((image.width(), image.height()), (128, 64));
     let expected = expected_rgb16(y, cb, cr);
-    for px in image.data().chunks_exact(3) {
+    for &px in image.data().as_chunks::<3>().0 {
         assert_eq!(px, expected, "lossless grid decode must be bit-exact");
     }
     eprintln!("AVIF grid 2x1: 128x64 assembled bit-exact from two hardware-decoded tiles");
@@ -410,7 +410,7 @@ fn avif_rawshift_encoded_profile1_is_honest_about_hw_scope() {
             // Hardware with AV1 Profile 1 support: lossless identity 4:4:4
             // must round-trip bit-exactly.
             assert_eq!((image.width(), image.height()), (64, 64));
-            for px in image.data().chunks_exact(3) {
+            for &px in image.data().as_chunks::<3>().0 {
                 assert_eq!(px, [65535, 0, 0]);
             }
             eprintln!("AVIF Profile 1: hardware decoded rawshift's lossless output bit-exact");

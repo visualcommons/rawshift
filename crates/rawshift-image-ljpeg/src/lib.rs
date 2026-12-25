@@ -397,13 +397,13 @@ impl LjpegDecoder {
             // Read BITS (number of codes of each length 1-16)
             let mut table = HuffmanTable::default();
             let mut total_codes = 0usize;
-            for i in 1..=16 {
+            for count in &mut table.bits[1..=16] {
                 if pos >= len {
                     return Err(RawError::Format(FormatError::Decompression(
                         "DHT truncated".into(),
                     )));
                 }
-                table.bits[i] = data[pos];
+                *count = data[pos];
                 total_codes += data[pos] as usize;
                 pos += 1;
             }

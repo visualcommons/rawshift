@@ -159,10 +159,16 @@ mod tests {
         let h = 8u32;
         let n = (w as usize) * (h as usize) * 3;
         let data: Vec<u16> = (0..n).map(|i| i as u16).collect();
-        let original_green: Vec<u16> = data.chunks_exact(3).map(|px| px[1]).collect();
+        let original_green: Vec<u16> = data.as_chunks::<3>().0.iter().map(|px| px[1]).collect();
         let mut img = RgbImage::new(w, h, data).expect("valid RGB buffer");
         apply_ca_correction(&mut img, 1.005, 0.995);
-        let corrected_green: Vec<u16> = img.data().chunks_exact(3).map(|px| px[1]).collect();
+        let corrected_green: Vec<u16> = img
+            .data()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|px| px[1])
+            .collect();
         assert_eq!(
             original_green, corrected_green,
             "G channel must not be modified"

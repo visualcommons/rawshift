@@ -1106,7 +1106,7 @@ mod tests {
             let (r, g, b) = ycbcr_to_rgb(y, cb, cr, ColorRange::Limited);
             let expected = [u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257];
             assert_eq!((rgb.width(), rgb.height()), (2, 2));
-            for px in rgb.data().chunks_exact(3) {
+            for &px in rgb.data().as_chunks::<3>().0 {
                 assert_eq!(px, expected);
             }
         }

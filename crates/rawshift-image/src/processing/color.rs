@@ -67,7 +67,7 @@ pub fn apply_white_balance(image: &mut RgbImage, coeffs: (f32, f32, f32)) {
     let (r_scale, g_scale, b_scale) = coeffs;
 
     // Process pixel triplets
-    for chunk in image.data_mut().chunks_exact_mut(3) {
+    for chunk in image.data_mut().as_chunks_mut::<3>().0 {
         // Red
         let r = chunk[0] as f32 * r_scale;
         chunk[0] = clamp_u16(r);
@@ -97,7 +97,7 @@ pub fn apply_white_balance(image: &mut RgbImage, coeffs: (f32, f32, f32)) {
 /// * `image` - The image to modify in place
 /// * `matrix` - 3x3 row-major color transformation matrix
 pub fn apply_color_matrix(image: &mut RgbImage, matrix: &[f32; 9]) {
-    for chunk in image.data_mut().chunks_exact_mut(3) {
+    for chunk in image.data_mut().as_chunks_mut::<3>().0 {
         let r = chunk[0] as f32;
         let g = chunk[1] as f32;
         let b = chunk[2] as f32;
@@ -209,9 +209,7 @@ mod tests {
     fn test_white_balance_raw_identity() {
         let mut image = create_test_raw_image(4, 4, CfaPattern::Rggb);
         // Fill with uniform value
-        for pixel in &mut image.data {
-            *pixel = 1000;
-        }
+        image.data.fill(1000);
         apply_white_balance_raw(&mut image, (1.0, 1.0, 1.0));
 
         for &pixel in &image.data {
@@ -222,9 +220,7 @@ mod tests {
     #[test]
     fn test_white_balance_raw_rggb() {
         let mut image = create_test_raw_image(4, 4, CfaPattern::Rggb);
-        for pixel in &mut image.data {
-            *pixel = 1000;
-        }
+        image.data.fill(1000);
         apply_white_balance_raw(&mut image, (2.0, 1.0, 0.5));
 
         // RGGB: row 0: R G R G, row 1: G B G B, ...
@@ -247,9 +243,7 @@ mod tests {
     #[test]
     fn test_white_balance_raw_bggr() {
         let mut image = create_test_raw_image(2, 2, CfaPattern::Bggr);
-        for pixel in &mut image.data {
-            *pixel = 1000;
-        }
+        image.data.fill(1000);
         apply_white_balance_raw(&mut image, (3.0, 1.0, 2.0));
 
         // BGGR: (0,0)=B (1,0)=G (0,1)=G (1,1)=R
@@ -262,9 +256,7 @@ mod tests {
     #[test]
     fn test_white_balance_raw_grbg() {
         let mut image = create_test_raw_image(2, 2, CfaPattern::Grbg);
-        for pixel in &mut image.data {
-            *pixel = 1000;
-        }
+        image.data.fill(1000);
         apply_white_balance_raw(&mut image, (2.0, 1.0, 3.0));
 
         // GRBG: (0,0)=G (1,0)=R (0,1)=B (1,1)=G
@@ -277,9 +269,7 @@ mod tests {
     #[test]
     fn test_white_balance_raw_gbrg() {
         let mut image = create_test_raw_image(2, 2, CfaPattern::Gbrg);
-        for pixel in &mut image.data {
-            *pixel = 1000;
-        }
+        image.data.fill(1000);
         apply_white_balance_raw(&mut image, (2.0, 1.0, 3.0));
 
         // GBRG: (0,0)=G (1,0)=B (0,1)=R (1,1)=G

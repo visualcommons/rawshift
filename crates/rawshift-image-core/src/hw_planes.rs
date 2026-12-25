@@ -37,7 +37,7 @@ pub fn deinterleave_8(plane: &Plane, width: usize, rows: usize) -> (Vec<u16>, Ve
     let mut cr = Vec::with_capacity(width * rows);
     for row in 0..rows {
         let start = row * plane.stride;
-        for pair in plane.data[start..start + width * 2].chunks_exact(2) {
+        for pair in plane.data[start..start + width * 2].as_chunks::<2>().0 {
             cb.push(u16::from(pair[0]));
             cr.push(u16::from(pair[1]));
         }
@@ -59,7 +59,7 @@ pub fn read_plane_16(
     let mut out = Vec::with_capacity(width * rows);
     for row in 0..rows {
         let start = row * plane.stride;
-        for word in plane.data[start..start + width * 2].chunks_exact(2) {
+        for word in plane.data[start..start + width * 2].as_chunks::<2>().0 {
             out.push((u16::from_le_bytes([word[0], word[1]]) >> shift) & mask);
         }
     }
@@ -79,7 +79,7 @@ pub fn deinterleave_16(
     let mut cr = Vec::with_capacity(width * rows);
     for row in 0..rows {
         let start = row * plane.stride;
-        for pair in plane.data[start..start + width * 4].chunks_exact(4) {
+        for pair in plane.data[start..start + width * 4].as_chunks::<4>().0 {
             cb.push((u16::from_le_bytes([pair[0], pair[1]]) >> shift) & mask);
             cr.push((u16::from_le_bytes([pair[2], pair[3]]) >> shift) & mask);
         }
@@ -103,7 +103,7 @@ pub fn rgba8_to_rgb_image(rgba: &gamut_core::ImageBuf<gamut_core::Rgba8>) -> Raw
     let (width, height) = (rgba.width(), rgba.height());
     let samples = rgba.as_samples();
     let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-    for px in samples.chunks_exact(4) {
+    for px in samples.as_chunks::<4>().0 {
         rgb.push(u16::from(px[0]) * 257);
         rgb.push(u16::from(px[1]) * 257);
         rgb.push(u16::from(px[2]) * 257);
