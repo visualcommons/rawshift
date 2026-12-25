@@ -6,6 +6,8 @@
 #![allow(dead_code)]
 
 use serde::Deserialize;
+use std::fs::File;
+use std::io::{BufReader, Write};
 
 /// Complete ground truth for a RAW file.
 #[derive(Debug, Deserialize)]
@@ -92,6 +94,34 @@ pub fn load_ground_truth(
     let contents = std::fs::read_to_string(path)?;
     let gt: GroundTruth = serde_json::from_str(&contents)?;
     Ok(gt)
+}
+
+/// Environment variable that turns a missing pinned fixture into a failure.
+/// The `test` tasks in mise.toml set it after they fetch the fixtures.
+const REQUIRE_FIXTURES: &str = "RAWSHIFT_REQUIRE_FIXTURES";
+
+/// Opens a camera file that fixtures.json pins, by its path under `test_data/`.
+///
+/// Returns `None` when the file has not been fetched, so that a plain
+/// `cargo test` passes without the fixtures. Panics instead when
+/// `RAWSHIFT_REQUIRE_FIXTURES` is set.
+pub fn open_fixture(filename: &str) -> Option<BufReader<File>> {
+    let path = test_data_path(filename);
+    match File::open(&path) {
+        Ok(file) => {
+            // Written to the stream itself, because the test harness hides what
+            // the print macros write for a test that passes.
+            let _ = writeln!(std::io::stderr(), "opened fixture {filename}");
+            Some(BufReader::new(file))
+        }
+        Err(e) if std::env::var_os(REQUIRE_FIXTURES).is_some() => {
+            panic!("{REQUIRE_FIXTURES} is set, but {path:?} cannot be opened: {e}")
+        }
+        Err(_) => {
+            eprintln!("Skipping test: {path:?} not found (mise run fixtures:fetch)");
+            None
+        }
+    }
 }
 
 /// Get the path to a test data file.

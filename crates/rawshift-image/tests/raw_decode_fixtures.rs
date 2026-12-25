@@ -2,27 +2,17 @@
 //! Integration tests for RAW format decoding from on-disk fixture files.
 //!
 //! These tests load real RAW image files from `test_data/<Make>/<Model>/` and verify
-//! format detection, metadata extraction, and raw decoding. Tests skip gracefully
-//! when fixture files are not present.
+//! format detection, metadata extraction, and raw decoding. A test skips when its
+//! file is not present, unless `RAWSHIFT_REQUIRE_FIXTURES` is set.
 //!
 //! See TEST_FIXTURES.md for how to source test data files.
 
 mod common;
 
-use common::{load_ground_truth, test_data_path, test_fixture_path};
+use common::{load_ground_truth, open_fixture, test_fixture_path};
 use rawshift_image::formats::RawFile;
 use std::fs::File;
 use std::io::BufReader;
-
-/// Helper to skip test if data file is missing.
-fn skip_if_no_test_data(filename: &str) -> bool {
-    let path = test_data_path(filename);
-    if !path.exists() {
-        eprintln!("Skipping test: test data file not found: {:?}", path);
-        return true;
-    }
-    false
-}
 
 // ============================================================================
 // Sony ARW Tests
@@ -30,24 +20,20 @@ fn skip_if_no_test_data(filename: &str) -> bool {
 
 #[test]
 fn arw_format_detection() {
-    if skip_if_no_test_data("SONY/ILCE-6700/_JIC7790.ARW") {
+    let Some(reader) = open_fixture("SONY/ILCE-6700/_JIC7790.ARW") else {
         return;
-    }
-    let file = File::open(test_data_path("SONY/ILCE-6700/_JIC7790.ARW")).unwrap();
-    let reader = BufReader::new(file);
+    };
     let raw = RawFile::open(reader).unwrap();
     assert!(matches!(raw, RawFile::Arw(_)), "Should detect as ARW");
 }
 
 #[test]
 fn arw_metadata_extraction() {
-    if skip_if_no_test_data("SONY/ILCE-6700/_JIC7790.ARW") {
+    let Some(reader) = open_fixture("SONY/ILCE-6700/_JIC7790.ARW") else {
         return;
-    }
+    };
     let gt =
         load_ground_truth(&test_fixture_path("SONY/ILCE-6700/_JIC7790/expected.json")).unwrap();
-    let file = File::open(test_data_path("SONY/ILCE-6700/_JIC7790.ARW")).unwrap();
-    let reader = BufReader::new(file);
     let raw = RawFile::open(reader).unwrap();
     let meta = raw.metadata();
 
@@ -70,13 +56,11 @@ fn arw_metadata_extraction() {
 
 #[test]
 fn arw_decode_raw_dimensions() {
-    if skip_if_no_test_data("SONY/ILCE-6700/_JIC7790.ARW") {
+    let Some(reader) = open_fixture("SONY/ILCE-6700/_JIC7790.ARW") else {
         return;
-    }
+    };
     let gt =
         load_ground_truth(&test_fixture_path("SONY/ILCE-6700/_JIC7790/expected.json")).unwrap();
-    let file = File::open(test_data_path("SONY/ILCE-6700/_JIC7790.ARW")).unwrap();
-    let reader = BufReader::new(file);
     let mut raw = RawFile::open(reader).unwrap();
 
     if let RawFile::Arw(ref mut arw) = raw {
@@ -102,26 +86,22 @@ fn arw_decode_raw_dimensions() {
 
 #[test]
 fn dng_format_detection() {
-    if skip_if_no_test_data("Apple/iPhone_17_Pro_Max/IMG_1347.DNG") {
+    let Some(reader) = open_fixture("Apple/iPhone_12_Pro/iPhone_12_Pro.DNG") else {
         return;
-    }
-    let file = File::open(test_data_path("Apple/iPhone_17_Pro_Max/IMG_1347.DNG")).unwrap();
-    let reader = BufReader::new(file);
+    };
     let raw = RawFile::open(reader).unwrap();
     assert!(matches!(raw, RawFile::Dng(_)), "Should detect as DNG");
 }
 
 #[test]
 fn dng_metadata_extraction() {
-    if skip_if_no_test_data("Apple/iPhone_17_Pro_Max/IMG_1347.DNG") {
+    let Some(reader) = open_fixture("Apple/iPhone_12_Pro/iPhone_12_Pro.DNG") else {
         return;
-    }
+    };
     let gt = load_ground_truth(&test_fixture_path(
-        "Apple/iPhone_17_Pro_Max/IMG_1347/expected.json",
+        "Apple/iPhone_12_Pro/iPhone_12_Pro/expected.json",
     ))
     .unwrap();
-    let file = File::open(test_data_path("Apple/iPhone_17_Pro_Max/IMG_1347.DNG")).unwrap();
-    let reader = BufReader::new(file);
     let raw = RawFile::open(reader).unwrap();
     let meta = raw.metadata();
 

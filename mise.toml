@@ -84,9 +84,11 @@ env = { GAMUT_JXL_SYS_SKIP_NATIVE = "1" }
 run = "cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features rawshift-image/full -- -D warnings"
 
 # ── Tests and fixtures ───────────────────────────────────────────────────────
+# RAWSHIFT_REQUIRE_FIXTURES makes a test fail, not skip, when a camera file that
+# fixtures.json pins is missing. A plain `cargo test` still skips.
 
 [tasks."fixtures:fetch"]
-description = "Download the pinned RAW fixtures, e.g. `mise run fixtures:fetch sony-ilce-6700`"
+description = "Link the pinned RAW fixtures, downloading what is not cached, e.g. `mise run fixtures:fetch sony-ilce-6700`"
 run = "bash scripts/fetch_test_fixtures.sh"
 
 # `--profile test` in the generators shares the dependency builds of the test run
@@ -106,7 +108,7 @@ run = [{ task = "fixtures:fetch" }, { task = "fixtures:generate" }]
 
 [tasks.test]
 description = "Test the workspace with rawshift-image/full"
-env = { CMAKE_GENERATOR = "Ninja" }
+env = { CMAKE_GENERATOR = "Ninja", RAWSHIFT_REQUIRE_FIXTURES = "1" }
 run = [
   { task = "fixtures" },
   "cargo test --workspace --features rawshift-image/full",
@@ -114,6 +116,7 @@ run = [
 
 [tasks."test:default"]
 description = "Test the workspace on default features"
+env = { RAWSHIFT_REQUIRE_FIXTURES = "1" }
 run = [
   { task = "fixtures:fetch" },
   { task = "fixtures:generate-default" },

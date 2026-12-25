@@ -762,28 +762,39 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for ArwFile<R> {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::BufReader;
+    use std::io::{BufReader, Write};
     use std::path::PathBuf;
 
-    fn test_data_path(filename: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("test_data")
-            .join(filename)
-    }
-
-    fn skip_if_no_test_data(filename: &str) -> bool {
-        !test_data_path(filename).exists()
+    /// Opens a camera file that fixtures.json pins, by its path under the
+    /// workspace's `test_data/`. A file that was not fetched skips the test, or
+    /// fails it when `RAWSHIFT_REQUIRE_FIXTURES` is set, as it is by the `test`
+    /// tasks in mise.toml.
+    fn open_fixture(filename: &str) -> Option<BufReader<File>> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test_data")
+            .join(filename);
+        match File::open(&path) {
+            Ok(file) => {
+                // Not a print macro: the test harness hides those on success.
+                let _ = writeln!(std::io::stderr(), "opened fixture {filename}");
+                Some(BufReader::new(file))
+            }
+            Err(e) if std::env::var_os("RAWSHIFT_REQUIRE_FIXTURES").is_some() => {
+                panic!("RAWSHIFT_REQUIRE_FIXTURES is set, but {path:?} cannot be opened: {e}")
+            }
+            Err(_) => {
+                eprintln!("Skipping test: {path:?} not found (mise run fixtures:fetch)");
+                None
+            }
+        }
     }
 
     #[test]
     fn test_arw_parse() {
-        if skip_if_no_test_data("_JIC7790.ARW") {
-            eprintln!("Skipping test: test data not found");
+        let Some(reader) = open_fixture("SONY/ILCE-6700/_JIC7790.ARW") else {
             return;
-        }
+        };
 
-        let file = File::open(test_data_path("_JIC7790.ARW")).unwrap();
-        let reader = BufReader::new(file);
         let arw = ArwFile::parse(reader).unwrap();
 
         let metadata = arw.metadata().unwrap();
@@ -805,12 +816,10 @@ mod tests {
 
     #[test]
     fn test_arw_validate() {
-        if skip_if_no_test_data("_JIC7790.ARW") {
+        let Some(reader) = open_fixture("SONY/ILCE-6700/_JIC7790.ARW") else {
             return;
-        }
+        };
 
-        let file = File::open(test_data_path("_JIC7790.ARW")).unwrap();
-        let reader = BufReader::new(file);
         let arw = ArwFile::parse(reader).unwrap();
 
         assert!(arw.validate().is_ok());
@@ -818,12 +827,10 @@ mod tests {
 
     #[test]
     fn test_arw_read_raw_data() {
-        if skip_if_no_test_data("_JIC7790.ARW") {
+        let Some(reader) = open_fixture("SONY/ILCE-6700/_JIC7790.ARW") else {
             return;
-        }
+        };
 
-        let file = File::open(test_data_path("_JIC7790.ARW")).unwrap();
-        let reader = BufReader::new(file);
         let mut arw = ArwFile::parse(reader).unwrap();
 
         let raw_data = arw.read_raw_data().unwrap();

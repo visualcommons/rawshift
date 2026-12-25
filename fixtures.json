@@ -2,14 +2,22 @@
   "repo": "visualcommons/rawshift-test-fixtures",
   "devices": {
     "sony-ilce-6700": {
-      "version": 1,
+      "version": 2,
+      "sha256": "63fa052fd506ac649d5d8f35325b9e4a17b81251b5019298096d47b082754ab8",
       "make": "SONY",
       "model": "ILCE-6700"
     },
-    "apple-iphone-17-pro-max": {
+    "sony-ilce-7m4": {
       "version": 1,
+      "sha256": "1757fb038ecbac3dfd00477087046adc48e2e28c01c5caadaf6f5191b2851c73",
+      "make": "SONY",
+      "model": "ILCE-7M4"
+    },
+    "apple-iphone-12-pro": {
+      "version": 1,
+      "sha256": "93f07fad6a87d19bcc66363a7fd80a010ee4b893f2852600f64f99f495b9affb",
       "make": "Apple",
-      "model": "iPhone_17_Pro_Max"
+      "model": "iPhone_12_Pro"
     }
   }
 }
