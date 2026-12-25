@@ -237,7 +237,10 @@ fn encode(
 #[cfg(all(test, feature = "decode"))]
 mod tests {
     use super::*;
-    use gamut_core::{Bilevel, Cmyk8, Dimensions, EncodeImage, Gray16, ImageRef, Pixel, Rgb8};
+    use gamut_core::{
+        Bilevel, Cmyk8, Dimensions, EncodeImage, Gray16, ImageRef, Indexed8, Palette, Pixel, Rgb8,
+        Rgba8,
+    };
     use gamut_tiff::{Compression, TiffEncoder};
     use rawshift_image_core::ImageDecoder;
 
@@ -287,6 +290,34 @@ mod tests {
 
         let bilevel = page::<Bilevel>(TiffEncoder::new(), &[255, 0], 2);
         assert_eq!(decode(&bilevel), [[65535; 3], [0; 3]].concat());
+    }
+
+    #[test]
+    fn palette_pages_expand_to_rgb() {
+        let palette = Palette::new(&[[255, 0, 0], [0, 128, 255]]).unwrap();
+        let dimensions = Dimensions::new(2, 1).unwrap();
+        let indices = ImageRef::<Indexed8>::new(&[1, 0], dimensions).unwrap();
+        let mut data = Vec::new();
+        TiffEncoder::new()
+            .encode_indexed8(indices, &palette, &mut data)
+            .unwrap();
+        assert_eq!(decode(&data), [0, 128 * 257, 65535, 65535, 0, 0]);
+    }
+
+    #[test]
+    fn alpha_is_dropped_after_undoing_premultiplication() {
+        let mut data = page::<Rgba8>(TiffEncoder::new(), &[100, 50, 0, 128], 1);
+        assert_eq!(decode(&data), [100 * 257, 50 * 257, 0]);
+
+        // ExtraSamples 2 (unassociated) to 1 (associated).
+        let entry = |value: u8| [[82, 1, 3, 0], [1, 0, 0, 0], [value, 0, 0, 0]].concat();
+        let at = data.windows(12).position(|w| w == entry(2)).unwrap();
+        data[at..at + 12].copy_from_slice(&entry(1));
+        let straight = decode(&data);
+        for (got, premultiplied) in straight.into_iter().zip([100, 50, 0]) {
+            let expected = premultiplied * 65535 / 128;
+            assert!(u32::from(got).abs_diff(expected) <= 257, "{got} {expected}");
+        }
     }
 
     #[test]
