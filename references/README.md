@@ -1,0 +1,67 @@
+# Proprietary format references
+
+What is publicly known about the undocumented RAW formats rawshift reads, who
+found it out, and what nobody has explained yet. Each family has one directory
+whose `README.md` stands on its own.
+
+| Family | Covers | rawshift pixel decode today |
+| --- | --- | --- |
+| [Sony ARW](sony-arw/README.md) | ARW 1.0 to 6.0, SR2, SRF | Lossless compressed only |
+| [Canon CR2](canon-cr2/README.md) | CR2, sRaw/mRaw, Dual Pixel RAW | Partial: slices are not reassembled |
+| [Canon CR3](canon-cr3/README.md) | CR3, the CRX codec, C-RAW | None, metadata only |
+| [Canon CRW](canon-crw/README.md) | CRW (CIFF) | None |
+| [Fujifilm RAF](fujifilm-raf/README.md) | RAF, compressed and uncompressed | Incomplete, does not follow the documented layout |
+| [Nikon NEF](nikon-nef/README.md) | NEF, sNEF, High Efficiency | Unpacked 16-bit little-endian only |
+
+The last column was read from the source at commit `cf33081`. Only Sony ARW has
+real sample files in the test fixtures, so no other row has been confirmed
+against a camera file.
+
+## What belongs here
+
+- Container layouts, tags, and bitstreams that a vendor has not published.
+- How a proprietary format wraps or departs from a standard codec.
+
+Standard codecs and containers do not belong here: lossless JPEG, HEVC, JPEG XS,
+TIFF, and ISOBMFF have specifications, and their implementations belong to
+[gamut](https://github.com/visualcommons/gamut). Link to the specification and
+describe only the difference. DNG is published by Adobe and is also excluded.
+
+## Layout of a family README
+
+1. **Scope**: what is covered and how to recognise the format.
+2. **Container** and **Sensor data**: the findings, with sources cited inline.
+3. **rawshift today**: what the code does, and at which commit that was checked.
+4. **Open questions**: a table, described below.
+5. **Sources**: each with its author and a pinned revision or a date.
+
+Split a topic into a second file in the same directory when the README becomes
+hard to navigate, and link it from there.
+
+## Rules for findings
+
+- **Cite every finding.** Link to a commit, not a branch, so the citation keeps
+  its meaning. Credit the person who made the discovery where it is known.
+- **State facts in your own words.** Do not copy code, code tables, or prose.
+  Most sources are LGPL, GPL, or CC BY-NC-SA, and rawshift is not. Point to the
+  source file for large constant tables.
+- **Say how a claim is known** when it is weaker than "independent decoders
+  agree": one implementation, one camera, or an inference.
+- **Record contradictions.** When sources disagree, keep both and add an open
+  question.
+
+Unless a section says otherwise, integers use the byte order of the container,
+offsets are in bytes from the start of the structure being described, and
+"MSB-first" means the first bit read is the highest bit of the first byte.
+
+## Open questions
+
+Each question has an ID that is never reused, such as `ARW-3`, and one status:
+
+| Status | Meaning | Required |
+| --- | --- | --- |
+| Open | Nobody has a sourced answer | What is known, and what would settle it |
+| Resolved | Answered | The answer or a link to it, with its source |
+| Out of scope | Permanently dropped | A brief reason, such as "too convoluted and lacking samples for analysis" |
+
+Keep resolved and out-of-scope rows, so that nobody investigates them twice.
