@@ -1,0 +1,109 @@
+# Canon CRW
+
+## Scope
+
+Canon RAW before CR2: EOS D30, D60, 10D, and 300D, and PowerShot G1 to G6, S30 to
+S70, and Pro1. The container is CIFF, which Canon once documented. The sensor
+bitstream was never published.
+
+## Container
+
+A CIFF file is a header followed by one root block that runs to the end of the
+file. All integers are little-endian in known files [canon-raw]:
+
+| Offset | Size | Content |
+| --- | --- | --- |
+| 0 | 2 | Byte order, `II` |
+| 2 | 4 | Header length, `0x1a` (26), which is where the root block starts |
+| 6 | 8 | `HEAPCCDR` |
+| 14 | 4 | Version, `0x00010002` |
+| 18 | 8 | Reserved, zero |
+
+A block is read from its end. Its last four bytes are the offset of its directory,
+relative to the block. The directory is a u16 entry count and then 10-byte entries:
+tag (u16), size (u32), and offset (u32, relative to the block).
+
+The tag has three parts:
+
+| Bits | Meaning |
+| --- | --- |
+| 14-15 | Location: 0 for data in the block, 1 (`0x4000`) for up to 8 bytes stored in the entry itself, in place of size and offset |
+| 11-13 | Data type; `0x2800` and `0x3000` mark a nested block |
+| 0-10 | Tag index |
+
+Tags needed to decode an image:
+
+| Tag | Content |
+| --- | --- |
+| `0x080a` | Make and model, two consecutive strings |
+| `0x1031` | SensorInfo: width at index 1, height at 2, borders at 5 to 8 |
+| `0x1835` | Decoder table: u32 table number, then data offset and length at 2 and 3 |
+| `0x2005` | Sensor data |
+| `0x2007` / `0x2008` | JPEG preview / thumbnail |
+| `0x10a9` | White balance on most bodies; the D30 uses `0x0032` |
+
+## Sensor data
+
+Tag `0x2005` holds, in order:
+
+1. **Low bits**, on most bodies: 2 bits per pixel, four pixels to a byte, for
+   `width x height / 4` bytes.
+2. **514 bytes** of unknown content.
+3. **The compressed stream**, giving the upper 10 bits, or all of them on bodies
+   without low bits.
+
+The compressed stream is close to baseline JPEG entropy coding, but without a DCT
+and without markers. Bits are read MSB-first, and a zero byte follows each `0xff`.
+
+- Pixels come in blocks of 64 in reading order. The first value uses one Huffman
+  table and the other 63 use another. The table number (0 to 2) picks the pair.
+- A symbol holds a zero-run length and a bit count, as in JPEG. Values are
+  differences, not frequency coefficients.
+- Each value is added to the previous one of the same column parity. Both
+  predictors restart at 512 on each row. The first difference of a block also
+  accumulates from block to block.
+
+With low bits present, the final 12-bit value is the 10-bit value times 4, plus the
+low bits. See `CrwDecompressor.cpp` in [rawspeed] and `canon_load_raw` in
+[LibRaw], which derives from Dave Coffin's dcraw.
+
+Nothing is known in the file that declares the low bits. LibRaw guesses from
+whether each `0xff` near the start is followed by zero, and rawspeed uses a list of
+cameras.
+
+## rawshift today
+
+Checked at `cf33081`, in `crates/rawshift-image-crw/src/decoder.rs`:
+
+- Expects u16 `0x0001` at offset 2. The published layout has the header length
+  there, so **real files should be rejected** before any metadata is read.
+- Reports a fixed 5616 x 3744 sensor and does not read SensorInfo.
+- `decode_raw` always returns `Unsupported`.
+
+These come from reading the code. There is no CRW sample in the fixtures
+([rawshift#88]).
+
+## Open questions
+
+| ID | Question | Status | Notes |
+| --- | --- | --- | --- |
+| CRW-1 | Which field declares the low bits? | Open | Both decoders work around it. Compare the metadata of bodies with and without them. |
+| CRW-2 | What are the 514 bytes before the compressed stream? | Open | Every decoder skips them. |
+| CRW-3 | What do tag locations 2 and 3 (`0x8000`, `0xc000`) mean? | Open | Not described by the sources, and not needed. |
+| CRW-4 | How are the WhiteSample values encrypted? | Out of scope | White balance is available elsewhere, and the format ended about 2005. |
+
+## Sources
+
+- [canon-raw]: Phil Harvey, "The Canon RAW (CRW) File Format", revised
+  21 March 2018. It cites Canon's own CIFF specification.
+- [ExifTool], Phil Harvey and contributors: `CanonRaw.pm`, at `e326221`.
+- [LibRaw], building on dcraw: `src/metadata/ciff.cpp` and
+  `src/decoders/decoders_dcraw.cpp`, at `a8f6488`.
+- [rawspeed], the darktable project: `CiffParser.cpp`, `CrwDecoder.cpp`, and
+  `CrwDecompressor.cpp`, at `e45d109`.
+
+[canon-raw]: https://exiftool.org/canon_raw.html
+[ExifTool]: https://github.com/exiftool/exiftool/blob/e326221318b6a720bc2009e9594a32975968f3da/lib/Image/ExifTool/CanonRaw.pm
+[LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
+[rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
+[rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
