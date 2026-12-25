@@ -672,8 +672,8 @@ impl<R: Read + Seek> RawFile<R> {
             return Ok(RawFormat::Cr3);
         }
 
-        // CRW detection must come BEFORE the TIFF check. CRW uses II/MM + 0x0001
-        // (not 0x002A) and has "HEAPCCDR" at bytes 6..14. A standard TIFF parser
+        // CRW detection must come BEFORE the TIFF check. CRW has its header length
+        // where TIFF has 0x002A, and has "HEAPCCDR" at bytes 6..14. A standard TIFF parser
         // would reject it because the magic number is wrong.
         #[cfg(feature = "crw-decode")]
         if crw::is_crw(&header) {

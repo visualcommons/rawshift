@@ -96,3 +96,17 @@ stream the hardware does not take (4:2:2, 4:4:4, over 10 bits, scaling lists),
 and `RawError::Unsupported` for a codec, compression, or coding tool nothing
 here decodes, such as lossy JPEG in a DNG. It is false for a malformed file and
 for a refused budget.
+
+Of the camera RAW formats with no sample files yet, `decode_raw` reads these
+storage variants. Any other fails with `RawError::Unsupported`, and the metadata
+stays readable:
+
+| Format | Decoded |
+| --- | --- |
+| CR2 | Lossless JPEG of one, two, or four components, with or without slices; not sRaw or mRaw |
+| CRW, CR3 | None |
+| NEF | Unpacked, one sample per 16 bits |
+| RAF | Unpacked, one sample per 16 bits, Bayer and X-Trans; not Super CCD |
+
+These follow the layouts under `references/` and are tested on synthetic files
+only. `RafFile` holds its image to `DecodeLimits`.
