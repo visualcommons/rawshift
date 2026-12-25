@@ -948,6 +948,7 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for DngFile<R> {
                 profile_name: m.and_then(|x| x.profile_name.clone()),
                 profile_tone_curve: m.and_then(|x| x.profile_tone_curve.clone()),
             },
+            sony_lens_correction: SonyLensCorrection::default(),
             image: ImageInfo {
                 orientation: m.and_then(|x| x.orientation),
                 bit_depth: m.map(|x| x.bit_depth).unwrap_or(16),

@@ -26,6 +26,18 @@ pub struct GroundTruth {
     pub crop_info: Option<CropInfo>,
     #[serde(default)]
     pub levels: Option<LevelsInfo>,
+    #[serde(default)]
+    pub decoded: Option<DecodedInfo>,
+}
+
+/// An independent decoder's unprocessed sensor array.
+#[derive(Debug, Deserialize)]
+pub struct DecodedInfo {
+    pub decoder: String,
+    pub width: u32,
+    pub height: u32,
+    /// Hash of the samples as row-major little-endian `u16`.
+    pub sha256_u16le: String,
 }
 
 /// TIFF structure information.

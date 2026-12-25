@@ -14,9 +14,13 @@ use gamut_ifd::{ByteOrder, Ifd, IfdReader, Value, Variant};
 use rawshift_image_core::image::{
     CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
 };
+use rawshift_image_core::metadata::{SonyCorrectionParams, SonyLensCorrection};
 use rawshift_image_core::{FormatError, ParseError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
 use rawshift_image_ifd::tags;
+use rawshift_image_ljpeg::LjpegDecoder;
+
+use crate::lossy;
 
 /// Metadata extracted from a Sony ARW file.
 #[derive(Debug, Clone)]
@@ -29,7 +33,9 @@ pub struct ArwMetadata {
     pub sensor_size: Dimensions,
     /// Active/crop area
     pub active_area: Rect,
-    /// Bits per sample (typically 12 or 14)
+    /// Bits per decoded sample (typically 12 or 14).
+    ///
+    /// Lossy data always decodes to 14 bits, whatever `BitsPerSample` says.
     pub bit_depth: u8,
     /// CFA pattern (Bayer arrangement)
     pub cfa_pattern: CfaPattern,
@@ -65,6 +71,98 @@ pub struct ArwMetadata {
     pub lens_model: Option<String>,
     /// EXIF orientation tag (1-8)
     pub orientation: Option<u16>,
+    /// `SonyToneCurve` points, which decode the lossy storage
+    pub tone_curve: Option<[u16; 4]>,
+    /// Lens correction modes and coefficients
+    pub lens_correction: SonyLensCorrection,
+}
+
+/// How an ARW stores its sensor data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Storage {
+    /// Tiled lossless JPEG, or one lossless JPEG strip.
+    LosslessJpeg,
+    /// One 16-bit integer per pixel, in the container's byte order.
+    Uncompressed,
+    /// ARW 2 lossy, one byte per pixel. See [`crate::lossy`].
+    Lossy,
+}
+
+impl Storage {
+    /// Names the storage from `Compression` and the size of the strip, which must
+    /// be read together: Sony reuses one compression code for several layouts.
+    fn detect(compression: u16, size: Dimensions, strip_bytes: u64) -> Option<Self> {
+        let pixels = u64::from(size.width()) * u64::from(size.height());
+        match compression {
+            7 => Some(Self::LosslessJpeg),
+            1 if pixels.checked_mul(2) == Some(strip_bytes) => Some(Self::Uncompressed),
+            32767 if pixels == strip_bytes => Some(Self::Lossy),
+            _ => None,
+        }
+    }
+}
+
+/// Reads the lens correction tags of the raw SubIFD.
+fn lens_correction(raw_ifd: &Ifd) -> SonyLensCorrection {
+    let mode = |tag| ifd::first_u32(raw_ifd, tag).and_then(|mode| u16::try_from(mode).ok());
+    let params = |tag| match raw_ifd.get(tag)? {
+        Value::SShort(values) => {
+            let params = SonyCorrectionParams::from_tag_values(values);
+            if params.is_none() {
+                tracing::warn!("Lens correction tag 0x{tag:04X} has an invalid count");
+            }
+            params
+        }
+        _ => None,
+    };
+    SonyLensCorrection {
+        vignetting_mode: mode(tags::SONY_VIGNETTING_CORRECTION),
+        vignetting: params(tags::SONY_VIGNETTING_CORR_PARAMS),
+        chromatic_aberration_mode: mode(tags::SONY_CHROMATIC_ABERRATION_CORRECTION),
+        chromatic_aberration: params(tags::SONY_CHROMATIC_ABERRATION_CORR_PARAMS),
+        distortion_mode: mode(tags::SONY_DISTORTION_CORRECTION),
+        distortion: params(tags::SONY_DISTORTION_CORR_PARAMS),
+    }
+}
+
+/// Decodes the lossless JPEG tiles of an image of `size`.
+fn decode_tiles(data: &[u8], metadata: &ArwMetadata) -> RawResult<Vec<u16>> {
+    let width = metadata.sensor_size.width() as usize;
+    let height = metadata.sensor_size.height() as usize;
+    let tile_w = metadata.tile_width as usize;
+    let tile_h = metadata.tile_height as usize;
+    let tiles_x = width.div_ceil(tile_w);
+
+    let (offsets, sizes) = (&metadata.tile_offsets, &metadata.tile_byte_counts);
+    let expected = tiles_x.saturating_mul(height.div_ceil(tile_h));
+    if offsets.len() != expected || sizes.len() != expected {
+        return Err(RawError::Format(FormatError::Decompression(format!(
+            "{} tile offsets and {} tile sizes for {expected} tiles",
+            offsets.len(),
+            sizes.len()
+        ))));
+    }
+
+    let mut output = vec![0u16; width * height];
+    for (index, (&offset, &size)) in offsets.iter().zip(sizes).enumerate() {
+        let tile = ifd::read_range(data, offset, size as usize)?;
+        // The JPEG frame is half the tile's width and height, with one component
+        // for each position in the 2x2 CFA block, so it is given the real size.
+        let mut decoder = LjpegDecoder::new();
+        decoder.set_dimensions(metadata.tile_width, metadata.tile_height);
+        let tile = decoder.decode(tile).inspect_err(|e| {
+            tracing::warn!("Failed to decode tile {index}: {e}");
+        })?;
+
+        // Tiles in the last column and row reach past the image.
+        let (x, y) = (index % tiles_x * tile_w, index / tiles_x * tile_h);
+        let visible = tile_w.min(width - x);
+        for (row, pixels) in tile.chunks_exact(tile_w).enumerate().take(height - y) {
+            let start = (y + row) * width + x;
+            output[start..start + visible].copy_from_slice(&pixels[..visible]);
+        }
+    }
+    Ok(output)
 }
 
 /// Parsed Sony ARW file.
@@ -189,14 +287,28 @@ impl<R: Read + Seek> ArwFile<R> {
         // Extract dimensions from raw SubIFD
         let sensor_size = ifd::dimensions(raw_ifd)?;
 
-        // Extract bit depth
-        let bit_depth = raw_ifd
-            .get(tags::BITS_PER_SAMPLE)
-            .and_then(Value::as_u32)
-            .unwrap_or(14) as u8; // Default for modern Sony cameras
-
         // Extract compression
         let compression = ifd::first_u32(raw_ifd, tags::COMPRESSION).unwrap_or(1) as u16;
+
+        // Get raw data location from strips (Sony typically uses a single strip)
+        let (raw_data_offset, raw_data_size) = if let (Some(offsets), Some(counts)) = (
+            raw_ifd.get(tags::STRIP_OFFSETS),
+            raw_ifd.get(tags::STRIP_BYTE_COUNTS),
+        ) {
+            (offsets.as_u64().unwrap_or(0), counts.as_u64().unwrap_or(0))
+        } else {
+            (0, 0)
+        };
+
+        // Extract bit depth. Some bodies call lossy data 8- or 12-bit, but its tone
+        // curve always yields 14 bits.
+        let bit_depth = match Storage::detect(compression, sensor_size, raw_data_size) {
+            Some(Storage::Lossy) => 14,
+            _ => raw_ifd
+                .get(tags::BITS_PER_SAMPLE)
+                .and_then(Value::as_u32)
+                .unwrap_or(14) as u8, // Default for modern Sony cameras
+        };
 
         // Extract CFA pattern (Sony typically uses RGGB)
         let cfa_pattern = raw_ifd
@@ -241,16 +353,6 @@ impl<R: Read + Seek> ArwFile<R> {
             .and_then(Value::as_u32)
             .unwrap_or(white_level_from_bit_depth(bit_depth) as u32)
             as u16;
-
-        // Get raw data location from strips (Sony typically uses a single strip)
-        let (raw_data_offset, raw_data_size) = if let (Some(offsets), Some(counts)) = (
-            raw_ifd.get(tags::STRIP_OFFSETS),
-            raw_ifd.get(tags::STRIP_BYTE_COUNTS),
-        ) {
-            (offsets.as_u64().unwrap_or(0), counts.as_u64().unwrap_or(0))
-        } else {
-            (0, 0)
-        };
 
         // Get tile dimensions
         let tile_width = ifd::first_u32(raw_ifd, tags::TILE_WIDTH).unwrap_or(0);
@@ -504,6 +606,12 @@ impl<R: Read + Seek> ArwFile<R> {
         let (lens_make, lens_model) = ifd::extract_lens_info(ifd0);
         let orientation = ifd::extract_orientation(ifd0);
 
+        let tone_curve = match raw_ifd.get(tags::SONY_TONE_CURVE) {
+            Some(Value::Short(points)) => points.as_slice().try_into().ok(),
+            _ => None,
+        };
+        let lens_correction = lens_correction(raw_ifd);
+
         self.metadata = Some(ArwMetadata {
             make,
             model,
@@ -527,6 +635,8 @@ impl<R: Read + Seek> ArwFile<R> {
             lens_make,
             lens_model,
             orientation,
+            tone_curve,
+            lens_correction,
         });
 
         Ok(())
@@ -595,119 +705,92 @@ impl<R: Read + Seek> ArwFile<R> {
     }
 
     /// Decode the raw image data into a RawImage.
+    ///
+    /// The samples are the sensor values, before black level subtraction. Lossy data
+    /// is mapped back to linear values through the tone curve in the file.
+    ///
+    /// # Errors
+    /// [`RawError::Unsupported`] for a storage type with no decoder, such as ARW 1,
+    /// ARW 6, and pixel-shift files.
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
-        let metadata = self.metadata.as_ref().unwrap().clone();
-
-        // 7 = JPEG (Lossless for Sony ARW)
-        if metadata.compression == 7 {
-            use rawshift_image_ljpeg::LjpegDecoder;
-
-            let width = metadata.sensor_size.width() as usize;
-            let height = metadata.sensor_size.height() as usize;
-            let mut output = vec![0u16; width * height];
-
-            // Check if tiled or strip-based
-            if !metadata.tile_offsets.is_empty()
-                && metadata.tile_width > 0
-                && metadata.tile_height > 0
-            {
-                // Tiled storage - decode each tile
-                let tile_w = metadata.tile_width as usize;
-                let tile_h = metadata.tile_height as usize;
-                let tiles_x = width.div_ceil(tile_w);
-                let _tiles_y = height.div_ceil(tile_h);
-
-                for (tile_idx, (&tile_offset, &tile_size)) in metadata
-                    .tile_offsets
-                    .iter()
-                    .zip(metadata.tile_byte_counts.iter())
-                    .enumerate()
-                {
-                    // Calculate tile position
-                    let tile_col = tile_idx % tiles_x;
-                    let tile_row = tile_idx / tiles_x;
-                    let tile_x = tile_col * tile_w;
-                    let tile_y = tile_row * tile_h;
-
-                    // Read tile data
-                    let tile_data = ifd::read_range(&self.data, tile_offset, tile_size as usize)?;
-
-                    // Decode this tile
-                    let mut decoder = LjpegDecoder::new();
-                    // Set tile dimensions - Sony LJPEG header says 256x256 but with 4 components
-                    // that produces a 512x512 tile
-                    decoder.set_dimensions(tile_w as u32, tile_h as u32);
-
-                    let tile_pixels = match decoder.decode(tile_data) {
-                        Ok(pixels) => pixels,
-                        Err(e) => {
-                            tracing::warn!("Failed to decode tile {}: {}", tile_idx, e);
-                            // Fill with zeros and continue
-                            vec![0u16; tile_w * tile_h]
-                        }
-                    };
-
-                    // Copy tile pixels to output at correct position
-                    // The tile may contain 4-component super-pixels
-                    // LJPEG frame claims 256x256 per tile, but with 4 components that's actually 512x512
-                    let actual_tile_w = tile_w.min(width - tile_x);
-                    let actual_tile_h = tile_h.min(height - tile_y);
-
-                    for ty in 0..actual_tile_h {
-                        for tx in 0..actual_tile_w {
-                            let src_idx = ty * tile_w + tx;
-                            if src_idx < tile_pixels.len() {
-                                let dst_x = tile_x + tx;
-                                let dst_y = tile_y + ty;
-                                if dst_x < width && dst_y < height {
-                                    output[dst_y * width + dst_x] = tile_pixels[src_idx];
-                                }
-                            }
-                        }
-                    }
-                }
-            } else {
-                // Strip-based - single LJPEG stream
-                let data = self.read_raw_data()?;
-                let mut decoder = LjpegDecoder::new();
-                decoder.set_dimensions(metadata.sensor_size.width(), metadata.sensor_size.height());
-                output = decoder.decode(&data)?;
-            }
-
-            let expected_pixels = metadata
-                .sensor_size
-                .num_pixels()
-                .expect("sensor pixel count overflows usize");
-            if output.len() != expected_pixels {
-                return Err(RawError::Format(FormatError::Decompression(format!(
-                    "Decoded {} pixels, expected {}",
-                    output.len(),
-                    expected_pixels
-                ))));
-            }
-
-            return Ok(RawImage::builder(
-                metadata.sensor_size,
-                metadata.active_area,
-                metadata.bit_depth,
-                metadata.cfa_pattern,
+        let metadata = self
+            .metadata
+            .as_ref()
+            .ok_or_else(|| RawError::Unsupported("Metadata not extracted".to_string()))?;
+        let size = metadata.sensor_size;
+        let strip = || {
+            ifd::read_range(
+                &self.data,
+                metadata.raw_data_offset,
+                metadata.raw_data_size as usize,
             )
-            .black_levels(metadata.black_levels)
-            .white_level(metadata.white_level)
-            .data(output)
-            .build());
+        };
+
+        let output = match Storage::detect(metadata.compression, size, metadata.raw_data_size) {
+            Some(Storage::LosslessJpeg)
+                if !metadata.tile_offsets.is_empty()
+                    && metadata.tile_width > 0
+                    && metadata.tile_height > 0 =>
+            {
+                decode_tiles(&self.data, metadata)?
+            }
+            Some(Storage::LosslessJpeg) => {
+                let mut decoder = LjpegDecoder::new();
+                decoder.set_dimensions(size.width(), size.height());
+                decoder.decode(strip()?)?
+            }
+            Some(Storage::Uncompressed) => {
+                let read = match self.order {
+                    ByteOrder::LittleEndian => u16::from_le_bytes,
+                    ByteOrder::BigEndian => u16::from_be_bytes,
+                };
+                let samples = strip()?.chunks_exact(2);
+                samples.map(|b| read([b[0], b[1]])).collect()
+            }
+            Some(Storage::Lossy) => {
+                if !(size.width() as usize).is_multiple_of(lossy::COLUMNS_PER_PAIR) {
+                    return Err(RawError::Format(FormatError::Decompression(format!(
+                        "Lossy ARW rows are whole 32-pixel blocks, but the width is {}",
+                        size.width()
+                    ))));
+                }
+                let points = metadata
+                    .tone_curve
+                    .ok_or(ParseError::MissingTag(tags::SONY_TONE_CURVE))?;
+                lossy::decode(strip()?, &lossy::ToneCurve::new(points))
+            }
+            None => {
+                return Err(RawError::Unsupported(format!(
+                    "ARW compression {} with {} bytes for {}x{} pixels",
+                    metadata.compression,
+                    metadata.raw_data_size,
+                    size.width(),
+                    size.height()
+                )));
+            }
+        };
+
+        let expected_pixels = size
+            .num_pixels()
+            .expect("sensor pixel count overflows usize");
+        if output.len() != expected_pixels {
+            return Err(RawError::Format(FormatError::Decompression(format!(
+                "Decoded {} pixels, expected {}",
+                output.len(),
+                expected_pixels
+            ))));
         }
 
-        // Handle specific compression types
-        match metadata.compression {
-            8 => Err(RawError::Unsupported(
-                "Sony Compressed (Type 8) not yet supported. Only Uncompressed/LJPEG (Type 7) is supported.".to_string()
-            )),
-            _ => Err(RawError::Unsupported(format!(
-                "Compression type {} not yet supported (only JPEG type 7 is supported)",
-                metadata.compression
-            ))),
-        }
+        Ok(RawImage::builder(
+            size,
+            metadata.active_area,
+            metadata.bit_depth,
+            metadata.cfa_pattern,
+        )
+        .black_levels(metadata.black_levels)
+        .white_level(metadata.white_level)
+        .data(output)
+        .build())
     }
 }
 
@@ -737,6 +820,7 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for ArwFile<R> {
             },
             dng_calibration: DngCalibrationInfo::default(),
             dng_profile: DngProfileInfo::default(),
+            sony_lens_correction: m.map(|x| x.lens_correction.clone()).unwrap_or_default(),
             image: ImageInfo {
                 orientation: m.and_then(|x| x.orientation),
                 bit_depth: m.map(|x| x.bit_depth).unwrap_or(14),
@@ -762,7 +846,7 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for ArwFile<R> {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::{BufReader, Write};
+    use std::io::{BufReader, Cursor, Write};
     use std::path::PathBuf;
 
     /// Opens a camera file that fixtures.json pins, by its path under the
@@ -787,6 +871,161 @@ mod tests {
                 None
             }
         }
+    }
+
+    /// Builds a `width` x 2 ARW with one strip, plus the raw SubIFD tags `extra`.
+    fn build_arw(
+        order: ByteOrder,
+        compression: u16,
+        width: u32,
+        strip: &[u8],
+        extra: &[(u16, Value)],
+    ) -> Vec<u8> {
+        let build = |offset: u32| {
+            let mut raw = Ifd::new();
+            raw.set(tags::IMAGE_WIDTH, Value::Long(vec![width]));
+            raw.set(tags::IMAGE_LENGTH, Value::Long(vec![2]));
+            raw.set(tags::BITS_PER_SAMPLE, Value::Short(vec![12]));
+            raw.set(tags::COMPRESSION, Value::Short(vec![compression]));
+            raw.set(tags::PHOTOMETRIC_INTERPRETATION, Value::Short(vec![32803]));
+            raw.set(tags::STRIP_OFFSETS, Value::Long(vec![offset]));
+            raw.set(
+                tags::STRIP_BYTE_COUNTS,
+                Value::Long(vec![strip.len() as u32]),
+            );
+            for (tag, value) in extra {
+                raw.set(*tag, value.clone());
+            }
+            let mut ifd0 = Ifd::new();
+            ifd0.set(tags::MAKE, Value::Ascii("SONY".to_owned()));
+            ifd0.set_sub_ifd(tags::SUB_IFDS, vec![raw]);
+            gamut_ifd::write(&gamut_ifd::TiffFile::new(
+                order,
+                Variant::Classic,
+                vec![ifd0],
+            ))
+            .unwrap()
+        };
+        let mut data = build(build(0).len() as u32);
+        data.extend_from_slice(strip);
+        data
+    }
+
+    fn open(data: Vec<u8>) -> ArwFile<Cursor<Vec<u8>>> {
+        ArwFile::parse(Cursor::new(data)).unwrap()
+    }
+
+    #[test]
+    fn uncompressed_samples_use_the_byte_order_of_the_container() {
+        let strip = [0x34, 0x12, 1, 0, 2, 0, 3, 0];
+        let little = build_arw(ByteOrder::LittleEndian, 1, 2, &strip, &[]);
+        let image = open(little).decode_raw().unwrap();
+        assert_eq!(image.data, [0x1234, 1, 2, 3]);
+        let big = build_arw(ByteOrder::BigEndian, 1, 2, &strip, &[]);
+        let image = open(big).decode_raw().unwrap();
+        assert_eq!(image.data, [0x3412, 0x100, 0x200, 0x300]);
+    }
+
+    #[test]
+    fn lossy_data_decodes_to_14_bits_through_the_tone_curve() {
+        // Flat blocks: maximum and minimum are both 1000, at positions 0 and 1.
+        let block = (1000u128 | 1000 << 11 | 1 << 26).to_le_bytes();
+        let strip = block.repeat(4);
+        let curve = Value::Short(vec![8000, 10400, 12900, 14100]);
+        let data = build_arw(
+            ByteOrder::LittleEndian,
+            32767,
+            32,
+            &strip,
+            &[(tags::SONY_TONE_CURVE, curve)],
+        );
+        let image = open(data).decode_raw().unwrap();
+        assert_eq!(image.data, [2000; 64]);
+        // BitsPerSample says 12, but the curve yields 14 bits.
+        assert_eq!(image.bit_depth(), 14);
+        assert_eq!(image.white_level(), 16383);
+    }
+
+    #[test]
+    fn malformed_lossy_files_are_refused() {
+        let order = ByteOrder::LittleEndian;
+        let no_curve = build_arw(order, 32767, 32, &[0; 64], &[]);
+        assert!(matches!(
+            open(no_curve).decode_raw(),
+            Err(RawError::Parse(ParseError::MissingTag(
+                tags::SONY_TONE_CURVE
+            )))
+        ));
+        let curve = (tags::SONY_TONE_CURVE, Value::Short(vec![0; 4]));
+        let narrow = build_arw(order, 32767, 24, &[0; 48], std::slice::from_ref(&curve));
+        assert!(matches!(
+            open(narrow).decode_raw(),
+            Err(RawError::Format(FormatError::Decompression(_)))
+        ));
+        let mut truncated = build_arw(order, 32767, 32, &[0; 64], &[curve]);
+        truncated.pop();
+        assert!(matches!(
+            open(truncated).decode_raw(),
+            Err(RawError::Parse(ParseError::OffsetOutOfBounds { .. }))
+        ));
+    }
+
+    #[test]
+    fn storage_without_a_decoder_is_unsupported() {
+        // Pixel shift, packed 12-bit, ARW 1, and ARW 6, for 32 x 2 pixels.
+        for (compression, bytes) in [(1, 512), (32767, 96), (32767, 50), (32766, 64), (6, 64)] {
+            let strip = vec![0; bytes];
+            let data = build_arw(ByteOrder::LittleEndian, compression, 32, &strip, &[]);
+            assert!(
+                matches!(open(data).decode_raw(), Err(RawError::Unsupported(_))),
+                "compression {compression}, {bytes} bytes"
+            );
+        }
+    }
+
+    /// Bad tiles used to come out as black squares.
+    #[test]
+    fn lossless_tiles_that_are_missing_or_undecodable_are_an_error() {
+        let tiled = |offsets: Vec<u32>| {
+            let sizes = vec![4; offsets.len()];
+            let extra = [
+                (tags::TILE_WIDTH, Value::Short(vec![16])),
+                (tags::TILE_LENGTH, Value::Short(vec![16])),
+                (tags::TILE_OFFSETS, Value::Long(offsets)),
+                (tags::TILE_BYTE_COUNTS, Value::Long(sizes)),
+            ];
+            open(build_arw(ByteOrder::LittleEndian, 7, 32, &[0; 4], &extra)).decode_raw()
+        };
+        for offsets in [vec![0], vec![0, 0], vec![0, 0, 0]] {
+            assert!(matches!(
+                tiled(offsets),
+                Err(RawError::Format(FormatError::Decompression(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn lens_correction_reaches_the_unified_metadata() {
+        use rawshift_image_core::ExtractMetadata;
+
+        let extra = [
+            (tags::SONY_VIGNETTING_CORRECTION, Value::Short(vec![257])),
+            (
+                tags::SONY_VIGNETTING_CORR_PARAMS,
+                Value::SShort(vec![2, 0, 256, 0, 0]),
+            ),
+            // A count past the end of the tag.
+            (
+                tags::SONY_DISTORTION_CORR_PARAMS,
+                Value::SShort(vec![9, 1, 2]),
+            ),
+        ];
+        let data = build_arw(ByteOrder::LittleEndian, 1, 2, &[0; 8], &extra);
+        let correction = ExtractMetadata::extract_metadata(&open(data)).sony_lens_correction;
+        assert_eq!(correction.vignetting_mode, Some(257));
+        assert_eq!(correction.vignetting.unwrap().coefficients(), [0, 256]);
+        assert_eq!(correction.distortion, None);
+        assert_eq!(correction.chromatic_aberration_mode, None);
     }
 
     #[test]

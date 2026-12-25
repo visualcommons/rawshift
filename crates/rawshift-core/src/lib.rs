@@ -63,6 +63,7 @@ pub use image::{
 };
 pub use metadata::{
     ExtractMetadata, ImageMetadata, MetadataEntry, MetadataKey, MetadataNamespace, MetadataValue,
+    SonyCorrectionParams, SonyLensCorrection,
 };
 
 // Pixel vocabulary, re-exported from gamut-core. `Pixel` and `Sample` are

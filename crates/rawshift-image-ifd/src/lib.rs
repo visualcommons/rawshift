@@ -116,10 +116,19 @@ pub mod tags {
     /// White-balance RGGB levels, found in the raw sub-IFD, the maker note, or
     /// the SR2 sub-IFD.
     pub const SONY_WB_RGGB_LEVELS: u16 = 0x7313;
-    // The remaining SR2-set tags are catalogued for the SR2 sub-IFD work that
-    // follows (decryption + tone curve); the decoders do not read them yet.
-    pub const SONY_RAW_FILE_TYPE: u16 = 0x7200;
+    /// Tone curve points of lossy data, in the raw sub-IFD.
     pub const SONY_TONE_CURVE: u16 = 0x7010;
+    /// Lens correction modes and arrays, in the raw sub-IFD. The MakerNote has
+    /// copies under other tags, whose arrays lack the leading count.
+    pub const SONY_VIGNETTING_CORRECTION: u16 = 0x7031;
+    pub const SONY_VIGNETTING_CORR_PARAMS: u16 = 0x7032;
+    pub const SONY_CHROMATIC_ABERRATION_CORRECTION: u16 = 0x7034;
+    pub const SONY_CHROMATIC_ABERRATION_CORR_PARAMS: u16 = 0x7035;
+    pub const SONY_DISTORTION_CORRECTION: u16 = 0x7036;
+    pub const SONY_DISTORTION_CORR_PARAMS: u16 = 0x7037;
+    // The remaining SR2-set tags are catalogued for the SR2 sub-IFD work that
+    // follows (decryption); the decoders do not read them yet.
+    pub const SONY_RAW_FILE_TYPE: u16 = 0x7200;
     pub const SONY_CROP_TOP_LEFT: u16 = 0x74C7;
     pub const SONY_CROP_SIZE: u16 = 0x74C8;
     pub const SR2_SUB_IFD_LENGTH: u16 = 0x7201;
