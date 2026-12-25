@@ -12,6 +12,9 @@ use rawshift_image_core::{RawError, RawResult, RgbImage};
 /// A limit left at `None` takes gamut's default: 32768 pixels per side and
 /// 16384 × 16384 pixels in all, no byte budget, and 16 MiB of metadata. Setting
 /// either side replaces the pixel cap with the product of the two sides.
+///
+/// The default pixel cap admits up to 2 GiB of samples (16-bit RGBA). Set
+/// `max_image_bytes` when decoding untrusted files.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PngDecodeConfig {
@@ -179,5 +182,54 @@ impl rawshift_image_core::ImageEncoder for Png {
         encoder.encode_image(image, &mut output).map_err(error)?;
         writer.write_all(&output)?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "decode"))]
+mod tests {
+    use super::*;
+
+    /// An 8-bit greyscale PNG declaring 16385 x 16384 pixels, one column over
+    /// gamut's default pixel cap, with no image data behind it.
+    const OVER_DEFAULT_PIXEL_CAP: &[u8] = b"\x89PNG\r\n\x1a\n\
+        \x00\x00\x00\x0dIHDR\x00\x00\x40\x01\x00\x00\x40\x00\x08\x00\x00\x00\x00\x63\x61\x24\x66\
+        \x00\x00\x00\x08IDAT\x78\x9c\x03\x00\x00\x00\x00\x01\x48\x06\x89\xd2\
+        \x00\x00\x00\x00IEND\xae\x42\x60\x82";
+
+    /// The refusal for `config`. The one-byte budget stops an image that passes
+    /// the dimension limits before its samples are allocated.
+    fn refusal(config: PngDecodeConfig) -> String {
+        let config = PngDecodeConfig {
+            max_image_bytes: Some(1),
+            ..config
+        };
+        decode(OVER_DEFAULT_PIXEL_CAP, &config)
+            .expect_err("over a limit")
+            .to_string()
+    }
+
+    #[test]
+    fn caller_set_sides_replace_the_default_pixel_cap() {
+        let by_default = refusal(PngDecodeConfig::default());
+        assert!(by_default.contains("dimension limit"), "{by_default}");
+
+        for (max_width, max_height) in [
+            (Some(16385), Some(16384)),
+            (Some(16385), None),
+            (None, Some(16384)),
+        ] {
+            let admitted = refusal(PngDecodeConfig {
+                max_width,
+                max_height,
+                ..PngDecodeConfig::default()
+            });
+            assert!(admitted.contains("size limit"), "{admitted}");
+        }
+
+        let too_narrow = refusal(PngDecodeConfig {
+            max_width: Some(16384),
+            ..PngDecodeConfig::default()
+        });
+        assert!(too_narrow.contains("dimension limit"), "{too_narrow}");
     }
 }

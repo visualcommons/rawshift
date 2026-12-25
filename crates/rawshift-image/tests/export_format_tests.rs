@@ -862,6 +862,29 @@ mod jxl_tests {
             "lossy distance 0.0 must be rejected (lossless is a mode, not a distance)"
         );
     }
+
+    #[test]
+    fn jxl_rejects_an_unsupported_coded_bit_depth() {
+        let img = RgbImage::new(4, 4, vec![200u16; 4 * 4 * 3]).expect("valid RGB buffer");
+        let encode = |bits| {
+            let options = EncodeOptions::Jxl(JxlEncodeConfig {
+                common: common(false, false, false),
+                coded_bit_depth: Some(bits),
+                ..JxlEncodeConfig::default()
+            });
+            encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &options)
+        };
+        for bits in [0, 9, 14, 17] {
+            let error = encode(bits).expect_err("unsupported depth").to_string();
+            assert!(
+                error.contains(&format!("invalid JXL coded bit depth {bits}")),
+                "{error}"
+            );
+        }
+        for bits in [8, 10, 12, 16] {
+            encode(bits).unwrap_or_else(|error| panic!("{bits} bits: {error}"));
+        }
+    }
 }
 
 // ============================================================================

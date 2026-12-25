@@ -710,6 +710,37 @@ mod tests {
         );
     }
 
+    /// A monochrome camera writes no colour calibration; the file still opens.
+    #[test]
+    fn test_dng_without_colour_calibration_opens() {
+        use gamut_dng::tags as dng_tags;
+
+        let pixel_data = [1000u16; 48];
+        let dng_bytes = build_cfa_dng(8, 6, &pixel_data);
+        let mut rewrite = gamut_dng::DngRewrite::open(&dng_bytes).unwrap();
+        let ifd0 = &mut rewrite.file_mut().ifds[0];
+        for tag in [
+            dng_tags::COLOR_MATRIX1,
+            dng_tags::CALIBRATION_ILLUMINANT1,
+            dng_tags::AS_SHOT_NEUTRAL,
+        ] {
+            assert!(ifd0.remove(tag).is_some(), "tag {tag} was present");
+        }
+        let dng_bytes = rewrite.write().unwrap().bytes;
+
+        let mut dng = DngFile::parse(Cursor::new(dng_bytes)).unwrap();
+        let meta = dng.metadata().unwrap();
+        assert_eq!(meta.color_matrix1, None);
+        assert_eq!(meta.color_matrix2, None);
+        assert_eq!(meta.calibration_illuminant_1, None);
+        assert_eq!(meta.calibration_illuminant_2, None);
+        assert_eq!(meta.as_shot_neutral, None);
+        assert_eq!(meta.analog_balance, None);
+        // Read from the tag itself when there is no profile to carry it.
+        assert_eq!(meta.unique_camera_model, "TestCam StripTest");
+        assert_eq!(dng.decode_raw().unwrap().data, pixel_data);
+    }
+
     #[test]
     fn test_cfa_dng_decode_raw_round_trips_pixels() {
         let width = 8u32;

@@ -160,4 +160,32 @@ mod tests {
         assert_eq!(decoded.data().len(), image.data().len());
         assert!(read_metadata(&encoded).icc_profile.is_some());
     }
+
+    #[cfg(feature = "decode")]
+    #[test]
+    fn decode_drops_an_alpha_channel() {
+        use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgba8};
+        use gamut_webp::WebpEncoder;
+
+        let samples = [255, 0, 16, 128, 0, 255, 1, 64];
+        let dimensions = Dimensions::new(2, 1).expect("valid dimensions");
+        let image = ImageRef::<Rgba8>::new(&samples, dimensions).expect("valid image");
+
+        let mut lossless = Vec::new();
+        WebpEncoder::lossless()
+            .encode_image(image, &mut lossless)
+            .expect("encode lossless WebP");
+        let decoded = decode(&lossless, &WebpDecodeConfig::default()).expect("decode lossless");
+        assert_eq!((decoded.width(), decoded.height()), (2, 1));
+        assert_eq!(decoded.data(), [65535, 0, 16 * 257, 0, 65535, 257]);
+
+        // Lossy files carry alpha in a separate `ALPH` chunk.
+        let mut lossy = Vec::new();
+        WebpEncoder::lossy(75)
+            .encode_image(image, &mut lossy)
+            .expect("encode lossy WebP");
+        assert!(lossy.windows(4).any(|chunk| chunk == b"ALPH"));
+        let decoded = decode(&lossy, &WebpDecodeConfig::default()).expect("decode lossy");
+        assert_eq!((decoded.width(), decoded.height()), (2, 1));
+    }
 }
