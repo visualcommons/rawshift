@@ -38,6 +38,19 @@ dependencies are not permitted because they prevent publishing rawshift.
   that only updates the version requirements and lockfile, a full test +
   benchmark run, and a CHANGELOG.md note for any behavioral change.
 
+## Proprietary Format References
+
+Findings about undocumented RAW formats live in `references/<family>/README.md`;
+the rules are in `references/README.md`. In short:
+
+- Read the family's README before changing its decoder, and update it in the same
+  change when you learn something or change what rawshift supports.
+- Cite every finding with its author and a pinned link. Describe it in your own
+  words; never copy code, tables, or prose.
+- Keep unknowns in the open questions table until resolved, or marked out of scope
+  with a brief reason.
+- Leave out standard codecs and containers; those belong to gamut.
+
 ## Testing Methodology
 
 Try to unit test the bulk majority of the code but functions that take in external inputs such as image/video file(s) should use test fixtures derived from external sources (which may require human sourcing as prerequisite). Also extend example binaries in `examples/` as necessary to show that each feature actually works.
