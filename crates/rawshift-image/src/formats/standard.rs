@@ -566,7 +566,7 @@ pub fn decode_standard_image(data: &[u8], format: StandardFormat) -> RawResult<R
             format.name()
         ))),
     };
-    decoded.map(tag_srgb)
+    decoded.map(|image| default_to_srgb(format, image))
 }
 
 /// Decode a standard (non-RAW) image with an explicitly selected decoder
@@ -606,20 +606,35 @@ pub fn decode_standard_image_with(data: &[u8], options: &DecodeOptions) -> RawRe
         #[allow(unreachable_patterns)]
         _ => unreachable!(),
     };
-    decoded.map(tag_srgb)
+    decoded.map(|image| default_to_srgb(options.format(), image))
 }
 
-/// Tag a freshly-decoded standard image with its color description.
+/// Whether `format`'s decoder tags the image with the container's colour space.
 ///
-/// Every standard decoder produces display-referred, sRGB-encoded RGB, so the
-/// result is tagged [`ColorDescription::SRGB`](crate::core::ColorDescription::SRGB).
-/// When the source carried a non-sRGB ICC profile the pixels are *not*
-/// converted — the precise profile is preserved in
-/// [`ImageMetadata::icc_profile`](crate::core::ImageMetadata) by
-/// [`read_standard_image_metadata`], and a caller wanting true sRGB pixels can
-/// apply [`convert_to_srgb`](crate::transforms::convert_to_srgb).
-fn tag_srgb(mut image: RgbImage) -> RgbImage {
-    image.set_color(crate::core::ColorDescription::SRGB);
+/// The others (GIF, JXL, TIFF, SVG, PPM, APV) do not read one, and their images
+/// take the sRGB default.
+const fn decoder_resolves_color(format: StandardFormat) -> bool {
+    matches!(
+        format,
+        StandardFormat::Png
+            | StandardFormat::Jpeg
+            | StandardFormat::WebP
+            | StandardFormat::Avif
+            | StandardFormat::Heic
+    )
+}
+
+/// Apply the sRGB default to a decoder that does not resolve colour itself.
+///
+/// The tag of a decoder in [`decoder_resolves_color`] is kept, including
+/// [`UNSPECIFIED`](crate::core::ColorDescription::UNSPECIFIED): the source then
+/// has a colour space with no CICP expression, and the authority on it is the
+/// profile that [`read_standard_image_metadata`] returns in
+/// [`ImageMetadata::icc_profile`](crate::core::ImageMetadata).
+fn default_to_srgb(format: StandardFormat, mut image: RgbImage) -> RgbImage {
+    if !decoder_resolves_color(format) {
+        image.set_color(crate::core::ColorDescription::SRGB);
+    }
     image
 }
 
@@ -701,13 +716,38 @@ pub fn probe_standard_image(data: &[u8]) -> RawResult<ImageProbe> {
         format,
         size,
         bit_depth,
-        color_space: crate::core::ColorDescription::SRGB,
+        color_space: probe_color(data, format),
     })
 }
 
 /// The probed size as [`Dimensions`], which are never empty.
 fn probe_dims(format: &'static str, width: u32, height: u32) -> RawResult<Dimensions> {
     Dimensions::new(width, height).map_err(|e| probe_err(format, e.to_string()))
+}
+
+/// The colour space a file declares, read without decoding pixels.
+///
+/// Agrees with the tag [`decode_standard_image`] puts on the decoded image. A
+/// format whose decoder is not compiled in reports
+/// [`UNSPECIFIED`](crate::core::ColorDescription::UNSPECIFIED).
+#[allow(unused_variables)] // `data` without a decoder that resolves colour
+fn probe_color(data: &[u8], format: StandardFormat) -> crate::core::ColorDescription {
+    use crate::core::ColorDescription;
+
+    match format {
+        #[cfg(feature = "jpeg-decode")]
+        StandardFormat::Jpeg => rawshift_image_jpeg::probe_color(data),
+        #[cfg(feature = "png-decode")]
+        StandardFormat::Png => rawshift_image_png::probe_color(data),
+        #[cfg(feature = "webp-decode")]
+        StandardFormat::WebP => rawshift_image_webp::probe_color(data),
+        #[cfg(feature = "avif-decode")]
+        StandardFormat::Avif => rawshift_image_avif::probe_avif_color(data),
+        #[cfg(feature = "heic-decode")]
+        StandardFormat::Heic => rawshift_image_heic::probe_heic_color(data),
+        format if decoder_resolves_color(format) => ColorDescription::UNSPECIFIED,
+        _ => ColorDescription::SRGB,
+    }
 }
 
 /// PNG: dimensions and bit depth live in the fixed-offset IHDR chunk.

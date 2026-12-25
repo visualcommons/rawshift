@@ -1109,9 +1109,10 @@ mod encode_options_tests {
 
 mod in_memory_tests {
     use super::*;
+    use rawshift_image::core::ColorDescription;
     use rawshift_image::formats::{
         StandardFormat, available_decoders, available_encoders, decode_standard_image,
-        probe_standard_image,
+        probe_standard_image, read_standard_image_metadata,
     };
 
     #[test]
@@ -1206,7 +1207,6 @@ mod in_memory_tests {
 
     #[test]
     fn decoded_png_is_tagged_srgb() {
-        use rawshift_image::core::ColorDescription;
         let bytes = encode_rgb_image_to_vec(
             &synthetic_image(),
             &ImageMetadata::default(),
@@ -1215,6 +1215,275 @@ mod in_memory_tests {
         .expect("encode PNG");
         let decoded = decode_standard_image(&bytes, StandardFormat::Png).expect("decode PNG");
         assert_eq!(decoded.color(), ColorDescription::SRGB);
+    }
+
+    /// Every compiled-in format that declares a colour space on encode and reads
+    /// it back on decode, with ICC embedding on or off.
+    fn colour_formats(embed_icc: bool) -> Vec<(StandardFormat, EncodeOptions)> {
+        vec![
+            (
+                StandardFormat::Png,
+                EncodeOptions::Png(PngEncodeConfig {
+                    common: common(false, embed_icc, false),
+                    ..PngEncodeConfig::default()
+                }),
+            ),
+            (
+                StandardFormat::Jpeg,
+                EncodeOptions::Jpeg(JpegEncodeConfig {
+                    common: common(false, embed_icc, false),
+                    ..JpegEncodeConfig::default()
+                }),
+            ),
+            (
+                StandardFormat::WebP,
+                EncodeOptions::WebP(WebpEncodeConfig {
+                    common: common(false, embed_icc, false),
+                    ..WebpEncodeConfig::default()
+                }),
+            ),
+            #[cfg(all(feature = "avif-encode", feature = "avif-decode"))]
+            (
+                StandardFormat::Avif,
+                EncodeOptions::Avif(rawshift_image::formats::export::AvifEncodeConfig {
+                    common: common(false, embed_icc, false),
+                    ..Default::default()
+                }),
+            ),
+        ]
+    }
+
+    /// Encode an image tagged `color` whose metadata holds `icc`. Returns the
+    /// tag it decodes to and the profile the file carries.
+    fn round_trip_colour(
+        color: ColorDescription,
+        icc: Option<&[u8]>,
+        (format, options): &(StandardFormat, EncodeOptions),
+    ) -> (ColorDescription, Option<Vec<u8>>) {
+        let mut image = synthetic_image();
+        image.set_color(color);
+        let metadata = ImageMetadata {
+            icc_profile: icc.map(<[u8]>::to_vec),
+            ..ImageMetadata::default()
+        };
+        let bytes = encode_rgb_image_to_vec(&image, &metadata, options).expect("encode");
+        let decoded = decode_standard_image(&bytes, *format)
+            .expect("decode")
+            .color();
+        let probed = probe_standard_image(&bytes).expect("probe").color_space;
+        assert_eq!(probed, decoded, "{format}: probe and decode must agree");
+        let embedded = read_standard_image_metadata(&bytes, *format).icc_profile;
+        (decoded, embedded)
+    }
+
+    /// Adobe RGB (1998): D50-adapted colorants and a gamma of 2.2. It has no
+    /// CICP expression.
+    fn adobe_rgb_profile() -> Vec<u8> {
+        use gamut_icc::{
+            ColorSpace, Curve, DeviceClass, IccProfile, ProfileHeader, Signature, Tag, TagData,
+            U8Fixed8, XyzNumber,
+        };
+        let xyz = |v: [f64; 3]| TagData::Xyz(vec![XyzNumber::from_f64(v)]);
+        let trc = TagData::Curve(Curve::Gamma(U8Fixed8(0x0233)));
+        IccProfile {
+            header: ProfileHeader::new(DeviceClass::Display, ColorSpace::Rgb),
+            tags: vec![
+                Tag::new(Signature(*b"wtpt"), xyz([0.964_2, 1.0, 0.824_9])),
+                Tag::new(Signature(*b"rXYZ"), xyz([0.609_74, 0.311_11, 0.019_47])),
+                Tag::new(Signature(*b"gXYZ"), xyz([0.205_28, 0.625_67, 0.060_87])),
+                Tag::new(Signature(*b"bXYZ"), xyz([0.149_19, 0.063_22, 0.744_57])),
+                Tag::new(Signature(*b"rTRC"), trc.clone()),
+                Tag::new(Signature(*b"gTRC"), trc.clone()),
+                Tag::new(Signature(*b"bTRC"), trc),
+            ],
+        }
+        .to_bytes()
+        .expect("Adobe RGB fixture serialises")
+    }
+
+    fn display_p3_profile() -> Vec<u8> {
+        use gamut_icc::{BuiltinProfile, IccProfile};
+        IccProfile::builtin(BuiltinProfile::DisplayP3)
+            .and_then(|profile| profile.to_bytes().ok())
+            .expect("Display P3 profile serialises")
+    }
+
+    #[test]
+    fn source_profile_survives_encode() {
+        for (color, icc) in [
+            (ColorDescription::UNSPECIFIED, adobe_rgb_profile()),
+            (ColorDescription::DISPLAY_P3, display_p3_profile()),
+        ] {
+            for format in colour_formats(true) {
+                let (tag, embedded) = round_trip_colour(color, Some(&icc), &format);
+                assert_eq!(tag, color, "{}", format.0);
+                assert!(embedded.as_ref() == Some(&icc), "{}: profile", format.0);
+            }
+        }
+    }
+
+    /// A developed RAW is tagged sRGB while its metadata may carry the camera's
+    /// profile, which does not describe the developed samples.
+    #[test]
+    fn unrelated_source_profile_is_not_embedded() {
+        let icc = adobe_rgb_profile();
+        for format in colour_formats(true) {
+            let (tag, embedded) = round_trip_colour(ColorDescription::SRGB, Some(&icc), &format);
+            assert_eq!(tag, ColorDescription::SRGB, "{}", format.0);
+            assert!(embedded.is_some_and(|e| e != icc), "{}: profile", format.0);
+        }
+    }
+
+    #[test]
+    fn wide_gamut_without_a_profile_is_declared() {
+        // BT.2020 primaries with the 10-bit transfer: what a profile states for
+        // a transfer that REC2020 leaves open.
+        let bt2020_10 = ColorDescription::from_code_points(9, 14).unwrap();
+        for (color, as_profile) in [
+            (ColorDescription::DISPLAY_P3, ColorDescription::DISPLAY_P3),
+            (ColorDescription::REC2020, bt2020_10),
+        ] {
+            for format in colour_formats(true) {
+                let has_code_points =
+                    matches!(format.0, StandardFormat::Png | StandardFormat::Avif);
+                let (tag, embedded) = round_trip_colour(color, None, &format);
+                let expected = if has_code_points { color } else { as_profile };
+                assert_eq!(tag, expected, "{}", format.0);
+                assert_eq!(embedded.is_none(), has_code_points, "{}", format.0);
+            }
+        }
+    }
+
+    /// Code points are the container's own field, not an embedded profile, and
+    /// stand in for a source profile that is not embedded.
+    #[test]
+    fn code_points_are_written_without_icc_embedding() {
+        let p3 = display_p3_profile();
+        for icc in [None, Some(p3.as_slice())] {
+            for format in colour_formats(false) {
+                let (tag, embedded) = round_trip_colour(ColorDescription::DISPLAY_P3, icc, &format);
+                let expected = match format.0 {
+                    StandardFormat::Png | StandardFormat::Avif => ColorDescription::DISPLAY_P3,
+                    _ => ColorDescription::SRGB,
+                };
+                assert_eq!(tag, expected, "{}", format.0);
+                assert_eq!(embedded, None, "{}", format.0);
+            }
+        }
+    }
+
+    /// No ICC profile expresses HLG, so JPEG and WebP cannot declare it.
+    #[test]
+    fn hlg_is_declared_only_where_code_points_are() {
+        let hlg = ColorDescription::from_code_points(9, 18).unwrap();
+        for format in colour_formats(true) {
+            let (tag, embedded) = round_trip_colour(hlg, None, &format);
+            let expected = match format.0 {
+                StandardFormat::Png | StandardFormat::Avif => hlg,
+                _ => ColorDescription::SRGB,
+            };
+            assert_eq!(tag, expected, "{}", format.0);
+            assert_eq!(embedded, None, "{}", format.0);
+        }
+    }
+
+    /// The per-format `ImageEncoder`s declare colour as the facade does.
+    #[test]
+    fn leaf_encoders_declare_the_colour_space() {
+        use rawshift_image_core::{ImageDecoder, ImageEncoder};
+        fn check<F>(name: &str)
+        where
+            F: ImageEncoder<Options = (), Input = RgbImage> + ImageDecoder<Output = RgbImage>,
+        {
+            let mut image = synthetic_image();
+            image.set_color(ColorDescription::DISPLAY_P3);
+            let encode =
+                |metadata: &ImageMetadata| F::encode_to_vec(&image, metadata, &()).unwrap();
+            let bytes = encode(&ImageMetadata::default());
+            let decoded = <F as ImageDecoder>::decode(&bytes, &Default::default()).unwrap();
+            assert_eq!(decoded.color(), ColorDescription::DISPLAY_P3, "{name}");
+        }
+        check::<rawshift_image_png::Png>("PNG");
+        check::<rawshift_image_jpeg::Jpeg>("JPEG");
+        check::<rawshift_image_webp::WebP>("WebP");
+    }
+
+    #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
+    #[test]
+    fn jxl_codestream_declares_the_colour_space() {
+        let embedded = |color, icc: Option<Vec<u8>>, embed_icc| {
+            let mut image = synthetic_image();
+            image.set_color(color);
+            let metadata = ImageMetadata {
+                icc_profile: icc,
+                ..ImageMetadata::default()
+            };
+            let options = EncodeOptions::Jxl(rawshift_image::formats::export::JxlEncodeConfig {
+                common: common(false, embed_icc, false),
+                ..Default::default()
+            });
+            let bytes = encode_rgb_image_to_vec(&image, &metadata, &options).expect("encode JXL");
+            gamut_jxl::JxlDecoder::new()
+                .embedded_icc_profile(&bytes)
+                .expect("read JXL colour")
+        };
+        let adobe = adobe_rgb_profile();
+        let unspecified = ColorDescription::UNSPECIFIED;
+        assert!(embedded(unspecified, Some(adobe.clone()), true) == Some(adobe));
+        for embed_icc in [true, false] {
+            assert_ne!(
+                embedded(ColorDescription::DISPLAY_P3, None, embed_icc),
+                embedded(ColorDescription::SRGB, None, embed_icc),
+            );
+        }
+        // Code points stand in for a source profile that is not embedded.
+        let from_code_points = embedded(ColorDescription::DISPLAY_P3, None, false);
+        assert!(from_code_points.is_some());
+        let p3 = Some(display_p3_profile());
+        assert!(embedded(ColorDescription::DISPLAY_P3, p3, false) == from_code_points);
+    }
+
+    /// gamut-jxl reads no structured colour encoding back, so the stream is
+    /// compared with the one its encoder writes for the expected constant.
+    #[cfg(feature = "jxl-encode")]
+    #[test]
+    fn jxl_codestream_uses_the_structured_colour_encodings() {
+        use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb16};
+        use gamut_jxl::{ColorSpec, Effort, JxlEncoder};
+        use rawshift_image::formats::export::JxlEncodeConfig;
+
+        let mut image = synthetic_image();
+        let config = JxlEncodeConfig {
+            common: common(false, true, false),
+            lossless: true,
+            use_container: false,
+            coded_bit_depth: None,
+            ..Default::default()
+        };
+        let effort = Effort::from_level(config.effort).unwrap();
+        let options = EncodeOptions::Jxl(config);
+        for (code_points, spec) in [
+            ((1, 8), ColorSpec::LinearSrgb),
+            ((9, 16), ColorSpec::Pq),
+            ((9, 18), ColorSpec::Hlg),
+            // Display P3 with HLG has neither a constant nor a profile.
+            ((12, 18), ColorSpec::Srgb),
+        ] {
+            let samples = image.data().to_vec();
+            let pixels = ImageRef::<Rgb16>::new(&samples, Dimensions::new(4, 4).unwrap()).unwrap();
+            let mut expected = Vec::new();
+            JxlEncoder::lossless()
+                .with_effort(effort)
+                .with_color(spec)
+                .encode_image(pixels, &mut expected)
+                .unwrap();
+            image.set_color(
+                ColorDescription::from_code_points(code_points.0, code_points.1).unwrap(),
+            );
+            let bytes =
+                encode_rgb_image_to_vec(&image, &ImageMetadata::default(), &options).unwrap();
+            assert!(bytes == expected, "{code_points:?} is not {spec:?}");
+        }
     }
 
     #[test]

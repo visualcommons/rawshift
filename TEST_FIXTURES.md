@@ -226,10 +226,12 @@ passes even without test data.
 ### Metadata coverage gaps
 - [ ] IPTC metadata — read from TIFF only, as raw bytes (`iptc_raw`); no other
       format reads it, and no encoder writes it
-- [ ] ICC profile round-trip — library embeds sRGB profiles but no test reads
-      them back and verifies the profile data
+- [ ] ICC profile round-trip — `export_format_tests` reads a source profile back
+      byte for byte from PNG, JPEG, WebP, AVIF, and JXL; TIFF embeds only an sRGB
+      profile
 - [ ] XMP round-trip — tests read the packet back from AVIF, JPEG, TIFF, and
       WebP (WebP only that one is present); the PNG export test only looks for the
       written chunk, and JXL metadata is not read at all
-- [ ] Custom ICC profiles — only hardcoded sRGB; no custom profile reading
+- [ ] Custom ICC profiles — tests decode Adobe RGB and Display P3 profiles, but
+      they are built by gamut-icc or by hand; no camera or phone file is used
 - [ ] Metadata loss detection — no tests verify what metadata is lost per format

@@ -84,6 +84,30 @@ All entries below are **breaking**, grouped by area.
 - DNG opcode counts and the shared IFD walk no longer reserve memory, or copy a
   value, more often than the file's own bytes allow.
 
+#### Colour spaces
+
+- A decoded PNG, JPEG, WebP, AVIF, or HEIC is tagged with the colour space its
+  container declares, where every image used to be tagged `SRGB`. The tag comes
+  from the CICP code points, or from an ICC profile for sRGB, Display P3, or
+  BT.2020; a colour space with no CICP expression, such as Adobe RGB, is
+  `UNSPECIFIED`. In AVIF and HEIC a profile outranks the code points beside it.
+  `ImageProbe::color_space` reports the same. GIF, JXL, TIFF, SVG, and PPM are
+  still tagged `SRGB`.
+- PNG, JPEG, WebP, AVIF, and JXL encode declares the image's own colour space,
+  where it always embedded an sRGB profile. A source ICC profile that describes
+  the samples is embedded verbatim. Without one, a tag other than sRGB is written
+  as code points (PNG `cICP`, AVIF `nclx`) or as an equivalent profile (JPEG,
+  WebP, JXL). This includes `LINEAR_SRGB`. With `embed_icc` off, PNG, AVIF, and
+  JXL still declare such a tag, from the code points alone. Code points that no
+  profile expresses, such as HLG, stay undeclared in a JPEG or WebP, and so does
+  HLG on primaries other than BT.2020 in a JXL; the encoder logs a warning. TIFF
+  still embeds an sRGB profile.
+- `convert_to_srgb` converts Display P3, BT.2020, and every other pair of known
+  primaries with an SDR transfer, and clips what lies outside the sRGB gamut. It
+  used to refuse all but linear sRGB. `REC2020`, which leaves its transfer
+  unspecified, is decoded with the BT.2020 10-bit curve. PQ and HLG are still
+  `RawError::Unsupported`.
+
 #### Metadata stack
 
 - little_exif → gamut-exif/gamut-icc/gamut-xmp for all EXIF parse/build, ICC

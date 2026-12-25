@@ -53,6 +53,7 @@ pub fn decode(data: &[u8], config: &PngDecodeConfig) -> RawResult<RgbImage> {
         })
     })?;
     let (width, height) = (decoded.header.width, decoded.header.height);
+    let color = declared_color(&decoded.metadata);
     let samples = match decoded.image {
         PngImage::Gray8(image) => image
             .as_samples()
@@ -113,7 +114,32 @@ pub fn decode(data: &[u8], config: &PngDecodeConfig) -> RawResult<RgbImage> {
             }));
         }
     };
-    RgbImage::new(width, height, samples)
+    RgbImage::with_color(width, height, samples, color)
+}
+
+/// The colour space a PNG's `cICP` chunk or, without one, its `iCCP` profile
+/// describes; sRGB with neither.
+///
+/// Reads the chunks and inflates the profile; no image data is decoded.
+/// Returns [`UNSPECIFIED`](rawshift_image_core::ColorDescription::UNSPECIFIED)
+/// for a file whose chunks cannot be read.
+#[cfg(feature = "decode")]
+#[must_use]
+pub fn probe_color(data: &[u8]) -> rawshift_image_core::ColorDescription {
+    match gamut_png::metadata(data) {
+        Ok(png) => declared_color(&png),
+        Err(_) => rawshift_image_core::ColorDescription::UNSPECIFIED,
+    }
+}
+
+#[cfg(feature = "decode")]
+fn declared_color(png: &gamut_png::PngMetadata) -> rawshift_image_core::ColorDescription {
+    rawshift_image_core::resolve_color(rawshift_image_core::ContainerColor {
+        cicp: png
+            .cicp
+            .map(|cicp| (cicp.color_primaries.into(), cicp.transfer_function.into())),
+        icc: png.icc_profile.as_ref().map(|icc| icc.profile.as_slice()),
+    })
 }
 
 #[cfg(feature = "decode")]
@@ -144,6 +170,44 @@ fn scale(value: u8) -> u16 {
     u16::from(value) * 257
 }
 
+/// Declares that the samples `encoder` will write are in `color`, given the ICC
+/// profile in the image's metadata.
+///
+/// A profile becomes an `iCCP` chunk and code points a `cICP` one, as
+/// [`declare_color`](rawshift_image_core::declare_color) chooses. With
+/// `embed_icc` off no profile is written: a colour space the source's profile
+/// describes is declared by its code points, and sRGB not at all.
+#[cfg(feature = "encode")]
+#[must_use]
+pub fn with_color(
+    encoder: gamut_png::PngEncoder,
+    color: rawshift_image_core::ColorDescription,
+    icc: Option<&[u8]>,
+    embed_icc: bool,
+) -> gamut_png::PngEncoder {
+    use rawshift_image_core::DeclaredColor;
+
+    let srgb = rawshift_image_metadata::icc::IccProfile::srgb();
+    let icc = icc.filter(|_| embed_icc);
+    let profile = match rawshift_image_core::declare_color(color, icc) {
+        DeclaredColor::CodePoints(color) => {
+            // Every code point gamut-color models fits PNG's byte.
+            let (primaries, transfer) = color.code_points();
+            return encoder.with_cicp(gamut_png::Cicp::new(primaries as u8, transfer as u8, true));
+        }
+        DeclaredColor::Profile(profile) => profile,
+        DeclaredColor::Srgb => srgb.as_bytes(),
+    };
+    if embed_icc {
+        // "ICC Profile" is the conventional iCCP profile name.
+        encoder
+            .with_icc_profile_name("ICC Profile")
+            .with_icc_profile(profile)
+    } else {
+        encoder
+    }
+}
+
 #[cfg(feature = "encode")]
 impl rawshift_image_core::ImageEncoder for Png {
     type Options = ();
@@ -155,7 +219,7 @@ impl rawshift_image_core::ImageEncoder for Png {
         mut writer: W,
     ) -> RawResult<()> {
         use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb16};
-        use rawshift_image_metadata::{exif::ExifBuilder, icc::IccProfile};
+        use rawshift_image_metadata::exif::ExifBuilder;
         let error = |error: gamut_core::Error| {
             RawError::Encode(rawshift_image_core::EncodeError::Encoding {
                 format: "PNG",
@@ -164,10 +228,12 @@ impl rawshift_image_core::ImageEncoder for Png {
         };
         let dimensions = Dimensions::new(input.width(), input.height()).map_err(error)?;
         let image = ImageRef::<Rgb16>::new(input.data(), dimensions).map_err(error)?;
-        let icc = IccProfile::srgb();
-        let mut encoder = gamut_png::PngEncoder::new()
-            .with_icc_profile_name("ICC Profile")
-            .with_icc_profile(icc.as_bytes());
+        let mut encoder = with_color(
+            gamut_png::PngEncoder::new(),
+            input.color(),
+            metadata.icc_profile.as_deref(),
+            true,
+        );
         if let Ok(exif) = ExifBuilder::new(metadata).build_bytes() {
             encoder = encoder.with_exif(&exif);
         }

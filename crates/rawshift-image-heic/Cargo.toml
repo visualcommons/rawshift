@@ -14,6 +14,7 @@ rawshift-image-metadata = { workspace = true, features = ["exif"] }
 gamut-heic = { workspace = true }
 gamut-codec-abi = { workspace = true }
 gamut-core = { workspace = true }
+gamut-isobmff = { workspace = true }
 rawshift-hwdec = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 
@@ -27,5 +28,4 @@ hw-vaapi = ["hw", "rawshift-hwdec/vaapi"]
 hw-mediacodec = ["hw", "rawshift-hwdec/mediacodec"]
 
 [dev-dependencies]
-gamut-isobmff = { workspace = true }
 gamut-color = { workspace = true }
