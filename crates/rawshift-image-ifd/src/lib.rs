@@ -19,9 +19,10 @@
 // analysis is allowed to miss per-combination.
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 
-use gamut_ifd::{ByteOrder, Ifd, Value, Variant, read_ifd_at};
+use gamut_ifd::{ByteOrder, Ifd, IfdReader, Value, Variant};
 
 use rawshift_core::Dimensions;
 use rawshift_core::metadata::{DateTimeInfo, ExifInfo, GpsInfo, SRational, URational};
@@ -162,12 +163,19 @@ pub fn read_all<R: Read + Seek>(mut reader: R) -> RawResult<Vec<u8>> {
 /// A malformed *child* directory is skipped with a warning (matching the
 /// legacy parser); a malformed header or top-level chain is an error, wrapped
 /// as [`RawError::Gamut`] under `context`.
+///
+/// One [`IfdReader`] reads the whole tree, so its copy budget holds every
+/// directory and value together to the length of the file. A child past it,
+/// which only entries sharing bytes can reach, is skipped as a malformed one is.
 pub fn parse_tree(data: &[u8], context: &'static str) -> RawResult<TiffTree> {
-    let file = gamut_ifd::read(data).map_err(|e| RawError::gamut(context, e))?;
+    let mut reader = IfdReader::open(data).map_err(|e| RawError::gamut(context, e))?;
+    let file = reader
+        .read_file()
+        .map_err(|e| RawError::gamut(context, e))?;
     let mut ifds = file.ifds;
-    let mut visited: Vec<u64> = Vec::new();
+    let mut visited = BTreeSet::new();
     for ifd in &mut ifds {
-        resolve_pointers(data, ifd, file.order, file.variant, &mut visited, 0);
+        resolve_pointers(&mut reader, ifd, &mut visited, 0);
     }
     Ok(TiffTree {
         order: file.order,
@@ -181,11 +189,9 @@ pub fn parse_tree(data: &[u8], context: &'static str) -> RawResult<TiffTree> {
 /// fails to parse is logged and skipped; repeated offsets and over-deep
 /// nesting are ignored rather than followed.
 fn resolve_pointers(
-    data: &[u8],
+    reader: &mut IfdReader<&[u8]>,
     ifd: &mut Ifd,
-    order: ByteOrder,
-    variant: Variant,
-    visited: &mut Vec<u64>,
+    visited: &mut BTreeSet<u64>,
     depth: usize,
 ) {
     if depth > MAX_SUB_IFD_DEPTH {
@@ -197,15 +203,17 @@ fn resolve_pointers(
             Some(Value::Long8(v)) | Some(Value::Ifd8(v)) => v.clone(),
             _ => continue,
         };
-        let mut children = Vec::with_capacity(offsets.len());
+        let mut children = Vec::new();
         for offset in offsets {
-            if offset == 0 || visited.contains(&offset) {
+            if offset == 0 || !visited.insert(offset) {
                 continue;
             }
-            visited.push(offset);
-            match read_ifd_at(data, offset, order, variant) {
+            let child = reader
+                .read_ifd(offset)
+                .and_then(|raw| reader.decode_ifd(&raw));
+            match child {
                 Ok(mut child) => {
-                    resolve_pointers(data, &mut child, order, variant, visited, depth + 1);
+                    resolve_pointers(reader, &mut child, visited, depth + 1);
                     children.push(child);
                 }
                 Err(e) => {
@@ -538,6 +546,42 @@ mod tests {
 
         let tree = parse_tree(&data, "test").expect("parse survives bad child");
         assert!(sub_ifd_group(&tree.ifds[0], tags::SUB_IFDS).is_empty());
+    }
+
+    /// Distinct offsets that all reach one large value must not copy it once
+    /// per child: the tree as a whole is held to the length of the file.
+    #[test]
+    fn parse_tree_holds_children_sharing_a_value_to_the_file_length() {
+        const CHILDREN: u32 = 200;
+        const BLOB: u32 = 64 * 1024;
+        // Header, IFD0 (one SubIFDs entry), the offset array, the children (one
+        // UNDEFINED entry each, all naming one blob), then the blob.
+        let array = 8 + 18;
+        let first_child = array + CHILDREN * 4;
+        let blob = first_child + CHILDREN * 18;
+        let mut data = b"II\x2a\0\x08\0\0\0".to_vec();
+        let directory = |data: &mut Vec<u8>, tag: u16, ty: u16, count: u32, value: u32| {
+            data.extend(1u16.to_le_bytes());
+            data.extend(tag.to_le_bytes());
+            data.extend(ty.to_le_bytes());
+            data.extend(count.to_le_bytes());
+            data.extend(value.to_le_bytes());
+            data.extend(0u32.to_le_bytes());
+        };
+        directory(&mut data, tags::SUB_IFDS, 4, CHILDREN, array);
+        data.extend((0..CHILDREN).flat_map(|i| (first_child + i * 18).to_le_bytes()));
+        for _ in 0..CHILDREN {
+            directory(&mut data, tags::MAKER_NOTE, 7, BLOB, blob);
+        }
+        data.resize((blob + BLOB) as usize, 0);
+
+        let tree = parse_tree(&data, "test").expect("parse");
+        let copied: usize = sub_ifd_group(&tree.ifds[0], tags::SUB_IFDS)
+            .iter()
+            .filter_map(|child| child.get(tags::MAKER_NOTE)?.byte_len())
+            .sum::<u64>() as usize;
+        assert!(copied >= BLOB as usize, "the first child is still read");
+        assert!(copied <= data.len(), "{copied} bytes from {}", data.len());
     }
 
     #[test]
