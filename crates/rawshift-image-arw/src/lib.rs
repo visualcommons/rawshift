@@ -4,6 +4,8 @@
 #[cfg(feature = "decode")]
 mod decoder;
 #[cfg(feature = "decode")]
+mod lossy;
+#[cfg(feature = "decode")]
 pub use decoder::*;
 
 /// Sony ARW format marker.

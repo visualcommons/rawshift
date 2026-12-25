@@ -2,27 +2,18 @@
 //! Integration tests for RAW format decoding from on-disk fixture files.
 //!
 //! These tests load real RAW image files from `test_data/<Make>/<Model>/` and verify
-//! format detection, metadata extraction, and raw decoding. Tests skip gracefully
-//! when fixture files are not present.
+//! format detection, metadata extraction, and raw decoding. A test skips when its
+//! file is not present, unless `RAWSHIFT_REQUIRE_FIXTURES` is set.
 //!
 //! See TEST_FIXTURES.md for how to source test data files.
 
 mod common;
 
-use common::{load_ground_truth, test_data_path, test_fixture_path};
+use common::{load_ground_truth, open_fixture, test_fixture_path};
 use rawshift_image::formats::RawFile;
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::BufReader;
-
-/// Helper to skip test if data file is missing.
-fn skip_if_no_test_data(filename: &str) -> bool {
-    let path = test_data_path(filename);
-    if !path.exists() {
-        eprintln!("Skipping test: test data file not found: {:?}", path);
-        return true;
-    }
-    false
-}
 
 // ============================================================================
 // Sony ARW Tests
@@ -30,24 +21,20 @@ fn skip_if_no_test_data(filename: &str) -> bool {
 
 #[test]
 fn arw_format_detection() {
-    if skip_if_no_test_data("SONY/ILCE-6700/_JIC7790.ARW") {
+    let Some(reader) = open_fixture("SONY/ILCE-6700/_JIC7790.ARW") else {
         return;
-    }
-    let file = File::open(test_data_path("SONY/ILCE-6700/_JIC7790.ARW")).unwrap();
-    let reader = BufReader::new(file);
+    };
     let raw = RawFile::open(reader).unwrap();
     assert!(matches!(raw, RawFile::Arw(_)), "Should detect as ARW");
 }
 
 #[test]
 fn arw_metadata_extraction() {
-    if skip_if_no_test_data("SONY/ILCE-6700/_JIC7790.ARW") {
+    let Some(reader) = open_fixture("SONY/ILCE-6700/_JIC7790.ARW") else {
         return;
-    }
+    };
     let gt =
         load_ground_truth(&test_fixture_path("SONY/ILCE-6700/_JIC7790/expected.json")).unwrap();
-    let file = File::open(test_data_path("SONY/ILCE-6700/_JIC7790.ARW")).unwrap();
-    let reader = BufReader::new(file);
     let raw = RawFile::open(reader).unwrap();
     let meta = raw.metadata();
 
@@ -70,13 +57,11 @@ fn arw_metadata_extraction() {
 
 #[test]
 fn arw_decode_raw_dimensions() {
-    if skip_if_no_test_data("SONY/ILCE-6700/_JIC7790.ARW") {
+    let Some(reader) = open_fixture("SONY/ILCE-6700/_JIC7790.ARW") else {
         return;
-    }
+    };
     let gt =
         load_ground_truth(&test_fixture_path("SONY/ILCE-6700/_JIC7790/expected.json")).unwrap();
-    let file = File::open(test_data_path("SONY/ILCE-6700/_JIC7790.ARW")).unwrap();
-    let reader = BufReader::new(file);
     let mut raw = RawFile::open(reader).unwrap();
 
     if let RawFile::Arw(ref mut arw) = raw {
@@ -96,32 +81,115 @@ fn arw_decode_raw_dimensions() {
     }
 }
 
+/// Decodes `SONY/<name>.ARW` and compares every sample with LibRaw's.
+fn assert_arw_matches_libraw(name: &str, compression: u16) {
+    let Some(reader) = open_fixture(&format!("SONY/{name}.ARW")) else {
+        return;
+    };
+    let gt = load_ground_truth(&test_fixture_path(&format!("SONY/{name}/expected.json"))).unwrap();
+    assert_eq!(gt.primary_raw_frame.compression, compression);
+    let expected = gt.decoded.expect("expected.json has a `decoded` block");
+    let levels = gt.levels.expect("expected.json has a `levels` block");
+
+    let image = RawFile::open(reader).unwrap().decode_raw().unwrap();
+    assert_eq!(image.size().width(), expected.width);
+    assert_eq!(image.size().height(), expected.height);
+    assert_eq!(image.bit_depth(), gt.primary_raw_frame.bit_depth);
+    assert_eq!(image.black_levels()[..], levels.black_level[..]);
+    assert_eq!(image.white_level(), levels.white_level);
+
+    let bytes: Vec<u8> = image.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&bytes)),
+        expected.sha256_u16le,
+        "{name} differs from {}",
+        expected.decoder
+    );
+}
+
+#[test]
+fn arw_lossless_matches_libraw() {
+    assert_arw_matches_libraw("ILCE-6700/_JIC7790", 7);
+    assert_arw_matches_libraw("ILCE-6700/_JIC7792", 7);
+}
+
+#[test]
+fn arw_uncompressed_matches_libraw() {
+    assert_arw_matches_libraw("ILCE-7M4/ILCE-7M4_DSC06678", 1);
+}
+
+#[test]
+fn arw_lossy_matches_libraw() {
+    assert_arw_matches_libraw("ILCE-7M4/ILCE-7M4_DSC06681", 32767);
+}
+
+/// The expected values are the ones ExifTool reads from the same files.
+#[test]
+fn arw_lens_correction_metadata() {
+    let correction = |filename: &str| {
+        let metadata = RawFile::open(open_fixture(filename)?).unwrap().metadata();
+        Some(metadata.sony_lens_correction)
+    };
+
+    let Some(apsc) = correction("SONY/ILCE-6700/_JIC7790.ARW") else {
+        return;
+    };
+    assert_eq!(apsc.vignetting_mode, Some(272));
+    assert_eq!(apsc.chromatic_aberration_mode, Some(1));
+    assert_eq!(apsc.distortion_mode, Some(1));
+    let vignetting = apsc.vignetting.as_ref().unwrap();
+    assert_eq!(vignetting.count(), 11);
+    assert_eq!(
+        vignetting.coefficients(),
+        [0, 256, 544, 960, 1536, 2304, 3360, 4928, 6688, 8448, 10048]
+    );
+    // The count covers both channels.
+    assert_eq!(apsc.chromatic_aberration.as_ref().unwrap().count(), 22);
+    let (red, blue) = apsc.red_blue().unwrap();
+    assert_eq!(red, [384, 384, 384, 384, 384, 384, 256, 256, 256, 128, 128]);
+    assert_eq!(
+        blue,
+        [-128, -128, -128, -128, -128, -128, -128, -128, -128, 0, 0]
+    );
+    let distortion = apsc.distortion.as_ref().unwrap();
+    assert_eq!(distortion.count(), 11);
+    assert_eq!(
+        distortion.coefficients(),
+        [7, 11, 25, 54, 97, 151, 223, 309, 417, 546, 704]
+    );
+
+    let Some(fixed_by_lens) = correction("SONY/ILCE-7M4/ILCE-7M4_DSC06678.ARW") else {
+        return;
+    };
+    assert_eq!(fixed_by_lens.distortion_mode, Some(17));
+    assert_eq!(
+        fixed_by_lens.distortion.unwrap().coefficients(),
+        [-2, 0, 3, 5, 9, 13, 17, 22, 26, 30, 33]
+    );
+}
+
 // ============================================================================
 // Apple DNG (ProRAW) Tests
 // ============================================================================
 
 #[test]
 fn dng_format_detection() {
-    if skip_if_no_test_data("Apple/iPhone_17_Pro_Max/IMG_1347.DNG") {
+    let Some(reader) = open_fixture("Apple/iPhone_12_Pro/iPhone_12_Pro.DNG") else {
         return;
-    }
-    let file = File::open(test_data_path("Apple/iPhone_17_Pro_Max/IMG_1347.DNG")).unwrap();
-    let reader = BufReader::new(file);
+    };
     let raw = RawFile::open(reader).unwrap();
     assert!(matches!(raw, RawFile::Dng(_)), "Should detect as DNG");
 }
 
 #[test]
 fn dng_metadata_extraction() {
-    if skip_if_no_test_data("Apple/iPhone_17_Pro_Max/IMG_1347.DNG") {
+    let Some(reader) = open_fixture("Apple/iPhone_12_Pro/iPhone_12_Pro.DNG") else {
         return;
-    }
+    };
     let gt = load_ground_truth(&test_fixture_path(
-        "Apple/iPhone_17_Pro_Max/IMG_1347/expected.json",
+        "Apple/iPhone_12_Pro/iPhone_12_Pro/expected.json",
     ))
     .unwrap();
-    let file = File::open(test_data_path("Apple/iPhone_17_Pro_Max/IMG_1347.DNG")).unwrap();
-    let reader = BufReader::new(file);
     let raw = RawFile::open(reader).unwrap();
     let meta = raw.metadata();
 

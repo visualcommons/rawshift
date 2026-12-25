@@ -10,8 +10,9 @@ Real RAW test images and their reference sidecar files live in a **separate repo
 > **[visualcommons/rawshift-test-fixtures](https://github.com/visualcommons/rawshift-test-fixtures)**
 
 Each camera device (Make/Model) is independently versioned and released as a
-tarball via GitHub Releases. This repo pins specific device versions in
-`fixtures.json` and fetches only the devices it needs.
+tarball via GitHub Releases. This repo pins a version and a sha256 for each device
+in `fixtures.json` and fetches only the devices it needs. The repo is public, so
+fetching needs no account or token.
 
 Standard-format fixtures (JPEG, PNG, GIF, TIFF, WebP, SVG, AVIF, JXL) are
 generated locally by `examples/generate_test_fixtures.rs` with full EXIF, ICC,
@@ -49,8 +50,18 @@ bash scripts/fetch_test_fixtures.sh
 cargo run -p rawshift-image --example generate_test_fixtures
 ```
 
-The download script is **idempotent** — re-running it is a no-op if you
-already have the correct version for each device.
+### The shared cache
+
+A tarball is unpacked once, into `~/.cache/rawshift-fixtures/<sha256>/`, and
+`test_data/` and `test_fixtures/` link into it. Every checkout and worktree on the
+machine shares that cache. Set `RAWSHIFT_FIXTURES_CACHE` to put it elsewhere.
+
+- A pin that is already cached needs no network.
+- A download that fails, or whose sha256 differs from the pin, is an error.
+- A tarball listed in the fixtures repository's `withdrawn.json` is deleted from
+  the cache and refused. Each run refreshes the list; offline, the last one seen
+  applies. Nothing is downloaded while the list cannot be read.
+- Where Git Bash cannot create symlinks on Windows, the files are copied.
 
 ---
 
@@ -61,21 +72,18 @@ already have the correct version for each device.
 ```
 test_data/
 ├── <Make>/                         # RAW formats (from fixtures repo)
-│   └── <Model>/
+│   └── <Model>/                    # link into the shared cache
 │       └── <Filename>.<Ext>
-├── standard/                       # Standard formats (synthetic)
-│   ├── jpeg/test_8x8.jpg
-│   ├── png/test_8x8.png
-│   ├── gif/test_4x4.gif
-│   ├── tiff/test_8x8.tiff
-│   ├── webp/test_8x8.webp
-│   ├── svg/test_8x8.svg
-│   ├── avif/test_8x8.avif         # (with avif-encode feature)
-│   ├── jxl/test_8x8.jxl           # (with jxl-encode feature)
-│   └── heic/test_64x64.heic       # (external: heif-enc, see tests/heic_hw_decode.rs)
-└── .device-versions/               # Per-device version stamps (written by fetch script)
-    ├── sony-ilce-6700              # contains "1"
-    └── apple-iphone-17-pro-max     # contains "1"
+└── standard/                       # Standard formats (synthetic)
+    ├── jpeg/test_8x8.jpg
+    ├── png/test_8x8.png
+    ├── gif/test_4x4.gif
+    ├── tiff/test_8x8.tiff
+    ├── webp/test_8x8.webp
+    ├── svg/test_8x8.svg
+    ├── avif/test_8x8.avif         # (with avif-encode feature)
+    ├── jxl/test_8x8.jxl           # (with jxl-encode feature)
+    └── heic/test_64x64.heic       # (external: heif-enc, see tests/heic_hw_decode.rs)
 ```
 
 ### `test_fixtures/` (local, gitignored)
@@ -83,7 +91,7 @@ test_data/
 ```
 test_fixtures/
 ├── <Make>/                         # RAW format fixtures
-│   └── <Model>/
+│   └── <Model>/                    # link into the shared cache
 │       └── <Filename>/
 │           ├── expected.json         # Source-of-truth for Rust tests
 │           ├── exiftool.json         # Full `exiftool -j -g -struct` output
@@ -97,13 +105,17 @@ test_fixtures/
 
 ### `fixtures.json` (committed, project root)
 
-Pins which device versions to fetch:
+Pins which device versions to fetch, and what each tarball must hash to:
 ```json
 {
   "repo": "visualcommons/rawshift-test-fixtures",
   "devices": {
-    "sony-ilce-6700": { "version": 1, "make": "SONY", "model": "ILCE-6700" },
-    "apple-iphone-17-pro-max": { "version": 1, "make": "Apple", "model": "iPhone_17_Pro_Max" }
+    "sony-ilce-6700": {
+      "version": 2,
+      "sha256": "63fa052f…",
+      "make": "SONY",
+      "model": "ILCE-6700"
+    }
   }
 }
 ```
@@ -170,7 +182,8 @@ for the full workflow. Summary:
 1. Source a CC0-licensed sample from **raw.pixls.us** or **DPReview**
 2. In the fixtures repo: `bash ingest.sh /path/to/file.ARW`
 3. Review `expected.json`, commit, then `bash pack.sh <device-slug>`
-4. In this repo: add the device to `fixtures.json` with its version
+4. In this repo: add the device to `fixtures.json` with its version and the
+   sha256 that `pack.sh` recorded in `devices.json`
 5. Run `bash scripts/fetch_test_fixtures.sh <device-slug>` to verify
 
 ---
@@ -200,8 +213,10 @@ parser (rawshift#21) — IFD structure walking is now gamut-ifd, exercised by
 `ifd_decoder_tests` and `dng_check`; its malformed-input corpus was
 contributed upstream (visualcommons/gamut#262, #264).
 
-Tests skip gracefully when fixture files are missing — `cargo test` always
-passes even without test data.
+A plain `cargo test` skips the tests whose fixture files are missing. The mise
+tasks `test` and `test:default`, which CI runs, set `RAWSHIFT_REQUIRE_FIXTURES`:
+a missing file that `fixtures.json` pins then fails its test. Each file a RAW test
+opens is logged as `opened fixture <path>`.
 
 ---
 
@@ -209,10 +224,10 @@ passes even without test data.
 
 ### Infrastructure
 - [ ] End-to-end validation: pack → upload → fetch → test cycle
-- [ ] Windows CI compatibility — `fetch_test_fixtures.sh` uses bash; needs
-      validation on windows-latest runner (git-bash)
 
 ### Test data gaps
+- [ ] DNG with JPEG XL data (ProRAW from an iPhone 16 or later) — the published
+      ProRAW sample is lossless JPEG
 - [ ] RAW formats: CR2, CR3, CRW, NEF, RAF — need sample images sourced and
       added to rawshift-test-fixtures repo
 - [ ] JXL fixture decode test — generator (gated behind `jxl-encode`) writes

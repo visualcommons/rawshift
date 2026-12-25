@@ -86,7 +86,7 @@ def count_raw_images(decoder: dict) -> int:
     count = 0
     exts_upper = {e.upper() for e in decoder["ext"]}
     # RAW images live under test_data/<Make>/<Model>/ (not under standard/)
-    for root, dirs, files in os.walk(TEST_DATA_DIR):
+    for root, dirs, files in os.walk(TEST_DATA_DIR, followlinks=True):
         # Skip the standard/ subtree for RAW decoders
         dirs[:] = [d for d in dirs if d != "standard"]
         for f in files:
@@ -114,7 +114,7 @@ def check_raw_fixtures(decoder: dict) -> tuple[int, int]:
     exts_upper = {e.upper() for e in decoder["ext"]}
     total = 0
     with_expected = 0
-    for root, dirs, files in os.walk(TEST_DATA_DIR):
+    for root, dirs, files in os.walk(TEST_DATA_DIR, followlinks=True):
         dirs[:] = [d for d in dirs if d != "standard"]
         for f in files:
             if Path(f).suffix.lstrip(".").upper() in exts_upper:

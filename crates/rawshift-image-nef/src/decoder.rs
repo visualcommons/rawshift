@@ -384,6 +384,7 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for NefFile<R> {
             dng_color: DngColorInfo::default(),
             dng_calibration: DngCalibrationInfo::default(),
             dng_profile: DngProfileInfo::default(),
+            sony_lens_correction: SonyLensCorrection::default(),
             image: ImageInfo {
                 orientation: None,
                 bit_depth: m.map(|x| x.bit_depth).unwrap_or(14),

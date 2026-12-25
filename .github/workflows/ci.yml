@@ -70,10 +70,13 @@ jobs:
           install: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Fetches and generates the fixtures first.
+      # Keyed on the pins alone, so an unchanged fixtures.json downloads nothing.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/rawshift-fixtures
+          key: fixtures-${{ runner.os }}-${{ hashFiles('fixtures.json') }}
+      # Fetches and generates the fixtures first, and fails if one is missing.
       - run: mise run test:default
-        env:
-          GH_TOKEN: ${{ github.token }}
 
   test-all-features:
     name: Test (all features)
@@ -97,10 +100,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build clang libclang-dev
-      # Fetches and generates the fixtures first.
+      # Keyed on the pins alone, so an unchanged fixtures.json downloads nothing.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/rawshift-fixtures
+          key: fixtures-${{ runner.os }}-${{ hashFiles('fixtures.json') }}
+      # Fetches and generates the fixtures first, and fails if one is missing.
       - run: mise run test
-        env:
-          GH_TOKEN: ${{ github.token }}
       # Reads the fixtures and test sources; builds nothing.
       - name: Print coverage report
         run: mise run coverage-report

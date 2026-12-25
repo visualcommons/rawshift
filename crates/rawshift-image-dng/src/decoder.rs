@@ -948,6 +948,7 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for DngFile<R> {
                 profile_name: m.and_then(|x| x.profile_name.clone()),
                 profile_tone_curve: m.and_then(|x| x.profile_tone_curve.clone()),
             },
+            sony_lens_correction: SonyLensCorrection::default(),
             image: ImageInfo {
                 orientation: m.and_then(|x| x.orientation),
                 bit_depth: m.map(|x| x.bit_depth).unwrap_or(16),
@@ -970,26 +971,33 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for DngFile<R> {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::{BufReader, Cursor};
+    use std::io::{BufReader, Cursor, Write};
     use std::path::PathBuf;
 
     use gamut_dng::{CalibrationIlluminant, CameraProfile, DngCompression, DngEncoder};
 
-    fn test_data_path(filename: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("test_data")
-            .join(filename)
-    }
-
-    /// Returns `true` (and logs) when the fixture is absent, so the caller can
-    /// skip gracefully. Real RAW fixtures require human sourcing and are not
-    /// always present in CI — see TEST_FIXTURES.md.
-    fn skip_if_no_test_data(path: &PathBuf) -> bool {
-        if !path.exists() {
-            eprintln!("Skipping test: test data file not found: {:?}", path);
-            return true;
+    /// Opens a camera file that fixtures.json pins, by its path under the
+    /// workspace's `test_data/`. A file that was not fetched skips the test, or
+    /// fails it when `RAWSHIFT_REQUIRE_FIXTURES` is set, as it is by the `test`
+    /// tasks in mise.toml.
+    fn open_fixture(filename: &str) -> Option<BufReader<File>> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test_data")
+            .join(filename);
+        match File::open(&path) {
+            Ok(file) => {
+                // Not a print macro: the test harness hides those on success.
+                let _ = writeln!(std::io::stderr(), "opened fixture {filename}");
+                Some(BufReader::new(file))
+            }
+            Err(e) if std::env::var_os("RAWSHIFT_REQUIRE_FIXTURES").is_some() => {
+                panic!("RAWSHIFT_REQUIRE_FIXTURES is set, but {path:?} cannot be opened: {e}")
+            }
+            Err(_) => {
+                eprintln!("Skipping test: {path:?} not found (mise run fixtures:fetch)");
+                None
+            }
         }
-        false
     }
 
     fn test_profile() -> CameraProfile {
@@ -1443,18 +1451,12 @@ mod tests {
         assert_eq!(samples, vec![0, 20, 30, 30]);
     }
 
-    // TODO: get rid of all `skip_if_no_test_data()` once fixtures are properly
-    // configured even in CI
-
     #[test]
     fn test_dng_parse_iphone() {
-        let path = test_data_path("Apple/iPhone_17_Pro_Max/IMG_1347.DNG");
-        if skip_if_no_test_data(&path) {
+        let Some(reader) = open_fixture("Apple/iPhone_12_Pro/iPhone_12_Pro.DNG") else {
             return;
-        }
+        };
 
-        let file = File::open(&path).unwrap();
-        let reader = BufReader::new(file);
         let dng = DngFile::parse(reader).unwrap();
 
         let metadata = dng.metadata().unwrap();
@@ -1469,16 +1471,14 @@ mod tests {
             "Model should contain iPhone"
         );
 
-        // Validate DNG 1.7
-        assert_eq!(metadata.dng_version[0], 1, "DNG major version should be 1");
-        assert_eq!(metadata.dng_version[1], 7, "DNG minor version should be 7");
+        assert_eq!(metadata.dng_version[..2], [1, 4]);
 
-        // Validate dimensions (from exiftool: 8064x6048)
-        assert_eq!(metadata.sensor_size.width(), 8064);
-        assert_eq!(metadata.sensor_size.height(), 6048);
+        // Validate dimensions (from exiftool: 4032x3024)
+        assert_eq!(metadata.sensor_size.width(), 4032);
+        assert_eq!(metadata.sensor_size.height(), 3024);
 
-        // Validate compression (JPEG XL = 52546)
-        assert_eq!(metadata.compression, 52546);
+        // Lossless JPEG
+        assert_eq!(metadata.compression, 7);
 
         // Validate LinearRaw
         assert!(metadata.is_linear_raw, "Should be LinearRaw");
@@ -1487,31 +1487,27 @@ mod tests {
             "Should have 3 samples per pixel"
         );
 
-        // JPEG XL raw data decodes to full-range 16-bit (the file stores a
-        // 10-bit codestream with WhiteLevel 65535).
-        assert_eq!(metadata.bit_depth, 16, "Decoded precision should be 16-bit");
+        // The stored codes are 12-bit; the LinearizationTable widens them.
+        assert_eq!(metadata.bit_depth, 12);
     }
 
     #[test]
     fn test_dng_decode_iphone() {
-        let path = test_data_path("Apple/iPhone_17_Pro_Max/IMG_1347.DNG");
-        if skip_if_no_test_data(&path) {
+        let Some(reader) = open_fixture("Apple/iPhone_12_Pro/iPhone_12_Pro.DNG") else {
             return;
-        }
+        };
 
-        let file = File::open(&path).unwrap();
-        let reader = BufReader::new(file);
         let mut dng = DngFile::parse(reader).unwrap();
 
         // Decode as LinearRaw
         let rgb_image = dng.decode_linear_raw().unwrap();
 
         // Validate dimensions
-        assert_eq!(rgb_image.width(), 8064);
-        assert_eq!(rgb_image.height(), 6048);
+        assert_eq!(rgb_image.width(), 4032);
+        assert_eq!(rgb_image.height(), 3024);
 
         // Validate data size (width * height * 3 channels)
-        let expected_size = 8064 * 6048 * 3;
+        let expected_size = 4032 * 3024 * 3;
         assert_eq!(rgb_image.data().len(), expected_size);
 
         // Check that we got some non-zero pixel data
