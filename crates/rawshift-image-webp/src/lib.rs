@@ -64,18 +64,21 @@ pub fn decode(data: &[u8], _config: &WebpDecodeConfig) -> RawResult<RgbImage> {
 
 /// The colour space a WebP's embedded ICC profile describes, sRGB without one.
 ///
-/// Walks the RIFF chunks; no image data is decoded.
+/// Walks the RIFF chunks; no image data is decoded. Returns
+/// [`UNSPECIFIED`](rawshift_image_core::ColorDescription::UNSPECIFIED) for a
+/// file whose chunks cannot be read.
 #[cfg(feature = "decode")]
 #[must_use]
 pub fn probe_color(data: &[u8]) -> rawshift_image_core::ColorDescription {
-    let icc = gamut_webp::WebpDecoder::new()
-        .metadata(data)
-        .ok()
-        .and_then(|meta| meta.icc);
-    rawshift_image_core::resolve_color(rawshift_image_core::ContainerColor {
-        cicp: None,
-        icc: icc.as_deref(),
-    })
+    use rawshift_image_core::{ColorDescription, ContainerColor, resolve_color};
+
+    match gamut_webp::WebpDecoder::new().metadata(data) {
+        Ok(meta) => resolve_color(ContainerColor {
+            cicp: None,
+            icc: meta.icc.as_deref(),
+        }),
+        Err(_) => ColorDescription::UNSPECIFIED,
+    }
 }
 
 #[cfg(feature = "encode")]
@@ -185,6 +188,20 @@ mod tests {
         assert_eq!((decoded.width(), decoded.height()), (2, 2));
         assert_eq!(decoded.data().len(), image.data().len());
         assert!(read_metadata(&encoded).icc_profile.is_some());
+    }
+
+    #[cfg(all(feature = "decode", feature = "encode"))]
+    #[test]
+    fn a_file_cut_off_in_its_chunks_is_not_reported_as_srgb() {
+        use rawshift_image_core::{ColorDescription, ImageEncoder, ImageMetadata};
+
+        let image = RgbImage::new(1, 1, vec![0; 3]).expect("valid image");
+        let mut webp = Vec::new();
+        WebP::encode_to_writer(&image, &ImageMetadata::default(), &(), &mut webp)
+            .expect("encode WebP");
+        assert_eq!(probe_color(&webp), ColorDescription::SRGB);
+        // 40 bytes end inside the ICC profile, the first chunk after `VP8X`.
+        assert_eq!(probe_color(&webp[..40]), ColorDescription::UNSPECIFIED);
     }
 
     #[cfg(feature = "decode")]

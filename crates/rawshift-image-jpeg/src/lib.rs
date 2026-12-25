@@ -45,8 +45,6 @@ pub fn decode(data: &[u8], _config: &JpegDecodeConfig) -> RawResult<RgbImage> {
     let decoder = JpegDecoder::new();
     let info = decoder.info(data).map_err(jpeg_err)?;
     if info.components == 4 {
-        // The embedded profile describes the CMYK samples, not the RGB made
-        // from them here, so it does not decide the tag.
         let decoded: ImageBuf<Cmyk8> = decoder.decode_image(data).map_err(jpeg_err)?;
         let dims = decoded.dimensions();
         let samples = decoded
@@ -62,12 +60,7 @@ pub fn decode(data: &[u8], _config: &JpegDecodeConfig) -> RawResult<RgbImage> {
                 ]
             })
             .collect();
-        return RgbImage::with_color(
-            dims.width(),
-            dims.height(),
-            samples,
-            rawshift_image_core::ColorDescription::SRGB,
-        );
+        return RgbImage::with_color(dims.width(), dims.height(), samples, probe_color(data));
     }
     let decoded: ImageBuf<Rgb8> = decoder.decode_image(data).map_err(jpeg_err)?;
     let dims = decoded.dimensions();
@@ -81,18 +74,28 @@ pub fn decode(data: &[u8], _config: &JpegDecodeConfig) -> RawResult<RgbImage> {
 
 /// The colour space a JPEG's embedded ICC profile describes, sRGB without one.
 ///
-/// Walks the marker segments; no entropy-coded data is decoded.
+/// A four-component file is sRGB whatever its profile says: the profile
+/// describes the CMYK samples, not the RGB [`decode`] makes from them.
+///
+/// Walks the marker segments; no entropy-coded data is decoded. Returns
+/// [`UNSPECIFIED`](rawshift_image_core::ColorDescription::UNSPECIFIED) for a
+/// file whose segments cannot be read.
 #[cfg(feature = "decode")]
 #[must_use]
 pub fn probe_color(data: &[u8]) -> rawshift_image_core::ColorDescription {
-    let icc = gamut_jpeg::JpegDecoder::new()
-        .metadata(data)
-        .ok()
-        .and_then(|meta| meta.icc);
-    rawshift_image_core::resolve_color(rawshift_image_core::ContainerColor {
-        cicp: None,
-        icc: icc.as_deref(),
-    })
+    use rawshift_image_core::{ColorDescription, ContainerColor, resolve_color};
+
+    let decoder = gamut_jpeg::JpegDecoder::new();
+    if decoder.info(data).is_ok_and(|info| info.components == 4) {
+        return ColorDescription::SRGB;
+    }
+    match decoder.metadata(data) {
+        Ok(meta) => resolve_color(ContainerColor {
+            cicp: None,
+            icc: meta.icc.as_deref(),
+        }),
+        Err(_) => ColorDescription::UNSPECIFIED,
+    }
 }
 
 #[cfg(feature = "decode")]
@@ -154,5 +157,55 @@ impl rawshift_image_core::ImageEncoder for Jpeg {
         encoder.encode_image(image, &mut output).map_err(error)?;
         writer.write_all(&output)?;
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "decode"))]
+mod tests {
+    use super::*;
+    use rawshift_image_core::ColorDescription;
+
+    /// The segments of an 8x8 JPEG up to its frame header, with an ICC profile
+    /// that resolves to no known colour space when `has_icc`.
+    fn up_to_frame_header(components: u8, has_icc: bool) -> Vec<u8> {
+        let mut jpeg = vec![0xff, 0xd8];
+        let mut segment = |marker: u8, payload: &[u8]| {
+            jpeg.extend([0xff, marker]);
+            jpeg.extend((payload.len() as u16 + 2).to_be_bytes());
+            jpeg.extend(payload);
+        };
+        if has_icc {
+            segment(0xe2, b"ICC_PROFILE\0\x01\x01not a profile");
+        }
+        let mut frame = vec![8, 0, 8, 0, 8, components];
+        for id in 1..=components {
+            frame.extend([id, 0x11, 0]);
+        }
+        segment(0xc0, &frame);
+        jpeg
+    }
+
+    /// The same, followed by the marker that ends the header segments.
+    fn header(components: u8, has_icc: bool) -> Vec<u8> {
+        let mut jpeg = up_to_frame_header(components, has_icc);
+        jpeg.extend([0xff, 0xda]);
+        jpeg
+    }
+
+    #[test]
+    fn the_profile_of_a_cmyk_file_does_not_decide_the_colour() {
+        let unspecified = ColorDescription::UNSPECIFIED;
+        assert_eq!(probe_color(&header(3, true)), unspecified);
+        assert_eq!(probe_color(&header(4, true)), ColorDescription::SRGB);
+        assert_eq!(probe_color(&header(4, false)), ColorDescription::SRGB);
+    }
+
+    #[test]
+    fn a_file_cut_off_in_its_header_is_not_reported_as_srgb() {
+        assert_eq!(probe_color(&header(3, false)), ColorDescription::SRGB);
+        assert_eq!(
+            probe_color(&up_to_frame_header(3, false)),
+            ColorDescription::UNSPECIFIED
+        );
     }
 }
