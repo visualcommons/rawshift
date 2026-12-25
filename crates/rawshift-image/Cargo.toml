@@ -125,6 +125,8 @@ gamut-tiff = { workspace = true }
 gamut-icc = { workspace = true }
 serde = { workspace = true }
 serde_json = "1.0"
+# raw_decode_fixtures compares decoded samples with the hash of LibRaw's.
+sha2 = "0.10"
 tokio = { version = "1.50", features = ["full"] }
 tracing = { workspace = true, features = ["release_max_level_debug"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

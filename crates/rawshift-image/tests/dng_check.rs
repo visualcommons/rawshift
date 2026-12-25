@@ -2,26 +2,9 @@
 //! tree the DNG decoder is built on (results feed visualcommons/gamut#174).
 
 use gamut_ifd::{Ifd, IfdReader, tags};
-use std::fs;
+use std::io::Read;
 
-fn skip_if_no_test_data(filename: &str) -> bool {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("test_data")
-        .join(filename);
-    if !path.exists() {
-        eprintln!("Skipping test: test data file not found: {:?}", path);
-        return true;
-    }
-    false
-}
-
-fn test_data_path(filename: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("test_data")
-        .join(filename)
-}
+mod common;
 
 /// Visit `ifd` and every sub-IFD beneath it.
 fn visit(ifd: &Ifd, f: &mut impl FnMut(&Ifd)) {
@@ -35,12 +18,12 @@ fn visit(ifd: &Ifd, f: &mut impl FnMut(&Ifd)) {
 
 #[test]
 fn test_dng_strategy_check() {
-    let filename = "Apple/iPhone_17_Pro_Max/IMG_1347.DNG";
-    if skip_if_no_test_data(filename) {
+    let Some(mut reader) = common::open_fixture("Apple/iPhone_12_Pro/iPhone_12_Pro.DNG") else {
         return;
-    }
+    };
 
-    let data = fs::read(test_data_path(filename)).unwrap();
+    let mut data = Vec::new();
+    reader.read_to_end(&mut data).unwrap();
     let file_size = data.len() as u64;
 
     // 1. Fail Fast (Header Test): read_tree validates byte order + magic.
@@ -69,18 +52,18 @@ fn test_dng_strategy_check() {
     );
 
     // 3. Depth Test (Value Accuracy)
-    // From ExifTool: Width 8064, Height 6048 — present in some IFD/SubIFD.
+    // From ExifTool: Width 4032, Height 3024 — present in some IFD/SubIFD.
     let mut found_dims = false;
     for ifd in &file.ifds {
         visit(ifd, &mut |i| {
-            if i.get_u32(0x0100) == Some(8064) && i.get_u32(0x0101) == Some(6048) {
+            if i.get_u32(0x0100) == Some(4032) && i.get_u32(0x0101) == Some(3024) {
                 found_dims = true;
             }
         });
     }
     assert!(
         found_dims,
-        "Exact dimensions 8064x6048 not found in any IFD"
+        "Exact dimensions 4032x3024 not found in any IFD"
     );
 
     // 4. Boundaries Test (Safety): strip/tile extents stay inside the file.

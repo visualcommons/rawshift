@@ -28,7 +28,7 @@ pub use crate::core::image::{CfaPattern, RawImage, Rect, XTransPattern};
 pub use crate::core::metadata::{
     CameraInfo, DateTimeInfo, DngCalibrationInfo, DngColorInfo, DngProfileInfo, ExifInfo,
     ExtractMetadata, GpsInfo, ImageInfo, ImageMetadata, MetadataEntry, MetadataKey,
-    MetadataNamespace, MetadataValue,
+    MetadataNamespace, MetadataValue, SonyCorrectionParams, SonyLensCorrection,
 };
 pub use crate::core::{
     CodecDirection, CodecId, CodecInfo, ColorDescription, Dimensions, IccProfile, RgbImage,

@@ -31,7 +31,8 @@
 //! ## Supported Formats
 //!
 //! ### RAW Formats (full pipeline)
-//! - Sony ARW (v1–v5)
+//! - Sony ARW (lossless, uncompressed, and lossy ARW 2; not ARW 1, ARW 6, M/S
+//!   sizes, or pixel shift)
 //! - Adobe DNG (v1.7, including Apple ProRAW)
 //! - Canon CR2
 //! - Canon CR3 (metadata + format detection; pixel decode pending CRX codec)
