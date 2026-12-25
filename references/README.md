@@ -6,14 +6,15 @@ whose `README.md` stands on its own.
 
 | Family | Covers | rawshift pixel decode today |
 | --- | --- | --- |
-| [Sony ARW](sony-arw/README.md) | ARW 1.0 to 6.0, SR2, SRF | Lossless compressed only |
+| [Sony ARW](sony-arw/README.md) | ARW 1.0 to 6.0, SR2, SRF | Lossless compressed, uncompressed, and ARW 2 lossy |
 | [Canon CR2](canon-cr2/README.md) | CR2, sRaw/mRaw, Dual Pixel RAW | Incomplete: slices and components are not laid out correctly |
 | [Canon CR3](canon-cr3/README.md) | CR3, the CRX codec, C-RAW | None, metadata only |
 | [Canon CRW](canon-crw/README.md) | CRW (CIFF) | None |
 | [Fujifilm RAF](fujifilm-raf/README.md) | RAF, compressed and uncompressed | Incomplete, does not follow the documented layout |
 | [Nikon NEF](nikon-nef/README.md) | NEF, sNEF, High Efficiency | Unpacked 16-bit little-endian only |
 
-The last column was read from the source at commit `cf33081`. Only Sony ARW has
+The last column was read from the source at commit `cf33081`, and for Sony ARW with
+[rawshift#63](https://github.com/visualcommons/rawshift/issues/63). Only Sony ARW has
 real sample files in the test fixtures, so no other row has been confirmed
 against a camera file.
 

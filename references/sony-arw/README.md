@@ -48,10 +48,16 @@ Element 0 of `0x7032`, `0x7035`, and `0x7037` is the number of values that
 follow. Ignore everything after them: the padding is not always zero. In an
 ILCE-6700 file `0x7037` has count 11 and then repeats its last value, 704, in the
 five spare slots, while `0x7032` is padded with zeros. Vignetting and distortion have
-one value per knot: 11 on APS-C and 16 on full frame. Chromatic aberration has
-two values per knot, all red values and then all blue. The MakerNote copies
-(`0x064a`, `0x066a`, `0x06ca`) omit the count. The count and layout were observed
-in that same ILCE-6700 file ([rawshift#63]). How to scale the values is `ARW-3`.
+one value per knot: 11 on APS-C and 16 on full frame. The recorded area decides,
+not the body: two files from an ILCE-7M4, a full-frame body, in its APS-C crop also
+have 11. Chromatic aberration has two values per knot, all red values and then all
+blue, and its count covers both. The MakerNote copies (`0x064a`, `0x066a`, `0x06ca`)
+omit the count. The count and layout were observed in that same ILCE-6700 file
+([rawshift#63]). How to scale the values is `ARW-3`.
+
+The mode tags are u16. [ExifTool] lists 256 off, 257 and 272 automatic, and 511 no
+parameters for `0x7031`; 0 off, 1 automatic, and 255 no parameters for `0x7034` and
+`0x7036`; and 17, automatic and fixed by the lens, for `0x7036` only.
 
 ### Encrypted metadata
 
@@ -108,7 +114,8 @@ columns. Read as a little-endian 128-bit value, from the lowest bit:
 Offsets are shifted left by the smallest `s` in 0 to 4 for which
 `0x80 << s > maximum - minimum`, and the sum is clamped to 11 bits. The result
 is doubled and mapped through a piecewise linear curve whose segments have slopes
-1, 2, 4, 8, and 16. The segment boundaries come from `0x7010`.
+1, 2, 4, 8, and 16. The segment boundaries are the values of `0x7010` divided by
+four, and the output is 14-bit. Files with other storage hold four zeros there.
 
 The loss is therefore twofold: the curve quantises highlights, and a block with
 high contrast loses the low bits of its offsets. A comment in rawspeed says one
@@ -161,10 +168,15 @@ data itself, with keys at fixed file offsets. See `sony_load_raw` in [LibRaw].
 
 ## rawshift today
 
-Checked at `cf33081`, in `crates/rawshift-image-arw/src/decoder.rs`:
+Checked with [rawshift#63], in `crates/rawshift-image-arw/src/`:
 
-- Decodes `Compression` 7 only. 1, 32766, and 32767 return `Unsupported`;
-  [rawshift#63] tracks uncompressed and ARW 2 lossy.
+- Decodes `Compression` 7, uncompressed 14-bit data (1), and ARW 2 lossy data
+  (32767 with one byte per pixel). Every sample equals LibRaw 0.22.2's in two
+  lossless ILCE-6700 files, and in one uncompressed and one lossy ILCE-7M4 file.
+- Everything else returns `Unsupported`: ARQ, unpacked 16-bit and packed 12-bit
+  data under 32767, ARW 1, lossless M and S, and ARW 6.
+- Exposes the correction modes and arrays uninterpreted, as
+  `ImageMetadata::sony_lens_correction`. The MakerNote copies are not read.
 - Takes the black level from the DNG tag `0xc61a`, or else assumes 512. It does not
   read `0x7310`.
 

@@ -45,7 +45,7 @@ current focus; video support is planned but not yet implemented (see
 Decode support spans the common compressed formats (JPEG, PNG, WebP, JXL, AVIF,
 HEIC, GIF, TIFF, SVG, PPM) plus a growing set of RAW formats, prioritised as:
 
-- Sony ARW (all variations at least up to v5.0.1)
+- Sony ARW (lossless, uncompressed, and lossy; not ARW 1, ARW 6, M/S sizes, or pixel shift)
 - Adobe DNG (up to v1.7, including what is necessary for Apple ProRAW)
 - Standard TIFF
 - Canon CR3

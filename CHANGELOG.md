@@ -84,6 +84,16 @@ All entries below are **breaking**, grouped by area.
 - DNG opcode counts and the shared IFD walk no longer reserve memory, or copy a
   value, more often than the file's own bytes allow.
 
+#### Sony ARW
+
+- `ImageMetadata` gains `sony_lens_correction`, and `ArwMetadata` gains
+  `lens_correction` and `tone_curve`. Code that lists every field of either struct
+  has to add them.
+- A lossless ARW with a missing or undecodable tile is an error. Such a tile used to
+  come out black.
+- An ARW whose storage has no decoder still fails with `RawError::Unsupported`, with
+  a message that states the compression, the size of the data, and the dimensions.
+
 #### Colour spaces
 
 - A decoded PNG, JPEG, WebP, AVIF, or HEIC is tagged with the colour space its
@@ -290,6 +300,11 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   link failure. NVIDIA is covered via the `nvidia-vaapi-driver` translation
   layer (see `docs/SUPPORT.md`). HEIC and AVIF pixel decode in
   `rawshift-image` work end-to-end on hardware through this backend.
+- *(image)* Uncompressed (`Compression` 1) and lossy (`Compression` 32767, ARW 2)
+  Sony ARW files decode, to the same sensor values as LibRaw.
+- *(image)* `ImageMetadata::sony_lens_correction` holds the vignetting, chromatic
+  aberration, and distortion arrays of an ARW, with their counts and the mode tags.
+  The coefficients are the file's own integers; rawshift does not scale them.
 - *(image)* `RawFile::format()` — the detected `RawFormat` of an opened RAW
   file (#37).
 - *(image)* `AvifFile` and `HeicFile` container APIs: open / metadata /
