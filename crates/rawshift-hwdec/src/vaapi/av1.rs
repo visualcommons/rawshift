@@ -1562,6 +1562,65 @@ mod tests {
         assert!(err.0.contains("large-scale tile"), "{}", err.0);
     }
 
+    /// Packs `(value, width)` fields MSB first, zero-padding the last byte.
+    fn pack_bits(fields: &[(u32, usize)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut pos = 0;
+        for &(value, width) in fields {
+            for shift in (0..width).rev() {
+                if pos % 8 == 0 {
+                    bytes.push(0);
+                }
+                let bit = ((value >> shift) & 1) as u8;
+                bytes[pos / 8] |= bit << (7 - pos % 8);
+                pos += 1;
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn loop_filter_deltas_update_only_flagged_entries() {
+        let fields = [
+            (10, 6), // loop_filter_level[0]
+            (11, 6), // loop_filter_level[1]
+            (12, 6), // loop_filter_level[2]
+            (13, 6), // loop_filter_level[3]
+            (5, 3),  // loop_filter_sharpness
+            (1, 1),  // loop_filter_delta_enabled
+            (1, 1),  // loop_filter_delta_update
+            // Reference deltas: update flag, then su(7) when it is set.
+            (1, 1),
+            (0x40, 7), // [0] = -64
+            (0, 1),    // [1] keeps 0
+            (1, 1),
+            (5, 7), // [2] = 5
+            (0, 1), // [3] keeps 0
+            (0, 1), // [4] keeps -1
+            (1, 1),
+            (63, 7), // [5] = 63
+            (0, 1),  // [6] keeps -1
+            (1, 1),
+            (0, 7), // [7] = 0, replacing -1
+            // Mode deltas.
+            (0, 1), // [0] keeps 0
+            (1, 1),
+            (0x7d, 7), // [1] = -3
+        ];
+        let data = pack_bits(&fields);
+        let mut r = BitReader::new(&data);
+        let mut fh = FrameHeader::default();
+        parse_loop_filter_params(&mut r, &SequenceHeader::default(), &mut fh, false).unwrap();
+
+        assert_eq!(fh.loop_filter_level, [10, 11, 12, 13]);
+        assert_eq!(fh.loop_filter_sharpness, 5);
+        assert!(fh.loop_filter_delta_enabled && fh.loop_filter_delta_update);
+        assert_eq!(fh.loop_filter_ref_deltas, [-64, 0, 5, 0, -1, 63, -1, 0]);
+        assert_eq!(fh.loop_filter_mode_deltas, [0, -3]);
+        let written: usize = fields.iter().map(|&(_, width)| width).sum();
+        assert_eq!(r.bit_pos(), written);
+    }
+
     #[test]
     fn tile_log2_matches_spec() {
         assert_eq!(tile_log2(1, 1), 0);
