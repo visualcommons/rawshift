@@ -329,9 +329,8 @@ impl Default for WebpEncodeConfig {
 /// until 10/12-bit output is wired up
 /// ([visualcommons/rawshift#13](https://github.com/visualcommons/rawshift/issues/13)).
 ///
-/// The ICC profile is written by the encoder, beside the CICP colour box;
-/// EXIF and XMP are spliced into the encoded container as ISOBMFF items by
-/// rawshift.
+/// Metadata is written by the encoder itself: the ICC profile beside the CICP
+/// colour box, and EXIF and XMP as items describing the primary image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AvifEncodeConfig {

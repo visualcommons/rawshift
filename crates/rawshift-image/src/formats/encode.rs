@@ -371,7 +371,7 @@ fn encode_avif(
 ) -> RawResult<Vec<u8>> {
     use crate::metadata::exif::ExifBuilder;
     use crate::metadata::icc::IccProfile;
-    use crate::metadata::xmp::append_xmp_to_avif;
+    use crate::metadata::xmp;
     use gamut_avif::AvifEncoder;
     use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
 
@@ -406,10 +406,25 @@ fn encode_avif(
     } else {
         AvifEncoder::lossy(cfg.quality)
     };
-    // The encoder writes the profile beside the `nclx` colour box, which
-    // decoders need to pick the YCbCr matrix.
+    // Metadata is written by the encoder itself: the profile beside the `nclx`
+    // colour box, which decoders need to pick the YCbCr matrix, and EXIF and XMP
+    // as items describing the primary image.
     if m.embed_icc {
         encoder = encoder.with_icc_profile(IccProfile::srgb().as_bytes());
+    }
+    if m.embed_exif {
+        match ExifBuilder::new(metadata).build_bytes() {
+            Ok(bytes) => encoder = encoder.with_exif(&bytes),
+            Err(e) => tracing::warn!("Failed to embed EXIF in AVIF: {e}"),
+        }
+    }
+    if m.embed_xmp
+        && let Some(packet) = &metadata.xmp
+    {
+        match xmp::validate(packet) {
+            Ok(()) => encoder = encoder.with_xmp(packet),
+            Err(e) => tracing::warn!("Failed to embed XMP in AVIF: {e}"),
+        }
     }
 
     // Encode failures are domain errors, never panics — this runs on a worker
@@ -418,25 +433,6 @@ fn encode_avif(
     encoder
         .encode_image(img, &mut avif_bytes)
         .map_err(encoding_error)?;
-
-    // EXIF is inserted into the encoded container as an `Exif` item by
-    // rawshift's own ISOBMFF muxer (`rawshift_image_metadata::isobmff`).
-    if m.embed_exif {
-        match ExifBuilder::new(metadata).append_to_avif(avif_bytes.clone()) {
-            Ok(data) => avif_bytes = data,
-            Err(e) => tracing::warn!("Failed to embed EXIF in AVIF: {e}"),
-        }
-    }
-    // XMP is not an item: it is appended after the existing boxes as a
-    // top-level `xml ` box, without going through that muxer.
-    if m.embed_xmp
-        && let Some(xmp_data) = &metadata.xmp
-    {
-        match append_xmp_to_avif(xmp_data, avif_bytes.clone()) {
-            Ok(data) => avif_bytes = data,
-            Err(e) => tracing::warn!("Failed to embed XMP in AVIF: {e}"),
-        }
-    }
 
     Ok(avif_bytes)
 }

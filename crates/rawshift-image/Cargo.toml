@@ -224,9 +224,9 @@ avif-decode = ["dep:gamut-avif", "exif", "rawshift-image-avif/decode"]
 # implementation, so the format-direction feature itself pulls the dependency.
 # Pure Rust (gamut-av1 AV1 intra + gamut-isobmff container) — 8-bit RGB,
 # lossless or lossy; 10/12-bit output is rawshift#13.
-# `exif` supplies the ExifBuilder and the `gamut-xmp` validation used when
-# splicing EXIF/XMP items into the encoded container.
-avif-encode = ["dep:gamut-avif", "exif", "rawshift-image-metadata/avif-encode", "rawshift-image-avif/encode"]
+# `exif` supplies the ExifBuilder and the XMP validation for the items the
+# encoder writes.
+avif-encode = ["dep:gamut-avif", "exif", "rawshift-image-avif/encode"]
 # HEIC decode is backed directly by gamut-heic (no tier-4 layer): container
 # parsing, metadata, and auxiliary-image enumeration always work; pixel decode
 # additionally needs a hardware HEVC decoder (`hw`/`hw-*`, see below) and

@@ -12,6 +12,5 @@ pub use rawshift_image_core::RgbImage;
 
 // Re-export IccProfile from the internal metadata module so it remains
 // publicly accessible under `core` as before the workspace split.
-// Its internals are built on `gamut_icc` (metadata-stack migration, #19);
-// the wrapper type stays so the container-append API keeps its home.
+// Its internals are built on `gamut_icc`.
 pub use rawshift_image_metadata::icc::IccProfile;
