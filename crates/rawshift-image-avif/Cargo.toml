@@ -12,6 +12,7 @@ description = "AVIF decoding for rawshift"
 rawshift-image-core = { workspace = true }
 rawshift-image-metadata = { workspace = true, features = ["exif"], optional = true }
 gamut-avif = { workspace = true }
+gamut-codec-abi = { workspace = true }
 gamut-core = { workspace = true }
 gamut-isobmff = { workspace = true }
 rawshift-hwdec = { workspace = true, optional = true }
