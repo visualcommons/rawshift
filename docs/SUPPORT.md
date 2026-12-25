@@ -99,7 +99,8 @@ for a refused budget.
 
 Of the camera RAW formats with no sample files yet, `decode_raw` reads these
 storage variants. Any other fails with `RawError::Unsupported`, and the metadata
-stays readable:
+stays readable. The exception is a CR2 of another compression whose IFD3 states no
+size, which fails to open with the same error:
 
 | Format | Decoded |
 | --- | --- |

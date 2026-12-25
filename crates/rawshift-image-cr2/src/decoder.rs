@@ -115,6 +115,14 @@ impl Slices {
     }
 }
 
+/// Refuses an `ifd` that states another compression than JPEG.
+fn check_compression(ifd: &Ifd) -> RawResult<()> {
+    match ifd::first_u32(ifd, tags::COMPRESSION) {
+        None | Some(COMPRESSION_JPEG) => Ok(()),
+        Some(other) => Err(RawError::Unsupported(format!("CR2 compression {other}"))),
+    }
+}
+
 /// Finds the sensor size, which IFD 3 may leave out.
 ///
 /// The JPEG frame states the number of samples but not always the shape: one of
@@ -232,14 +240,9 @@ impl<R: Read + Seek> Cr2File<R> {
     ///
     /// No other IFD stands in for it: the largest JPEG of the rest is the preview.
     fn raw_ifd(&self) -> RawResult<&Ifd> {
-        let ifd = self
-            .ifds
+        self.ifds
             .get(RAW_IFD)
-            .ok_or_else(|| cr2_error("Could not find raw data IFD (IFD 3)"))?;
-        match ifd::first_u32(ifd, tags::COMPRESSION) {
-            None | Some(COMPRESSION_JPEG) => Ok(ifd),
-            Some(other) => Err(RawError::Unsupported(format!("CR2 compression {other}"))),
-        }
+            .ok_or_else(|| cr2_error("Could not find raw data IFD (IFD 3)"))
     }
 
     /// Get the extracted metadata.
@@ -285,7 +288,8 @@ impl<R: Read + Seek> Cr2File<R> {
         }
 
         // The JPEG frame header states the size and depth, which the IFD may not.
-        // A file cut short still opens for its metadata if the IFD has them.
+        // A file cut short, or of another compression, still opens for its metadata
+        // if the IFD has them.
         let strip = usize::try_from(raw_data_offset)
             .ok()
             .and_then(|start| self.data.get(start..))
@@ -297,7 +301,8 @@ impl<R: Read + Seek> Cr2File<R> {
                 frame.precision,
             ),
             Err(error) => (
-                ifd::dimensions(raw_ifd).map_err(|_| error)?,
+                ifd::dimensions(raw_ifd)
+                    .map_err(|_| check_compression(raw_ifd).err().unwrap_or(error))?,
                 stated_depth.unwrap_or(14) as u8, // Canon CR2 default is 14-bit
             ),
         };
@@ -366,11 +371,15 @@ impl<R: Read + Seek> Cr2File<R> {
     /// puts its slices side by side.
     ///
     /// # Errors
-    /// [`RawError::Unsupported`] for sRaw and mRaw, which hold YCbCr.
+    /// [`RawError::Unsupported`] for sRaw and mRaw, which hold YCbCr, and for a
+    /// compression other than JPEG.
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
         let metadata = self.metadata.as_ref().cloned().ok_or_else(|| {
             RawError::Format(FormatError::Cr2("Metadata not extracted".to_string()))
         })?;
+
+        let raw_ifd = self.raw_ifd()?;
+        check_compression(raw_ifd)?;
 
         // Read the LJPEG-compressed data
         let data = ifd::read_range(
@@ -382,7 +391,7 @@ impl<R: Read + Seek> Cr2File<R> {
         if LjpegDecoder::read_frame(data)?.components.len() == 3 {
             return Err(RawError::Unsupported("CR2 sRaw or mRaw (YCbCr)".into()));
         }
-        let slices = Slices::from_ifd(self.raw_ifd()?)?;
+        let slices = Slices::from_ifd(raw_ifd)?;
         let mut pixels = LjpegDecoder::new().decode_samples(data)?;
 
         let size = metadata.sensor_size;
@@ -830,7 +839,7 @@ mod tests {
         // Slices of 6, 6, and 4 against JPEG lines of 16: no boundary lines up.
         let image = image(16 * 6);
         let stream = slice(&image, 16, &[6, 6, 4]);
-        for components in [2, 4] {
+        for components in [1, 2, 4] {
             let jpeg = encode_ljpeg(components, 16, &stream);
             let mut file = open(build_cr2(&jpeg, slices([2, 6, 4]))).unwrap();
             let raw = file.decode_raw().unwrap();
@@ -842,7 +851,7 @@ mod tests {
     #[test]
     fn without_slices_components_are_neighbours_in_a_row() {
         let image = image(8 * 4);
-        for components in [2, 4] {
+        for components in [1, 2, 4] {
             let jpeg = encode_ljpeg(components, 8, &image);
             for data in [
                 build_cr2(&jpeg, |_| {}),
@@ -904,6 +913,24 @@ mod tests {
             file.metadata().unwrap().sensor_size,
             Dimensions::new(4, 2).unwrap()
         );
+        assert!(file.decode_raw().unwrap_err().is_unsupported());
+    }
+
+    #[test]
+    fn another_compression_is_unsupported_but_opens_if_the_ifd_states_a_size() {
+        let uncompressed = |raw: &mut Ifd| raw.set(tags::COMPRESSION, Value::Short(vec![1]));
+        let result = open(build_cr2(&[0; 64], uncompressed));
+        assert!(result.unwrap_err().is_unsupported());
+
+        let mut file = open(build_cr2(&[0; 64], |raw| {
+            uncompressed(raw);
+            raw.set(tags::IMAGE_WIDTH, Value::Short(vec![8]));
+            raw.set(tags::IMAGE_LENGTH, Value::Short(vec![4]));
+        }))
+        .unwrap();
+        let metadata = file.metadata().unwrap();
+        assert_eq!(metadata.model, "Canon EOS 450D");
+        assert_eq!(metadata.sensor_size, Dimensions::new(8, 4).unwrap());
         assert!(file.decode_raw().unwrap_err().is_unsupported());
     }
 

@@ -94,7 +94,8 @@ As of [rawshift#95], in `crates/rawshift-image-cr2/src/decoder.rs`:
 - Reads the raw data from IFD3 only. The size comes from `ImageWidth` and
   `ImageLength` if they match the number of samples in the JPEG frame, and
   otherwise from the slices or the frame header. The bit depth is the frame's.
-- Returns `Unsupported` for sRaw and mRaw, after reading their metadata.
+- Returns `Unsupported` for sRaw, mRaw, and a compression other than 6, after
+  reading their metadata. With another compression, IFD3 must state the size.
 - Does not read SensorInfo or ColorData. The picture includes the masked borders,
   and black is 0 without a DNG tag.
 - Ignores IFD4 of Dual Pixel files.
