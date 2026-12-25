@@ -201,8 +201,8 @@ pub trait Demosaic {
     /// and calls [`demosaic_into`](Self::demosaic_into).
     #[must_use]
     fn demosaic(&self, raw: &RawImage) -> RgbImage {
-        let width = raw.active_area().size.width;
-        let height = raw.active_area().size.height;
+        let width = raw.active_area().size.width();
+        let height = raw.active_area().size.height();
         let mut data = vec![0u16; (width as usize) * (height as usize) * 3];
         self.demosaic_into(raw, &mut data)
             .expect("demosaic_into failed with correctly sized buffer");
@@ -232,8 +232,8 @@ pub struct NoDemosaic;
 
 impl Demosaic for NoDemosaic {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_offset = raw.active_area().origin.x as usize;
         let y_offset = raw.active_area().origin.y as usize;
         let raw_width = raw.width() as usize;

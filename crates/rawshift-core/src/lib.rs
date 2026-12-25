@@ -56,7 +56,7 @@ pub mod image;
 pub mod metadata;
 
 pub use codec::{CodecDirection, CodecId, CodecInfo, MetadataEmbedOptions};
-pub use color::{BitDepth, ColorDescription, ColourPrimaries, TransferCharacteristics};
+pub use color::{BitDepth, ColorDescription, ColorPrimaries, TransferCharacteristics};
 pub use image::{
     CfaPattern, Dimensions, Point, RawImage, RawImageBuilder, Rect, XTransPattern,
     white_level_from_bit_depth,

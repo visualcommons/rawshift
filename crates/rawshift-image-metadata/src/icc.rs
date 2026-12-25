@@ -148,7 +148,7 @@ impl IccProfile {
 fn build_srgb_profile() -> Vec<u8> {
     use gamut_icc::{
         ColorSpace, Curve, DeviceClass, IccProfile as GamutIccProfile, ProfileHeader,
-        ProfileVersion, S15Fixed16, Signature, TagData, TextDescription, U8Fixed8, XyzNumber,
+        ProfileVersion, S15Fixed16, Signature, Tag, TagData, TextDescription, U8Fixed8, XyzNumber,
     };
 
     let xyz = |x: i32, y: i32, z: i32| {
@@ -175,7 +175,7 @@ fn build_srgb_profile() -> Vec<u8> {
     let profile = GamutIccProfile {
         header,
         tags: vec![
-            (
+            Tag::new(
                 Signature(*b"desc"),
                 TagData::TextDescription(TextDescription {
                     ascii: "sRGB".into(),
@@ -185,28 +185,28 @@ fn build_srgb_profile() -> Vec<u8> {
                     macintosh: Vec::new(),
                 }),
             ),
-            (Signature(*b"cprt"), TagData::Text("Public Domain".into())),
+            Tag::new(Signature(*b"cprt"), TagData::Text("Public Domain".into())),
             // Media white point: D50 (ICC PCS standard).
-            (
+            Tag::new(
                 Signature(*b"wtpt"),
                 xyz(0x0000_F6D6, 0x0001_0000, 0x0000_D32D),
             ),
             // sRGB colorants, D50-adapted.
-            (
+            Tag::new(
                 Signature(*b"rXYZ"),
                 xyz(0x0000_6FA2, 0x0000_38F5, 0x0000_0390),
             ),
-            (
+            Tag::new(
                 Signature(*b"gXYZ"),
                 xyz(0x0000_6299, 0x0000_B786, 0x0000_1852),
             ),
-            (
+            Tag::new(
                 Signature(*b"bXYZ"),
                 xyz(0x0000_24A0, 0x0000_0F84, 0x0000_B6CF),
             ),
-            (Signature(*b"rTRC"), trc.clone()),
-            (Signature(*b"gTRC"), trc.clone()),
-            (Signature(*b"bTRC"), trc),
+            Tag::new(Signature(*b"rTRC"), trc.clone()),
+            Tag::new(Signature(*b"gTRC"), trc.clone()),
+            Tag::new(Signature(*b"bTRC"), trc),
         ],
     };
 

@@ -11,7 +11,7 @@ use std::marker::PhantomData;
 use gamut_ifd::{Ifd, Value};
 
 use rawshift_image_core::image::{
-    CfaPattern, Dimensions, RawImage, Rect, white_level_from_bit_depth,
+    CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
 };
 use rawshift_image_core::{FormatError, ParseError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
@@ -164,13 +164,7 @@ impl<R: Read + Seek> NefFile<R> {
             .ok_or_else(|| RawError::Unsupported("Could not find raw SubIFD".to_string()))?;
 
         // Extract dimensions from raw SubIFD
-        let width = ifd::first_u32(raw_ifd, tags::IMAGE_WIDTH)
-            .ok_or(RawError::Parse(ParseError::MissingTag(tags::IMAGE_WIDTH)))?;
-
-        let height = ifd::first_u32(raw_ifd, tags::IMAGE_LENGTH)
-            .ok_or(RawError::Parse(ParseError::MissingTag(tags::IMAGE_LENGTH)))?;
-
-        let sensor_size = Dimensions { width, height };
+        let sensor_size = ifd::dimensions(raw_ifd)?;
 
         // Extract bit depth (first element; NEF stores one value per sample)
         let bit_depth = ifd::first_u32(raw_ifd, tags::BITS_PER_SAMPLE).unwrap_or(14) as u8;
@@ -187,7 +181,7 @@ impl<R: Read + Seek> NefFile<R> {
             .unwrap_or(CfaPattern::Rggb);
 
         // Extract crop/active area (Nikon uses standard TIFF; no DNG tags typically)
-        let active_area = Rect::from_coords(0, 0, width, height);
+        let active_area = Rect::new(Point::ORIGIN, sensor_size);
 
         // Extract black levels
         // Nikon stores black levels in MakerNote (tag 0x0004), but we use a reasonable default.
@@ -241,14 +235,6 @@ impl<R: Read + Seek> NefFile<R> {
             ))));
         }
 
-        // Check for valid dimensions
-        if metadata.sensor_size.width == 0 || metadata.sensor_size.height == 0 {
-            return Err(RawError::Parse(ParseError::InvalidDimensions {
-                width: metadata.sensor_size.width,
-                height: metadata.sensor_size.height,
-            }));
-        }
-
         // Check for raw data
         if metadata.raw_data_offset == 0 || metadata.raw_data_size == 0 {
             return Err(RawError::Unsupported("No raw data found".to_string()));
@@ -295,8 +281,8 @@ impl<R: Read + Seek> NefFile<R> {
             // Uncompressed: raw u16 values directly in the strip
             1 => {
                 let data = self.read_raw_data()?;
-                let width = metadata.sensor_size.width as usize;
-                let height = metadata.sensor_size.height as usize;
+                let width = metadata.sensor_size.width() as usize;
+                let height = metadata.sensor_size.height() as usize;
                 let expected_pixels = width * height;
 
                 // Parse as u16 values (little-endian for most Nikon)
@@ -335,7 +321,7 @@ impl<R: Read + Seek> NefFile<R> {
 
                 let data = self.read_raw_data()?;
                 let mut decoder = LjpegDecoder::new();
-                decoder.set_dimensions(metadata.sensor_size.width, metadata.sensor_size.height);
+                decoder.set_dimensions(metadata.sensor_size.width(), metadata.sensor_size.height());
                 let output = decoder.decode(&data)?;
 
                 let expected_pixels = metadata
@@ -400,7 +386,8 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for NefFile<R> {
                     .unwrap_or_default(),
                 white_level: m.map(|x| x.white_level as u32),
                 default_crop_origin: m.map(|x| (x.active_area.origin.x, x.active_area.origin.y)),
-                default_crop_size: m.map(|x| (x.active_area.size.width, x.active_area.size.height)),
+                default_crop_size: m
+                    .map(|x| (x.active_area.size.width(), x.active_area.size.height())),
             },
             xmp: None,
             icc_profile: None,
@@ -466,11 +453,8 @@ mod tests {
         let meta = NefMetadata {
             make: "NIKON CORPORATION".to_string(),
             model: "NIKON Z8".to_string(),
-            sensor_size: Dimensions {
-                width: 8256,
-                height: 5504,
-            },
-            active_area: Rect::from_coords(0, 0, 8256, 5504),
+            sensor_size: Dimensions::new(8256, 5504).unwrap(),
+            active_area: Rect::from_coords(0, 0, 8256, 5504).unwrap(),
             bit_depth: 14,
             cfa_pattern: CfaPattern::Rggb,
             black_levels: [300, 300, 300, 300],
@@ -485,8 +469,8 @@ mod tests {
         assert_eq!(meta.bit_depth, 14);
         assert_eq!(meta.cfa_pattern, CfaPattern::Rggb);
         assert_eq!(meta.compression, 34713);
-        assert_eq!(meta.sensor_size.width, 8256);
-        assert_eq!(meta.sensor_size.height, 5504);
+        assert_eq!(meta.sensor_size.width(), 8256);
+        assert_eq!(meta.sensor_size.height(), 5504);
     }
 
     #[test]

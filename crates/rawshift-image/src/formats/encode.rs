@@ -273,7 +273,7 @@ fn encode_jpeg(
         // Validate the packet with gamut-xmp before embedding, so a malformed
         // payload is skipped (with a warning) instead of spliced into the
         // output — the same contract the previous muxer enforced.
-        match gamut_xmp::XmpMeta::from_packet(xmp_data) {
+        match gamut_xmp::XmpMeta::parse(xmp_data) {
             Ok(_) => encoder = encoder.with_xmp(xmp_data),
             Err(e) => tracing::warn!("Failed to embed XMP in JPEG (invalid packet): {e}"),
         }

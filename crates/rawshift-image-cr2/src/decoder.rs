@@ -24,7 +24,7 @@ use std::marker::PhantomData;
 use gamut_ifd::{Ifd, Value};
 
 use rawshift_image_core::image::{
-    CfaPattern, Dimensions, RawImage, Rect, white_level_from_bit_depth,
+    CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
 };
 use rawshift_image_core::{FormatError, ParseError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
@@ -191,13 +191,7 @@ impl<R: Read + Seek> Cr2File<R> {
         })?;
 
         // Extract dimensions from raw IFD
-        let width = ifd::first_u32(raw_ifd, tags::IMAGE_WIDTH)
-            .ok_or(RawError::Parse(ParseError::MissingTag(tags::IMAGE_WIDTH)))?;
-
-        let height = ifd::first_u32(raw_ifd, tags::IMAGE_LENGTH)
-            .ok_or(RawError::Parse(ParseError::MissingTag(tags::IMAGE_LENGTH)))?;
-
-        let sensor_size = Dimensions { width, height };
+        let sensor_size = ifd::dimensions(raw_ifd)?;
 
         // Extract bit depth
         let bit_depth = raw_ifd
@@ -214,7 +208,7 @@ impl<R: Read + Seek> Cr2File<R> {
             .unwrap_or(CfaPattern::Rggb);
 
         // Use full sensor size as active area (CR2 doesn't typically have an ActiveArea tag)
-        let active_area = Rect::from_coords(0, 0, width, height);
+        let active_area = Rect::new(Point::ORIGIN, sensor_size);
 
         // Extract black level (try DNG-style BlackLevel tag 0xC61A, synthesize if absent)
         let black_levels = if let Some(value) = raw_ifd.get(tags::BLACK_LEVEL) {
@@ -299,7 +293,7 @@ impl<R: Read + Seek> Cr2File<R> {
         // Decode with LJPEG decoder
         use rawshift_image_ljpeg::LjpegDecoder;
         let mut decoder = LjpegDecoder::new();
-        decoder.set_dimensions(metadata.sensor_size.width, metadata.sensor_size.height);
+        decoder.set_dimensions(metadata.sensor_size.width(), metadata.sensor_size.height());
 
         let pixels = decoder.decode(data)?;
 
@@ -312,8 +306,8 @@ impl<R: Read + Seek> Cr2File<R> {
                 "Decoded {} pixels, expected {} ({}x{})",
                 pixels.len(),
                 expected,
-                metadata.sensor_size.width,
-                metadata.sensor_size.height,
+                metadata.sensor_size.width(),
+                metadata.sensor_size.height(),
             ))));
         }
 
@@ -383,7 +377,8 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for Cr2File<R> {
                     .unwrap_or_default(),
                 white_level: m.map(|x| x.white_level as u32),
                 default_crop_origin: m.map(|x| (x.active_area.origin.x, x.active_area.origin.y)),
-                default_crop_size: m.map(|x| (x.active_area.size.width, x.active_area.size.height)),
+                default_crop_size: m
+                    .map(|x| (x.active_area.size.width(), x.active_area.size.height())),
             },
             xmp: None,
             icc_profile: None,
@@ -483,11 +478,8 @@ mod tests {
         let meta = Cr2Metadata {
             make: "Canon".to_string(),
             model: "Canon EOS 5D Mark III".to_string(),
-            sensor_size: Dimensions {
-                width: 5760,
-                height: 3840,
-            },
-            active_area: Rect::from_coords(0, 0, 5760, 3840),
+            sensor_size: Dimensions::new(5760, 3840).unwrap(),
+            active_area: Rect::from_coords(0, 0, 5760, 3840).unwrap(),
             bit_depth: 14,
             cfa_pattern: CfaPattern::Rggb,
             black_levels: [2048, 2048, 2048, 2048],
@@ -498,8 +490,8 @@ mod tests {
 
         assert_eq!(meta.make, "Canon");
         assert_eq!(meta.model, "Canon EOS 5D Mark III");
-        assert_eq!(meta.sensor_size.width, 5760);
-        assert_eq!(meta.sensor_size.height, 3840);
+        assert_eq!(meta.sensor_size.width(), 5760);
+        assert_eq!(meta.sensor_size.height(), 3840);
         assert_eq!(meta.bit_depth, 14);
         assert_eq!(meta.cfa_pattern, CfaPattern::Rggb);
         assert_eq!(meta.black_levels, [2048, 2048, 2048, 2048]);

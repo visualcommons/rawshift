@@ -23,6 +23,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use gamut_ifd::{ByteOrder, Ifd, Value, Variant, read_ifd_at};
 
+use rawshift_core::Dimensions;
 use rawshift_core::metadata::{DateTimeInfo, ExifInfo, GpsInfo, SRational, URational};
 use rawshift_image_core::{ParseError, RawError, RawResult};
 
@@ -263,6 +264,18 @@ pub fn first_u32(ifd: &Ifd, tag: u16) -> Option<u32> {
     }
 }
 
+/// Reads the pixel dimensions `ifd` declares in `ImageWidth`/`ImageLength`.
+///
+/// # Errors
+/// [`ParseError::MissingTag`] when either tag is absent, and
+/// [`ParseError::InvalidDimensions`] when either is zero.
+pub fn dimensions(ifd: &Ifd) -> RawResult<Dimensions> {
+    let side = |tag| first_u32(ifd, tag).ok_or(RawError::Parse(ParseError::MissingTag(tag)));
+    let (width, height) = (side(tags::IMAGE_WIDTH)?, side(tags::IMAGE_LENGTH)?);
+    Dimensions::new(width, height)
+        .map_err(|_| RawError::Parse(ParseError::InvalidDimensions { width, height }))
+}
+
 /// Borrows `len` bytes at `offset` of `data`, or reports the out-of-bounds
 /// access as [`ParseError::OffsetOutOfBounds`].
 pub fn read_range(data: &[u8], offset: u64, len: usize) -> RawResult<&[u8]> {
@@ -452,12 +465,35 @@ mod tests {
         ifd0.set_sub_ifd(tags::SUB_IFDS, vec![raw]);
         ifd0.set_sub_ifd(tags::EXIF_IFD_POINTER, vec![exif]);
 
-        write(&TiffFile {
-            order: ByteOrder::LittleEndian,
-            variant: Variant::Classic,
-            ifds: vec![ifd0],
-        })
+        write(&TiffFile::new(
+            ByteOrder::LittleEndian,
+            Variant::Classic,
+            vec![ifd0],
+        ))
         .expect("write")
+    }
+
+    #[test]
+    fn dimensions_rejects_missing_and_zero_sides() {
+        let mut ifd = Ifd::new();
+        ifd.set(tags::IMAGE_WIDTH, Value::Short(vec![6656]));
+        assert!(matches!(
+            dimensions(&ifd),
+            Err(RawError::Parse(ParseError::MissingTag(tags::IMAGE_LENGTH)))
+        ));
+        ifd.set(tags::IMAGE_LENGTH, Value::Short(vec![0]));
+        assert!(matches!(
+            dimensions(&ifd),
+            Err(RawError::Parse(ParseError::InvalidDimensions {
+                width: 6656,
+                height: 0
+            }))
+        ));
+        ifd.set(tags::IMAGE_LENGTH, Value::Short(vec![4608]));
+        assert_eq!(
+            dimensions(&ifd).unwrap(),
+            Dimensions::new(6656, 4608).unwrap()
+        );
     }
 
     #[test]
@@ -491,11 +527,11 @@ mod tests {
         let mut ifd0 = Ifd::new();
         ifd0.set(tags::MAKE, Value::Ascii("SONY".to_owned()));
         ifd0.set(tags::SUB_IFDS, Value::Long(vec![0xFFFF_0000]));
-        let data = write(&TiffFile {
-            order: ByteOrder::LittleEndian,
-            variant: Variant::Classic,
-            ifds: vec![ifd0],
-        })
+        let data = write(&TiffFile::new(
+            ByteOrder::LittleEndian,
+            Variant::Classic,
+            vec![ifd0],
+        ))
         .expect("write");
 
         let tree = parse_tree(&data, "test").expect("parse survives bad child");

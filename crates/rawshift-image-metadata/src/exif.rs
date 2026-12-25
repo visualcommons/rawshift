@@ -11,7 +11,9 @@
 //! the remaining container surgery migrates behind the gamut codec boundaries
 //! with the per-format codec issues.
 
-use gamut_exif::{ByteOrder, Exif, ExifTag, ExifWriter, Ifd, Value};
+use gamut_exif::{
+    AltitudeRef, ByteOrder, Exif, ExifTag, ExifWriter, Ifd, LatitudeRef, LongitudeRef, Value,
+};
 use rawshift_core::metadata::ImageMetadata;
 
 /// Error type for EXIF operations.
@@ -225,7 +227,7 @@ impl<'a> ExifBuilder<'a> {
     pub fn build_bytes(&self) -> Result<Vec<u8>, ExifError> {
         let exif = self.build();
         ExifWriter::new()
-            .marker(false)
+            .with_marker(false)
             .write(&exif)
             .map_err(|e| ExifError::Serialization(e.to_string()))
     }
@@ -351,16 +353,25 @@ impl ExifParser {
             if let Some(lat) = gps.latitude {
                 md.gps.latitude =
                     Some([to_ur(lat.degrees), to_ur(lat.minutes), to_ur(lat.seconds)]);
-                md.gps.latitude_ref = Some(gps_reference_char(lat.reference));
+                md.gps.latitude_ref = Some(match lat.reference {
+                    LatitudeRef::North => 'N',
+                    LatitudeRef::South => 'S',
+                });
             }
             if let Some(lon) = gps.longitude {
                 md.gps.longitude =
                     Some([to_ur(lon.degrees), to_ur(lon.minutes), to_ur(lon.seconds)]);
-                md.gps.longitude_ref = Some(gps_reference_char(lon.reference));
+                md.gps.longitude_ref = Some(match lon.reference {
+                    LongitudeRef::East => 'E',
+                    LongitudeRef::West => 'W',
+                });
             }
             if let Some(alt) = gps.altitude {
                 md.gps.altitude = Some(to_ur(alt.meters));
-                md.gps.altitude_ref = Some(u8::from(alt.below_sea_level));
+                md.gps.altitude_ref = Some(match alt.reference {
+                    AltitudeRef::AboveEllipsoid | AltitudeRef::AboveSeaLevel => 0,
+                    AltitudeRef::BelowEllipsoid | AltitudeRef::BelowSeaLevel => 1,
+                });
             }
         }
         if let Some(gps_ifd) = exif.gps_ifd() {
@@ -414,16 +425,6 @@ impl ExifParser {
                 md.insert(key, exif_value_to_metadata(&field.value));
             }
         }
-    }
-}
-
-/// `N`/`S`/`E`/`W` for a typed GPS hemisphere reference.
-fn gps_reference_char(reference: gamut_exif::GpsReference) -> char {
-    match reference {
-        gamut_exif::GpsReference::North => 'N',
-        gamut_exif::GpsReference::South => 'S',
-        gamut_exif::GpsReference::East => 'E',
-        gamut_exif::GpsReference::West => 'W',
     }
 }
 

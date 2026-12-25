@@ -35,9 +35,9 @@ impl From<std::io::Error> for XmpError {
 ///
 /// Rejecting malformed packets here keeps garbage out of the output
 /// containers; a payload that round-trips through
-/// [`gamut_xmp::XmpMeta::from_packet`] is embeddable.
+/// [`gamut_xmp::XmpMeta::parse`] is embeddable.
 fn validate_xmp(xmp_bytes: &[u8]) -> Result<(), XmpError> {
-    gamut_xmp::XmpMeta::from_packet(xmp_bytes)
+    gamut_xmp::XmpMeta::parse(xmp_bytes)
         .map(|_| ())
         .map_err(|e| XmpError::Invalid(e.to_string()))
 }

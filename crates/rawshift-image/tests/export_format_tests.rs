@@ -345,7 +345,7 @@ mod webp_tests {
         let mut xmp = gamut_xmp::XmpMeta::new();
         xmp.set_text(gamut_xmp::WellKnownNs::Xmp.uri(), "CreatorTool", "rawshift");
         let meta = ImageMetadata {
-            xmp: Some(xmp.to_packet()),
+            xmp: Some(xmp.to_bytes()),
             ..Default::default()
         };
 
@@ -375,7 +375,7 @@ mod webp_tests {
                 iso: Some(320),
                 ..Default::default()
             },
-            xmp: Some(xmp.to_packet()),
+            xmp: Some(xmp.to_bytes()),
             ..Default::default()
         };
         let encoded = encode_rgb_image_to_vec(

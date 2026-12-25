@@ -729,7 +729,7 @@ fn probe_png(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
     }
     let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
     let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-    Ok((Dimensions { width, height }, Some(data[24])))
+    Ok((Dimensions::new(width, height).unwrap(), Some(data[24])))
 }
 
 /// JPEG: read the frame header (gamut-jpeg's header-only `info` — no entropy
@@ -738,10 +738,7 @@ fn probe_png(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
 fn probe_jpeg(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
     let info = gamut_jpeg::info(data).map_err(|e| probe_err("JPEG", e.to_string()))?;
     Ok((
-        Dimensions {
-            width: info.width,
-            height: info.height,
-        },
+        Dimensions::new(info.width, info.height).unwrap(),
         Some(info.precision),
     ))
 }
@@ -778,7 +775,7 @@ fn probe_jpeg(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
             let precision = data[i + 4];
             let height = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
             let width = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
-            return Ok((Dimensions { width, height }, Some(precision)));
+            return Ok((Dimensions::new(width, height).unwrap(), Some(precision)));
         }
         // Any other marker carries a big-endian u16 length (incl. the 2 length
         // bytes) — skip past it.
@@ -798,7 +795,7 @@ fn probe_gif(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
     }
     let width = u16::from_le_bytes([data[6], data[7]]) as u32;
     let height = u16::from_le_bytes([data[8], data[9]]) as u32;
-    Ok((Dimensions { width, height }, Some(8)))
+    Ok((Dimensions::new(width, height).unwrap(), Some(8)))
 }
 
 /// WebP: dimensions live in the first RIFF chunk (`VP8X`, `VP8 ` or `VP8L`).
@@ -811,20 +808,20 @@ fn probe_webp(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
         b"VP8X" => {
             let width = 1 + u32::from_le_bytes([data[24], data[25], data[26], 0]);
             let height = 1 + u32::from_le_bytes([data[27], data[28], data[29], 0]);
-            Ok((Dimensions { width, height }, Some(8)))
+            Ok((Dimensions::new(width, height).unwrap(), Some(8)))
         }
         b"VP8 " => {
             // Lossy: 3-byte frame tag, 3-byte start code, then 14-bit w/h.
             let width = u16::from_le_bytes([data[26], data[27]]) as u32 & 0x3FFF;
             let height = u16::from_le_bytes([data[28], data[29]]) as u32 & 0x3FFF;
-            Ok((Dimensions { width, height }, Some(8)))
+            Ok((Dimensions::new(width, height).unwrap(), Some(8)))
         }
         b"VP8L" => {
             // Lossless: 1 signature byte, then 14-bit (w-1) and 14-bit (h-1).
             let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
             let width = (bits & 0x3FFF) + 1;
             let height = ((bits >> 14) & 0x3FFF) + 1;
-            Ok((Dimensions { width, height }, Some(8)))
+            Ok((Dimensions::new(width, height).unwrap(), Some(8)))
         }
         _ => Err(probe_err("WebP", "unrecognized WebP chunk")),
     }
@@ -881,13 +878,7 @@ fn probe_tiff(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
         }
     }
     match (width, height) {
-        (Some(w), Some(h)) => Ok((
-            Dimensions {
-                width: w,
-                height: h,
-            },
-            None,
-        )),
+        (Some(w), Some(h)) => Ok((Dimensions::new(w, h).unwrap(), None)),
         _ => Err(probe_err("TIFF", "ImageWidth/ImageLength not found")),
     }
 }
@@ -911,13 +902,7 @@ fn probe_isobmff(data: &[u8], format: &'static str) -> RawResult<(Dimensions, Op
         i += 1;
     }
     match best {
-        Some((w, h)) => Ok((
-            Dimensions {
-                width: w,
-                height: h,
-            },
-            None,
-        )),
+        Some((w, h)) => Ok((Dimensions::new(w, h).unwrap(), None)),
         None => Err(probe_err(format, "no `ispe` box found")),
     }
 }
@@ -957,13 +942,7 @@ fn probe_ppm(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
                 .get(2)
                 .and_then(|&t| parse(t))
                 .map(|maxval| if maxval > 255 { 16u8 } else { 8 });
-            Ok((
-                Dimensions {
-                    width: w,
-                    height: h,
-                },
-                bits,
-            ))
+            Ok((Dimensions::new(w, h).unwrap(), bits))
         }
         _ => Err(probe_err("PPM", "could not read width/height")),
     }

@@ -32,7 +32,7 @@ mod tests {
     use crate::core::image::{CfaPattern, Dimensions, Rect};
 
     fn make_raw(width: u32, height: u32, data: Vec<u16>, black_levels: [u16; 4]) -> RawImage {
-        let size = Dimensions { width, height };
+        let size = Dimensions::new(width, height).unwrap();
         let active = Rect::from_coords(0, 0, width, height);
         let mut raw = RawImage::new(size, active, 14, CfaPattern::Rggb);
         raw.data = data;

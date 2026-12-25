@@ -200,7 +200,7 @@ mod tests {
     use crate::core::image::{CfaPattern, Dimensions, Rect};
 
     fn create_test_raw_image(width: u32, height: u32, pattern: CfaPattern) -> RawImage {
-        let size = Dimensions { width, height };
+        let size = Dimensions::new(width, height).unwrap();
         let active = Rect::from_coords(0, 0, width, height);
         RawImage::new(size, active, 14, pattern)
     }

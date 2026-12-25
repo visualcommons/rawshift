@@ -14,7 +14,7 @@ use gamut_dng::{DecodedDng, DngDecoder, RawLevels, RawPhotometry, RawTag};
 use gamut_ifd::{Ifd, Value};
 
 use rawshift_image_core::RgbImage;
-use rawshift_image_core::image::{CfaPattern, Dimensions, RawImage, Rect};
+use rawshift_image_core::image::{CfaPattern, Dimensions, Point, RawImage, Rect};
 use rawshift_image_core::{RawError, RawResult};
 use rawshift_image_ifd as ifd;
 use rawshift_image_ifd::tags;
@@ -201,11 +201,8 @@ impl<R: Read + Seek> DngFile<R> {
             make,
             model,
             unique_camera_model: profile.unique_camera_model().to_string(),
-            sensor_size: Dimensions {
-                width: raw.dimensions().width,
-                height: raw.dimensions().height,
-            },
-            active_area: raw.active_area().map(active_area_rect),
+            sensor_size: raw.dimensions(),
+            active_area: raw.active_area().and_then(active_area_rect),
             default_crop_origin: raw.default_crop().map(|(o, _)| (o[0], o[1])),
             default_crop_size: raw.default_crop().map(|(_, s)| (s[0], s[1])),
             bit_depth: raw.bits_per_sample() as u8,
@@ -280,11 +277,11 @@ impl<R: Read + Seek> DngFile<R> {
             apply_linearization(&mut samples, table);
         }
 
-        let width = raw.dimensions().width;
-        let height = raw.dimensions().height;
+        let width = raw.dimensions().width();
+        let height = raw.dimensions().height();
         let active_area = metadata
             .active_area
-            .unwrap_or(Rect::from_coords(0, 0, width, height));
+            .unwrap_or(Rect::new(Point::ORIGIN, raw.dimensions()));
         let cfa_pattern = metadata.cfa_pattern.unwrap_or(CfaPattern::Rggb);
 
         // If a linearization table is applied, the effective bit depth is
@@ -307,8 +304,8 @@ impl<R: Read + Seek> DngFile<R> {
         if let Some(be) = metadata.baseline_exposure {
             builder = builder.baseline_exposure(be);
         }
-        if let Some(crop) = raw.default_crop() {
-            builder = builder.default_crop(default_crop_rect(crop));
+        if let Some(crop) = raw.default_crop().and_then(default_crop_rect) {
+            builder = builder.default_crop(crop);
         }
         Ok(builder.build())
     }
@@ -335,14 +332,13 @@ impl<R: Read + Seek> DngFile<R> {
             .as_ref()
             .ok_or_else(|| RawError::Unsupported("Metadata not extracted".to_string()))?;
 
-        let width = raw.dimensions().width as usize;
-        let height = raw.dimensions().height as usize;
-        let active_area =
-            metadata
-                .active_area
-                .unwrap_or(Rect::from_coords(0, 0, width as u32, height as u32));
-        let out_width = active_area.size.width as usize;
-        let out_height = active_area.size.height as usize;
+        let width = raw.dimensions().width() as usize;
+        let height = raw.dimensions().height() as usize;
+        let active_area = metadata
+            .active_area
+            .unwrap_or(Rect::new(Point::ORIGIN, raw.dimensions()));
+        let out_width = active_area.size.width() as usize;
+        let out_height = active_area.size.height() as usize;
         let offset_x = active_area.origin.x as usize;
         let offset_y = active_area.origin.y as usize;
 
@@ -377,7 +373,7 @@ impl<R: Read + Seek> DngFile<R> {
 
         let mut image = RgbImage::new(out_width as u32, out_height as u32, output)?;
         image.set_baseline_exposure(metadata.baseline_exposure);
-        image.set_default_crop(raw.default_crop().map(default_crop_rect));
+        image.set_default_crop(raw.default_crop().and_then(default_crop_rect));
 
         // Apply OpcodeList2 — defined as corrections applied to linear raw
         // (post-demosaic) data. This is where GainMap (lens shading
@@ -434,8 +430,9 @@ fn white_level_u16(levels: &RawLevels) -> u16 {
         .unwrap_or(u16::MAX)
 }
 
-/// Maps a DNG `ActiveArea` `[top, left, bottom, right]` to a [`Rect`].
-fn active_area_rect(area: [u32; 4]) -> Rect {
+/// Maps a DNG `ActiveArea` `[top, left, bottom, right]` to a [`Rect`], or
+/// `None` when it is empty.
+fn active_area_rect(area: [u32; 4]) -> Option<Rect> {
     let [top, left, bottom, right] = area;
     Rect::from_coords(
         left,
@@ -445,8 +442,9 @@ fn active_area_rect(area: [u32; 4]) -> Rect {
     )
 }
 
-/// Maps a DNG default crop `(origin, size)` to a [`Rect`].
-fn default_crop_rect(crop: ([u32; 2], [u32; 2])) -> Rect {
+/// Maps a DNG default crop `(origin, size)` to a [`Rect`], or `None` when it is
+/// empty.
+fn default_crop_rect(crop: ([u32; 2], [u32; 2])) -> Option<Rect> {
     let (origin, size) = crop;
     Rect::from_coords(origin[0], origin[1], size[0], size[1])
 }
@@ -688,8 +686,8 @@ mod tests {
         let dng = DngFile::parse(Cursor::new(dng_bytes)).unwrap();
         let meta = dng.metadata().unwrap();
 
-        assert_eq!(meta.sensor_size.width, width);
-        assert_eq!(meta.sensor_size.height, height);
+        assert_eq!(meta.sensor_size.width(), width);
+        assert_eq!(meta.sensor_size.height(), height);
         assert_eq!(meta.compression, 1);
         assert_eq!(meta.photometric_interpretation, 32803);
         assert!(!meta.is_linear_raw);
@@ -719,8 +717,8 @@ mod tests {
         let mut dng = DngFile::parse(Cursor::new(dng_bytes)).unwrap();
         let raw_image = dng.decode_raw().unwrap();
 
-        assert_eq!(raw_image.size().width, width);
-        assert_eq!(raw_image.size().height, height);
+        assert_eq!(raw_image.size().width(), width);
+        assert_eq!(raw_image.size().height(), height);
         assert_eq!(raw_image.data, pixel_data);
         // The uniform black level replicates across the 4 CFA slots.
         assert_eq!(raw_image.black_levels(), &[128, 128, 128, 128]);
@@ -775,13 +773,17 @@ mod tests {
     #[test]
     fn test_geometry_bridges() {
         // ActiveArea is [top, left, bottom, right].
-        let r = active_area_rect([10, 20, 110, 220]);
+        let r = active_area_rect([10, 20, 110, 220]).unwrap();
         assert_eq!((r.origin.x, r.origin.y), (20, 10));
-        assert_eq!((r.size.width, r.size.height), (200, 100));
+        assert_eq!((r.size.width(), r.size.height()), (200, 100));
 
-        let r = default_crop_rect(([4, 8], [100, 50]));
+        let r = default_crop_rect(([4, 8], [100, 50])).unwrap();
         assert_eq!((r.origin.x, r.origin.y), (4, 8));
-        assert_eq!((r.size.width, r.size.height), (100, 50));
+        assert_eq!((r.size.width(), r.size.height()), (100, 50));
+
+        // Empty rectangles map to nothing rather than to a zero-sized crop.
+        assert_eq!(active_area_rect([10, 20, 10, 220]), None);
+        assert_eq!(default_crop_rect(([4, 8], [0, 50])), None);
     }
 
     #[test]
@@ -823,8 +825,8 @@ mod tests {
         assert_eq!(metadata.dng_version[1], 7, "DNG minor version should be 7");
 
         // Validate dimensions (from exiftool: 8064x6048)
-        assert_eq!(metadata.sensor_size.width, 8064);
-        assert_eq!(metadata.sensor_size.height, 6048);
+        assert_eq!(metadata.sensor_size.width(), 8064);
+        assert_eq!(metadata.sensor_size.height(), 6048);
 
         // Validate compression (JPEG XL = 52546)
         assert_eq!(metadata.compression, 52546);

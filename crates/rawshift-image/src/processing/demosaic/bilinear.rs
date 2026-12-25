@@ -13,8 +13,8 @@ pub struct Bilinear;
 
 impl Demosaic for Bilinear {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width;
-        let height = raw.active_area().size.height;
+        let width = raw.active_area().size.width();
+        let height = raw.active_area().size.height();
         let x_offset = raw.active_area().origin.x;
         let y_offset = raw.active_area().origin.y;
 
@@ -236,7 +236,7 @@ mod tests {
 
     /// Create a test raw image with given dimensions and CFA pattern.
     fn create_test_raw(width: u32, height: u32, pattern: CfaPattern, value: u16) -> RawImage {
-        let size = Dimensions { width, height };
+        let size = Dimensions::new(width, height).unwrap();
         let active_area = Rect::new(Point::ORIGIN, size);
         let pixel_count = (width * height) as usize;
         RawImage::builder(size, active_area, 14, pattern)
@@ -366,10 +366,7 @@ mod tests {
     fn test_demosaic_with_active_area() {
         // Test that active_area is respected
         let raw = {
-            let size = Dimensions {
-                width: 10,
-                height: 10,
-            };
+            let size = Dimensions::new(10, 10).unwrap();
             let active_area = Rect::from_coords(3, 3, 4, 4);
             RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
                 .white_level(16383)
@@ -434,10 +431,7 @@ mod tests {
     fn test_bilinear_with_active_area() {
         // Test various active area offsets
         let raw = {
-            let size = Dimensions {
-                width: 12,
-                height: 12,
-            };
+            let size = Dimensions::new(12, 12).unwrap();
             let active_area = Rect::from_coords(2, 4, 6, 6);
             RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
                 .white_level(16383)
@@ -473,7 +467,7 @@ mod tests {
         // green channel in the output, since bilinear averages neighbors.
         let width = 8u32;
         let height = 4u32;
-        let size = Dimensions { width, height };
+        let size = Dimensions::new(width, height).unwrap();
         let active_area = Rect::new(Point::ORIGIN, size);
 
         // Fill with a horizontal gradient: pixel value increases with x

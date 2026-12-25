@@ -20,10 +20,7 @@ fn bench_raw_image_creation(c: &mut Criterion) {
     for &(w, h) in &[(1000, 1000), (4000, 3000), (8000, 6000)] {
         group.bench_function(format!("{}x{}", w, h), |b| {
             b.iter(|| {
-                let size = Dimensions {
-                    width: w,
-                    height: h,
-                };
+                let size = Dimensions::new(w, h).unwrap();
                 let area = Rect::new(Point::ORIGIN, size);
                 RawImage::new(size, area, 14, CfaPattern::Rggb)
             });
@@ -35,10 +32,7 @@ fn bench_raw_image_creation(c: &mut Criterion) {
 
 /// Benchmark pixel access patterns.
 fn bench_pixel_access(c: &mut Criterion) {
-    let size = Dimensions {
-        width: 4000,
-        height: 3000,
-    };
+    let size = Dimensions::new(4000, 3000).unwrap();
     let area = Rect::new(Point::ORIGIN, size);
     let raw = RawImage::new(size, area, 14, CfaPattern::Rggb);
 

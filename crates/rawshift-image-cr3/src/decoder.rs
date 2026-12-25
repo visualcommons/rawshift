@@ -25,7 +25,7 @@ use gamut_ifd::{IfdReader, Value};
 use tracing::instrument;
 
 use rawshift_image_core::image::{
-    CfaPattern, Dimensions, RawImage, Rect, white_level_from_bit_depth,
+    CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
 };
 use rawshift_image_core::{FormatError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
@@ -65,10 +65,10 @@ pub struct Cr3Metadata {
     pub make: String,
     /// Camera model (e.g., "Canon EOS R5")
     pub model: String,
-    /// Full sensor dimensions
-    pub sensor_size: Dimensions,
-    /// Active/crop area (full sensor size if unavailable)
-    pub active_area: Rect,
+    /// Full sensor dimensions, when a track declares them
+    pub sensor_size: Option<Dimensions>,
+    /// Active/crop area (the full sensor), when its size is known
+    pub active_area: Option<Rect>,
     /// Bits per sample (typically 14)
     pub bit_depth: u8,
     /// CFA pattern (Bayer arrangement; Canon defaults to RGGB)
@@ -295,17 +295,13 @@ impl<R: Read + Seek> Cr3File<R> {
         let (make, model, cfa_pattern_opt) = self.parse_canon_uuid_boxes(&moov_boxes)?;
 
         // Extract raw data location from trak boxes
-        let (raw_offset, raw_size, sensor_size_opt) = self.parse_trak_boxes(&moov_boxes)?;
+        let (raw_offset, raw_size, sensor_size) = self.parse_trak_boxes(&moov_boxes)?;
 
         // Choose sensible defaults
         let bit_depth: u8 = 14;
         let white_level = white_level_from_bit_depth(bit_depth);
 
-        let sensor_size = sensor_size_opt.unwrap_or(Dimensions {
-            width: 0,
-            height: 0,
-        });
-        let active_area = Rect::from_coords(0, 0, sensor_size.width, sensor_size.height);
+        let active_area = sensor_size.map(|size| Rect::new(Point::ORIGIN, size));
         let cfa_pattern = cfa_pattern_opt.unwrap_or(CfaPattern::Rggb);
 
         self.metadata = Some(Cr3Metadata {
@@ -559,11 +555,7 @@ impl<R: Read + Seek> Cr3File<R> {
             .reader
             .seek(SeekFrom::Start(entry_start + entry_size as u64));
 
-        if width > 0 && height > 0 {
-            Some(Dimensions { width, height })
-        } else {
-            None
-        }
+        Dimensions::new(width, height).ok()
     }
 
     /// Read the first 32-bit chunk offset from a `stco` box.
@@ -663,8 +655,12 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for Cr3File<R> {
                     .map(|x| x.black_levels.iter().map(|&v| v as u32).collect())
                     .unwrap_or_default(),
                 white_level: m.map(|x| x.white_level as u32),
-                default_crop_origin: m.map(|x| (x.active_area.origin.x, x.active_area.origin.y)),
-                default_crop_size: m.map(|x| (x.active_area.size.width, x.active_area.size.height)),
+                default_crop_origin: m
+                    .and_then(|x| x.active_area)
+                    .map(|a| (a.origin.x, a.origin.y)),
+                default_crop_size: m
+                    .and_then(|x| x.active_area)
+                    .map(|a| (a.size.width(), a.size.height())),
             },
             xmp: None,
             icc_profile: None,
@@ -765,10 +761,7 @@ mod tests {
         let meta = Cr3Metadata {
             make: "Canon".to_string(),
             model: "Canon EOS R5".to_string(),
-            sensor_size: Dimensions {
-                width: 8192,
-                height: 5464,
-            },
+            sensor_size: Dimensions::new(8192, 5464).ok(),
             active_area: Rect::from_coords(0, 0, 8192, 5464),
             bit_depth: 14,
             cfa_pattern: CfaPattern::Rggb,
@@ -780,8 +773,8 @@ mod tests {
 
         assert_eq!(meta.make, "Canon");
         assert_eq!(meta.model, "Canon EOS R5");
-        assert_eq!(meta.sensor_size.width, 8192);
-        assert_eq!(meta.sensor_size.height, 5464);
+        let size = meta.sensor_size.unwrap();
+        assert_eq!((size.width(), size.height()), (8192, 5464));
         assert_eq!(meta.bit_depth, 14);
         assert_eq!(meta.cfa_pattern, CfaPattern::Rggb);
         assert_eq!(meta.black_levels, [512, 512, 512, 512]);

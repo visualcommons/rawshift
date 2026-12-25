@@ -117,7 +117,7 @@ impl rawshift_image_core::ImageEncoder for Jpeg {
             encoder = encoder.with_exif(bytes);
         }
         if let Some(xmp) = metadata.xmp.as_deref()
-            && gamut_xmp::XmpMeta::from_packet(xmp).is_ok()
+            && gamut_xmp::XmpMeta::parse(xmp).is_ok()
         {
             encoder = encoder.with_xmp(xmp);
         }
