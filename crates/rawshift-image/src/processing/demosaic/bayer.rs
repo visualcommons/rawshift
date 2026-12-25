@@ -1208,7 +1208,7 @@ mod tests {
     #[test]
     fn test_amaze_with_active_area() {
         let size = Dimensions::new(30, 30).unwrap();
-        let active_area = Rect::from_coords(5, 5, 20, 20);
+        let active_area = Rect::from_coords(5, 5, 20, 20).unwrap();
         let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])
@@ -1354,7 +1354,7 @@ mod tests {
     #[test]
     fn test_lmmse_with_active_area() {
         let size = Dimensions::new(30, 30).unwrap();
-        let active_area = Rect::from_coords(5, 5, 20, 20);
+        let active_area = Rect::from_coords(5, 5, 20, 20).unwrap();
         let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])
@@ -1482,7 +1482,7 @@ mod tests {
     #[test]
     fn test_rcd_with_active_area() {
         let size = Dimensions::new(30, 30).unwrap();
-        let active_area = Rect::from_coords(5, 5, 20, 20);
+        let active_area = Rect::from_coords(5, 5, 20, 20).unwrap();
         let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])

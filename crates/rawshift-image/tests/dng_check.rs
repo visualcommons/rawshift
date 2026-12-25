@@ -1,7 +1,7 @@
 //! Structural sanity checks on a real DNG fixture, run over the gamut-ifd
 //! tree the DNG decoder is built on (results feed visualcommons/gamut#174).
 
-use gamut_ifd::{Ifd, tags};
+use gamut_ifd::{Ifd, IfdReader, tags};
 use std::fs;
 
 fn skip_if_no_test_data(filename: &str) -> bool {
@@ -44,7 +44,10 @@ fn test_dng_strategy_check() {
     let file_size = data.len() as u64;
 
     // 1. Fail Fast (Header Test): read_tree validates byte order + magic.
-    let file = gamut_ifd::read_tree(&data, tags::STANDARD_POINTER_TAGS).unwrap();
+    let file = IfdReader::open(data.as_slice())
+        .unwrap()
+        .read_tree(tags::STANDARD_POINTER_TAGS)
+        .unwrap();
     assert!(!file.ifds.is_empty(), "no IFDs parsed");
 
     // 2. Breadth First (Tag Dump)

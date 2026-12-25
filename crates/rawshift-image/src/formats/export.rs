@@ -320,18 +320,18 @@ impl Default for WebpEncodeConfig {
 /// codestream from gamut-av1 wrapped in a gamut-isobmff container).
 ///
 /// Exposes exactly gamut-avif's encoder options: lossless (the default) or
-/// lossy AV1 intra coding at identity-matrix 4:4:4, with a `0..=100` quality
-/// factor in lossy mode. The encoder takes 8-bit RGB input, so `common.bit_depth`
-/// honours `BitDepth::Eight` and `BitDepth::Sixteen` (16-bit samples are
+/// lossy AV1 intra coding, with a `0..=100` quality factor in lossy mode.
+/// Lossless codes identity-matrix 4:4:4; lossy codes BT.709 YCbCr 4:2:0. The
+/// encoder is given 8-bit RGB input, so `common.bit_depth` honours `BitDepth::Eight` and `BitDepth::Sixteen` (16-bit samples are
 /// down-converted to 8-bit, as with every 8-bit-only backend); `Ten` and
 /// `Twelve` return
 /// [`EncodeError::UnsupportedBitDepth`](crate::error::EncodeError::UnsupportedBitDepth)
-/// — high-bit-depth AVIF encode is **temporarily unavailable** pending
-/// 10/12-bit support in gamut-avif
-/// ([visualcommons/gamut#251](https://github.com/visualcommons/gamut/issues/251)).
+/// until 10/12-bit output is wired up
+/// ([visualcommons/rawshift#13](https://github.com/visualcommons/rawshift/issues/13)).
 ///
-/// EXIF / ICC / XMP metadata is spliced into the encoded container as ISOBMFF
-/// items by rawshift (gamut-avif does not emit metadata items yet).
+/// The ICC profile is written by the encoder, beside the CICP colour box;
+/// EXIF and XMP are spliced into the encoded container as ISOBMFF items by
+/// rawshift.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AvifEncodeConfig {
@@ -388,7 +388,7 @@ pub struct JxlEncodeConfig {
     /// it. Embedding EXIF or XMP switches to the container automatically;
     /// otherwise the output is a bare codestream. Default: `false`.
     pub use_container: bool,
-    /// Declared coded bit depth N (`1..=16`): 16-bit samples then carry N-bit
+    /// Declared coded bit depth N (8, 10, 12 or 16): 16-bit samples then carry N-bit
     /// code values (`0..=2^N - 1`) instead of full-range 16-bit. `None` (the
     /// default) declares the storage width.
     pub coded_bit_depth: Option<u8>,

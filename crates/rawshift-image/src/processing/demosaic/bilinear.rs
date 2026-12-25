@@ -367,7 +367,7 @@ mod tests {
         // Test that active_area is respected
         let raw = {
             let size = Dimensions::new(10, 10).unwrap();
-            let active_area = Rect::from_coords(3, 3, 4, 4);
+            let active_area = Rect::from_coords(3, 3, 4, 4).unwrap();
             RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
                 .white_level(16383)
                 .data(vec![1000u16; 100])
@@ -432,7 +432,7 @@ mod tests {
         // Test various active area offsets
         let raw = {
             let size = Dimensions::new(12, 12).unwrap();
-            let active_area = Rect::from_coords(2, 4, 6, 6);
+            let active_area = Rect::from_coords(2, 4, 6, 6).unwrap();
             RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
                 .white_level(16383)
                 .data(vec![5000u16; 144])
