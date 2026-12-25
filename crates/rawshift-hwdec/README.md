@@ -31,8 +31,8 @@ Still-picture scope:
 
 | Codec | Profiles | Output |
 | --- | --- | --- |
-| HEVC (HEIC) | Main, Main 10 — IRAP intra, 4:2:0/monochrome, tiles/WPP OK; scaling lists and range/SCC extensions are rejected with a clear error | NV12 (8-bit), P010 (10-bit) |
-| AV1 (AVIF) | Profile 0 (Main) — one intra frame, any tiling, film grain OK; profiles 1/2 and large-scale tile rejected | NV12 (8-bit), P010 (10-bit) |
+| HEVC (HEIC) | Main, Main 10 — IRAP intra, 4:2:0/monochrome, tiles/WPP OK; scaling lists and range/SCC extensions are `Unavailable` | NV12 (8-bit), P010 (10-bit) |
+| AV1 (AVIF) | Profile 0 (Main) — one intra frame, any tiling, film grain OK; profiles 1/2 and large-scale tile are `Unavailable` | NV12 (8-bit), P010 (10-bit) |
 
 ### GPU vendors — including NVIDIA
 

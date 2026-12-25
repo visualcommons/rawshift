@@ -58,9 +58,13 @@ pub(crate) mod standard;
 
 #[cfg(feature = "avif-decode")]
 pub use avif::{AvifAuxImage, AvifAuxKind, AvifFile, avif_hw_decode_available};
+#[cfg(feature = "dng-decode")]
+pub use dng::{DngChunks, DngContainer, DngFile, DngImageLayout};
 #[cfg(feature = "dng-encode")]
 pub use dng_export::{DngEncodeConfig, export_dng};
 pub use encode::{encode_rgb_image, encode_rgb_image_to_vec, encode_rgb_image_to_writer};
+/// The budget every limit-taking decoder accepts, shared with gamut.
+pub use gamut_core::DecodeLimits;
 #[cfg(feature = "heic-decode")]
 pub use heic::{HeicAuxImage, HeicAuxKind, HeicFile, heic_hw_decode_available};
 pub use registry::{available_decoders, available_encoders};
@@ -84,6 +88,7 @@ use {
         compute_camera_to_srgb,
     },
     export::EncodeOptions,
+    rawshift_image_core::FormatId,
     std::io::{Read, Seek, SeekFrom},
     std::path::Path,
     tracing::instrument,
@@ -135,6 +140,28 @@ impl std::fmt::Display for RawFormat {
             RawFormat::Nef => write!(f, "NEF"),
             #[cfg(feature = "raf-decode")]
             RawFormat::Raf => write!(f, "RAF"),
+        }
+    }
+}
+
+#[cfg(any_raw)]
+impl From<RawFormat> for FormatId {
+    fn from(format: RawFormat) -> Self {
+        match format {
+            #[cfg(feature = "arw-decode")]
+            RawFormat::Arw => FormatId::Arw,
+            #[cfg(feature = "cr2-decode")]
+            RawFormat::Cr2 => FormatId::Cr2,
+            #[cfg(feature = "cr3-decode")]
+            RawFormat::Cr3 => FormatId::Cr3,
+            #[cfg(feature = "crw-decode")]
+            RawFormat::Crw => FormatId::Crw,
+            #[cfg(feature = "dng-decode")]
+            RawFormat::Dng => FormatId::Dng,
+            #[cfg(feature = "nef-decode")]
+            RawFormat::Nef => FormatId::Nef,
+            #[cfg(feature = "raf-decode")]
+            RawFormat::Raf => FormatId::Raf,
         }
     }
 }
@@ -200,9 +227,37 @@ impl<R: Read + Seek> RawFile<R> {
     /// Open and parse a RAW file, automatically detecting the format.
     ///
     /// This is the primary entry point for using valid file formats.
+    ///
+    /// A DNG's images are decoded here, within the default [`DecodeLimits`]. To
+    /// inspect one first or to set another budget, use `DngContainer` (with the
+    /// `dng-decode` feature).
     pub fn open(mut reader: R) -> RawResult<Self> {
         let format = Self::detect_format(&mut reader)?;
+        Self::parse_as(reader, format)
+    }
 
+    /// Open and parse a RAW file that must be of the family `format`.
+    ///
+    /// [`open`](Self::open) follows whatever the file says it is, so a file that
+    /// another component already judged to be, say, an ARW could still reach
+    /// the DNG reader. This refuses such a file before any reader parses it.
+    ///
+    /// # Errors
+    /// [`RawError::FormatMismatch`] when the file's own header or IFD 0 names
+    /// another family, and otherwise as [`open`](Self::open).
+    pub fn open_as(mut reader: R, format: RawFormat) -> RawResult<Self> {
+        let found = Self::detect_format(&mut reader)?;
+        if found != format {
+            return Err(RawError::FormatMismatch {
+                expected: format.into(),
+                found: found.into(),
+            });
+        }
+        Self::parse_as(reader, format)
+    }
+
+    /// Parse a file already known to be of the family `format`.
+    fn parse_as(reader: R, format: RawFormat) -> RawResult<Self> {
         match format {
             #[cfg(feature = "arw-decode")]
             RawFormat::Arw => {
@@ -635,17 +690,34 @@ impl<R: Read + Seek> RawFile<R> {
             ));
         }
 
+        // A DNGVersion in IFD 0 makes the file a DNG whatever else it carries: a
+        // converted file keeps its camera's Make, and nothing stops one from
+        // carrying the CR2 marker. An unreadable IFD 0 is reported further down.
+        #[cfg(feature = "ifd-parser")]
+        let states_dng = Self::ifd0_states_dng(reader);
+        #[cfg(feature = "ifd-parser")]
+        if matches!(states_dng, Ok(true)) {
+            #[cfg(feature = "dng-decode")]
+            return Ok(RawFormat::Dng);
+            #[cfg(not(feature = "dng-decode"))]
+            return Err(RawError::Unsupported(
+                "DNG decoding requires the `dng-decode` feature flag.".to_string(),
+            ));
+        }
+
         // CR2 detection via magic bytes at offset 8: "CR" + 0x02
-        // This is faster than parsing IFDs and more reliable.
         #[cfg(feature = "cr2-decode")]
         if cr2::is_cr2(&header) {
             return Ok(RawFormat::Cr2);
         }
 
+        #[cfg(feature = "ifd-parser")]
+        states_dng?;
+
         // Parse IFD0 (lazily, via the streaming gamut-ifd reader) to inspect
-        // the Make tag / DNGVersion presence for format detection. Each of the
-        // gating format features implies `ifd-parser`.
-        #[cfg(any(feature = "arw-decode", feature = "nef-decode", feature = "dng-decode"))]
+        // the Make tag. Each of the gating format features implies
+        // `ifd-parser`.
+        #[cfg(any(feature = "arw-decode", feature = "nef-decode"))]
         {
             use gamut_ifd::{IfdReader, StreamSource};
 
@@ -656,14 +728,7 @@ impl<R: Read + Seek> RawFile<R> {
                 .read_ifd(first)
                 .map_err(|e| RawError::gamut("detect_format: IFD0", e))?;
 
-            // Check for DNG version first - if present, it's a DNG regardless of Make
-            #[cfg(feature = "dng-decode")]
-            if ifd0.entry(ifd::tags::DNG_VERSION).is_some() {
-                return Ok(RawFormat::Dng);
-            }
-
             // Check Make tag to determine specific format
-            #[cfg(any(feature = "arw-decode", feature = "nef-decode"))]
             if let Some(make_entry) = ifd0.entry(ifd::tags::MAKE)
                 && let Ok(value) = ifd_reader.value(make_entry)
                 && let Some(make) = value.as_str()
@@ -681,10 +746,23 @@ impl<R: Read + Seek> RawFile<R> {
             }
         }
 
-        // Default to DNG for unrecognized TIFF-based formats (or return unsupported)
         Err(RawError::Unsupported(
             "Unrecognized camera manufacturer".to_string(),
         ))
+    }
+
+    /// Whether IFD 0 of a TIFF-based file carries a `DNGVersion`.
+    #[cfg(feature = "ifd-parser")]
+    fn ifd0_states_dng(reader: &mut R) -> RawResult<bool> {
+        use gamut_ifd::{IfdReader, StreamSource};
+
+        let mut ifd_reader = IfdReader::open(StreamSource::new(reader))
+            .map_err(|e| RawError::gamut("detect_format: TIFF header", e))?;
+        let first = ifd_reader.first_ifd_offset();
+        let ifd0 = ifd_reader
+            .read_ifd(first)
+            .map_err(|e| RawError::gamut("detect_format: IFD0", e))?;
+        Ok(ifd0.entry(ifd::tags::DNG_VERSION).is_some())
     }
 }
 #[cfg(test)]

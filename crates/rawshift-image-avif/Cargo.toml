@@ -21,7 +21,7 @@ serde = { workspace = true, optional = true }
 default = ["decode"]
 decode = ["dep:rawshift-image-metadata"]
 encode = ["dep:rawshift-image-metadata", "rawshift-image-metadata/avif-encode"]
-serde = ["dep:serde", "rawshift-image-core/serde"]
+serde = ["dep:serde", "gamut-core/serde", "rawshift-image-core/serde"]
 hw = ["dep:rawshift-hwdec", "rawshift-hwdec/hw", "rawshift-image-core/hw-planes"]
 hw-videotoolbox = ["hw", "rawshift-hwdec/videotoolbox"]
 hw-vaapi = ["hw", "rawshift-hwdec/vaapi"]

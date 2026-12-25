@@ -52,6 +52,38 @@ All entries below are **breaking**, grouped by area.
   reports missing hardware decode. Backend-specific error variants
   (`EncodeError::Jpeg`/`Jpegli`/`Jxl`) are gone.
 
+#### Untrusted files (`rawshift-image`)
+
+- `DngContainer::open` reads a DNG's directories without decoding it and reports
+  each image's size, samples per pixel, compression, and strip or tile count.
+  `DngContainer::decode` takes one `DecodeLimits` for the sum of the images and
+  refuses the file before decoding any.
+- `DngFile::parse` and `RawFile::open` now hold a DNG's images **together** to
+  the default 2^28 pixels, where the raw image and the previews each had that
+  much. A larger file needs `DngContainer::decode` with a larger budget. An image
+  with no decoder, such as a baseline JPEG preview, stays compressed and is not
+  counted.
+- `RawFile::open_as` opens a file as one named RAW family and refuses any other
+  with `RawError::FormatMismatch`.
+- `AvifDecodeConfig` and `HeicDecodeConfig` carry `DecodeLimits`, and
+  `AvifFile`/`HeicFile` take them through `with_limits`. The `ImageDecoder`
+  options of `Avif`, `Heic`, and `Dng` are now these types instead of `()`.
+- `RawError::LimitExceeded` reports a refused budget. `RawError::Unsupported`
+  now covers what was reported as a malformed file: a DNG compression, or an
+  AVIF or HEIC feature, with no decoder, and HEIC, SVG, or APV without a decoder
+  compiled in. `RawError::is_unsupported` covers these and
+  `HwDecoderUnavailable`.
+- A stream outside the VAAPI backend's scope, or one whose size the driver opens
+  no session for, is `HwDecodeError::Unavailable` instead of `Decode`: a HEIC
+  fails with `HwDecoderUnavailable`, and an AVIF is decoded in software.
+- A TIFF-based file with a `DNGVersion` is a DNG even when it carries the CR2
+  marker, and is refused as unsupported in a build without `dng-decode`, where a
+  Sony or Nikon DNG used to open as an ARW or NEF.
+- A DNG `ActiveArea` that reaches past the sensor is cut to it; the area outside
+  used to come out black.
+- DNG opcode counts and the shared IFD walk no longer reserve memory, or copy a
+  value, more often than the file's own bytes allow.
+
 #### Metadata stack
 
 - little_exif → gamut-exif/gamut-icc/gamut-xmp for all EXIF parse/build, ICC

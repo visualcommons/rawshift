@@ -6,6 +6,24 @@ mod decoder;
 #[cfg(feature = "decode")]
 pub use decoder::*;
 
+use gamut_core::DecodeLimits;
+
+/// Decode configuration for the AVIF decoder.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(default)
+)]
+pub struct AvifDecodeConfig {
+    /// The budget each coded picture and the assembled image must fit: 32768
+    /// pixels per side and 2^28 pixels by default, with no byte budget.
+    ///
+    /// The size the container declares and the size the codestream itself
+    /// declares are both checked, before memory is reserved for the picture.
+    pub limits: DecodeLimits,
+}
+
 /// AVIF format marker.
 pub struct Avif;
 
@@ -20,10 +38,12 @@ impl rawshift_image_core::FormatSniffer for Avif {
 
 #[cfg(feature = "decode")]
 impl rawshift_image_core::ImageDecoder for Avif {
-    type Options = ();
+    type Options = AvifDecodeConfig;
     type Output = rawshift_image_core::RgbImage;
-    fn decode(data: &[u8], _: &()) -> rawshift_image_core::RawResult<Self::Output> {
-        AvifFile::open(data.to_vec())?.decode_primary()
+    fn decode(data: &[u8], config: &Self::Options) -> rawshift_image_core::RawResult<Self::Output> {
+        AvifFile::open(data.to_vec())?
+            .with_limits(config.limits)
+            .decode_primary()
     }
 }
 
@@ -74,7 +94,7 @@ impl rawshift_image_core::ImageEncoder for Avif {
 
 #[cfg(all(test, feature = "encode", feature = "decode"))]
 mod tests {
-    use super::Avif;
+    use super::{Avif, AvifDecodeConfig};
     use rawshift_image_core::{ImageDecoder, ImageEncoder, ImageMetadata, RgbImage};
 
     #[test]
@@ -84,7 +104,12 @@ mod tests {
         let mut bytes = Vec::new();
         Avif::encode_to_writer(&image, &ImageMetadata::default(), &(), &mut bytes).unwrap();
 
-        assert_eq!(Avif::decode(&bytes, &()).unwrap().data(), samples);
+        assert_eq!(
+            Avif::decode(&bytes, &AvifDecodeConfig::default())
+                .unwrap()
+                .data(),
+            samples
+        );
         let metadata = super::AvifFile::open(bytes).unwrap().metadata();
         assert!(metadata.icc_profile.is_some());
     }

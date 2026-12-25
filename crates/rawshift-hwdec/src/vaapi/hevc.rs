@@ -12,8 +12,8 @@
 //! - Multiple slice segments (including dependent segments), tiles and
 //!   wavefronts are supported; scaling lists, range/SCC extensions
 //!   (`sps`/`pps_extension_present_flag`) and `separate_colour_plane_flag`
-//!   are **not** — such streams fail with a clear `HwDecodeError::Decode`
-//!   message rather than decoding incorrectly.
+//!   are **not** — such streams fail with a clear
+//!   `HwDecodeError::Unavailable` reason rather than decoding incorrectly.
 //!
 //! Structures parsed: the `hvcC` HEVCDecoderConfigurationRecord (ISO/IEC
 //! 14496-15 §8.3.3.1), SPS/PPS NAL units (ITU-T H.265 §7.3.2), and slice
@@ -22,7 +22,7 @@
 //! buffers, including `slice_data_byte_offset` (RBSP byte offset of
 //! `slice_data()`) and the emulation-prevention-byte count VAAPI wants.
 
-use super::bits::{BitReader, PResult, ParseError, Rbsp, rbsp_from_nal_payload};
+use super::bits::{BitReader, OutOfScope, PResult, ParseError, Rbsp, rbsp_from_nal_payload};
 use super::sys;
 
 // ── NAL classification ──────────────────────────────────────────────────────
@@ -293,13 +293,15 @@ pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
     if sps.chroma_format_idc == 3 {
         let separate = r.flag()?;
         if separate {
-            return Err(ParseError(
+            return Err(OutOfScope(
                 "HEVC separate_colour_plane_flag is outside the still-picture scope",
             ));
         }
     }
-    sps.pic_width_in_luma_samples = r.ue_max(16888, "SPS picture width out of range")?;
-    sps.pic_height_in_luma_samples = r.ue_max(16888, "SPS picture height out of range")?;
+    sps.pic_width_in_luma_samples =
+        r.ue_in_scope(16888, "SPS picture width past HEVC level 6.2")?;
+    sps.pic_height_in_luma_samples =
+        r.ue_in_scope(16888, "SPS picture height past HEVC level 6.2")?;
     if sps.pic_width_in_luma_samples == 0 || sps.pic_height_in_luma_samples == 0 {
         return Err(ParseError("SPS picture dimensions must be non-zero"));
     }
@@ -348,7 +350,7 @@ pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
     if sps.scaling_list_enabled {
         // Sending the IQ-matrix buffer (default or explicit lists) is not
         // implemented; still-picture HEIC streams do not use scaling lists.
-        return Err(ParseError(
+        return Err(OutOfScope(
             "HEVC scaling lists are outside the still-picture scope",
         ));
     }
@@ -499,8 +501,9 @@ pub fn parse_pps(nal: &[u8]) -> PResult<Pps> {
     pps.tiles_enabled = r.flag()?;
     pps.entropy_coding_sync_enabled = r.flag()?;
     if pps.tiles_enabled {
-        pps.num_tile_columns_minus1 = r.ue_max(18, "PPS too many tile columns for VAAPI")? as u8;
-        pps.num_tile_rows_minus1 = r.ue_max(20, "PPS too many tile rows for VAAPI")? as u8;
+        pps.num_tile_columns_minus1 =
+            r.ue_in_scope(18, "PPS too many tile columns for VAAPI")? as u8;
+        pps.num_tile_rows_minus1 = r.ue_in_scope(20, "PPS too many tile rows for VAAPI")? as u8;
         pps.uniform_spacing = r.flag()?;
         if !pps.uniform_spacing {
             for _ in 0..pps.num_tile_columns_minus1 {
@@ -527,7 +530,7 @@ pub fn parse_pps(nal: &[u8]) -> PResult<Pps> {
     }
     if r.flag()? {
         // pps_scaling_list_data_present_flag
-        return Err(ParseError(
+        return Err(OutOfScope(
             "HEVC scaling lists are outside the still-picture scope",
         ));
     }
@@ -537,7 +540,7 @@ pub fn parse_pps(nal: &[u8]) -> PResult<Pps> {
     if r.flag()? {
         // pps_extension_present_flag: range/SCC extensions change the slice
         // header syntax this parser relies on.
-        return Err(ParseError(
+        return Err(OutOfScope(
             "HEVC range/SCC PPS extensions are outside the still-picture scope",
         ));
     }
@@ -587,7 +590,7 @@ pub struct SliceHeader {
 pub fn parse_slice_header(nal: &[u8], sps: &Sps, pps: &Pps) -> PResult<SliceHeader> {
     let nut = nal_type(nal)?;
     if !is_irap(nut) {
-        return Err(ParseError(
+        return Err(OutOfScope(
             "HEVC non-IRAP coded slice is outside the still-picture scope",
         ));
     }
@@ -619,7 +622,7 @@ pub fn parse_slice_header(nal: &[u8], sps: &Sps, pps: &Pps) -> PResult<SliceHead
         r.skip(usize::from(pps.num_extra_slice_header_bits))?;
         sh.slice_type = r.ue_max(2, "slice_type out of range")?;
         if sh.slice_type != 2 {
-            return Err(ParseError(
+            return Err(OutOfScope(
                 "HEVC non-I slice is outside the still-picture scope",
             ));
         }
@@ -1008,6 +1011,21 @@ mod tests {
         assert_eq!(sps.cropped_size(), (64, 64));
         assert_eq!(sps.num_short_term_ref_pic_sets, 0);
         assert!(!sps.scaling_list_enabled);
+    }
+
+    /// A valid stream this backend does not decode is not a malformed one.
+    #[test]
+    fn undecoded_features_are_out_of_scope_not_malformed() {
+        // Setting pps_scaling_list_data_present_flag (bit 44 of this NAL) or
+        // pps_extension_present_flag (bit 48).
+        for bit in [44, 48] {
+            let mut pps = PPS_64X64_X265.to_vec();
+            pps[bit / 8] |= 0x80 >> (bit % 8);
+            let err = parse_pps(&pps).unwrap_err();
+            assert!(matches!(err, OutOfScope(_)), "bit {bit}: {err:?}");
+        }
+        let err = parse_pps(&PPS_64X64_X265[..4]).unwrap_err();
+        assert!(matches!(err, ParseError(_)), "{err:?}");
     }
 
     #[test]

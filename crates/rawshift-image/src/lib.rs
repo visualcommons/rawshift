@@ -67,6 +67,18 @@
 //! );
 //! ```
 //!
+//! ## Untrusted files
+//!
+//! - `RawFile::open_as` refuses a file that is not of the RAW family named.
+//! - `DngContainer::open` reports every image a DNG declares without decoding
+//!   it, and `DngContainer::decode` holds all of them to one budget.
+//! - `AvifDecodeConfig` and `HeicDecodeConfig` hold a decode to a budget, checked
+//!   against the size the codestream declares.
+//!
+//! Each budget is a [`formats::DecodeLimits`]. A file past it fails with
+//! `RawError::LimitExceeded`, and one this build has no decoder for with an
+//! error whose `RawError::is_unsupported` is true.
+//!
 //! ## Processing Pipeline
 //!
 //! Raw images go through these steps:

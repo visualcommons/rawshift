@@ -8,12 +8,16 @@
 //! - [`FormatError`] — Format-specific decode failures
 //! - [`ProcessingError`] — Demosaic, color, tonemap
 //! - [`EncodeError`] — Output encoding
-//! - [`RawError::Unsupported`] — Feature not implemented
+//! - [`RawError::Unsupported`] / [`RawError::HwDecoderUnavailable`] — the input
+//!   may be well formed, but this build or machine cannot decode it (see
+//!   [`RawError::is_unsupported`])
+//! - [`RawError::LimitExceeded`] — a decode budget refused the input
+//! - [`RawError::FormatMismatch`] — the file is not of the family asked for
 
 use std::io;
 use thiserror::Error;
 
-use crate::BitDepth;
+use crate::{BitDepth, FormatId};
 
 /// Main error type for the rawshift library.
 #[derive(Debug, Error)]
@@ -38,9 +42,32 @@ pub enum RawError {
     #[error(transparent)]
     Encode(#[from] EncodeError),
 
-    /// Feature not yet implemented.
+    /// The input uses a feature, compression, or format that no compiled
+    /// decoder handles. This says nothing against the input itself.
     #[error("Unsupported: {0}")]
     Unsupported(String),
+
+    /// A decode budget (`gamut_core::DecodeLimits`, or a cap gamut sets on its
+    /// own work) refused the input before the allocation it bounds.
+    ///
+    /// The input may be well formed: a caller that trusts it can retry with a
+    /// larger budget.
+    #[error("{context}: {reason}")]
+    LimitExceeded {
+        /// The rawshift operation that was refused.
+        context: &'static str,
+        /// Which budget was exceeded.
+        reason: String,
+    },
+
+    /// The file belongs to another family than the one it was opened as.
+    #[error("file is not of the expected family: expected {expected:?}, found {found:?}")]
+    FormatMismatch {
+        /// The family the caller named.
+        expected: FormatId,
+        /// The family the file's own header states.
+        found: FormatId,
+    },
 
     /// Error surfaced by a gamut primitive (buffer/dimension validation,
     /// codec-independent invariants).
@@ -59,7 +86,8 @@ pub enum RawError {
     /// Pixel decode was requested for a codec only hardware decodes
     /// (HEVC/HEIC) but no hardware decoder is available — none compiled in
     /// (build without `hw`/`hw-*`), the target has no hardware decode API
-    /// (see `docs/SUPPORT.md`), or the runtime probe failed.
+    /// (see `docs/SUPPORT.md`), the runtime probe failed, or the hardware does
+    /// not decode this stream's profile, coding tools, or size.
     ///
     /// Container parsing, metadata, and auxiliary-image enumeration always
     /// work regardless; only pixel decode fails with this error. Probe
@@ -79,6 +107,55 @@ impl RawError {
     pub fn gamut(context: &'static str, source: gamut_core::Error) -> Self {
         RawError::Gamut { context, source }
     }
+
+    /// Classifies an error from a gamut *decode* by what the caller can do
+    /// about it: a refused budget becomes [`RawError::LimitExceeded`],
+    /// something gamut does not decode becomes [`RawError::Unsupported`], and
+    /// malformed input or failed I/O stays a [`RawError::Gamut`].
+    pub fn gamut_decode(context: &'static str, source: gamut_core::Error) -> Self {
+        if source.kind() != gamut_core::ErrorKind::Unsupported {
+            return RawError::gamut(context, source);
+        }
+        let reason = source.to_string();
+        if is_limit_refusal(&reason) {
+            RawError::LimitExceeded { context, reason }
+        } else {
+            RawError::Unsupported(format!("{context}: {reason}"))
+        }
+    }
+
+    /// Whether the input was refused because this build or machine has no
+    /// decoder for it, rather than because the input is malformed or past a
+    /// budget.
+    pub fn is_unsupported(&self) -> bool {
+        match self {
+            RawError::Unsupported(_) | RawError::HwDecoderUnavailable { .. } => true,
+            RawError::Gamut { source, .. } => {
+                source.kind() == gamut_core::ErrorKind::Unsupported
+                    && !is_limit_refusal(&source.to_string())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Whether the message of an `Unsupported` gamut error reports a decode limit.
+///
+/// gamut gives a limit refusal the kind of an unsupported feature, so the
+/// message is the only thing that tells the two apart. The DNG, AVIF, and HEIC
+/// crates' tests provoke real size refusals, so a reworded one fails there.
+fn is_limit_refusal(message: &str) -> bool {
+    [
+        "DecodeLimits::max_",           // gamut-heif: ispe, grid, overlay, buffers
+        "DecodeOptions::max_",          // gamut-heif: item counts
+        "out of memory",                // gamut-heif: a decode buffer
+        "exceed the decode limits",     // gamut-dng: image and tile dimensions
+        "exceeds the decode limits",    // gamut-dng: decoded bytes
+        "exceed the configured limit",  // gamut-av1: sequence-header dimensions
+        "exceeds the configured limit", // gamut-av1: decoded bytes, tiles
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
 }
 
 /// TIFF and binary parse errors.
@@ -244,6 +321,54 @@ mod tests {
         let err = RawError::Parse(ParseError::MissingTag(0x0100));
         let s = format!("{}", err);
         assert!(s.contains("0x0100"));
+    }
+
+    #[test]
+    fn gamut_decode_errors_are_classified_by_cause() {
+        use gamut_core::Error;
+        let classify = |e| RawError::gamut_decode("DNG: decode", e);
+
+        let corrupt = classify(Error::invalid_input("gamut-dng", "DNG: truncated strip"));
+        assert!(matches!(corrupt, RawError::Gamut { .. }), "{corrupt}");
+        assert!(!corrupt.is_unsupported());
+
+        let unsupported = classify(Error::unsupported("gamut-dng", "DNG: unknown compression"));
+        assert!(
+            matches!(&unsupported, RawError::Unsupported(m) if m.contains("unknown compression")),
+            "{unsupported}"
+        );
+        assert!(unsupported.is_unsupported());
+
+        let limit = classify(Error::unsupported(
+            "gamut-dng",
+            "DNG: image dimensions exceed the decode limits",
+        ));
+        assert!(matches!(limit, RawError::LimitExceeded { .. }), "{limit}");
+        assert!(!limit.is_unsupported());
+    }
+
+    #[test]
+    fn is_unsupported_covers_missing_decoders_but_not_bad_input() {
+        let gamut = |e| RawError::gamut("test", e);
+        assert!(gamut(gamut_core::Error::unsupported("gamut", "no such codec")).is_unsupported());
+        assert!(!gamut(gamut_core::Error::invalid_input("gamut", "bad magic")).is_unsupported());
+        assert!(
+            RawError::HwDecoderUnavailable {
+                codec: "HEVC",
+                reason: String::new(),
+            }
+            .is_unsupported()
+        );
+        assert!(!RawError::Parse(ParseError::MissingTag(1)).is_unsupported());
+        let mismatch = RawError::FormatMismatch {
+            expected: FormatId::Arw,
+            found: FormatId::Dng,
+        };
+        assert!(!mismatch.is_unsupported());
+        assert_eq!(
+            mismatch.to_string(),
+            "file is not of the expected family: expected Arw, found Dng"
+        );
     }
 
     #[test]

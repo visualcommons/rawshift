@@ -1,0 +1,697 @@
+//! Crafted files that ask for far more memory or work than they pay for.
+//!
+//! Each test names the allocation or loop a file controls, builds the smallest
+//! file that abuses it, and holds the memory rawshift takes for it to a bound
+//! that follows from the file or the caller's budget. A counting allocator
+//! measures that, so a check that moves after its allocation fails here.
+
+#![cfg(any(feature = "dng-decode", feature = "avif-decode"))]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use rawshift_image::error::RawError;
+use rawshift_image::formats::DecodeLimits;
+
+const MIB: usize = 1 << 20;
+
+thread_local! {
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The system allocator, with each thread's live and peak bytes counted.
+struct Counting;
+
+fn grow(bytes: usize) {
+    let _ = LIVE.try_with(|live| {
+        live.set(live.get().saturating_add(bytes));
+        let _ = PEAK.try_with(|peak| peak.set(peak.get().max(live.get())));
+    });
+}
+
+fn shrink(bytes: usize) {
+    let _ = LIVE.try_with(|live| live.set(live.get().saturating_sub(bytes)));
+}
+
+// SAFETY: every method forwards its arguments unchanged to `System`, which
+// upholds the `GlobalAlloc` contract. The counters are plain thread-local cells
+// that neither allocate nor unwind.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        grow(layout.size());
+        // SAFETY: the caller upholds `alloc`'s contract.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        grow(layout.size());
+        // SAFETY: the caller upholds `alloc_zeroed`'s contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        shrink(layout.size());
+        // SAFETY: the caller upholds `dealloc`'s contract.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // The old and new blocks may both be live while the bytes are copied.
+        grow(new_size);
+        shrink(layout.size());
+        // SAFETY: the caller upholds `realloc`'s contract.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Runs `work` and returns its result with the most bytes it held at once, on
+/// top of what was live before it.
+fn peak_of<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    let before = LIVE.get();
+    PEAK.set(before);
+    let result = work();
+    (result, PEAK.get() - before)
+}
+
+/// Asserts that `work` held at most `bound` bytes, and returns its result.
+#[track_caller]
+fn within<T>(bound: usize, work: impl FnOnce() -> T) -> T {
+    let (result, peak) = peak_of(work);
+    assert!(
+        peak <= bound,
+        "held {peak} bytes, past the bound of {bound}"
+    );
+    result
+}
+
+#[test]
+fn the_allocator_sees_what_a_decode_would_take() {
+    let (buffer, peak) = peak_of(|| vec![0u8; MIB]);
+    assert!(peak >= buffer.len());
+    let (_, peak) = peak_of(|| Vec::<u64>::with_capacity(MIB));
+    assert!(peak >= 8 * MIB);
+}
+
+#[cfg(feature = "dng-decode")]
+mod dng {
+    use std::io::Cursor;
+    use std::time::{Duration, Instant};
+
+    use gamut_dng::{
+        CalibrationIlluminant, CameraProfile, Dimensions, DngEncoder, DngPreview, tags,
+    };
+    use gamut_ifd::{ByteOrder, Ifd, TiffFile, Value, Variant};
+    use rawshift_image::formats::{DngContainer, DngFile, RawFile, RawFormat};
+
+    use super::*;
+
+    const EXIF_MAKER_NOTE: u16 = 0x927C;
+
+    /// The one directory of a small LinearRaw DNG with no preview.
+    fn linear_ifd() -> Ifd {
+        let raw = gamut_dng::RawImage::new_linear_raw(
+            Dimensions::new(8, 8).unwrap(),
+            16,
+            3,
+            vec![7; 8 * 8 * 3],
+        )
+        .unwrap();
+        let profile = CameraProfile::new(
+            "Hostile",
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            CalibrationIlluminant::D65,
+            [0.5, 1.0, 0.6],
+        )
+        .unwrap();
+        let mut data = Vec::new();
+        DngEncoder::new()
+            .with_preview(DngPreview::None)
+            .encode(&raw, &profile, &mut data)
+            .unwrap();
+        gamut_ifd::read(&data).unwrap().ifds.remove(0)
+    }
+
+    fn write(ifds: Vec<Ifd>) -> Vec<u8> {
+        gamut_ifd::write(&TiffFile::new(
+            ByteOrder::LittleEndian,
+            Variant::Classic,
+            ifds,
+        ))
+        .unwrap()
+    }
+
+    /// Writes `ifd` as a file whose single strip is `strip`.
+    fn with_strip(mut ifd: Ifd, strip: &[u8]) -> Vec<u8> {
+        let mut place = |offset: usize| {
+            ifd.set(tags::STRIP_OFFSETS, Value::Long(vec![offset as u32]));
+            ifd.set(
+                tags::STRIP_BYTE_COUNTS,
+                Value::Long(vec![strip.len() as u32]),
+            );
+            write(vec![ifd.clone()])
+        };
+        let offset = place(0).len();
+        let mut data = place(offset);
+        assert_eq!(data.len(), offset);
+        data.extend_from_slice(strip);
+        data
+    }
+
+    /// A decodable 8x8 LinearRaw file, edited in its directory.
+    fn edited(edit: impl FnOnce(&mut Ifd)) -> Vec<u8> {
+        let mut ifd = linear_ifd();
+        ifd.set(tags::COMPRESSION, Value::Short(vec![1]));
+        ifd.set(tags::ROWS_PER_STRIP, Value::Long(vec![8]));
+        edit(&mut ifd);
+        with_strip(ifd, &[7; 8 * 8 * 3 * 2])
+    }
+
+    fn open(data: &[u8]) -> DngContainer<Cursor<&[u8]>> {
+        DngContainer::open(Cursor::new(data)).unwrap()
+    }
+
+    fn decode(data: &[u8]) -> Result<DngFile<Cursor<&[u8]>>, RawError> {
+        DngFile::parse(Cursor::new(data))
+    }
+
+    #[test]
+    fn the_unedited_file_decodes() {
+        let data = edited(|_| {});
+        let rgb = decode(&data).unwrap().decode_linear_raw().unwrap();
+        assert_eq!((rgb.width(), rgb.height()), (8, 8));
+    }
+
+    // ── the raster size a directory declares (#82) ──────────────────────────
+
+    #[test]
+    fn samples_per_pixel_does_not_size_the_raster() {
+        let data = edited(|ifd| {
+            ifd.set(tags::IMAGE_WIDTH, Value::Long(vec![16_000]));
+            ifd.set(tags::IMAGE_LENGTH, Value::Long(vec![16_000]));
+            ifd.set(tags::SAMPLES_PER_PIXEL, Value::Short(vec![u16::MAX]));
+        });
+        // The pixel count alone is within the default budget.
+        assert_eq!(open(&data).images()[0].pixels(), 256_000_000);
+        assert!(within(MIB, || decode(&data)).is_err());
+
+        let limits = DecodeLimits::new().with_max_image_bytes(1 << 30);
+        let refused = within(MIB, || open(&data).decode(limits));
+        assert!(matches!(refused, Err(RawError::LimitExceeded { .. })));
+    }
+
+    #[test]
+    fn every_directory_counts_against_one_budget() {
+        // Each image is within the budget by itself; together they are not.
+        let data = edited(|ifd| {
+            let mut mask = ifd.clone();
+            mask.set(tags::NEW_SUBFILE_TYPE, Value::Long(vec![4]));
+            mask.set(tags::IMAGE_WIDTH, Value::Long(vec![4000]));
+            mask.set(tags::IMAGE_LENGTH, Value::Long(vec![4000]));
+            ifd.set_sub_ifd(tags::SUB_IFDS, vec![mask; 40]);
+        });
+        let container = within(MIB, || open(&data));
+        assert_eq!(container.images().len(), 41);
+        assert!(container.images().iter().all(|i| i.pixels() <= 16_000_000));
+
+        let limits = DecodeLimits::new().with_max_pixels(100_000_000);
+        let refused = within(MIB, || container.decode(limits));
+        assert!(matches!(refused, Err(RawError::LimitExceeded { .. })));
+        // The default budget covers the sum too.
+        assert!(matches!(
+            within(MIB, || decode(&data)),
+            Err(RawError::LimitExceeded { .. })
+        ));
+    }
+
+    /// Compression 7 is also the code of baseline JPEG previews, which gamut
+    /// keeps compressed whatever their size.
+    #[test]
+    fn an_undecoded_jpeg_preview_costs_no_budget() {
+        // A 20000 x 15000 preview, past the default budget, whose strip is a
+        // JPEG header with the frame marker `sof`.
+        let file = |sof: u8| {
+            let raw_strip = [7u8; 8 * 8 * 3 * 2];
+            let jpeg = [
+                0xFF, 0xD8, 0xFF, sof, 0, 11, 8, 0x3A, 0x98, 0x4E, 0x20, 1, 1, 0x11, 0, 0xFF, 0xD9,
+            ];
+            let mut ifd = linear_ifd();
+            ifd.set(tags::COMPRESSION, Value::Short(vec![1]));
+            ifd.set(tags::ROWS_PER_STRIP, Value::Long(vec![8]));
+            let mut place = |offset: usize| {
+                let long = |value: usize| Value::Long(vec![value as u32]);
+                ifd.set(tags::STRIP_OFFSETS, long(offset));
+                ifd.set(tags::STRIP_BYTE_COUNTS, long(raw_strip.len()));
+                let mut preview = Ifd::new();
+                preview.set(tags::NEW_SUBFILE_TYPE, long(1));
+                preview.set(tags::IMAGE_WIDTH, long(20_000));
+                preview.set(tags::IMAGE_LENGTH, long(15_000));
+                preview.set(tags::BITS_PER_SAMPLE, Value::Short(vec![8]));
+                preview.set(tags::PHOTOMETRIC_INTERPRETATION, Value::Short(vec![1]));
+                preview.set(tags::COMPRESSION, Value::Short(vec![7]));
+                preview.set(tags::STRIP_OFFSETS, long(offset + raw_strip.len()));
+                preview.set(tags::STRIP_BYTE_COUNTS, long(jpeg.len()));
+                let mut ifd0 = ifd.clone();
+                ifd0.set_sub_ifd(tags::SUB_IFDS, vec![preview]);
+                write(vec![ifd0])
+            };
+            let offset = place(0).len();
+            let mut data = place(offset);
+            data.extend(raw_strip);
+            data.extend(jpeg);
+            data
+        };
+
+        let baseline = file(0xC0);
+        assert!(!open(&baseline).images()[1].is_decodable());
+        within(MIB, || decode(&baseline)).expect("the preview is not decoded");
+
+        // Lossless, the same preview would be decoded.
+        let lossless = file(0xC3);
+        assert!(open(&lossless).images()[1].is_decodable());
+        assert!(matches!(
+            within(MIB, || decode(&lossless)),
+            Err(RawError::LimitExceeded { .. })
+        ));
+    }
+
+    // ── what a compressed strip expands to (#82) ────────────────────────────
+
+    /// A zlib stream of `len` zero bytes, 258 of them to every 13 bits.
+    fn zlib_zeros(len: usize) -> Vec<u8> {
+        let mut bits: Vec<bool> = Vec::with_capacity(len / 16);
+        // Huffman codes go most significant bit first, fields least first.
+        bits.extend([true, true, false]); // final block, fixed codes
+        // One literal at least, for the first run to repeat.
+        let runs = (len - 1) / 258;
+        for _ in 0..len - runs * 258 {
+            bits.extend([false, false, true, true, false, false, false, false]);
+        }
+        for _ in 0..runs {
+            // Length 258 (symbol 285), distance 1 (symbol 0).
+            bits.extend([true, true, false, false, false, true, false, true]);
+            bits.extend([false; 5]);
+        }
+        bits.extend([false; 7]); // end of block
+        let mut out = vec![0x78, 0x9C];
+        out.extend(bits.chunks(8).map(|byte| {
+            byte.iter()
+                .enumerate()
+                .fold(0u8, |acc, (i, &bit)| acc | (u8::from(bit) << i))
+        }));
+        // Adler-32 of `len` zeros.
+        out.extend((((len % 65521) as u32) << 16 | 1).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn deflate_output_is_held_to_the_strip() {
+        let mut ifd = linear_ifd();
+        ifd.set(tags::COMPRESSION, Value::Short(vec![8]));
+        ifd.set(tags::ROWS_PER_STRIP, Value::Long(vec![8]));
+
+        let exact = with_strip(ifd.clone(), &zlib_zeros(8 * 8 * 3 * 2));
+        let mut dng = decode(&exact).expect("a strip of the right size");
+        assert_eq!(dng.decode_raw().unwrap().data, [0; 8 * 8 * 3]);
+
+        // About 400 KB that inflates to 64 MiB, for the same 8x8 image.
+        // Accepted or refused, the excess is never inflated.
+        let bomb = with_strip(ifd, &zlib_zeros(64 * MIB));
+        let _ = within(4 * bomb.len() + MIB, || decode(&bomb));
+    }
+
+    #[test]
+    fn lossless_jpeg_frame_size_does_not_size_the_strip() {
+        let segment = |marker: u8, body: &[u8]| {
+            let mut out = vec![0xFF, marker];
+            out.extend((body.len() as u16 + 2).to_be_bytes());
+            out.extend(body);
+            out
+        };
+        let mut jpeg = vec![0xFF, 0xD8];
+        // SOF3: 16 bits, 65535 x 65535, one component.
+        jpeg.extend(segment(0xC3, &[16, 0xFF, 0xFF, 0xFF, 0xFF, 1, 1, 0x11, 0]));
+        // One Huffman table with a single one-bit code for a zero difference.
+        let mut table = vec![0u8; 18];
+        table[1] = 1;
+        jpeg.extend(segment(0xC4, &table));
+        jpeg.extend(segment(0xDA, &[1, 1, 0, 1, 0, 0]));
+        jpeg.extend([0; 64]);
+        jpeg.extend([0xFF, 0xD9]);
+
+        let mut ifd = linear_ifd();
+        ifd.set(tags::COMPRESSION, Value::Short(vec![7]));
+        ifd.set(tags::ROWS_PER_STRIP, Value::Long(vec![8]));
+        let data = with_strip(ifd, &jpeg);
+        assert!(within(MIB, || decode(&data)).is_err());
+    }
+
+    // ── counts inside tag values (#84) ──────────────────────────────────────
+
+    #[test]
+    fn black_level_repeat_does_not_size_the_pattern() {
+        let data = edited(|ifd| {
+            ifd.set(
+                tags::BLACK_LEVEL_REPEAT_DIM,
+                Value::Short(vec![u16::MAX, u16::MAX]),
+            );
+            ifd.remove(tags::BLACK_LEVEL);
+        });
+        let _ = within(MIB, || decode(&data));
+    }
+
+    /// An opcode list of one opcode, whose parameters start with `counts`.
+    fn opcode_list(opcodes: u32, id: u32, counts: &[u32]) -> Value {
+        let mut words = vec![opcodes, id, 0x0103_0000, 1, counts.len() as u32 * 4];
+        words.extend(counts);
+        Value::Undefined(words.iter().flat_map(|word| word.to_be_bytes()).collect())
+    }
+
+    #[test]
+    fn bad_pixel_counts_do_not_size_the_lists() {
+        for counts in [[u32::MAX, 0, 0, 0], [0, u32::MAX, 0, 0], [u32::MAX; 4]] {
+            let data = edited(|ifd| ifd.set(tags::OPCODE_LIST2, opcode_list(1, 5, &counts)));
+            let mut dng = within(MIB, || decode(&data)).expect("the opcode is optional");
+            within(MIB, || dng.decode_linear_raw()).unwrap();
+        }
+    }
+
+    #[test]
+    fn active_area_does_not_size_the_output() {
+        let data = edited(|ifd| {
+            ifd.set(
+                tags::ACTIVE_AREA,
+                Value::Long(vec![0, 0, 1_000_000, 1_000_000]),
+            );
+        });
+        let _ = within(MIB, || {
+            decode(&data).and_then(|mut dng| dng.decode_linear_raw())
+        });
+    }
+
+    // ── directories that repeat or share (#84) ──────────────────────────────
+
+    /// A TIFF header and one directory of LONG entries, then `tail`.
+    fn raw_file(entries: &[(u16, u16, u32, u32)], tail: &[u8]) -> Vec<u8> {
+        let mut data = b"II\x2a\0\x08\0\0\0".to_vec();
+        data.extend(directory(entries));
+        data.extend(tail);
+        data
+    }
+
+    fn directory(entries: &[(u16, u16, u32, u32)]) -> Vec<u8> {
+        let mut out = (entries.len() as u16).to_le_bytes().to_vec();
+        for (tag, ty, count, value) in entries {
+            out.extend(tag.to_le_bytes());
+            out.extend(ty.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(value.to_le_bytes());
+        }
+        out.extend([0; 4]);
+        out
+    }
+
+    /// IFD 0 marks: a Sony `Make` for the shared walk, or a `DNGVersion`.
+    const SONY: (u16, u16, u32, u32) = (0x010F, 2, 4, u32::from_le_bytes(*b"SONY"));
+    const VERSION: (u16, u16, u32, u32) = (0xC612, 1, 4, u32::from_le_bytes([1, 4, 0, 0]));
+
+    /// Looking each offset up in a list took a comparison per earlier offset:
+    /// 5 x 10^11 of them here, a minute of work for a 4 MB file.
+    #[test]
+    fn visited_offsets_are_not_searched_linearly() {
+        const OFFSETS: u32 = 1_000_000;
+        let array = 8 + 2 + 2 * 12 + 4;
+        let past_the_end = 0x4000_0000u32;
+        let offsets: Vec<u8> = (0..OFFSETS)
+            .flat_map(|i| (past_the_end + i).to_le_bytes())
+            .collect();
+        let sub_ifds = (tags::SUB_IFDS, 4, OFFSETS, array);
+
+        let started = Instant::now();
+        let dng = raw_file(&[sub_ifds, VERSION], &offsets);
+        assert!(open(&dng).images().is_empty());
+        assert!(decode(&dng).is_err());
+        rawshift_image_ifd::parse_tree(&dng, "test").unwrap();
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
+    }
+
+    /// `children` sub-IFDs, each with one value naming the same `blob` bytes.
+    fn sharing(mark: (u16, u16, u32, u32), children: u32, blob: u32) -> Vec<u8> {
+        let (first, second) = if mark.0 < tags::SUB_IFDS {
+            (mark, None)
+        } else {
+            ((tags::SUB_IFDS, 4, 0, 0), Some(mark))
+        };
+        let array = 8 + 2 + 2 * 12 + 4;
+        let child = 2 + 12 + 4;
+        let first_child = array + children * 4;
+        let blob_at = first_child + children * child;
+        let pointer = (tags::SUB_IFDS, 4, children, array);
+        let entries = match second {
+            None => [first, pointer],
+            Some(mark) => [pointer, mark],
+        };
+        let mut tail: Vec<u8> = (0..children)
+            .flat_map(|i| (first_child + i * child).to_le_bytes())
+            .collect();
+        for _ in 0..children {
+            tail.extend(directory(&[(EXIF_MAKER_NOTE, 7, blob, blob_at)]));
+        }
+        tail.resize(tail.len() + blob as usize, 0);
+        raw_file(&entries, &tail)
+    }
+
+    #[test]
+    fn a_shared_value_is_not_copied_per_directory() {
+        // Copied once per directory, the value would take 500 MiB.
+        let dng = sharing(VERSION, 1000, MIB as u32 / 2);
+        assert!(within(6 * dng.len(), || decode(&dng)).is_err());
+        within(6 * dng.len(), || {
+            rawshift_image_ifd::parse_tree(&dng, "test").map(drop)
+        })
+        .unwrap();
+
+        #[cfg(feature = "arw-decode")]
+        {
+            let arw = sharing(SONY, 1000, MIB as u32 / 2);
+            let opened = within(6 * arw.len(), || {
+                RawFile::open_as(Cursor::new(&arw[..]), RawFormat::Arw).map(drop)
+            });
+            let error = opened.expect_err("there is no raw image in it");
+            assert!(error.to_string().contains("SubIFD"), "{error}");
+        }
+        #[cfg(not(feature = "arw-decode"))]
+        let _ = SONY;
+    }
+
+    #[test]
+    fn a_shared_strip_is_not_copied_per_entry() {
+        // 2000 strips of a preview with no decoder, each naming the same bytes.
+        const STRIPS: usize = 2000;
+        let mut ifd = linear_ifd();
+        ifd.set(tags::COMPRESSION, Value::Short(vec![1]));
+        ifd.set(tags::ROWS_PER_STRIP, Value::Long(vec![8]));
+        let strip = vec![7u8; MIB / 2];
+        let mut place = |offset: usize| {
+            let at = Value::Long(vec![offset as u32]);
+            ifd.set(tags::STRIP_OFFSETS, at);
+            ifd.set(tags::STRIP_BYTE_COUNTS, Value::Long(vec![8 * 8 * 3 * 2]));
+            let mut preview = Ifd::new();
+            preview.set(tags::NEW_SUBFILE_TYPE, Value::Long(vec![1]));
+            preview.set(tags::IMAGE_WIDTH, Value::Long(vec![8]));
+            preview.set(tags::IMAGE_LENGTH, Value::Long(vec![STRIPS as u32]));
+            preview.set(tags::BITS_PER_SAMPLE, Value::Short(vec![8]));
+            preview.set(tags::ROWS_PER_STRIP, Value::Long(vec![1]));
+            preview.set(tags::PHOTOMETRIC_INTERPRETATION, Value::Short(vec![1]));
+            // Lossy JPEG.
+            preview.set(tags::COMPRESSION, Value::Short(vec![34892]));
+            preview.set(
+                tags::STRIP_OFFSETS,
+                Value::Long(vec![offset as u32; STRIPS]),
+            );
+            preview.set(
+                tags::STRIP_BYTE_COUNTS,
+                Value::Long(vec![strip.len() as u32; STRIPS]),
+            );
+            let mut ifd0 = ifd.clone();
+            ifd0.set_sub_ifd(tags::SUB_IFDS, vec![preview]);
+            write(vec![ifd0])
+        };
+        let offset = place(0).len();
+        let mut data = place(offset);
+        data.extend_from_slice(&strip);
+
+        assert_eq!(open(&data).images().len(), 2);
+        // Copied once per strip, the chunks would take 1000 MiB.
+        within(8 * data.len(), || decode(&data)).unwrap();
+    }
+
+    // ── the family a file is opened as ──────────────────────────────────────
+
+    #[test]
+    fn a_raw_opens_only_as_the_family_its_ifd0_states() {
+        use rawshift_image_core::FormatId;
+
+        let mut data = edited(|ifd| ifd.set(0x010F, Value::Ascii("SONY".to_owned())));
+        let open_as = |data: &[u8], format| {
+            RawFile::open_as(Cursor::new(data.to_vec()), format).map(|raw| raw.format())
+        };
+        assert_eq!(open_as(&data, RawFormat::Dng).unwrap(), RawFormat::Dng);
+
+        #[cfg(feature = "arw-decode")]
+        {
+            let refused = open_as(&data, RawFormat::Arw).unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    RawError::FormatMismatch {
+                        expected: FormatId::Arw,
+                        found: FormatId::Dng
+                    }
+                ),
+                "{refused}"
+            );
+            // An ARW is not a DNG either.
+            let arw = raw_file(&[SONY], &[0; 16]);
+            let refused = open_as(&arw, RawFormat::Dng).unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    RawError::FormatMismatch {
+                        found: FormatId::Arw,
+                        ..
+                    }
+                ),
+                "{refused}"
+            );
+        }
+
+        // The CR2 marker sits in bytes no TIFF structure claims, so a DNG can
+        // carry it. Its IFD 0 still says what it is.
+        #[cfg(feature = "cr2-decode")]
+        {
+            let mut marked = raw_file(&[VERSION], &[0; 16]);
+            let moved: Vec<u8> = marked.split_off(8);
+            marked[4..8].copy_from_slice(&16u32.to_le_bytes());
+            marked.extend(b"CR\x02\0\0\0\0\0");
+            marked.extend(moved);
+            let refused = open_as(&marked, RawFormat::Cr2).unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    RawError::FormatMismatch {
+                        expected: FormatId::Cr2,
+                        found: FormatId::Dng
+                    }
+                ),
+                "{refused}"
+            );
+        }
+
+        // Not a RAW family at all.
+        data[..4].copy_from_slice(b"\x89PNG");
+        assert!(open_as(&data, RawFormat::Dng).unwrap_err().is_unsupported());
+    }
+}
+
+#[cfg(feature = "avif-decode")]
+mod avif {
+    use gamut_isobmff::{IsoBmffImage, Item, Property, PropertyKind};
+    use rawshift_image::formats::{
+        AvifDecodeConfig, DecodeOptions, StandardFormat, decode_standard_image,
+        decode_standard_image_with,
+    };
+
+    use super::*;
+
+    /// An AVIF whose container declares `declared` and whose AV1 sequence
+    /// header declares `coded`.
+    fn avif(declared: (u32, u32), coded: (u16, u16)) -> Vec<u8> {
+        // reduced_still_picture_header: profile 0, still, reduced, level 0,
+        // 16-bit widths, the two sizes less one, then every tool off and 8-bit
+        // 4:2:0 colour (AV1 5.5).
+        let mut bits = vec![false, false, false, true, true];
+        bits.extend([false; 5]);
+        bits.extend([true; 8]);
+        for side in [coded.0 - 1, coded.1 - 1] {
+            bits.extend((0..16).rev().map(|bit| (side >> bit) & 1 == 1));
+        }
+        bits.extend([false; 6]);
+        bits.extend([false; 8]);
+        bits.push(true); // trailing bit
+        let header: Vec<u8> = bits
+            .chunks(8)
+            .map(|byte| {
+                byte.iter()
+                    .enumerate()
+                    .fold(0, |acc, (i, &bit)| acc | (u8::from(bit) << (7 - i)))
+            })
+            .collect();
+        let mut payload = vec![0x0A, header.len() as u8];
+        payload.extend(header);
+        // A frame of one uniform tile, and otherwise zeros.
+        payload.extend([0x32, 16, 0x10]);
+        payload.extend([0; 15]);
+
+        let item = Item::new(1, *b"av01")
+            .with_properties(vec![
+                Property::new(
+                    true,
+                    PropertyKind::CodecConfiguration {
+                        kind: *b"av1C",
+                        data: vec![0x81, 0x00, 0x0C, 0x00],
+                    },
+                ),
+                Property::new(
+                    false,
+                    PropertyKind::ImageSpatialExtents {
+                        width: declared.0,
+                        height: declared.1,
+                    },
+                ),
+            ])
+            .with_payload(payload);
+        IsoBmffImage::new(*b"avif", vec![*b"avif", *b"mif1", *b"miaf"], 1, vec![item])
+            .to_bytes()
+            .unwrap()
+    }
+
+    fn decode_within(limits: DecodeLimits, data: &[u8]) -> RawError {
+        let options = DecodeOptions::Avif(AvifDecodeConfig { limits });
+        within(MIB, || decode_standard_image_with(data, &options)).unwrap_err()
+    }
+
+    #[test]
+    fn declared_size_is_refused_before_it_is_allocated() {
+        let limits = DecodeLimits::new().with_max_pixels(1_000_000);
+        let error = decode_within(limits, &avif((4000, 2000), (4000, 2000)));
+        assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+
+        let error = within(MIB, || {
+            decode_standard_image(&avif((40_000, 2), (2, 2)), StandardFormat::Avif)
+        })
+        .unwrap_err();
+        assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+    }
+
+    /// A container that declares 2x2 does not hide the size the AV1 stream
+    /// declares, which is what the decoder allocates for.
+    #[test]
+    fn coded_size_is_refused_before_it_is_allocated() {
+        let limits = DecodeLimits::new().with_max_pixels(1_000_000);
+        // A hardware decoder, where one takes the stream, reports its own
+        // refusal as a failed decode.
+        #[cfg(feature = "hw")]
+        if rawshift_image::formats::avif_hw_decode_available() {
+            decode_within(limits, &avif((2, 2), (4000, 2000)));
+            return;
+        }
+        let error = decode_within(limits, &avif((2, 2), (4000, 2000)));
+        assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+        assert!(error.to_string().contains("AV1"), "{error}");
+    }
+}

@@ -30,21 +30,24 @@ use gamut_avif::{
 };
 use gamut_codec_abi::Registry;
 use gamut_core::convert::{AlphaPolicy, ConvertPolicy, convert};
-use gamut_core::{ImageBuf, Rgb16};
+use gamut_core::{DecodeLimits, ImageBuf, Rgb16};
 
 use rawshift_image_core::RgbImage;
 use rawshift_image_core::metadata::{ImageMetadata, MetadataKey, MetadataNamespace, MetadataValue};
 use rawshift_image_core::{FormatError, RawError, RawResult};
 use rawshift_image_metadata::exif::ExifParser;
 
-/// Map a gamut container-parse error into a [`RawError`].
-fn avif_err(context: &str, source: gamut_core::Error) -> RawError {
-    RawError::Format(FormatError::ImageDecode {
-        format: "AVIF",
-        message: format!("{context}: {source}"),
-    })
+/// Map a gamut error into a [`RawError`]: a refused budget and an unsupported
+/// feature keep their own variants, and the rest is a malformed file.
+fn avif_err(context: &'static str, source: gamut_core::Error) -> RawError {
+    match RawError::gamut_decode(context, source) {
+        RawError::Gamut { context, source } => RawError::Format(FormatError::ImageDecode {
+            format: "AVIF",
+            message: format!("{context}: {source}"),
+        }),
+        classified => classified,
+    }
 }
-
 /// Classification of an auxiliary/derived image inside an AVIF file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -90,6 +93,7 @@ pub struct AvifAuxImage {
 pub struct AvifFile {
     image: HeifImage,
     aux: Vec<AvifAuxImage>,
+    limits: DecodeLimits,
 }
 
 impl AvifFile {
@@ -106,7 +110,23 @@ impl AvifFile {
             .map_err(|e| avif_err("failed to parse AVIF container", e))?;
         let image = container.image().clone();
         let aux = enumerate_aux(&image);
-        Ok(Self { image, aux })
+        Ok(Self {
+            image,
+            aux,
+            limits: DecodeLimits::new(),
+        })
+    }
+
+    /// Holds every later decode from this file to `limits`.
+    ///
+    /// Each coded picture is checked against the size its container item
+    /// declares and again against the size its codestream declares, and a
+    /// derived image against its canvas, before memory is reserved for it. The
+    /// default is 32768 pixels per side and 2^28 pixels, with no byte budget.
+    #[must_use]
+    pub fn with_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Decode the primary image to a 16-bit RGB image.
@@ -117,9 +137,10 @@ impl AvifFile {
     /// to the full 16-bit range.
     ///
     /// # Errors
-    /// Returns [`RawError::Format`] for a malformed or unsupported image, or
-    /// one past gamut's default size limits (32768 pixels per side,
-    /// 16384 × 16384 pixels in all).
+    /// Returns [`RawError::Format`] for a malformed image,
+    /// [`RawError::Unsupported`] for a feature no decoder handles, and
+    /// [`RawError::LimitExceeded`] for an image past the
+    /// [limits](Self::with_limits).
     pub fn decode_primary(&self) -> RawResult<RgbImage> {
         self.decode_item(self.image.primary_item().id())
     }
@@ -165,9 +186,14 @@ impl AvifFile {
     fn decode_item(&self, id: u32) -> RawResult<RgbImage> {
         #[cfg(feature = "hw")]
         if let Some(decoder) = rawshift_hwdec::decoder(rawshift_hwdec::HwCodec::Av1) {
-            return hw::decode_item(&self.image, id, decoder);
+            return hw::decode_item(&self.image, id, decoder, self.limits);
         }
-        present(decode_item_with(&self.image, id, &Registry::new()))
+        present(decode_item_with(
+            &self.image,
+            id,
+            &Registry::new(),
+            self.limits,
+        ))
     }
 }
 
@@ -177,8 +203,10 @@ fn decode_item_with(
     image: &HeifImage,
     id: u32,
     backends: &Registry<dyn Av1CodestreamDecoder + Send>,
+    limits: DecodeLimits,
 ) -> gamut_core::Result<ImageBuf<Rgb16>> {
-    let rgba = image.decode_item_rgba16::<Av1>(id, backends, DecodeOptions::default())?;
+    let options = DecodeOptions::default().with_limits(limits);
+    let rgba = image.decode_item_rgba16::<Av1>(id, backends, options)?;
     convert(
         rgba.as_ref(),
         ConvertPolicy::lossless().with_alpha(AlphaPolicy::Drop),
@@ -418,14 +446,15 @@ mod hw {
         image: &HeifImage,
         id: u32,
         decoder: Box<dyn HwStillDecoder>,
+        limits: DecodeLimits,
     ) -> RawResult<RgbImage> {
         let mut backends: Registry<dyn Av1CodestreamDecoder + Send> = Registry::new();
         backends.push(Arc::new(Mutex::new(HwAv1Adapter { inner: decoder })));
-        let mut decoded = super::decode_item_with(image, id, &backends);
+        let mut decoded = super::decode_item_with(image, id, &backends, limits);
         if let Err(error) = &decoded
             && error.static_message() == Some(HW_UNAVAILABLE)
         {
-            decoded = super::decode_item_with(image, id, &Registry::new());
+            decoded = super::decode_item_with(image, id, &Registry::new(), limits);
         }
         super::present(decoded)
     }
@@ -825,7 +854,7 @@ mod tests {
         );
         let file = AvifFile::open(image.to_bytes().unwrap()).expect("open");
         let err = file.decode_primary().unwrap_err();
-        assert!(err.to_string().contains("DecodeLimits"), "got: {err}");
+        assert!(matches!(err, RawError::LimitExceeded { .. }), "got: {err}");
     }
 
     // ── software decode: encode with gamut-avif, decode with no hardware ─────
@@ -879,7 +908,86 @@ mod tests {
     fn decode_in_software(data: &[u8]) -> RgbImage {
         let file = AvifFile::open(data.to_vec()).expect("open AVIF");
         let id = file.image.primary_item().id();
-        present(decode_item_with(&file.image, id, &Registry::new())).expect("software decode")
+        present(decode_item_with(
+            &file.image,
+            id,
+            &Registry::new(),
+            DecodeLimits::new(),
+        ))
+        .expect("software decode")
+    }
+
+    /// Rewrites the primary item's properties of an encoded AVIF.
+    fn edit_properties(data: &[u8], edit: impl Fn(&mut PropertyKind)) -> Vec<u8> {
+        let mut image = IsoBmffImage::parse(data).unwrap();
+        for item in &mut image.items {
+            for property in &mut item.properties {
+                edit(std::sync::Arc::make_mut(&mut property.kind));
+            }
+        }
+        image.to_bytes().unwrap()
+    }
+
+    const PIXELS: u64 = (WIDTH * HEIGHT) as u64;
+
+    #[test]
+    fn caller_budget_holds_the_declared_size() {
+        let data = encode_gradient(AvifEncoder::lossy(80), BitDepth::Eight);
+        let decode = |limits| {
+            AvifFile::open(data.clone())
+                .unwrap()
+                .with_limits(limits)
+                .decode_primary()
+        };
+        let limits = DecodeLimits::new();
+        assert!(decode(limits.with_max_pixels(PIXELS)).is_ok());
+        for limits in [
+            limits.with_max_pixels(PIXELS - 1),
+            limits.with_max_width(WIDTH - 1),
+            limits.with_max_height(HEIGHT - 1),
+            limits.with_max_image_bytes(64),
+        ] {
+            let err = decode(limits).unwrap_err();
+            assert!(matches!(err, RawError::LimitExceeded { .. }), "got: {err}");
+        }
+    }
+
+    /// The container can understate the picture: the size in the AV1 sequence
+    /// header is what the decoder allocates for, so it is held too.
+    #[test]
+    fn caller_budget_holds_the_coded_size_behind_a_lying_container() {
+        let data = encode_gradient(AvifEncoder::lossy(80), BitDepth::Eight);
+        let lying = edit_properties(&data, |kind| {
+            if let PropertyKind::ImageSpatialExtents { width, height } = kind {
+                (*width, *height) = (1, 1);
+            }
+        });
+        let file = AvifFile::open(lying).unwrap();
+        let id = file.image.primary_item().id();
+        let err = present(decode_item_with(
+            &file.image,
+            id,
+            &Registry::new(),
+            DecodeLimits::new().with_max_pixels(PIXELS - 1),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, RawError::LimitExceeded { .. }), "got: {err}");
+        assert!(err.to_string().contains("AV1"), "got: {err}");
+    }
+
+    #[test]
+    fn unsupported_feature_is_not_reported_as_a_malformed_file() {
+        // Identity matrix coefficients need 4:4:4 chroma; this stream is 4:2:0.
+        let data = encode_gradient(AvifEncoder::lossy(80), BitDepth::Eight);
+        let unsupported = edit_properties(&data, |kind| {
+            if let PropertyKind::Colour(ColourInformation::Nclx(cicp)) = kind {
+                cicp.matrix_coefficients = 0;
+            }
+        });
+        let file = AvifFile::open(unsupported).unwrap();
+        let err = file.decode_primary().unwrap_err();
+        assert!(matches!(err, RawError::Unsupported(_)), "got: {err}");
+        assert!(err.is_unsupported());
     }
 
     const DEPTHS: [BitDepth; 3] = [BitDepth::Eight, BitDepth::Ten, BitDepth::Twelve];
@@ -1150,7 +1258,8 @@ mod tests {
             let (y, cb, cr, alpha) = (81u8, 90u8, 240u8, 0x40u8);
             let file = AvifFile::open(synthetic_avif()).unwrap();
             let decoder = Box::new(FakeAv1Decoder { y, cb, cr, alpha });
-            let rgb = hw::decode_item(&file.image, 1, decoder).expect("decode through the adapter");
+            let rgb = hw::decode_item(&file.image, 1, decoder, DecodeLimits::new())
+                .expect("decode through the adapter");
 
             // As the synthetic container's `colr` says.
             let (r, g, b) = bt601_ycbcr_to_rgb(y, cb, cr, ColorRange::Limited);
@@ -1173,10 +1282,40 @@ mod tests {
             }
         }
 
+        /// The backend allocates its surface from the coded size, so it has to
+        /// be told the caller's budget.
+        #[test]
+        fn caller_budget_reaches_the_hardware() {
+            struct Expecting(DecodeLimits);
+            impl HwStillDecoder for Expecting {
+                fn decode_still(
+                    &mut self,
+                    request: &StillDecodeRequest<'_>,
+                ) -> Result<HwFrame, HwDecodeError> {
+                    assert_eq!(request.limits, self.0);
+                    Ok(hw_frame_nv12(2, 2, 81, 90, 240))
+                }
+            }
+            let file = AvifFile::open(synthetic_avif()).unwrap();
+            let limits = DecodeLimits::new().with_max_pixels(4);
+            hw::decode_item(&file.image, 1, Box::new(Expecting(limits)), limits).unwrap();
+
+            // A container size past the budget never reaches the hardware.
+            let unreachable = Failing(|_| panic!("the image must be refused first"));
+            let err = hw::decode_item(
+                &file.image,
+                1,
+                Box::new(unreachable),
+                limits.with_max_pixels(3),
+            )
+            .unwrap_err();
+            assert!(matches!(err, RawError::LimitExceeded { .. }), "got: {err}");
+        }
+
         fn decode_with(data: &[u8], decoder: Failing) -> RawResult<RgbImage> {
             let file = AvifFile::open(data.to_vec()).unwrap();
             let id = file.image.primary_item().id();
-            hw::decode_item(&file.image, id, Box::new(decoder))
+            hw::decode_item(&file.image, id, Box::new(decoder), DecodeLimits::new())
         }
 
         /// A decoder that takes the stream and then fails owns the error: it
