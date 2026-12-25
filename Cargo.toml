@@ -59,8 +59,8 @@ gamut-avif = "3.0.0"
 gamut-heic = "0.3.0"
 # Registry — the ordered backend list gamut-avif / gamut-heic decode items through.
 gamut-codec-abi = "1.0.0"
-# Dev-only in rawshift-image: constructs synthetic HEIF containers for the
-# backend-less HEIC enumeration/decode-pipeline tests.
+# Walks CR3 boxes. Dev-only elsewhere: constructs synthetic HEIF containers for
+# the backend-less HEIC enumeration/decode-pipeline tests.
 gamut-isobmff = "4.0.0"
 
 # Shared infrastructure dependencies (used across multiple workspace crates).

@@ -15,8 +15,10 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::num::NonZeroU32;
 
+use gamut_ifd::IfdReader;
 use rawshift_image_core::image::{CfaPattern, Dimensions, Point, RawImage, Rect, XTransPattern};
 use rawshift_image_core::{FormatError, RawError, RawResult};
+use rawshift_image_ifd::tags;
 use tracing::instrument;
 
 /// RAF magic bytes at the beginning of every Fujifilm RAF file.
@@ -427,90 +429,13 @@ fn extract_dimensions_from_jpeg<R: Read + Seek>(
     None
 }
 
-/// Parse ImageWidth and ImageLength from a TIFF header embedded in EXIF data.
-///
-/// Supports both little-endian ("II") and big-endian ("MM") TIFF byte orders.
+/// Read ImageWidth and ImageLength from the first IFD of the TIFF stream
+/// embedded in EXIF data.
 fn parse_tiff_dimensions(data: &[u8]) -> Option<Dimensions> {
-    if data.len() < 8 {
-        return None;
-    }
-
-    // Determine byte order
-    let little_endian = match &data[0..2] {
-        b"II" => true,
-        b"MM" => false,
-        _ => return None,
-    };
-
-    let read_u16 = |offset: usize| -> Option<u16> {
-        if offset + 2 > data.len() {
-            return None;
-        }
-        let bytes = [data[offset], data[offset + 1]];
-        if little_endian {
-            Some(u16::from_le_bytes(bytes))
-        } else {
-            Some(u16::from_be_bytes(bytes))
-        }
-    };
-
-    let read_u32 = |offset: usize| -> Option<u32> {
-        if offset + 4 > data.len() {
-            return None;
-        }
-        let bytes = [
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ];
-        if little_endian {
-            Some(u32::from_le_bytes(bytes))
-        } else {
-            Some(u32::from_be_bytes(bytes))
-        }
-    };
-
-    // TIFF magic should be 42
-    let magic = read_u16(2)?;
-    if magic != 42 {
-        return None;
-    }
-
-    // IFD0 offset
-    let ifd_offset = read_u32(4)? as usize;
-    if ifd_offset + 2 > data.len() {
-        return None;
-    }
-
-    let entry_count = read_u16(ifd_offset)? as usize;
-    let mut width: Option<u32> = None;
-    let mut height: Option<u32> = None;
-
-    for i in 0..entry_count {
-        let entry_offset = ifd_offset + 2 + i * 12;
-        if entry_offset + 12 > data.len() {
-            break;
-        }
-        let tag = read_u16(entry_offset)?;
-        // type (2 bytes) + count (4 bytes) – skip, we only need offset/value
-        let value_raw = read_u32(entry_offset + 8)?;
-
-        match tag {
-            256 => width = Some(value_raw),  // ImageWidth
-            257 => height = Some(value_raw), // ImageLength
-            _ => {}
-        }
-
-        if width.is_some() && height.is_some() {
-            break;
-        }
-    }
-
-    match (width, height) {
-        (Some(w), Some(h)) => Dimensions::new(w, h).ok(),
-        _ => None,
-    }
+    let mut reader = IfdReader::open(data).ok()?;
+    let ifd0 = reader.read_ifd(reader.first_ifd_offset()).ok()?;
+    let mut side = |tag| reader.value(ifd0.entry(tag)?).ok()?.as_u32();
+    Dimensions::new(side(tags::IMAGE_WIDTH)?, side(tags::IMAGE_LENGTH)?).ok()
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -518,6 +443,8 @@ fn parse_tiff_dimensions(data: &[u8]) -> Option<Dimensions> {
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+
+    use gamut_ifd::{ByteOrder, Ifd, TiffFile, Value, Variant};
 
     use super::*;
 
@@ -765,56 +692,28 @@ mod tests {
 
     // ── parse_tiff_dimensions ─────────────────────────────────────────────────
 
-    fn make_tiff_ifd(little_endian: bool, width: u32, height: u32) -> Vec<u8> {
-        let mut data = Vec::new();
+    fn make_tiff_ifd(order: ByteOrder, width: Value, height: Value) -> Vec<u8> {
+        let mut ifd0 = Ifd::new();
+        ifd0.set(tags::IMAGE_WIDTH, width);
+        ifd0.set(tags::IMAGE_LENGTH, height);
+        gamut_ifd::write(&TiffFile::new(order, Variant::Classic, vec![ifd0])).unwrap()
+    }
 
-        let write_u16 =
-            |v: u16, le: bool| -> [u8; 2] { if le { v.to_le_bytes() } else { v.to_be_bytes() } };
-        let write_u32 =
-            |v: u32, le: bool| -> [u8; 4] { if le { v.to_le_bytes() } else { v.to_be_bytes() } };
-
-        // TIFF header: byte order (2) + magic 42 (2) + IFD offset (4) = 8 bytes
-        if little_endian {
-            data.extend_from_slice(b"II");
-        } else {
-            data.extend_from_slice(b"MM");
+    #[test]
+    fn test_parse_tiff_dimensions() {
+        for order in [ByteOrder::LittleEndian, ByteOrder::BigEndian] {
+            for (width, height) in [
+                (Value::Short(vec![6240]), Value::Short(vec![4168])),
+                (Value::Long(vec![6240]), Value::Long(vec![4168])),
+            ] {
+                let tiff = make_tiff_ifd(order, width, height);
+                assert_eq!(
+                    parse_tiff_dimensions(&tiff),
+                    Dimensions::new(6240, 4168).ok(),
+                    "{order:?}"
+                );
+            }
         }
-        data.extend_from_slice(&write_u16(42, little_endian));
-        // IFD starts right after the 8-byte TIFF header
-        data.extend_from_slice(&write_u32(8, little_endian));
-
-        // IFD: 2 entries (width + height)
-        data.extend_from_slice(&write_u16(2, little_endian));
-
-        // Entry: ImageWidth (256), type SHORT (3), count 1, value
-        data.extend_from_slice(&write_u16(256, little_endian));
-        data.extend_from_slice(&write_u16(3, little_endian)); // SHORT
-        data.extend_from_slice(&write_u32(1, little_endian));
-        data.extend_from_slice(&write_u32(width, little_endian));
-
-        // Entry: ImageLength (257), type SHORT (3), count 1, value
-        data.extend_from_slice(&write_u16(257, little_endian));
-        data.extend_from_slice(&write_u16(3, little_endian)); // SHORT
-        data.extend_from_slice(&write_u32(1, little_endian));
-        data.extend_from_slice(&write_u32(height, little_endian));
-
-        // Next IFD = 0
-        data.extend_from_slice(&write_u32(0, little_endian));
-        data
-    }
-
-    #[test]
-    fn test_parse_tiff_dimensions_le() {
-        let tiff = make_tiff_ifd(true, 6240, 4168);
-        let result = parse_tiff_dimensions(&tiff);
-        assert_eq!(result, Dimensions::new(6240, 4168).ok());
-    }
-
-    #[test]
-    fn test_parse_tiff_dimensions_be() {
-        let tiff = make_tiff_ifd(false, 5640, 3760);
-        let result = parse_tiff_dimensions(&tiff);
-        assert_eq!(result, Dimensions::new(5640, 3760).ok());
     }
 
     #[test]

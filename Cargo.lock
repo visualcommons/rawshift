@@ -1315,6 +1315,7 @@ name = "rawshift-image-cr3"
 version = "0.1.1"
 dependencies = [
  "gamut-ifd",
+ "gamut-isobmff",
  "rawshift-image-core",
  "rawshift-image-ifd",
  "tracing",
@@ -1450,7 +1451,9 @@ dependencies = [
 name = "rawshift-image-raf"
 version = "0.1.1"
 dependencies = [
+ "gamut-ifd",
  "rawshift-image-core",
+ "rawshift-image-ifd",
  "tracing",
 ]
 
