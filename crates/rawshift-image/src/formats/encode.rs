@@ -419,14 +419,16 @@ fn encode_avif(
         .encode_image(img, &mut avif_bytes)
         .map_err(encoding_error)?;
 
-    // EXIF / XMP are spliced into the encoded container as ISOBMFF items by
-    // rawshift's own muxer (`rawshift_image_metadata::isobmff`).
+    // EXIF is inserted into the encoded container as an `Exif` item by
+    // rawshift's own ISOBMFF muxer (`rawshift_image_metadata::isobmff`).
     if m.embed_exif {
         match ExifBuilder::new(metadata).append_to_avif(avif_bytes.clone()) {
             Ok(data) => avif_bytes = data,
             Err(e) => tracing::warn!("Failed to embed EXIF in AVIF: {e}"),
         }
     }
+    // XMP is not an item: it is appended after the existing boxes as a
+    // top-level `xml ` box, without going through that muxer.
     if m.embed_xmp
         && let Some(xmp_data) = &metadata.xmp
     {
