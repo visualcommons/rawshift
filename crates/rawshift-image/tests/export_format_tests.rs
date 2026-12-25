@@ -866,23 +866,33 @@ mod jxl_tests {
     #[test]
     fn jxl_rejects_an_unsupported_coded_bit_depth() {
         let img = RgbImage::new(4, 4, vec![200u16; 4 * 4 * 3]).expect("valid RGB buffer");
-        let encode = |bits| {
+        let encode = |bits, storage| {
             let options = EncodeOptions::Jxl(JxlEncodeConfig {
-                common: common(false, false, false),
+                common: CommonEncodeOptions {
+                    bit_depth: storage,
+                    ..common(false, false, false)
+                },
                 coded_bit_depth: Some(bits),
                 ..JxlEncodeConfig::default()
             });
             encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &options)
         };
         for bits in [0, 9, 14, 17] {
-            let error = encode(bits).expect_err("unsupported depth").to_string();
+            let error = encode(bits, BitDepth::Sixteen)
+                .expect_err("unsupported depth")
+                .to_string();
             assert!(
                 error.contains(&format!("invalid JXL coded bit depth {bits}")),
                 "{error}"
             );
         }
-        for bits in [8, 10, 12, 16] {
-            encode(bits).unwrap_or_else(|error| panic!("{bits} bits: {error}"));
+        for (bits, storage) in [
+            (8, BitDepth::Eight),
+            (10, BitDepth::Sixteen),
+            (12, BitDepth::Sixteen),
+            (16, BitDepth::Sixteen),
+        ] {
+            encode(bits, storage).unwrap_or_else(|error| panic!("{bits} bits: {error}"));
         }
     }
 }
