@@ -7,7 +7,7 @@ whose `README.md` stands on its own.
 | Family | Covers | rawshift pixel decode today |
 | --- | --- | --- |
 | [Sony ARW](sony-arw/README.md) | ARW 1.0 to 6.0, SR2, SRF | Lossless compressed only |
-| [Canon CR2](canon-cr2/README.md) | CR2, sRaw/mRaw, Dual Pixel RAW | Partial: slices are not reassembled |
+| [Canon CR2](canon-cr2/README.md) | CR2, sRaw/mRaw, Dual Pixel RAW | Incomplete: slices and components are not laid out correctly |
 | [Canon CR3](canon-cr3/README.md) | CR3, the CRX codec, C-RAW | None, metadata only |
 | [Canon CRW](canon-crw/README.md) | CRW (CIFF) | None |
 | [Fujifilm RAF](fujifilm-raf/README.md) | RAF, compressed and uncompressed | Incomplete, does not follow the documented layout |

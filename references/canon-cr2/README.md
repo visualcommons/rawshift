@@ -89,8 +89,10 @@ the normal picture.
 
 Checked at `cf33081`, in `crates/rawshift-image-cr2/src/decoder.rs`:
 
-- Decodes the JPEG into the IFD's width and height, but does not apply `0xc640`.
-  A sliced file will come out scrambled.
+- The shared lossless JPEG decoder (`crates/rawshift-image-ljpeg`) accepts 1 or 4
+  components, so two-component bodies fail. It lays four components out as a 2x2
+  block, as Sony does, not along the row.
+- Does not apply `0xc640`, so a sliced file would come out scrambled.
 - Requires `ImageWidth` in IFD3. Without it, the search falls back to the largest
   `Compression` 6 image, which is then the IFD0 preview.
 - Does not read SensorInfo or ColorData. Black is 0 without a DNG tag.
