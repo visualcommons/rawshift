@@ -2,9 +2,9 @@
 
 ## Scope
 
-Canon RAW before CR2: EOS D30, D60, 10D, and 300D, and PowerShot G1 to G6, S30 to
-S70, and Pro1. The container is CIFF, which Canon once documented. The sensor
-bitstream was never published.
+Canon RAW before CR2: EOS D30, D60, 10D, and 300D, and PowerShot Pro90 IS, G1 to
+G6, S30 to S70, and Pro1. The container is CIFF, which Canon once documented. The
+sensor bitstream was never published.
 
 ## Container
 
@@ -40,7 +40,26 @@ Tags needed to decode an image:
 | `0x1835` | Decoder table: u32 table number, then data offset and length at 2 and 3 |
 | `0x2005` | Sensor data |
 | `0x2007` / `0x2008` | JPEG preview / thumbnail |
-| `0x10a9` | White balance on most bodies; the D30 uses `0x0032` |
+| `0x10a9`, `0x0032`, `0x102c`, `0x1030` | [White balance](#white-balance), depending on the body |
+
+### White balance
+
+The tag depends on the body. This is how `ciff.cpp` in [LibRaw] reads it:
+
+| Bodies | Tag | Content |
+| --- | --- | --- |
+| EOS D60, 10D, 300D | `0x10a9` | Table of presets, RGGB, then the black levels |
+| EOS D30 | `0x0032`, 768 bytes | Table of reciprocal values, RGGB |
+| PowerShot Pro90 IS, G1 | `0x102c` | As-shot values |
+| PowerShot G2, S30, S40 | `0x102c`, and `0x0032` for the presets | As-shot values, GRBG; the presets are not encrypted |
+| PowerShot G3, G5, S45, S50 | `0x0032`, 2048 bytes | Table of presets, GRBG, not encrypted |
+| PowerShot G6, S60, S70, Pro1 | `0x0032`, 3072 bytes (Pro1: 2048) | The same, encrypted |
+| Bodies without `0x10a9` | `0x1030` (WhiteSample) | 8x8 sample of a white area, encrypted; LibRaw uses it only for some white balance settings |
+
+The encrypted values are u16 words XORed alternately with `0x0410` and `0x45f3`.
+In `0x0032`, a first word of `0x0410` marks an encrypted table and zero a plain one.
+In `0x1030`, the samples are packed MSB-first into those words, at 10 or 12 bits
+each. See `ciff_block_1030` in [LibRaw].
 
 ## Sensor data
 
@@ -90,7 +109,7 @@ These come from reading the code. There is no CRW sample in the fixtures
 | CRW-1 | Which field declares the low bits? | Open | Both decoders work around it. Compare the metadata of bodies with and without them. |
 | CRW-2 | What are the 514 bytes before the compressed stream? | Open | Every decoder skips them. |
 | CRW-3 | What do tag locations 2 and 3 (`0x8000`, `0xc000`) mean? | Open | Not described by the sources, and not needed. |
-| CRW-4 | How are the WhiteSample values encrypted? | Out of scope | White balance is available elsewhere, and the format ended about 2005. |
+| CRW-4 | How are the WhiteSample values encrypted? | Resolved | XORed with two alternating 16-bit keys. [See above](#white-balance), from `ciff_block_1030` in [LibRaw]. |
 
 ## Sources
 
