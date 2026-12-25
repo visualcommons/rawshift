@@ -72,6 +72,11 @@ impl rawshift_image_core::FormatSniffer for Tiff {
 
 /// Decodes the first page. Colour is not managed: grey and palette pages expand
 /// to RGB, alpha is dropped, and CMYK is converted without an ink profile.
+///
+/// The colour of an RGB page is divided by its fourth sample before that sample
+/// is dropped, unless `ExtraSamples` declares it unassociated alpha. As libtiff
+/// does, gamut-tiff takes an unspecified or undeclared fourth sample, such as a
+/// scanner's infrared channel, for associated alpha.
 #[cfg(feature = "decode")]
 impl rawshift_image_core::ImageDecoder for Tiff {
     type Options = TiffDecodeConfig;
@@ -306,17 +311,75 @@ mod tests {
 
     #[test]
     fn alpha_is_dropped_after_undoing_premultiplication() {
-        let mut data = page::<Rgba8>(TiffEncoder::new(), &[100, 50, 0, 128], 1);
-        assert_eq!(decode(&data), [100 * 257, 50 * 257, 0]);
+        let unassociated = page::<Rgba8>(TiffEncoder::new(), &[100, 50, 0, 128], 1);
+        assert_eq!(decode(&unassociated), [100 * 257, 50 * 257, 0]);
 
-        // ExtraSamples 2 (unassociated) to 1 (associated).
-        let entry = |value: u8| [[82, 1, 3, 0], [1, 0, 0, 0], [value, 0, 0, 0]].concat();
-        let at = data.windows(12).position(|w| w == entry(2)).unwrap();
-        data[at..at + 12].copy_from_slice(&entry(1));
-        let straight = decode(&data);
-        for (got, premultiplied) in straight.into_iter().zip([100, 50, 0]) {
-            let expected = premultiplied * 65535 / 128;
-            assert!(u32::from(got).abs_diff(expected) <= 257, "{got} {expected}");
+        // Rewrites the ExtraSamples entry: tag 338, type SHORT, count 1, value 2.
+        let entry = |tag: u8, value: u8| [[tag, 1, 3, 0], [1, 0, 0, 0], [value, 0, 0, 0]].concat();
+        let at = unassociated
+            .windows(12)
+            .position(|w| w == entry(82, 2))
+            .unwrap();
+        for (case, replacement) in [
+            ("associated", entry(82, 1)),
+            ("unspecified", entry(82, 0)),
+            // Tag 337 (TargetPrinter) in its place, which no decoder reads.
+            ("absent", entry(81, 0)),
+        ] {
+            let mut data = unassociated.clone();
+            data[at..at + 12].copy_from_slice(&replacement);
+            for (got, premultiplied) in decode(&data).into_iter().zip([100, 50, 0]) {
+                let expected = premultiplied * 65535 / 128;
+                assert!(
+                    u32::from(got).abs_diff(expected) <= 257,
+                    "{case}: {got} {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unreadable_exif_or_gps_pointer_drops_the_other_blocks() {
+        use gamut_tiff::TiffMetadata;
+        use rawshift_image_core::metadata::URational;
+        use rawshift_image_metadata::exif::ExifBuilder;
+
+        let mut written = ImageMetadata::default();
+        written.camera.make = "SONY".into();
+        written.exif.iso = Some(800);
+        written.gps.latitude = Some([40, 44, 0].map(|v| URational::new(v, 1)));
+        written.gps.latitude_ref = Some('N');
+        let (icc, xmp, iptc) = (vec![7; 132], b"<x/>".to_vec(), vec![0x1C, 2, 5, 0, 1, b'A']);
+        let blocks = TiffMetadata::new()
+            .with_exif(ExifBuilder::new(&written).build())
+            .with_icc(icc.clone())
+            .with_xmp(xmp.clone())
+            .with_iptc(iptc.clone());
+        let data = page::<Rgb8>(TiffEncoder::new().with_tiff_metadata(blocks), &[0; 3], 1);
+
+        let read = read_metadata(&data);
+        assert_eq!(read.camera.make, "SONY");
+        assert_eq!(read.exif.iso, Some(800));
+        assert_eq!(read.gps.latitude, written.gps.latitude);
+        assert_eq!(read.icc_profile, Some(icc));
+        assert_eq!(read.xmp, Some(xmp));
+        assert_eq!(read.iptc_raw, Some(iptc));
+
+        // The Exif (34665) and GPS (34853) entries: tag, type LONG, count 1, offset.
+        for tag in [34665_u16, 34853] {
+            let [low, high] = tag.to_le_bytes();
+            let entry = [low, high, 4, 0, 1, 0, 0, 0];
+            let at = data.windows(8).position(|w| w == entry).unwrap();
+            let mut dangling = data.clone();
+            dangling[at + 8..at + 12].copy_from_slice(&[0xF0, 0xFF, 0xFF, 0xFF]);
+
+            let read = read_metadata(&dangling);
+            assert_eq!(read.camera.make, "SONY", "{tag}");
+            assert_eq!(
+                (read.icc_profile, read.xmp, read.iptc_raw),
+                (None, None, None),
+                "{tag}"
+            );
         }
     }
 

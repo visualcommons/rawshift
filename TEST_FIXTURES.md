@@ -224,9 +224,12 @@ passes even without test data.
       covered by `export_format_tests`)
 
 ### Metadata coverage gaps
-- [ ] IPTC metadata — not implemented in rawshift at all
+- [ ] IPTC metadata — read from TIFF only, as raw bytes (`iptc_raw`); no other
+      format reads it, and no encoder writes it
 - [ ] ICC profile round-trip — library embeds sRGB profiles but no test reads
       them back and verifies the profile data
-- [ ] XMP round-trip — library embeds raw XMP bytes but no test reads them back
+- [ ] XMP round-trip — tests read the packet back from AVIF, JPEG, TIFF, and
+      WebP (WebP only that one is present); the PNG export test only looks for the
+      written chunk, and JXL metadata is not read at all
 - [ ] Custom ICC profiles — only hardcoded sRGB; no custom profile reading
 - [ ] Metadata loss detection — no tests verify what metadata is lost per format

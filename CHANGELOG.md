@@ -167,8 +167,11 @@ All entries below are **breaking**, grouped by area.
     Palette pages are newly supported. 2-, 4-, and 32-bit, floating-point,
     planar, YCbCr, and JPEG-compressed pages, some of which the `tiff` crate
     read, are now `RawError::Unsupported`.
-  - Associated alpha is divided out of the colour before it is dropped. 16-bit
-    CMYK is converted from its 8-bit rescaling.
+  - Associated alpha is divided out of the colour before it is dropped. So is the
+    fourth sample of an RGB page whose `ExtraSamples` is 0 (unspecified) or
+    absent, such as an infrared channel: gamut-tiff, like libtiff, takes it for
+    associated alpha, where the `tiff` crate left the colour as stored.
+  - 16-bit CMYK is converted from its 8-bit rescaling.
   - `TiffDecodeConfig` gains `limits: DecodeLimits`, and metadata reads add ICC,
     XMP, and IPTC to EXIF. Codec id `tiff/gamut` both ways.
 - **AVIF EXIF and XMP** are written by gamut-avif as items. XMP used to be a
