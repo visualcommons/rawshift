@@ -7,7 +7,7 @@
 //! monochrome), one intra frame (`KEY_FRAME` or `INTRA_ONLY_FRAME`,
 //! `show_existing_frame == 0`), any tiling, optional film grain. Inter
 //! frames, `OBU_TILE_LIST` (large-scale tile), and profiles 1/2 fail with a
-//! clear `HwDecodeError::Decode` message.
+//! clear `HwDecodeError::Unavailable` reason.
 //!
 //! Structures parsed: the `av1C` AV1CodecConfigurationRecord (AV1-ISOBMFF
 //! §2.3), the OBU framing (AV1 §5.3), `sequence_header_obu` (§5.5), the
@@ -15,7 +15,7 @@
 //! to fill VAAPI's `VADecPictureParameterBufferAV1` and one
 //! `VASliceParameterBufferAV1` per tile.
 
-use super::bits::{BitReader, PResult, ParseError, clip3};
+use super::bits::{BitReader, OutOfScope, PResult, ParseError, clip3};
 use super::sys;
 
 // ── OBU framing (§5.3) ──────────────────────────────────────────────────────
@@ -158,7 +158,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> PResult<SequenceHeader> {
 
     s.seq_profile = r.bits(3)? as u8;
     if s.seq_profile != 0 {
-        return Err(ParseError(
+        return Err(OutOfScope(
             "AV1 profile 1/2 is outside the VAAPI backend scope (Profile 0 only)",
         ));
     }
@@ -275,7 +275,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> PResult<SequenceHeader> {
         s.subsampling_y = true;
     } else if color_primaries == 1 && transfer_characteristics == 13 && matrix_coefficients == 0 {
         // sRGB/identity: 4:4:4 full range — requires profile 1.
-        return Err(ParseError(
+        return Err(OutOfScope(
             "AV1 identity-matrix 4:4:4 requires profile 1, outside the backend scope",
         ));
     } else {
@@ -468,13 +468,13 @@ pub fn parse_frame_header(payload: &[u8], seq: &SequenceHeader) -> PResult<Frame
     } else {
         let show_existing_frame = r.flag()?;
         if show_existing_frame {
-            return Err(ParseError(
+            return Err(OutOfScope(
                 "AV1 show_existing_frame is outside the still-picture scope",
             ));
         }
         fh.frame_type = r.bits(2)?;
         if fh.frame_type != FRAME_KEY && fh.frame_type != FRAME_INTRA_ONLY {
-            return Err(ParseError(
+            return Err(OutOfScope(
                 "AV1 inter frame is outside the still-picture scope",
             ));
         }
@@ -485,7 +485,7 @@ pub fn parse_frame_header(payload: &[u8], seq: &SequenceHeader) -> PResult<Frame
             // NOTE: the length is frame_presentation_time_length_minus_1+1,
             // which we did not retain; still-picture streams do not carry
             // decoder model timing, so reject rather than misparse.
-            return Err(ParseError(
+            return Err(OutOfScope(
                 "AV1 decoder-model temporal_point_info is outside the still-picture scope",
             ));
         }
@@ -1122,7 +1122,7 @@ pub fn parse_still_picture(config_obus: &[u8], payload: &[u8]) -> PResult<StillP
                 }
             }
             OBU_TILE_LIST => {
-                return Err(ParseError(
+                return Err(OutOfScope(
                     "AV1 large-scale tile lists are outside the still-picture scope",
                 ));
             }
@@ -1559,7 +1559,10 @@ mod tests {
         stream.push(0x42); // OBU_TILE_LIST (8 << 3 | has_size)
         stream.push(0x00);
         let err = parse_still_picture(&[], &stream).unwrap_err();
-        assert!(err.0.contains("large-scale tile"), "{}", err.0);
+        assert!(
+            matches!(err, OutOfScope(m) if m.contains("large-scale tile")),
+            "{err:?}"
+        );
     }
 
     /// Packs `(value, width)` fields MSB first, zero-padding the last byte.

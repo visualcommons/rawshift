@@ -1216,6 +1216,7 @@ mod tests {
                 ),
                 "got: {err}"
             );
+            assert!(err.is_unsupported());
         }
     }
 }

@@ -91,6 +91,8 @@ hardware decoder reports the refusal of a coded size as a failed decode
 (`RawError::Format`).
 
 `RawError::is_unsupported()` is true for a file this build or machine has no
-decoder for: `RawError::HwDecoderUnavailable`, and `RawError::Unsupported` for a
-codec, compression, or coding tool nothing here decodes, such as lossy JPEG in a
-DNG. It is false for a malformed file and for a refused budget.
+decoder for: `RawError::HwDecoderUnavailable`, which includes a HEIC whose
+stream the hardware does not take (4:2:2, 4:4:4, over 10 bits, scaling lists),
+and `RawError::Unsupported` for a codec, compression, or coding tool nothing
+here decodes, such as lossy JPEG in a DNG. It is false for a malformed file and
+for a refused budget.

@@ -448,8 +448,10 @@ pub trait HwStillDecoder: Send {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum HwDecodeError {
-    /// No hardware decoder is available for the codec — none compiled in, or
-    /// the runtime probe (driver, entry point, codec support) failed.
+    /// No hardware decoder is available for the stream — none compiled in, the
+    /// runtime probe (driver, entry point, codec support) failed, or the
+    /// backend or its driver does not decode the stream's profile, coding tools,
+    /// or geometry. This says nothing against the stream itself.
     #[error("no hardware decoder available for {codec}: {reason}")]
     Unavailable {
         /// The codec that was requested.
@@ -458,7 +460,8 @@ pub enum HwDecodeError {
         /// backend is compiled in).
         reason: String,
     },
-    /// The platform decoder accepted the job and then failed.
+    /// The bitstream is malformed, or the platform decoder accepted the job and
+    /// then failed.
     #[error("hardware {codec} decode failed: {message}")]
     Decode {
         /// The codec being decoded.

@@ -86,7 +86,8 @@ pub enum RawError {
     /// Pixel decode was requested for a codec only hardware decodes
     /// (HEVC/HEIC) but no hardware decoder is available — none compiled in
     /// (build without `hw`/`hw-*`), the target has no hardware decode API
-    /// (see `docs/SUPPORT.md`), or the runtime probe failed.
+    /// (see `docs/SUPPORT.md`), the runtime probe failed, or the hardware does
+    /// not decode this stream's profile, coding tools, or size.
     ///
     /// Container parsing, metadata, and auxiliary-image enumeration always
     /// work regardless; only pixel decode fails with this error. Probe

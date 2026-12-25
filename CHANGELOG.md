@@ -71,6 +71,9 @@ All entries below are **breaking**, grouped by area.
   AVIF or HEIC feature, with no decoder, and HEIC, SVG, or APV without a decoder
   compiled in. `RawError::is_unsupported` covers these and
   `HwDecoderUnavailable`.
+- A stream outside the VAAPI backend's scope, or one whose size the driver opens
+  no session for, is `HwDecodeError::Unavailable` instead of `Decode`: a HEIC
+  fails with `HwDecoderUnavailable`, and an AVIF is decoded in software.
 - A TIFF-based file with a `DNGVersion` is a DNG even when it carries the CR2
   marker, and is refused as unsupported in a build without `dng-decode`, where a
   Sony or Nikon DNG used to open as an ARW or NEF.
