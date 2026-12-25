@@ -88,7 +88,7 @@ The `rawshift` facade deliberately exposes only coarse features:
 - `image` *(default)* — still-image support (`rawshift-image` with its own default formats).
 - `serde` — `Serialize`/`Deserialize` for metadata and option types.
 - `hw`, `hw-videotoolbox`, `hw-vaapi`, `hw-mediacodec` — hardware still-frame
-  decode (HEVC for HEIC, AV1 for AVIF) via `rawshift-hwdec`; `hw` picks the
+  decode (required for HEIC; tried before software for AVIF) via `rawshift-hwdec`; `hw` picks the
   native backend for the compile target, the `hw-*` flags pin one explicitly
   and fail the compile elsewhere (see [docs/SUPPORT.md](./docs/SUPPORT.md)).
 - `full` — every image format, `serde`, and `hw`.

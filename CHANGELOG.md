@@ -84,12 +84,12 @@ All entries below are **breaking**, grouped by area.
   CRCs always enforced). Encode: `ZunePngEncodeConfig` → `PngEncodeConfig`
   (compression level, filter strategy, `auto_reduce`); output bytes change
   (properly compressed). Codec id `png/gamut` both ways.
-- **WebP** → gamut-webp 0.3.1 both directions, replacing the in-repo
+- **WebP** → gamut-webp both directions, replacing the in-repo
   `libwebp-sys` FFI wrapper with pure-Rust VP8/VP8L and RIFF handling.
   `WebpDecodeConfig` and `WebpEncodeConfig` replace the libwebp-named config
   types; encode quality is now `u8` (`0..=100`), and the libwebp-specific
   `method`/`near_lossless` knobs are removed. `EncodeError::WebP` is removed;
-  codec id is `webp/gamut` and registry version is `0.3`. EXIF/XMP/ICC now
+  codec id is `webp/gamut`. EXIF/XMP/ICC now
   flow through gamut-webp and the gamut-metadata bridge, replacing the manual
   WebP EXIF scanner.
 - **JPEG XL** → gamut-jxl. Decode replaces `jxl-oxide` (pure Rust);
@@ -102,21 +102,23 @@ All entries below are **breaking**, grouped by area.
   Codec id `jxl/gamut`.
 - **AVIF encode** → gamut-avif (pure Rust, lossless default + lossy).
   `EncodeOptions::AvifRavif`/`AvifLibaom` collapse to `Avif(AvifEncodeConfig)`;
-  10/12-bit encode is temporarily unavailable pending gamut#251
-  (`EncodeError::UnsupportedBitDepth`). Codec id `avif/gamut`.
-- **AVIF decode** → gamut-avif container + rawshift-hwdec hardware AV1,
-  replacing the `image` crate's dav1d-backed path.
+  10/12-bit encode is not available yet (rawshift#13,
+  `EncodeError::UnsupportedBitDepth`). Codec id `avif/gamut`.
+- **AVIF decode** → gamut-avif, in software, with rawshift-hwdec hardware AV1
+  tried first under `hw`/`hw-*`; it replaces the `image` crate's dav1d-backed
+  path and needs no system AV1 library.
   `DecodeOptions::AvifImage` → `Avif(AvifDecodeConfig)` (codec id
   `avif/gamut`); new `AvifFile` API and `avif_hw_decode_available()`.
-  Container/metadata/auxiliary enumeration are backend-less; pixel decode
-  needs a hardware AV1 decoder (`hw`/`hw-*`) and reports
-  `RawError::HwDecoderUnavailable` without one (software fallback is post-v1,
-  gamut#259; 10/12-bit RGBA presentation pending gamut#303).
+  8-, 10- and 12-bit images, 4:2:0 and 4:4:4, decode with no `hw` feature.
+  Hardware is offered AV1 Profile 0; a stream it cannot take decodes in
+  software, and one it accepts and then fails on is an error.
 - **HEIC** → gamut-heic container + rawshift-hwdec hardware HEVC, replacing
   libheif. `DecodeOptions::HeicLibheif` → `Heic(HeicDecodeConfig)` (codec id
-  `heic/gamut`); new `HeicFile` API and `heic_hw_decode_available()`; same
-  backend-less container/metadata contract and `HwDecoderUnavailable`
-  behaviour as AVIF.
+  `heic/gamut`); new `HeicFile` API and `heic_hw_decode_available()`.
+  Container/metadata/auxiliary enumeration are backend-less; pixel decode
+  needs a hardware HEVC decoder (`hw`/`hw-*`) and reports
+  `RawError::HwDecoderUnavailable` without one. 10-bit images are presented
+  at 16 bits per sample.
 - **DNG** → gamut-dng both directions: uncompressed, Deflate, lossless JPEG,
   and DNG 1.7 JPEG XL (iPhone ProRAW) raw data all decode through gamut;
   export rebuilt on `gamut_dng::DngEncoder`. `DngExportConfig` →
@@ -135,6 +137,37 @@ All entries below are **breaking**, grouped by area.
   backend" config structs (`LibjpegTurboEncodeConfig`, `MozjpegEncodeConfig`,
   `SvtAv1EncodeConfig`) are deleted — alternative encoder backends contradict
   the upstream-first policy; encoder improvements go to gamut.
+
+#### gamut 2026-12-25 release
+
+Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
+4.0, exif/icc/xmp/metadata 3.0, avif 3.0, dng 2.0, jpeg/png/webp/jxl 1.0, heic
+0.3). What callers see, beyond the AVIF and HEIC entries above:
+
+- `Dimensions` and `Rect` can no longer be zero-sized: their fields are read
+  through accessors, `Rect::from_coords` returns an `Option`, and
+  `Cr3Metadata`'s sizes are `Option`s. A RAW file that declares a zero sensor
+  size is refused on open, and `probe_standard_image` reports a zero or
+  deferred image size as an error.
+- The re-exported colour-primaries type is now named `ColorPrimaries`.
+- Codec decoders apply gamut's default resource limits where rawshift sets
+  none: PNG refuses more than 32768 pixels on a side or 16384² pixels in all
+  unless `PngDecodeConfig` says otherwise.
+- Subsampled JPEG, WebP and AVIF chroma is interpolated on decode rather than
+  repeated, so decoded samples of 4:2:0 images change slightly.
+- Lossy AVIF encodes BT.709 4:2:0 instead of identity 4:4:4, and lossy WebP
+  quality follows gamut's new curve: files change size and content at the same
+  quality.
+- AVIF export keeps the `nclx` colour box when it embeds an ICC profile
+  (it used to be replaced), so rawshift's own files decode. AVIF and HEIC
+  metadata reads find an ICC profile that follows an `nclx` box.
+- JXL `coded_bit_depth` accepts 8, 10, 12 or 16 bits; other values are an
+  error.
+- DNG files without colour calibration (monochrome ones) now open, with the
+  colour fields of their metadata `None`. DNG export stays uncompressed.
+- `read_standard_image_metadata` reads PNG metadata without decoding pixels.
+- *(hwdec)* `StillDecodeRequest` gains `limits: DecodeLimits`, which a backend
+  enforces before it allocates a surface.
 
 #### Features & infrastructure
 

@@ -34,7 +34,7 @@ types and `FormatSniffer`/`ImageDecoder`/`ImageEncoder` contracts from
 | GIF          | [gif](https://github.com/image-rs/image-gif) (Stable)                                    | Not planned                                                                                      | Permanent exception to the gamut migration (AGENTS.md). |
 | TIFF         | [tiff](https://github.com/image-rs/image-tiff) (Stable)                                  | Not planned                                                                                      | gamut-tiff migration blocked upstream ([gamut#299](https://github.com/visualcommons/gamut/issues/299)/[#300](https://github.com/visualcommons/gamut/issues/300), tracked by [rawshift#22](https://github.com/visualcommons/rawshift/issues/22)). |
 | JXL          | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                               | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                                       | Decode is pure Rust (jxl-rs); encode wraps the reference libjxl, cmake-built and statically linked by gamut-jxl-sys. |
-| AVIF         | [gamut-avif](https://github.com/visualcommons/gamut) container/pipeline + [rawshift-hwdec](../rawshift-hwdec) hardware AV1 (Functional) | [gamut-avif](https://github.com/visualcommons/gamut) (Functional)                                  | Decode: container, metadata, and auxiliary enumeration always work; pixel decode needs a hardware AV1 backend (`hw`/`hw-*`, AV1 Profile 0) and reports `HwDecoderUnavailable` without one — software fallback is post-v1 ([gamut#259](https://github.com/visualcommons/gamut/issues/259)); 10/12-bit presentation pending [gamut#303](https://github.com/visualcommons/gamut/issues/303). Encode via gamut (pure Rust; 8-bit RGB, lossless/lossy AV1 intra, 4:4:4). 10/12-bit encode temporarily unavailable, pending [gamut#251](https://github.com/visualcommons/gamut/issues/251). |
+| AVIF         | [gamut-avif](https://github.com/visualcommons/gamut), with [rawshift-hwdec](../rawshift-hwdec) hardware AV1 tried first under `hw` (Functional) | [gamut-avif](https://github.com/visualcommons/gamut) (Functional)                                  | Pure Rust, no system AV1 library. Decode: 8/10/12-bit, 4:2:0 and 4:4:4, in software on every target; with `hw`/`hw-*`, AV1 Profile 0 goes to the hardware decoder first. Encode: 8-bit RGB, lossless (4:4:4) or lossy (4:2:0) AV1 intra; 10/12-bit encode is [rawshift#13](https://github.com/visualcommons/rawshift/issues/13). |
 | HEIC         | [gamut-heic](https://github.com/visualcommons/gamut) container/pipeline + [rawshift-hwdec](../rawshift-hwdec) hardware HEVC (Functional) | Not planned                                                                                      | Requires `heic` feature. Container, metadata, and auxiliary enumeration always work; pixel decode needs a hardware HEVC backend (`hw`/`hw-*`) and reports `HwDecoderUnavailable` without one. |
 | SVG          | [resvg/tiny-skia](https://github.com/linebender/resvg) (Functional)                      | Not planned                                                                                      | Permanent exception to the gamut migration (AGENTS.md). |
 | PPM          | [zune-ppm](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-ppm) (Functional) | Not planned                                                                                    | Netpbm family: P5, P6, P7, PFM. Permanent exception to the gamut migration (AGENTS.md). |
@@ -76,10 +76,10 @@ layer has collapsed to four retained aliases — the permanent exceptions
      the reference libjxl, which `gamut-jxl-sys` cmake-builds and links
      statically — it needs cmake and a C++ toolchain. `avif-encode` is pure
      Rust: 8-bit RGB, lossless or lossy AV1 intra; 10/12-bit AVIF encode is
-     temporarily unavailable, pending
-     [gamut#251](https://github.com/visualcommons/gamut/issues/251).
-     `avif-decode` is container/metadata pure Rust; its pixel decode needs a
-     hardware AV1 backend — see the `hw` flags under tier 5.)
+     [rawshift#13](https://github.com/visualcommons/rawshift/issues/13).
+     `avif-decode` is pure Rust and needs no `hw` flag; `heic-decode` reads
+     containers and metadata on its own, and its pixel decode needs a hardware
+     HEVC backend — see the `hw` flags under tier 5.)
    - Exception/blocked formats: `gif-decode`, `tiff-decode`, `svg-decode`,
      `ppm-decode` — each is an alias for its
      retained tier-4 implementation feature (see tier 4).
@@ -108,8 +108,8 @@ layer has collapsed to four retained aliases — the permanent exceptions
      get a build warning and the no-backend stub.
    - `hw-videotoolbox` / `hw-vaapi` / `hw-mediacodec` — pin one explicit
      backend; **`compile_error!` on any other target** (verified feature
-     flags). Without any `hw` flag, `heic` and `avif` are valid
-     container/metadata-only builds whose pixel decode returns
+     flags). Without any `hw` flag, AVIF decodes in software and `heic` is a
+     valid container/metadata-only build whose pixel decode returns
      `RawError::HwDecoderUnavailable`.
 
    The `zune-runtime` / `exif` features are pulled in automatically by the
