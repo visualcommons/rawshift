@@ -6,16 +6,21 @@
 //! [`rawshift_image_ifd`]. DNG tag semantics that gamut-dng does not type yet
 //! (NoiseProfile, ProfileToneCurve) are read from the decoder's verbatim
 //! `RawTag` extras.
+//!
+//! [`DngContainer::open`] reads the directories alone, so a caller can see what
+//! a file declares before [`DngContainer::decode`] spends memory on it.
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek};
 use std::marker::PhantomData;
 
-use gamut_dng::{DecodedDng, DngDecoder, RawLevels, RawPhotometry, RawTag};
-use gamut_ifd::{Ifd, Value};
+pub use gamut_dng::DecodeLimits;
+use gamut_dng::{DecodedDng, DngDecoder, RawLevels, RawPhotometry, RawTag, tags as dng_tags};
+use gamut_ifd::{Ifd, IfdReader, Value};
 
 use rawshift_image_core::RgbImage;
 use rawshift_image_core::image::{CfaPattern, Dimensions, Point, RawImage, Rect};
-use rawshift_image_core::{RawError, RawResult};
+use rawshift_image_core::{ParseError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
 use rawshift_image_ifd::tags;
 
@@ -99,6 +104,303 @@ pub struct DngMetadata {
     pub opcode_list3: Vec<u8>,
 }
 
+/// How an image IFD's pixels are split in the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DngChunks {
+    /// Full-width bands of rows.
+    Strips {
+        /// How many strips `StripOffsets` lists.
+        count: usize,
+    },
+    /// Tiles, padded past the image's right and bottom edges.
+    Tiles {
+        /// How many tiles `TileOffsets` lists.
+        count: usize,
+        /// `TileWidth`, or 0 when the file does not state it.
+        width: u32,
+        /// `TileLength`, or 0 when the file does not state it.
+        height: u32,
+    },
+}
+
+/// What one image IFD of a DNG declares about itself. Nothing here has been
+/// checked against the image data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DngImageLayout {
+    /// `ImageWidth` × `ImageLength`.
+    pub dimensions: Dimensions,
+    /// `SamplesPerPixel` (1 when absent, the TIFF default).
+    pub samples_per_pixel: u32,
+    /// The first `BitsPerSample` (1 when absent, the TIFF default).
+    pub bits_per_sample: u32,
+    /// The `Compression` code (1, uncompressed, when absent).
+    pub compression: u32,
+    /// The `PhotometricInterpretation` code (32803 = CFA, 34892 = LinearRaw),
+    /// if stated.
+    pub photometric_interpretation: Option<u32>,
+    /// `NewSubFileType` (0, the main image, when absent).
+    pub new_subfile_type: u32,
+    /// The strips or tiles holding the pixels.
+    pub chunks: DngChunks,
+}
+
+impl DngImageLayout {
+    /// The layout `ifd` declares, or `None` when it holds no image: no strips
+    /// or tiles, or no usable dimensions.
+    fn of(ifd: &Ifd) -> Option<Self> {
+        let number = |tag| ifd.get_u32(tag);
+        let count = |tag| ifd.get(tag).map(|value| value.count() as usize);
+        let chunks = match count(tags::TILE_OFFSETS) {
+            Some(count) => DngChunks::Tiles {
+                count,
+                width: number(tags::TILE_WIDTH).unwrap_or(0),
+                height: number(tags::TILE_LENGTH).unwrap_or(0),
+            },
+            None => DngChunks::Strips {
+                count: count(tags::STRIP_OFFSETS)?,
+            },
+        };
+        Some(Self {
+            dimensions: Dimensions::new(number(tags::IMAGE_WIDTH)?, number(tags::IMAGE_LENGTH)?)
+                .ok()?,
+            samples_per_pixel: number(dng_tags::SAMPLES_PER_PIXEL).unwrap_or(1),
+            bits_per_sample: ifd::first_u32(ifd, tags::BITS_PER_SAMPLE).unwrap_or(1),
+            compression: number(tags::COMPRESSION).unwrap_or(1),
+            photometric_interpretation: number(tags::PHOTOMETRIC_INTERPRETATION),
+            new_subfile_type: number(tags::NEW_SUBFILE_TYPE).unwrap_or(0),
+            chunks,
+        })
+    }
+
+    /// Pixels the image declares.
+    pub fn pixels(&self) -> u64 {
+        u64::from(self.dimensions.width()) * u64::from(self.dimensions.height())
+    }
+
+    /// Bytes the image takes once decoded to 16-bit samples, saturating.
+    pub fn decoded_bytes(&self) -> u64 {
+        self.pixels()
+            .saturating_mul(u64::from(self.samples_per_pixel))
+            .saturating_mul(2)
+    }
+
+    /// Whether [`DngContainer::decode`] has a decoder for the compression. An
+    /// image it has none for stays in its compressed form, and a raw image it
+    /// has none for fails with [`RawError::Unsupported`].
+    pub fn is_decodable(&self) -> bool {
+        // The conversion also accepts codes DNG gives no meaning, by their TIFF
+        // aliases; only a code that maps back to itself is DNG's own.
+        u16::try_from(self.compression)
+            .ok()
+            .and_then(|code| {
+                let scheme = gamut_dng::Compression::try_from(code).ok()?;
+                (u16::from(scheme) == code).then_some(scheme)
+            })
+            .is_some_and(gamut_dng::is_decodable)
+    }
+}
+
+/// An opened DNG whose images have not been decoded.
+///
+/// ```no_run
+/// use rawshift_image_dng::{DecodeLimits, DngContainer};
+///
+/// let file = std::fs::File::open("photo.dng")?;
+/// let container = DngContainer::open(std::io::BufReader::new(file))?;
+/// for image in container.images() {
+///     println!("{image:?}");
+/// }
+/// let mut dng = container.decode(DecodeLimits::new().with_max_pixels(100_000_000))?;
+/// let raw = dng.decode_raw()?;
+/// # Ok::<(), rawshift_image_core::RawError>(())
+/// ```
+pub struct DngContainer<R> {
+    /// The whole file, read into memory.
+    data: Vec<u8>,
+    /// Every image IFD, in the order gamut-dng walks them.
+    images: Vec<DngImageLayout>,
+    /// The reader type this file was opened from.
+    _reader: PhantomData<R>,
+}
+
+impl<R: Read + Seek> DngContainer<R> {
+    /// Reads the file and its image directories. No image data is decoded.
+    ///
+    /// # Errors
+    /// [`RawError::Parse`] when IFD 0 has no `DNGVersion`, and
+    /// [`RawError::Gamut`] when the TIFF structure is malformed.
+    pub fn open(reader: R) -> RawResult<Self> {
+        let data = ifd::read_all(reader)?;
+        let images = image_layouts(&data)?;
+        Ok(Self {
+            data,
+            images,
+            _reader: PhantomData,
+        })
+    }
+
+    /// Every image the file declares: the raw image, previews, masks, and
+    /// depth maps, in file order.
+    pub fn images(&self) -> &[DngImageLayout] {
+        &self.images
+    }
+
+    /// Decodes every image the file holds, within one budget for all of them.
+    ///
+    /// The result keeps the raw image and the decoded sub-images together, so
+    /// `limits` applies to their sum: `max_pixels` to the pixels of every image
+    /// that will be decoded, and `max_image_bytes` to their 16-bit samples.
+    /// `max_width` and `max_height` hold each image, and each tile must fit the
+    /// budget by itself. An image without a decoder
+    /// ([`DngImageLayout::is_decodable`]) stays compressed and costs nothing.
+    ///
+    /// The budget does not cover the file itself, nor the copy of the raw image
+    /// [`DngFile::decode_raw`] or [`DngFile::decode_linear_raw`] returns.
+    ///
+    /// # Errors
+    /// [`RawError::LimitExceeded`], before any image is decoded, when the images
+    /// need more than `limits`; [`RawError::Unsupported`] when the raw image
+    /// uses a compression or layout with no decoder; [`RawError::Gamut`] when
+    /// the file is malformed.
+    pub fn decode(self, limits: DecodeLimits) -> RawResult<DngFile<R>> {
+        check_budget(&self.images, limits)?;
+        let decoded = DngDecoder::new()
+            .with_limits(limits)
+            .decode(&self.data)
+            .map_err(|e| RawError::gamut_decode("DNG: decode", e))?;
+        let tree = ifd::parse_tree(&self.data, "DNG: TIFF structure")?;
+
+        let mut dng = DngFile {
+            data: self.data,
+            ifds: tree.ifds,
+            decoded,
+            metadata: None,
+            _reader: PhantomData,
+        };
+        dng.extract_metadata();
+        Ok(dng)
+    }
+}
+
+/// Bounds the `SubIFDs` nesting, at the depth gamut-dng stops.
+const MAX_SUB_IFD_DEPTH: usize = 8;
+
+/// Reads the layout of every image gamut-dng would decode: the main chain and
+/// its nested `SubIFDs`, depth first.
+///
+/// [`check_budget`] is only as good as this list, so the walk follows and skips
+/// the directories gamut-dng does: Exif and GPS pointers are left out, a page is
+/// never revisited as a child, an unreadable child is skipped, and directories
+/// that could not lie side by side in the file are not followed.
+fn image_layouts(data: &[u8]) -> RawResult<Vec<DngImageLayout>> {
+    let malformed = |e| RawError::gamut("DNG: TIFF structure", e);
+    let pages = gamut_ifd::read(data).map_err(malformed)?.ifds;
+    if !pages
+        .first()
+        .is_some_and(|ifd0| ifd0.get(tags::DNG_VERSION).is_some())
+    {
+        return Err(RawError::Parse(ParseError::MissingTag(tags::DNG_VERSION)));
+    }
+
+    let mut reader = IfdReader::open(data).map_err(malformed)?;
+    let mut visited: BTreeSet<u64> = reader
+        .ifds()
+        .map_while(Result::ok)
+        .map(|raw| raw.offset)
+        .collect();
+    let mut occupied: usize = pages.iter().map(directory_bytes).sum();
+
+    let mut images = Vec::new();
+    // Directories still to visit, next one last, each with its nesting depth.
+    let mut pending: Vec<Pending> = pages
+        .into_iter()
+        .rev()
+        .map(|page| Pending::Page(Box::new(page)))
+        .collect();
+    while let Some(next) = pending.pop() {
+        let (ifd, depth) = match next {
+            Pending::Page(ifd) => (*ifd, 1),
+            Pending::Child { offset, depth } => {
+                if !visited.insert(offset) {
+                    continue;
+                }
+                let child = reader
+                    .read_ifd(offset)
+                    .and_then(|raw| reader.decode_ifd(&raw));
+                let Ok(child) = child else { continue };
+                let total = occupied.saturating_add(directory_bytes(&child));
+                if total > data.len() {
+                    continue;
+                }
+                occupied = total;
+                (child, depth)
+            }
+        };
+        images.extend(DngImageLayout::of(&ifd));
+        if depth < MAX_SUB_IFD_DEPTH
+            && let Some(offsets) = ifd.get_u64_vec(tags::SUB_IFDS)
+        {
+            pending.extend(offsets.into_iter().rev().map(|offset| Pending::Child {
+                offset,
+                depth: depth + 1,
+            }));
+        }
+    }
+    Ok(images)
+}
+
+/// A directory [`image_layouts`] has still to visit.
+enum Pending {
+    /// A page of the main chain, already read.
+    Page(Box<Ifd>),
+    /// An entry of a `SubIFDs` array.
+    Child { offset: u64, depth: usize },
+}
+
+/// The fewest bytes a classic TIFF directory with these fields occupies
+/// (TIFF 6.0 p. 14): the entry count, 12 bytes per entry, the next offset.
+fn directory_bytes(ifd: &Ifd) -> usize {
+    ifd.fields().len().saturating_mul(12).saturating_add(6)
+}
+
+/// Refuses `images` when decoding them would take more than `limits`.
+fn check_budget(images: &[DngImageLayout], limits: DecodeLimits) -> RawResult<()> {
+    let refuse = |reason| {
+        Err(RawError::LimitExceeded {
+            context: "DNG: decode",
+            reason,
+        })
+    };
+    let (mut pixels, mut bytes) = (0u64, 0u64);
+    for image in images.iter().filter(|image| image.is_decodable()) {
+        let (width, height) = (image.dimensions.width(), image.dimensions.height());
+        if !limits.admits_dimensions(width, height) {
+            return refuse(format!(
+                "a {width}x{height} image exceeds the limit of {}x{} or {} pixels",
+                limits.max_width(),
+                limits.max_height(),
+                limits.max_pixels()
+            ));
+        }
+        pixels = pixels.saturating_add(image.pixels());
+        bytes = bytes.saturating_add(image.decoded_bytes());
+    }
+    if pixels > limits.max_pixels() {
+        return refuse(format!(
+            "the images hold {pixels} pixels together, past the limit of {}",
+            limits.max_pixels()
+        ));
+    }
+    if !limits.admits_bytes(bytes) {
+        return refuse(format!(
+            "the images decode to {bytes} bytes together, past the limit of {}",
+            limits.max_image_bytes()
+        ));
+    }
+    Ok(())
+}
+
 /// Parsed Adobe DNG file.
 pub struct DngFile<R> {
     /// The whole file, read into memory (needed for thumbnail extraction).
@@ -116,27 +418,14 @@ pub struct DngFile<R> {
 }
 
 impl<R: Read + Seek> DngFile<R> {
-    /// Parse a DNG file.
+    /// Opens and decodes a DNG file within the default [`DecodeLimits`]: 32768
+    /// pixels per side, and 2^28 pixels for all of its images together.
     ///
-    /// The raw image is decoded eagerly by [`gamut_dng::DngDecoder`];
-    /// [`Self::decode_raw`] / [`Self::decode_linear_raw`] bridge the decoded
-    /// samples into rawshift's image types.
+    /// Use [`DngContainer`] to inspect a file before decoding it, or to set
+    /// another budget. [`Self::decode_raw`] / [`Self::decode_linear_raw`] bridge
+    /// the decoded samples into rawshift's image types.
     pub fn parse(reader: R) -> RawResult<Self> {
-        let data = ifd::read_all(reader)?;
-        let decoded = DngDecoder::new()
-            .decode(&data)
-            .map_err(|e| RawError::gamut("DNG: decode", e))?;
-        let tree = ifd::parse_tree(&data, "DNG: TIFF structure")?;
-
-        let mut dng = DngFile {
-            data,
-            ifds: tree.ifds,
-            decoded,
-            metadata: None,
-            _reader: PhantomData,
-        };
-        dng.extract_metadata();
-        Ok(dng)
+        DngContainer::open(reader)?.decode(DecodeLimits::new())
     }
 
     /// Get IFD0 (main IFD).
@@ -221,7 +510,9 @@ impl<R: Read + Seek> DngFile<R> {
             model,
             unique_camera_model,
             sensor_size: raw.dimensions(),
-            active_area: raw.active_area().and_then(active_area_rect),
+            active_area: raw
+                .active_area()
+                .and_then(|area| active_area_rect(area, raw.dimensions())),
             default_crop_origin: raw.default_crop().map(|(o, _)| (o[0], o[1])),
             default_crop_size: raw.default_crop().map(|(_, s)| (s[0], s[1])),
             bit_depth: raw.bits_per_sample() as u8,
@@ -447,10 +738,14 @@ fn white_level_u16(levels: &RawLevels) -> u16 {
         .unwrap_or(u16::MAX)
 }
 
-/// Maps a DNG `ActiveArea` `[top, left, bottom, right]` to a [`Rect`], or
-/// `None` when it is empty.
-fn active_area_rect(area: [u32; 4]) -> Option<Rect> {
+/// Maps a DNG `ActiveArea` `[top, left, bottom, right]` to the part of it that
+/// lies on the `sensor`, or `None` when that is empty.
+///
+/// The area sizes the RGB output, so it must not reach past the samples there
+/// are.
+fn active_area_rect(area: [u32; 4], sensor: Dimensions) -> Option<Rect> {
     let [top, left, bottom, right] = area;
+    let (bottom, right) = (bottom.min(sensor.height()), right.min(sensor.width()));
     Rect::from_coords(
         left,
         top,
@@ -741,6 +1036,220 @@ mod tests {
         assert_eq!(dng.decode_raw().unwrap().data, pixel_data);
     }
 
+    /// A 32x24 CFA raw, stored in 16x16 tiles, behind an RGB preview in
+    /// IFD 0.
+    fn build_dng_with_preview() -> Vec<u8> {
+        let raw = gamut_dng::RawImage::new_cfa(
+            Dimensions::new(32, 24).unwrap(),
+            16,
+            (2, 2),
+            vec![0, 1, 1, 2],
+            (0..32 * 24).collect(),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        DngEncoder::new()
+            .with_compression(DngCompression::Uncompressed)
+            .with_tiling(16, 16)
+            .with_preview(gamut_dng::DngPreview::Uncompressed {
+                max_dimension: None,
+            })
+            .encode(&raw, &test_profile(), &mut out)
+            .unwrap();
+        out
+    }
+
+    /// Opens an encoded DNG after editing its directories.
+    fn open_edited(data: &[u8], edit: impl FnOnce(&mut Ifd)) -> DngContainer<Cursor<Vec<u8>>> {
+        let mut rewrite = gamut_dng::DngRewrite::open(data).unwrap();
+        edit(&mut rewrite.file_mut().ifds[0]);
+        DngContainer::open(Cursor::new(rewrite.write().unwrap().bytes)).unwrap()
+    }
+
+    #[test]
+    fn container_reports_every_image_without_decoding() {
+        let container = DngContainer::open(Cursor::new(build_dng_with_preview())).unwrap();
+        let [preview, raw] = container.images() else {
+            panic!("a preview and a raw image, got {:?}", container.images());
+        };
+        assert_eq!(preview.samples_per_pixel, 3);
+        assert_eq!(preview.new_subfile_type, 1);
+        assert_eq!(preview.photometric_interpretation, Some(2));
+        assert_eq!(preview.chunks, DngChunks::Strips { count: 1 });
+
+        assert_eq!(raw.dimensions, Dimensions::new(32, 24).unwrap());
+        assert_eq!(raw.samples_per_pixel, 1);
+        assert_eq!(raw.bits_per_sample, 16);
+        assert_eq!(raw.compression, 1);
+        assert_eq!(raw.new_subfile_type, 0);
+        assert_eq!(raw.photometric_interpretation, Some(32803));
+        assert_eq!(
+            raw.chunks,
+            DngChunks::Tiles {
+                count: 4,
+                width: 16,
+                height: 16
+            }
+        );
+        assert!(raw.is_decodable());
+    }
+
+    /// The budget is only as good as the walk behind it: it must find every
+    /// image gamut-dng keeps, however the directories nest.
+    #[test]
+    fn container_lists_exactly_the_images_the_decoder_keeps() {
+        let container = open_edited(&build_dng_with_preview(), |ifd0| {
+            let raw = ifd0.sub_ifds()[0].ifds[0].clone();
+            let mut mask = raw.clone();
+            mask.set(tags::NEW_SUBFILE_TYPE, Value::Long(vec![4]));
+            let mut parent = mask.clone();
+            parent.set_sub_ifd(tags::SUB_IFDS, vec![mask.clone(), mask.clone()]);
+            ifd0.set_sub_ifd(tags::SUB_IFDS, vec![raw, parent, mask]);
+        });
+        assert_eq!(container.images().len(), 6);
+        let listed: Vec<Dimensions> = container.images().iter().map(|i| i.dimensions).collect();
+
+        let dng = container.decode(DecodeLimits::new()).unwrap();
+        let mut kept = vec![dng.decoded.raw.dimensions()];
+        kept.extend(dng.decoded.sub_images.iter().map(|sub| sub.dimensions));
+        // The decoder keeps the raw image apart; IFD 0's preview comes first.
+        kept.swap(0, 1);
+        assert_eq!(listed, kept);
+    }
+
+    #[test]
+    fn container_refuses_a_tiff_that_is_not_a_dng() {
+        let mut rewrite = gamut_dng::DngRewrite::open(&build_cfa_dng(8, 6, &[0; 48])).unwrap();
+        rewrite.file_mut().ifds[0].remove(tags::DNG_VERSION);
+        let file = rewrite.file().clone();
+        let bytes = gamut_ifd::write(&file).unwrap();
+        assert!(matches!(
+            DngContainer::open(Cursor::new(bytes)),
+            Err(RawError::Parse(ParseError::MissingTag(tags::DNG_VERSION)))
+        ));
+    }
+
+    #[test]
+    fn budget_covers_the_sum_of_the_images() {
+        let data = build_dng_with_preview();
+        let open = || DngContainer::open(Cursor::new(data.clone())).unwrap();
+        let container = open();
+        let largest = container.images().iter().map(DngImageLayout::pixels).max();
+        let pixels: u64 = container.images().iter().map(DngImageLayout::pixels).sum();
+        let bytes: u64 = container
+            .images()
+            .iter()
+            .map(DngImageLayout::decoded_bytes)
+            .sum();
+        assert!(largest.unwrap() < pixels);
+
+        let limits = DecodeLimits::new();
+        let refused = |limits| match open().decode(limits) {
+            Err(RawError::LimitExceeded { reason, .. }) => reason,
+            other => panic!("expected LimitExceeded, got {:?}", other.map(|_| ())),
+        };
+        let reason = refused(limits.with_max_pixels(pixels - 1));
+        assert!(reason.contains("together"), "{reason}");
+        let reason = refused(limits.with_max_image_bytes(bytes as usize - 1));
+        assert!(reason.contains("bytes together"), "{reason}");
+        let reason = refused(limits.with_max_width(31));
+        assert!(reason.contains("32x24"), "{reason}");
+
+        let exact = limits
+            .with_max_pixels(pixels)
+            .with_max_image_bytes(bytes as usize);
+        let mut dng = open().decode(exact).expect("the exact budget is enough");
+        assert_eq!(
+            dng.decode_raw().unwrap().data,
+            (0..32 * 24).collect::<Vec<u16>>()
+        );
+    }
+
+    /// gamut refuses a raw tile past the limits itself; that refusal keeps its
+    /// meaning.
+    #[test]
+    fn tile_past_the_budget_is_a_limit_refusal() {
+        let raw = gamut_dng::RawImage::new_cfa(
+            Dimensions::new(4, 4).unwrap(),
+            16,
+            (2, 2),
+            vec![0, 1, 1, 2],
+            vec![0; 16],
+        )
+        .unwrap();
+        let mut data = Vec::new();
+        DngEncoder::new()
+            .with_compression(DngCompression::Uncompressed)
+            .with_tiling(64, 64)
+            .encode(&raw, &test_profile(), &mut data)
+            .unwrap();
+        for limits in [
+            DecodeLimits::new().with_max_width(32),
+            DecodeLimits::new().with_max_image_bytes(1000),
+        ] {
+            let error = DngContainer::open(Cursor::new(data.clone()))
+                .unwrap()
+                .decode(limits)
+                .err()
+                .unwrap();
+            assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+        }
+    }
+
+    #[test]
+    fn unsupported_compression_is_not_reported_as_corruption() {
+        // With no preview, IFD 0 is the raw image.
+        let raw = gamut_dng::RawImage::new_cfa(
+            Dimensions::new(8, 6).unwrap(),
+            16,
+            (2, 2),
+            vec![0, 1, 1, 2],
+            vec![0; 48],
+        )
+        .unwrap();
+        let mut data = Vec::new();
+        DngEncoder::new()
+            .with_preview(gamut_dng::DngPreview::None)
+            .encode(&raw, &test_profile(), &mut data)
+            .unwrap();
+        // Lossy JPEG, which has no decoder, and a code DNG does not define.
+        for compression in [34892, 9] {
+            let container = open_edited(&data, |ifd0| {
+                ifd0.set(tags::COMPRESSION, Value::Short(vec![compression]));
+            });
+            assert!(!container.images()[0].is_decodable());
+            let error = container.decode(DecodeLimits::new()).err().unwrap();
+            assert!(matches!(error, RawError::Unsupported(_)), "{error}");
+            assert!(error.is_unsupported());
+        }
+
+        let corrupt = open_edited(&data, |ifd0| {
+            ifd0.set(tags::IMAGE_LENGTH, Value::Long(vec![600]));
+        });
+        let error = corrupt.decode(DecodeLimits::new()).err().unwrap();
+        assert!(!error.is_unsupported(), "{error}");
+        assert!(matches!(error, RawError::Gamut { .. }), "{error}");
+    }
+
+    /// The RGB output is sized by the active area, so an area past the sensor
+    /// must not size it.
+    #[test]
+    fn active_area_past_the_sensor_does_not_size_the_output() {
+        let samples: Vec<u16> = (0..4 * 4 * 3).collect();
+        let raw =
+            gamut_dng::RawImage::new_linear_raw(Dimensions::new(4, 4).unwrap(), 16, 3, samples)
+                .unwrap()
+                .with_active_area([1, 0, 60_000, 60_000]);
+        let mut data = Vec::new();
+        DngEncoder::new()
+            .encode(&raw, &test_profile(), &mut data)
+            .unwrap();
+        let mut dng = DngFile::parse(Cursor::new(data)).unwrap();
+        let rgb = dng.decode_linear_raw().unwrap();
+        assert_eq!((rgb.width(), rgb.height()), (4, 3));
+        assert_eq!(rgb.data(), (12..48).collect::<Vec<u16>>());
+    }
+
     #[test]
     fn test_cfa_dng_decode_raw_round_trips_pixels() {
         let width = 8u32;
@@ -813,16 +1322,23 @@ mod tests {
     #[test]
     fn test_geometry_bridges() {
         // ActiveArea is [top, left, bottom, right].
-        let r = active_area_rect([10, 20, 110, 220]).unwrap();
+        let sensor = Dimensions::new(300, 150).unwrap();
+        let r = active_area_rect([10, 20, 110, 220], sensor).unwrap();
         assert_eq!((r.origin.x, r.origin.y), (20, 10));
         assert_eq!((r.size.width(), r.size.height()), (200, 100));
+
+        // An area past the sensor is cut to it.
+        let r = active_area_rect([10, 20, u32::MAX, u32::MAX], sensor).unwrap();
+        assert_eq!((r.origin.x, r.origin.y), (20, 10));
+        assert_eq!((r.size.width(), r.size.height()), (280, 140));
+        assert_eq!(active_area_rect([200, 0, 400, 300], sensor), None);
 
         let r = default_crop_rect(([4, 8], [100, 50])).unwrap();
         assert_eq!((r.origin.x, r.origin.y), (4, 8));
         assert_eq!((r.size.width(), r.size.height()), (100, 50));
 
         // Empty rectangles map to nothing rather than to a zero-sized crop.
-        assert_eq!(active_area_rect([10, 20, 10, 220]), None);
+        assert_eq!(active_area_rect([10, 20, 10, 220], sensor), None);
         assert_eq!(default_crop_rect(([4, 8], [0, 50])), None);
     }
 
