@@ -70,12 +70,14 @@ translation layer over NVDEC**.
 - **AV1: on every target.** gamut's pure-Rust AV1 still decoder decodes each
   AVIF item that no hardware decoder takes: 8, 10 and 12 bits, 4:2:0 and
   4:4:4, with no system AV1 library. A hardware decoder, where compiled in and
-  usable, is offered the item first.
+  usable, is offered the item first. The software decoder refuses a stream that
+  uses intra block copy or film grain, so such a file needs a hardware decoder.
 
 ### Behavior without a hardware decoder
 
 Container parsing, metadata, and auxiliary-image enumeration always work on
-every target, and AVIF pixels decode in software. HEIC pixel decode without a
+every target, and AVIF pixels decode in software, except streams that use intra
+block copy or film grain, which fail with an error. HEIC pixel decode without a
 compiled-in, runtime-probed backend fails with the matchable
 `RawError::HwDecoderUnavailable`; hardware capability is exposed honestly via
 `heic_hw_decode_available()` / `avif_hw_decode_available()`.

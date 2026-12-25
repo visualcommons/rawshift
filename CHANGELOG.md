@@ -109,7 +109,9 @@ All entries below are **breaking**, grouped by area.
   path and needs no system AV1 library.
   `DecodeOptions::AvifImage` → `Avif(AvifDecodeConfig)` (codec id
   `avif/gamut`); new `AvifFile` API and `avif_hw_decode_available()`.
-  8-, 10- and 12-bit images, 4:2:0 and 4:4:4, decode with no `hw` feature.
+  8-, 10- and 12-bit images, 4:2:0 and 4:4:4, decode with no `hw` feature,
+  except streams that use intra block copy or film grain, which gamut's software
+  decoder refuses.
   Hardware is offered AV1 Profile 0; a stream it cannot take decodes in
   software, and one it accepts and then fails on is an error.
 - **HEIC** → gamut-heic container + rawshift-hwdec hardware HEVC, replacing
@@ -153,6 +155,10 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
 - Codec decoders apply gamut's default resource limits where rawshift sets
   none: PNG refuses more than 32768 pixels on a side or 16384² pixels in all
   unless `PngDecodeConfig` says otherwise.
+- PNG decode no longer has a default byte budget. gamut-png 0.1 refused more
+  than 64 MiB of decoded samples; the default now admits up to 16384² pixels,
+  which is 2 GiB of 16-bit RGBA. Set `PngDecodeConfig::max_image_bytes` when
+  decoding untrusted files.
 - Subsampled JPEG, WebP and AVIF chroma is interpolated on decode rather than
   repeated, so decoded samples of 4:2:0 images change slightly.
 - Lossy AVIF encodes BT.709 4:2:0 instead of identity 4:4:4, and lossy WebP
@@ -164,6 +170,8 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
 - AVIF export keeps the `nclx` colour box when it embeds an ICC profile
   (it used to be replaced), so rawshift's own files decode. AVIF and HEIC
   metadata reads find an ICC profile that follows an `nclx` box.
+- `IccProfile::append_to_avif` and `IccError` are removed: gamut's AVIF encoder
+  writes the profile.
 - JXL `coded_bit_depth` accepts 8, 10, 12 or 16 bits; other values are an
   error.
 - DNG files without colour calibration (monochrome ones) now open, with the
