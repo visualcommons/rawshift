@@ -38,7 +38,7 @@ bytes of data.
 | `0x0130` | Fuji layout flags. [LibRaw] takes the sensor for a Super CCD, with diagonal rows, if bit 3 of the second byte is clear |
 | `0x0131` | X-Trans colour layout, 36 bytes; present only on X-Trans sensors |
 | `0x2000` to `0x2ff0` | White balance presets, GRGB |
-| `0x4000` | Black level |
+| `0x4000` | Black level, u16, GRGB. [LibRaw] averages a second set of four if there is one |
 | `0xc000` | RAFData, a further block that varies by model |
 
 [LibRaw] reads the 36 layout bytes in reverse order, as colours 0 to 2 for red,
@@ -131,8 +131,13 @@ As of [rawshift#95], in `crates/rawshift-image-raf/src/decoder.rs`:
   Super CCD sensors.
 - Is X-Trans if tag `0x0131` is present, and uses the layout from that tag.
   Other sensors are RGGB, or BGGR on the models that [rawspeed] lists as such.
+- Refuses a file whose block has a TIFF signature but does not give the offset and
+  length of the samples.
 - Takes black from `0xf00a`, then `0x4000`, and otherwise 0. The bit depth is
   `0xf003`, or else 14.
+- Gives each Bayer position its own level from `0x4000`, with the second green in
+  the blue rows as in [LibRaw]. X-Trans sensors get the average of the four, because
+  black is kept for a 2x2 block.
 - Does not read the crop, white balance, or the second frame.
 
 Only synthetic files test this. There is no RAF sample in the fixtures

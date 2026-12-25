@@ -125,6 +125,8 @@ All entries below are **breaking**, grouped by area.
   two-frame, and Super CCD RAFs are `RawError::Unsupported`.
 - A CRW without SensorInfo and a RAF that states no sensor size are refused, where
   both used to report a fixed size.
+- A RAF whose sensor data block has a TIFF structure that does not locate the
+  samples is refused.
 - `is_xtrans_model` and `unpack_raw_16bit` are gone from the RAF decoder: a model
   name does not tell the sensor type.
 - `RafFile::with_limits` holds a decode to `DecodeLimits`, which are now the

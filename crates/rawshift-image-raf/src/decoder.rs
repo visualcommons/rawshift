@@ -81,7 +81,8 @@ struct RafDirectory {
     xtrans: Option<XTransPattern>,
     /// Whether this is a Super CCD, whose rows run diagonally.
     diagonal: bool,
-    black_level: Option<u16>,
+    /// Levels in the order green of the red rows, red, green of the blue rows, blue.
+    black_levels: Option<[u16; 4]>,
 }
 
 impl RafDirectory {
@@ -128,17 +129,34 @@ impl RafDirectory {
                     }),
                 });
             }
-            // One level per colour, or two, for GRGB.
+            // One set of levels, or two to average.
             (0x4000, value) if matches!(value.len(), 8 | 16) => {
-                let levels = value.as_chunks().0;
-                let sum: u32 = levels
-                    .iter()
-                    .map(|&level| u32::from(u16::from_be_bytes(level)))
-                    .sum();
-                self.black_level = Some((sum / levels.len() as u32) as u16);
+                let sets = value.as_chunks::<2>().0.as_chunks::<4>().0;
+                self.black_levels = Some(std::array::from_fn(|color| {
+                    let level = |set: &[[u8; 2]; 4]| u32::from(u16::from_be_bytes(set[color]));
+                    (sets.iter().map(level).sum::<u32>() / sets.len() as u32) as u16
+                }));
             }
             _ => {}
         }
+    }
+
+    /// The black level for each position of a 2x2 block of a sensor with `bayer`.
+    ///
+    /// The colours of an X-Trans sensor have no fixed place in such a block, so
+    /// every position gets their average.
+    fn black_levels(&self, bayer: CfaPattern) -> Option<[u16; 4]> {
+        let [green_r, red, green_b, blue] = self.black_levels?;
+        if self.xtrans.is_some() {
+            let sum: u32 = [green_r, red, green_b, blue].map(u32::from).iter().sum();
+            return Some([(sum / 4) as u16; 4]);
+        }
+        Some(match bayer {
+            CfaPattern::Rggb => [red, green_r, green_b, blue],
+            CfaPattern::Bggr => [blue, green_b, green_r, red],
+            CfaPattern::Grbg => [green_r, red, blue, green_b],
+            CfaPattern::Gbrg => [green_b, blue, red, green_r],
+        })
     }
 }
 
@@ -148,14 +166,29 @@ struct SensorIfd {
     size: Option<Dimensions>,
     bit_depth: Option<u8>,
     /// Offset and size of the samples, from the start of the block.
-    data: Option<(u64, u64)>,
+    data: (u64, u64),
     /// Level for each position of a 2x2 block.
     black_levels: Option<[u16; 4]>,
 }
 
 impl SensorIfd {
     /// Reads the TIFF structure of `block`, or returns `None` if it has none.
-    fn read(block: &[u8]) -> Option<Self> {
+    ///
+    /// A structure that does not locate the samples is an error: without their
+    /// offset, the structure itself would be taken for the first of them.
+    fn read(block: &[u8]) -> RawResult<Option<Self>> {
+        if !matches!(
+            block,
+            [b'I', b'I', 42 | 43, 0, ..] | [b'M', b'M', 0, 42 | 43, ..]
+        ) {
+            return Ok(None);
+        }
+        Self::read_tiff(block)
+            .map(Some)
+            .ok_or_else(|| raf_error("RAF sensor data block does not locate its samples"))
+    }
+
+    fn read_tiff(block: &[u8]) -> Option<Self> {
         use sensor_tags as tags;
 
         let mut reader = IfdReader::open(block).ok()?;
@@ -175,8 +208,9 @@ impl SensorIfd {
                 .filter(|depth| (1..=16).contains(depth))
                 .map(|depth| depth as u8),
             data: get(tags::DATA_OFFSET)
+                .filter(|&offset| offset != 0)
                 .map(u64::from)
-                .zip(get(tags::DATA_SIZE).map(u64::from)),
+                .zip(get(tags::DATA_SIZE).map(u64::from))?,
             black_levels: raw
                 .get(tags::BLACK_LEVEL)
                 .and_then(Value::as_u32_vec)
@@ -273,8 +307,9 @@ impl<R: Read + Seek> RafFile<R> {
     /// TIFF structure of the sensor data block, if it has one.
     ///
     /// # Errors
-    /// [`RawError::Format`] when the header is malformed or no structure states
-    /// the sensor size.
+    /// [`RawError::Format`] when the header is malformed, the sensor data block
+    /// has a TIFF structure that does not locate the samples, or no structure
+    /// states the sensor size.
     #[instrument(skip(reader))]
     pub fn parse(reader: R) -> RawResult<Self> {
         let data = ifd::read_all(reader)?;
@@ -294,7 +329,7 @@ impl<R: Read + Seek> RafFile<R> {
         }
         let from = |offset: u32| data.get(offset as usize..).unwrap_or_default();
         let directory = RafDirectory::read(from(read_be_u32(header, DIRECTORY_OFFSET_FIELD)));
-        let sensor = SensorIfd::read(from(block_offset));
+        let sensor = SensorIfd::read(from(block_offset))?;
 
         let sensor_size = sensor
             .as_ref()
@@ -305,11 +340,13 @@ impl<R: Read + Seek> RafFile<R> {
             .as_ref()
             .and_then(|sensor| sensor.bit_depth)
             .unwrap_or(14);
+        let cfa_pattern = bayer_pattern(&model);
         let black_levels = sensor
             .as_ref()
             .and_then(|sensor| sensor.black_levels)
-            .unwrap_or([directory.black_level.unwrap_or(0); 4]);
-        let (raw_data_offset, raw_data_size) = match sensor.as_ref().and_then(|s| s.data) {
+            .or_else(|| directory.black_levels(cfa_pattern))
+            .unwrap_or_default();
+        let (raw_data_offset, raw_data_size) = match sensor.as_ref().map(|s| s.data) {
             Some((offset, size)) => (u64::from(block_offset) + offset, size),
             None => (
                 block_offset.into(),
@@ -322,7 +359,7 @@ impl<R: Read + Seek> RafFile<R> {
             sensor_size,
             active_area: Rect::new(Point::ORIGIN, sensor_size),
             bit_depth,
-            cfa_pattern: bayer_pattern(&model),
+            cfa_pattern,
             model,
             xtrans_pattern: directory.xtrans,
             black_levels,
@@ -700,7 +737,17 @@ mod tests {
     }
 
     /// A sensor data block that starts with a TIFF structure.
-    fn tiff_block(order: ByteOrder, (width, height): (u32, u32), samples: &[u8]) -> Vec<u8> {
+    fn tiff_block(order: ByteOrder, size: (u32, u32), samples: &[u8]) -> Vec<u8> {
+        edited_tiff_block(order, size, samples, |_| {})
+    }
+
+    /// A [`tiff_block`] whose second IFD `edit` changes.
+    fn edited_tiff_block(
+        order: ByteOrder,
+        (width, height): (u32, u32),
+        samples: &[u8],
+        edit: impl Fn(&mut Ifd),
+    ) -> Vec<u8> {
         use sensor_tags as tags;
 
         let build = |offset: u32| {
@@ -711,6 +758,7 @@ mod tests {
             raw.set(tags::DATA_OFFSET, Value::Long(vec![offset]));
             raw.set(tags::DATA_SIZE, Value::Long(vec![samples.len() as u32]));
             raw.set(tags::BLACK_LEVEL, Value::Long(vec![1, 2, 3, 4]));
+            edit(&mut raw);
             let mut first = Ifd::new();
             first.set_sub_ifd(tags::RAW_IFD, vec![raw]);
             gamut_ifd::write(&TiffFile::new(order, Variant::Classic, vec![first])).unwrap()
@@ -738,7 +786,7 @@ mod tests {
         let raw = raf.decode_raw().unwrap();
         assert_eq!((raw.width(), raw.height()), (6, 4));
         assert_eq!(raw.data, samples);
-        assert_eq!(raw.black_levels(), &[103; 4]);
+        assert_eq!(raw.black_levels(), &[102, 100, 104, 106]);
         assert_eq!(raw.bit_depth(), 14);
         assert!(raw.xtrans_pattern().is_none());
     }
@@ -777,11 +825,88 @@ mod tests {
         assert!(xtrans("X-M1", &[full_size(6, 6), xtrans_layout()]));
     }
 
+    /// A sensor of 600x4 has rows longer than the TIFF structure, so taking the
+    /// block for samples would pass the size check.
     #[test]
-    fn test_bayer_pattern_starts_with_blue_on_some_models() {
-        assert_eq!(bayer_pattern("X-S1"), CfaPattern::Bggr);
-        assert_eq!(bayer_pattern("X-S10"), CfaPattern::Rggb);
-        assert_eq!(bayer_pattern("GFX 50S"), CfaPattern::Rggb);
+    fn test_a_tiff_structure_that_does_not_locate_the_samples_is_an_error() {
+        use sensor_tags as tags;
+
+        let order = ByteOrder::LittleEndian;
+        let block =
+            |edit: &dyn Fn(&mut Ifd)| edited_tiff_block(order, (600, 4), &[0; 600 * 4 * 2], edit);
+        let whole = block(&|_| {});
+        assert!(whole.len() - 600 * 4 * 2 < 600 * 2);
+        let open = |block: &[u8]| parse(build_raf("X-T5", &[full_size(600, 4)], block));
+        assert!(open(&whole).unwrap().decode_raw().is_ok());
+
+        // The value of 0xf00a does not fit its entry. Point it past the file.
+        let mut bad_value = whole.clone();
+        let entry = whole
+            .windows(4)
+            .position(|bytes| bytes == [0x0A, 0xF0, 4, 0])
+            .unwrap();
+        bad_value[entry + 8..entry + 12].fill(0xFF);
+        // Rename the pointer to the second IFD.
+        let mut no_pointer = whole.clone();
+        let entry = whole
+            .windows(2)
+            .position(|bytes| bytes == [0x00, 0xF0])
+            .unwrap();
+        no_pointer[entry] = 0x01;
+        let mut bad_first_ifd = whole.clone();
+        bad_first_ifd[4..8].fill(0xFF);
+
+        for (name, block) in [
+            ("bad value", bad_value),
+            ("no 0xf000", no_pointer),
+            ("bad first IFD", bad_first_ifd),
+            (
+                "no 0xf007",
+                block(&|raw| drop(raw.remove(tags::DATA_OFFSET))),
+            ),
+            ("no 0xf008", block(&|raw| drop(raw.remove(tags::DATA_SIZE)))),
+            (
+                "zero 0xf007",
+                block(&|raw| raw.set(tags::DATA_OFFSET, Value::Long(vec![0]))),
+            ),
+        ] {
+            let result = open(&block);
+            assert!(
+                matches!(result, Err(RawError::Format(FormatError::Raf(_)))),
+                "{name}"
+            );
+        }
+    }
+
+    /// Blue comes first on some models, which also moves the levels of `0x4000`.
+    #[test]
+    fn test_bayer_pattern_and_black_levels_follow_the_model() {
+        // The second set of levels is 2 higher, so the averages are 1 higher.
+        let levels = (0x4000, be(&[10, 20, 30, 40, 12, 22, 32, 42]));
+        for (model, pattern, black) in [
+            ("X-S1", CfaPattern::Bggr, [41, 31, 11, 21]),
+            ("X10", CfaPattern::Bggr, [41, 31, 11, 21]),
+            ("X-S10", CfaPattern::Rggb, [21, 11, 31, 41]),
+            ("GFX 50S", CfaPattern::Rggb, [21, 11, 31, 41]),
+        ] {
+            let entries = [full_size(6, 4), levels.clone()];
+            let mut raf = parse(build_raf(model, &entries, &[0; 48])).unwrap();
+            assert_eq!(raf.metadata().unwrap().cfa_pattern, pattern, "{model}");
+            let raw = raf.decode_raw().unwrap();
+            assert_eq!(raw.cfa_pattern(), pattern, "{model}");
+            assert_eq!(raw.black_levels(), &black, "{model}");
+        }
+    }
+
+    #[test]
+    fn test_black_levels_of_an_xtrans_sensor_are_averaged() {
+        let entries = [
+            full_size(6, 6),
+            xtrans_layout(),
+            (0x4000, be(&[10, 20, 30, 40])),
+        ];
+        let raf = parse(build_raf("X-T1", &entries, &[0; 72])).unwrap();
+        assert_eq!(raf.metadata().unwrap().black_levels, [25; 4]);
     }
 
     #[test]
