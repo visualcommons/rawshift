@@ -744,8 +744,7 @@ impl<R: Read + Seek> ArwFile<R> {
                     ByteOrder::LittleEndian => u16::from_le_bytes,
                     ByteOrder::BigEndian => u16::from_be_bytes,
                 };
-                let samples = strip()?.chunks_exact(2);
-                samples.map(|b| read([b[0], b[1]])).collect()
+                strip()?.as_chunks().0.iter().map(|&b| read(b)).collect()
             }
             Some(Storage::Lossy) => {
                 if !(size.width() as usize).is_multiple_of(lossy::COLUMNS_PER_PAIR) {

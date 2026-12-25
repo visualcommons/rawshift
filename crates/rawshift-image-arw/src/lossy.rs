@@ -40,13 +40,12 @@ impl ToneCurve {
 /// row length itself is not needed.
 pub(crate) fn decode(data: &[u8], curve: &ToneCurve) -> Vec<u16> {
     let mut output = vec![0u16; data.len()];
-    for (pair, pixels) in data
-        .chunks_exact(COLUMNS_PER_PAIR)
-        .zip(output.chunks_exact_mut(COLUMNS_PER_PAIR))
-    {
+    let (pairs, _) = data.as_chunks::<COLUMNS_PER_PAIR>();
+    let (groups, _) = output.as_chunks_mut::<COLUMNS_PER_PAIR>();
+    for (pair, pixels) in pairs.iter().zip(groups) {
         // The first block holds the even columns, the second the odd ones.
-        for (parity, block) in pair.chunks_exact(BLOCK).enumerate() {
-            let samples = decode_block(block.try_into().expect("a 16-byte chunk"));
+        for (parity, block) in pair.as_chunks::<BLOCK>().0.iter().enumerate() {
+            let samples = decode_block(*block);
             for (pixel, sample) in pixels.iter_mut().skip(parity).step_by(2).zip(samples) {
                 *pixel = curve.0[usize::from(sample)];
             }

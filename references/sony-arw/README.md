@@ -48,8 +48,8 @@ Element 0 of `0x7032`, `0x7035`, and `0x7037` is the number of values that
 follow. Ignore everything after them: the padding is not always zero. In an
 ILCE-6700 file `0x7037` has count 11 and then repeats its last value, 704, in the
 five spare slots, while `0x7032` is padded with zeros. Vignetting and distortion have
-one value per knot: 11 on APS-C and 16 on full frame. The recorded area decides,
-not the body: two files from an ILCE-7M4, a full-frame body, in its APS-C crop also
+one value per knot: 11 on APS-C and 16 on full frame. The body alone does
+not decide it: two files from an ILCE-7M4, a full-frame body, in its APS-C crop also
 have 11. Chromatic aberration has two values per knot, all red values and then all
 blue, and its count covers both. The MakerNote copies (`0x064a`, `0x066a`, `0x06ca`)
 omit the count. The count and layout were observed in that same ILCE-6700 file
