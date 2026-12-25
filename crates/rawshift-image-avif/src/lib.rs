@@ -58,9 +58,7 @@ impl rawshift_image_core::ImageEncoder for Avif {
         mut writer: W,
     ) -> rawshift_image_core::RawResult<()> {
         use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
-        use rawshift_image_metadata::{
-            exif::ExifBuilder, icc::IccProfile, xmp::append_xmp_to_avif,
-        };
+        use rawshift_image_metadata::{exif::ExifBuilder, icc::IccProfile, xmp};
         let error = |error: gamut_core::Error| {
             rawshift_image_core::RawError::Encode(rawshift_image_core::EncodeError::Encoding {
                 format: "AVIF",
@@ -74,19 +72,18 @@ impl rawshift_image_core::ImageEncoder for Avif {
             .map(|value| (value >> 8) as u8)
             .collect();
         let image = ImageRef::<Rgb8>::new(&samples, dimensions).map_err(error)?;
-        let mut output = Vec::new();
-        gamut_avif::AvifEncoder::lossless()
-            .with_icc_profile(IccProfile::srgb().as_bytes())
-            .encode_image(image, &mut output)
-            .map_err(error)?;
-        if let Ok(with_exif) = ExifBuilder::new(metadata).append_to_avif(output.clone()) {
-            output = with_exif;
+        let mut encoder =
+            gamut_avif::AvifEncoder::lossless().with_icc_profile(IccProfile::srgb().as_bytes());
+        if let Ok(exif) = ExifBuilder::new(metadata).build_bytes() {
+            encoder = encoder.with_exif(&exif);
         }
-        if let Some(xmp) = metadata.xmp.as_deref()
-            && let Ok(with_xmp) = append_xmp_to_avif(xmp, output.clone())
+        if let Some(packet) = metadata.xmp.as_deref()
+            && xmp::validate(packet).is_ok()
         {
-            output = with_xmp;
+            encoder = encoder.with_xmp(packet);
         }
+        let mut output = Vec::new();
+        encoder.encode_image(image, &mut output).map_err(error)?;
         writer.write_all(&output)?;
         Ok(())
     }
@@ -98,11 +95,19 @@ mod tests {
     use rawshift_image_core::{ImageDecoder, ImageEncoder, ImageMetadata, RgbImage};
 
     #[test]
-    fn encoded_file_decodes_exactly_and_keeps_its_icc_profile() {
+    fn encoded_file_decodes_exactly_and_keeps_its_metadata() {
         let samples: Vec<u16> = (0..8 * 8 * 3u16).map(|v| v * 257).collect();
         let image = RgbImage::new(8, 8, samples.clone()).unwrap();
+        let xmp = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+            <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>\
+            </x:xmpmeta>";
+        let mut written = ImageMetadata {
+            xmp: Some(xmp.to_vec()),
+            ..ImageMetadata::default()
+        };
+        written.camera.make = "RawshiftTest".to_owned();
         let mut bytes = Vec::new();
-        Avif::encode_to_writer(&image, &ImageMetadata::default(), &(), &mut bytes).unwrap();
+        Avif::encode_to_writer(&image, &written, &(), &mut bytes).unwrap();
 
         assert_eq!(
             Avif::decode(&bytes, &AvifDecodeConfig::default())
@@ -112,5 +117,7 @@ mod tests {
         );
         let metadata = super::AvifFile::open(bytes).unwrap().metadata();
         assert!(metadata.icc_profile.is_some());
+        assert_eq!(metadata.camera.make, "RawshiftTest");
+        assert_eq!(metadata.xmp, written.xmp);
     }
 }

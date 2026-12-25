@@ -80,9 +80,8 @@ pub struct RgbImage { buf: ImageBuf<Rgb16>, color: ColorDescription,
 
 Options are **format-keyed** (the backend-selection axis is gone — gamut is
 the backend). Every variant is format-named; where a non-gamut backend
-remains (blocked migrations, permanent exceptions) the *config struct* names
-it honestly (`TiffDecodeConfig`, `GifDecodeConfig`,
-`ResvgDecodeConfig`, `ZunePpmDecodeConfig`). Config structs are
+remains (the permanent exceptions) the *config struct* names it honestly
+(`GifDecodeConfig`, `ResvgDecodeConfig`, `ZunePpmDecodeConfig`). Config structs are
 rawshift-owned mirrors of committed gamut knobs; see the tables below.
 
 ### DecodeOptions
@@ -91,7 +90,8 @@ rawshift-owned mirrors of committed gamut knobs; see the tables below.
 | --- | --- |
 | `Png` | `max_width`, `max_height`, `max_image_bytes`, `max_metadata_bytes` (all None = gamut defaults; hostile-input resource guards) |
 | `Svg` | `dpi: f32` (96.0) |
-| `Jpeg`, `WebP`, `Jxl`, `Tiff`, `Avif`, `Heic`, `Gif`, `Ppm` | — (empty config types reserved for future knobs; JPEG decode resource guards are an upstream ask, gamut#306) |
+| `Avif`, `Heic`, `Tiff` | `limits: DecodeLimits` (gamut defaults: 32768 pixels per side, 2^28 pixels, no byte budget) |
+| `Jpeg`, `WebP`, `Jxl`, `Gif`, `Ppm` | — (empty config types reserved for future knobs; JPEG decode resource guards are an upstream ask, gamut#306) |
 
 ### EncodeOptions
 
@@ -102,10 +102,8 @@ rawshift-owned mirrors of committed gamut knobs; see the tables below.
 | `WebP` | `common`, `mode` (Lossy), `quality: u8` (75, lossy only) |
 | `Avif` | `common`, `lossless: bool` (true), `quality: u8` (80, lossy only); 10/12-bit output is rawshift#13 |
 | `Jxl` | `common`, `lossless: bool` (true), `distance: f32` (1.0), `effort: u8` (7), `use_container` (false), `coded_bit_depth` (None) |
+| `Tiff` | `common`, `compression` (Deflate; or `Lzw`, `PackBits`, `None`) |
 | `Dng` | `software`, `embed_exif` (true), `embed_gps` (own config shape; LinearRaw 16-bit uncompressed) |
-
-TIFF encode (a `Tiff` variant) lands together with the gamut-tiff migration —
-blocked upstream (gamut#299/#300, tracked by rawshift#22).
 
 `CommonEncodeOptions { metadata: MetadataEmbedOptions (all true), bit_depth:
 BitDepth (Sixteen where supported) }`.
@@ -118,7 +116,7 @@ BitDepth (Sixteen where supported) }`.
 | PNG | ✅ | ✅ | gamut-png (decoder upstream) |
 | WebP | ✅ | ✅ | gamut-webp (pure Rust VP8/VP8L) |
 | JXL | ✅ (pure Rust) | ✅ (libjxl via gamut-jxl-sys) | gamut-jxl |
-| TIFF | ✅ | — | `tiff` crate — gamut-tiff migration (incl. new encode) blocked upstream (gamut#299/#300, tracked by rawshift#22) |
+| TIFF | ✅ (1/8/16-bit) | ✅ (8/16-bit RGB) | gamut-tiff |
 | AVIF | ✅ software, hardware first under `hw` | ✅ (Rgb8, lossless or lossy; 10/12-bit is rawshift#13) | gamut-avif, plus rawshift-hwdec AV1 under `hw` |
 | HEIC | ✅ hardware | — | gamut-heic container + rawshift-hwdec HEVC |
 | DNG | ✅ | ✅ | gamut-dng |
@@ -152,9 +150,8 @@ tier-1 target expecting success. Deleted feature axes: the per-implementation
 flags of every gamut-backed format, `container-embed`, `tiff-parser`
 (replaced by `ifd-parser` over gamut-ifd), `heic-vendored`, every
 `*-vendored` linking flag. Retained (delivered reality, post-#34 audit):
-four implementation aliases — `gif-decode-gif` / `svg-decode-resvg` /
-`ppm-decode-zune` (permanent exceptions per AGENTS.md) and
-`tiff-decode-tiff` (blocked migration: gamut#299/#300 via rawshift#22) —
+three implementation aliases — `gif-decode-gif` / `svg-decode-resvg` /
+`ppm-decode-zune` (permanent exceptions per AGENTS.md) —
 plus the `zune-runtime` and `exif` infrastructure flags they and the
 gamut metadata stack hang off.
 
@@ -188,8 +185,8 @@ pub fn available_codecs() -> &'static [HwCodec];
 ## TIFF parser
 
 The binrw `tiff/` module (public `TiffParser`/`TiffWriter`/`TiffValue`) is
-deleted along with the `binrw` dependency. ARW/CR2/NEF (+ RAF metadata)
-rebuild on `gamut_ifd`; CR3 box walking moves to gamut-isobmff; CRW keeps its
+deleted along with the `binrw` dependency. ARW/CR2/NEF (+ RAF metadata) are
+built on `gamut_ifd`; CR3 box walking is gamut-isobmff's; CRW keeps its
 CIFF reader; DNG moves wholesale to gamut-dng. rawshift keeps a private
 vendor tag catalogue (Sony SR2, Nikon maker, DNG tags). The swap is gated on
 upstream capability (RAW-grade parsing) **and** `chore`-labeled hardening
@@ -201,12 +198,10 @@ the current parser's guarantees.
 zune-jpeg, zune-png, zune-jpegxl, jpeg-encoder, vendored jpegli
 (+submodule/cc/cmake/bindgen), jxl-oxide, direct libjxl glue,
 ravif, avif-serialize, libaom-sys, image, libheif-rs, little_exif,
-img-parts, binrw. `build.rs` shrinks to cfg aliases + feature/target
+img-parts, binrw, tiff. `build.rs` shrinks to cfg aliases + feature/target
 verification.
 
-Still present, pending a blocked upstream migration (post-#34 audit): `tiff`
-(gamut-tiff — gamut#299/#300 via rawshift#22). Permanent exceptions that
-stay: `gif`, `resvg`, `zune-ppm` (+ its `zune-core` runtime).
+Permanent exceptions that stay: `gif`, `resvg`, `zune-ppm` (+ its `zune-core` runtime).
 
 ## Release
 

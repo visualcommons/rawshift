@@ -49,8 +49,8 @@ pub use crate::error::{
 pub use crate::formats::export::{
     AvifEncodeConfig, BitDepth, CommonEncodeOptions, EncodeOptions, JpegDensity, JpegDensityUnit,
     JpegEncodeConfig, JpegSubsampling, JxlEncodeConfig, MetadataEmbedOptions, OutputFormat,
-    PngCompressionLevel, PngEncodeConfig, PngFilterStrategy, PngFilterType, WebPMode,
-    WebpEncodeConfig,
+    PngCompressionLevel, PngEncodeConfig, PngFilterStrategy, PngFilterType, TiffCompression,
+    TiffEncodeConfig, WebPMode, WebpEncodeConfig,
 };
 // formats — decoders, format detection, encode/decode entry points
 pub use crate::formats::{

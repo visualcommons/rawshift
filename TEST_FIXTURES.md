@@ -153,7 +153,7 @@ python3 scripts/test_coverage_report.py
 | PNG    | Complete | EXIF + ICC + XMP                    |
 | WebP   | Complete | EXIF + ICC + XMP                    |
 | GIF    | Complete | None (format limitation)            |
-| TIFF   | Complete | None (tiff crate encoder, no embed) |
+| TIFF   | Complete | None (the fixture carries no blocks) |
 | SVG    | Complete | None (not raster metadata)          |
 | AVIF   | Feature  | EXIF + ICC + XMP (`avif-encode`)    |
 | JXL    | Feature  | EXIF + ICC + XMP (`jxl-encode`)     |
@@ -220,13 +220,16 @@ passes even without test data.
       has no JXL case yet (decode itself is covered by the
       `export_format_tests` round-trips)
 - [ ] TIFF metadata — library reads EXIF from TIFF but no metadata is embedded
-      in the TIFF test fixture (tiff crate encoder doesn't use encode_rgb_image
-      path; TIFF is a blocked migration — gamut#299/#300, rawshift#22)
+      in the TIFF test fixture (the round trip through rawshift's own encoder is
+      covered by `export_format_tests`)
 
 ### Metadata coverage gaps
-- [ ] IPTC metadata — not implemented in rawshift at all
+- [ ] IPTC metadata — read from TIFF only, as raw bytes (`iptc_raw`); no other
+      format reads it, and no encoder writes it
 - [ ] ICC profile round-trip — library embeds sRGB profiles but no test reads
       them back and verifies the profile data
-- [ ] XMP round-trip — library embeds raw XMP bytes but no test reads them back
+- [ ] XMP round-trip — tests read the packet back from AVIF, JPEG, TIFF, and
+      WebP (WebP only that one is present); the PNG export test only looks for the
+      written chunk, and JXL metadata is not read at all
 - [ ] Custom ICC profiles — only hardcoded sRGB; no custom profile reading
 - [ ] Metadata loss detection — no tests verify what metadata is lost per format

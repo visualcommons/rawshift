@@ -334,7 +334,7 @@ fn avif_10bit_hw_decodes() {
 }
 
 /// Exif and XMP **items** (a foreign, avifenc-authored file — rawshift's own
-/// encoder splices these too, covered by the standard.rs round-trip test):
+/// encoder writes these too, covered by the standard.rs round-trip test):
 /// the backend-less metadata path reads both. No hardware needed.
 #[test]
 fn avif_exif_xmp_items_read_backend_less() {

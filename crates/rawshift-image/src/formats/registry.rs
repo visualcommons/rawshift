@@ -65,6 +65,14 @@ pub fn available_encoders() -> Vec<CodecInfo> {
         "1.0",
         CodecDirection::Encode,
     ));
+    // Version tracks the gamut-tiff crate. Hand-maintained — update together
+    // with the workspace dependency.
+    #[cfg(feature = "tiff-encode")]
+    encoders.push(CodecInfo::new(
+        CodecId::new("tiff/gamut"),
+        "2.0",
+        CodecDirection::Encode,
+    ));
     #[cfg(feature = "dng-encode")]
     encoders.push(CodecInfo::new(
         CodecId::new("dng/rawshift"),
@@ -115,10 +123,12 @@ pub fn available_decoders() -> Vec<CodecInfo> {
         "0.13",
         CodecDirection::Decode,
     ));
+    // Version tracks the gamut-tiff crate. Hand-maintained — update together
+    // with the workspace dependency.
     #[cfg(feature = "tiff-decode")]
     decoders.push(CodecInfo::new(
-        CodecId::new("tiff/tiff"),
-        "0.11",
+        CodecId::new("tiff/gamut"),
+        "2.0",
         CodecDirection::Decode,
     ));
     // Version tracks the gamut-avif crate. Hand-maintained — update together

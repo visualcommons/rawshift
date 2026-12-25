@@ -39,6 +39,44 @@ fn common(embed_exif: bool, embed_icc: bool, embed_xmp: bool) -> CommonEncodeOpt
     }
 }
 
+/// Metadata with a value in each EXIF directory (IFD 0, Exif, GPS) and an XMP
+/// packet, for round trips checked by [`assert_sample_metadata`].
+#[allow(dead_code)] // unused when the formats that check it are compiled out
+fn sample_metadata() -> ImageMetadata {
+    use rawshift_image::core::metadata::URational;
+    let mut metadata = ImageMetadata::default();
+    metadata.camera.make = "SONY".into();
+    metadata.camera.model = "ILCE-6700".into();
+    metadata.image.orientation = Some(6);
+    metadata.datetime.modify_date = Some("2025:12:01 14:30:00".into());
+    metadata.exif.iso = Some(800);
+    metadata.exif.exposure_time = Some(URational::new(1, 250));
+    metadata.gps.latitude = Some([40, 44, 0].map(|v| URational::new(v, 1)));
+    metadata.gps.latitude_ref = Some('N');
+    metadata.xmp = Some(
+        b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\
+          <rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"/>\
+          </x:xmpmeta>"
+            .to_vec(),
+    );
+    metadata
+}
+
+/// Assert `read` carries every value of [`sample_metadata`].
+#[allow(dead_code)]
+fn assert_sample_metadata(read: &ImageMetadata) {
+    let written = sample_metadata();
+    assert_eq!(read.camera.make, written.camera.make);
+    assert_eq!(read.camera.model, written.camera.model);
+    assert_eq!(read.image.orientation, written.image.orientation);
+    assert_eq!(read.datetime.modify_date, written.datetime.modify_date);
+    assert_eq!(read.exif.iso, written.exif.iso);
+    assert_eq!(read.exif.exposure_time, written.exif.exposure_time);
+    assert_eq!(read.gps.latitude, written.gps.latitude);
+    assert_eq!(read.gps.latitude_ref, written.gps.latitude_ref);
+    assert_eq!(read.xmp, written.xmp);
+}
+
 /// Check if JPEG data contains an EXIF APP1 marker.
 fn jpeg_has_exif(data: &[u8]) -> bool {
     for i in 0..data.len().saturating_sub(10) {
@@ -668,6 +706,37 @@ mod avif_tests {
         }
     }
 
+    /// EXIF, XMP, and ICC come back through the reader exactly when the options
+    /// ask for them, and a malformed XMP packet is left out.
+    #[cfg(feature = "avif-decode")]
+    #[test]
+    fn metadata_round_trips_through_the_reader() {
+        use rawshift_image::formats::{StandardFormat, read_standard_image_metadata};
+        let written = sample_metadata();
+        let read = |metadata: &ImageMetadata, exif, icc, xmp| {
+            let opts = EncodeOptions::Avif(AvifEncodeConfig {
+                common: common(exif, icc, xmp),
+                ..AvifEncodeConfig::default()
+            });
+            let data = encode_rgb_image_to_vec(&synthetic_image(), metadata, &opts).unwrap();
+            read_standard_image_metadata(&data, StandardFormat::Avif)
+        };
+
+        let all = read(&written, true, true, true);
+        assert_sample_metadata(&all);
+        assert!(all.icc_profile.is_some());
+
+        let none = read(&written, false, false, false);
+        assert_eq!(none.camera.make, "");
+        assert_eq!((none.xmp, none.icc_profile), (None, None));
+
+        let malformed = ImageMetadata {
+            xmp: Some(b"not xmp".to_vec()),
+            ..ImageMetadata::default()
+        };
+        assert_eq!(read(&malformed, true, true, true).xmp, None);
+    }
+
     #[test]
     fn test_avif_export_with_icc_enabled() {
         let img = synthetic_image();
@@ -701,6 +770,82 @@ mod avif_tests {
         let data = encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &EncodeOptions::avif())
             .expect("Export AVIF");
         assert!(avif_has_icc(&data), "Default AVIF should embed ICC");
+    }
+}
+
+// ============================================================================
+// TIFF Export Tests
+// ============================================================================
+
+#[cfg(all(feature = "tiff-encode", feature = "tiff-decode"))]
+mod tiff_tests {
+    use super::*;
+    use rawshift_image::formats::export::{TiffCompression, TiffEncodeConfig};
+    use rawshift_image::formats::{
+        StandardFormat, decode_standard_image, detect_standard_format, read_standard_image_metadata,
+    };
+
+    /// The configured depth reaches the file: 16-bit pixels are exact, 8-bit ones
+    /// keep their high byte, and other depths are refused.
+    #[test]
+    fn pixels_round_trip_at_the_configured_depth() {
+        let samples: Vec<u16> = (0..16 * 8 * 3).map(|v: u32| (v * 171) as u16).collect();
+        let img = RgbImage::new(16, 8, samples.clone()).unwrap();
+        let encode = |compression, bit_depth| {
+            let options = EncodeOptions::Tiff(TiffEncodeConfig {
+                common: CommonEncodeOptions {
+                    bit_depth,
+                    ..CommonEncodeOptions::default()
+                },
+                compression,
+            });
+            encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &options)
+        };
+        let decode = |data: &[u8]| {
+            assert_eq!(detect_standard_format(data), Some(StandardFormat::Tiff));
+            let image = decode_standard_image(data, StandardFormat::Tiff).unwrap();
+            image.data().to_vec()
+        };
+
+        let deflate = encode(TiffCompression::Deflate, BitDepth::Sixteen).unwrap();
+        let stored = encode(TiffCompression::None, BitDepth::Sixteen).unwrap();
+        assert_eq!(decode(&deflate), samples);
+        assert_eq!(decode(&stored), samples);
+        assert!(deflate.len() < stored.len());
+
+        let eight = encode(TiffCompression::Deflate, BitDepth::Eight).unwrap();
+        let expected: Vec<u16> = samples.iter().map(|v| (v >> 8) * 257).collect();
+        assert_eq!(decode(&eight), expected);
+
+        assert!(encode(TiffCompression::Deflate, BitDepth::Twelve).is_err());
+    }
+
+    /// EXIF, XMP, and ICC come back exactly when the options ask for them, and a
+    /// malformed XMP packet is left out.
+    #[test]
+    fn metadata_round_trips() {
+        let read = |metadata: &ImageMetadata, exif, icc, xmp| {
+            let options = EncodeOptions::Tiff(TiffEncodeConfig {
+                common: common(exif, icc, xmp),
+                ..TiffEncodeConfig::default()
+            });
+            let data = encode_rgb_image_to_vec(&synthetic_image(), metadata, &options).unwrap();
+            read_standard_image_metadata(&data, StandardFormat::Tiff)
+        };
+
+        let all = read(&sample_metadata(), true, true, true);
+        assert_sample_metadata(&all);
+        assert!(all.icc_profile.is_some());
+
+        let none = read(&sample_metadata(), false, false, false);
+        assert_eq!(none.camera.make, "");
+        assert_eq!((none.xmp, none.icc_profile), (None, None));
+
+        let malformed = ImageMetadata {
+            xmp: Some(b"not xmp".to_vec()),
+            ..ImageMetadata::default()
+        };
+        assert_eq!(read(&malformed, true, true, true).xmp, None);
     }
 }
 
