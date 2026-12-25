@@ -1288,6 +1288,7 @@ mod in_memory_tests {
         IccProfile {
             header: ProfileHeader::new(DeviceClass::Display, ColorSpace::Rgb),
             tags: vec![
+                Tag::new(Signature(*b"wtpt"), xyz([0.964_2, 1.0, 0.824_9])),
                 Tag::new(Signature(*b"rXYZ"), xyz([0.609_74, 0.311_11, 0.019_47])),
                 Tag::new(Signature(*b"gXYZ"), xyz([0.205_28, 0.625_67, 0.060_87])),
                 Tag::new(Signature(*b"bXYZ"), xyz([0.149_19, 0.063_22, 0.744_57])),

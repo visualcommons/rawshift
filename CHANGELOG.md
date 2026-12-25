@@ -99,6 +99,11 @@ All entries below are **breaking**, grouped by area.
   as code points (PNG `cICP`, AVIF `nclx`), even with `embed_icc` off, or as an
   equivalent profile (JPEG, WebP, JXL). This includes `LINEAR_SRGB`. TIFF still
   embeds an sRGB profile.
+- `convert_to_srgb` converts Display P3, BT.2020, and every other pair of known
+  primaries with an SDR transfer, and clips what lies outside the sRGB gamut. It
+  used to refuse all but linear sRGB. `REC2020`, which leaves its transfer
+  unspecified, is decoded with the BT.2020 10-bit curve. PQ and HLG are still
+  `RawError::Unsupported`.
 
 #### Metadata stack
 

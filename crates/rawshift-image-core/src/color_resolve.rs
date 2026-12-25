@@ -208,8 +208,9 @@ fn curve_transfer(
 /// The transfer to decode samples tagged `color` with.
 ///
 /// That is the tag's own, except that an unspecified transfer on BT.2020
-/// primaries — [`ColorDescription::REC2020`] — means the BT.2020 10-bit curve,
-/// the only SDR one BT.2020 defines. On other primaries it stays unspecified.
+/// primaries — [`ColorDescription::REC2020`] — means the BT.2020 10-bit curve.
+/// BT.2020 defines no other: H.273 gives its 12-bit code point the same one. On
+/// other primaries it stays unspecified.
 #[must_use]
 pub fn effective_transfer(color: ColorDescription) -> TransferCharacteristics {
     match (color.primaries, color.transfer) {

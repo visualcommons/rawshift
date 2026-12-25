@@ -43,6 +43,8 @@ rawshift-image-svg = { workspace = true, default-features = false }
 rawshift-image-tiff = { workspace = true, default-features = false }
 rawshift-image-webp = { workspace = true, default-features = false }
 gamut-core     = { workspace = true }
+# Primaries, matrices, and transfer curves for `transforms::convert_to_srgb`.
+gamut-color    = { workspace = true }
 gamut-exif     = { workspace = true, optional = true }
 # gamut-ifd backs the TIFF IFD structure walking of the TIFF-based RAW decoders
 # (ARW/CR2/NEF, CR3's embedded CMT TIFF blocks, and DNG's metadata/thumbnail
@@ -119,7 +121,6 @@ gamut-jxl = { workspace = true, features = ["decode"] }
 gamut-isobmff = { workspace = true }
 # Builds the TIFF inputs of the decode tests and the TIFF fixture.
 gamut-tiff = { workspace = true }
-gamut-color = { workspace = true }
 # Builds the source profiles that export_format_tests expects to survive encode.
 gamut-icc = { workspace = true }
 serde = { workspace = true }
