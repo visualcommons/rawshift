@@ -116,7 +116,7 @@ fn check_8bit_backend(bit_depth: BitDepth, format: &'static str) -> Result<(), E
 /// How to declare the colour space of `image`'s samples: with the source's ICC
 /// profile where it describes them, else with sRGB's profile or code points.
 #[cfg(any_standard_encode)]
-#[allow(dead_code)] // unused when only `tiff-encode` or `dng-encode` is enabled
+#[allow(dead_code)] // used by JPEG, WebP and AVIF only
 fn declared_color<'a>(
     image: &RgbImage,
     metadata: &'a ImageMetadata,
@@ -125,6 +125,9 @@ fn declared_color<'a>(
 }
 
 /// The ICC profile to embed in a container that has no field for code points.
+///
+/// `None`, with a warning, for code points that no profile expresses: the file
+/// then declares no colour space, and readers assume sRGB.
 #[cfg(any(feature = "jpeg-encode", feature = "webp-encode"))]
 fn profile_to_embed(
     image: &RgbImage,
@@ -191,7 +194,12 @@ fn encode_png(
     // Metadata is embedded by the encoder itself (eXIf / iCCP / XMP iTXt
     // chunks), so it is configured up front — no post-hoc chunk muxing.
     let m = &cfg.common.metadata;
-    encoder = rawshift_image_png::with_color(encoder, declared_color(image, metadata), m.embed_icc);
+    encoder = rawshift_image_png::with_color(
+        encoder,
+        image.color(),
+        metadata.icc_profile.as_deref(),
+        m.embed_icc,
+    );
     if m.embed_exif {
         match ExifBuilder::new(metadata).build_bytes() {
             Ok(bytes) => encoder = encoder.with_exif(&bytes),
@@ -523,10 +531,12 @@ fn encode_jxl(
     //
     // That profile *is* the stream's colour encoding, and a stream without one
     // says sRGB. Code points are therefore written whatever `embed_icc` says:
-    // as gamut-jxl's own constant where it has one, else as a profile.
+    // as gamut-jxl's own constant where it has one, else as a profile. With it
+    // off, they also stand in for a source profile that describes them.
     let m = &cfg.common.metadata;
     let srgb = IccProfile::srgb();
-    let color = declared_color(image, metadata);
+    let source = metadata.icc_profile.as_deref().filter(|_| m.embed_icc);
+    let color = rawshift_image_core::declare_color(image.color(), source);
     let constant = match color {
         DeclaredColor::CodePoints(color) => match color.code_points() {
             (1, 8) => Some(ColorSpec::LinearSrgb),

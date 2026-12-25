@@ -272,7 +272,9 @@ impl<'a> DeclaredColor<'a> {
     /// The declaration as an ICC profile, given rawshift's sRGB one.
     ///
     /// `None` for code points that no matrix/TRC profile expresses, such as HLG
-    /// or unspecified primaries.
+    /// or unspecified primaries. An encoder with no other field for them then
+    /// writes no declaration, and readers assume sRGB. Convert the samples first
+    /// to avoid that.
     #[must_use]
     pub fn to_icc_profile(self, srgb: &'a [u8]) -> Option<Cow<'a, [u8]>> {
         match self {

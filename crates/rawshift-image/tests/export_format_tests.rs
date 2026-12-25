@@ -1354,13 +1354,32 @@ mod in_memory_tests {
         }
     }
 
-    /// Code points are the container's own field, not an embedded profile.
+    /// Code points are the container's own field, not an embedded profile, and
+    /// stand in for a source profile that is not embedded.
     #[test]
     fn code_points_are_written_without_icc_embedding() {
-        for format in colour_formats(false) {
-            let (tag, embedded) = round_trip_colour(ColorDescription::DISPLAY_P3, None, &format);
+        let p3 = display_p3_profile();
+        for icc in [None, Some(p3.as_slice())] {
+            for format in colour_formats(false) {
+                let (tag, embedded) = round_trip_colour(ColorDescription::DISPLAY_P3, icc, &format);
+                let expected = match format.0 {
+                    StandardFormat::Png | StandardFormat::Avif => ColorDescription::DISPLAY_P3,
+                    _ => ColorDescription::SRGB,
+                };
+                assert_eq!(tag, expected, "{}", format.0);
+                assert_eq!(embedded, None, "{}", format.0);
+            }
+        }
+    }
+
+    /// No ICC profile expresses HLG, so JPEG and WebP cannot declare it.
+    #[test]
+    fn hlg_is_declared_only_where_code_points_are() {
+        let hlg = ColorDescription::from_code_points(9, 18).unwrap();
+        for format in colour_formats(true) {
+            let (tag, embedded) = round_trip_colour(hlg, None, &format);
             let expected = match format.0 {
-                StandardFormat::Png | StandardFormat::Avif => ColorDescription::DISPLAY_P3,
+                StandardFormat::Png | StandardFormat::Avif => hlg,
                 _ => ColorDescription::SRGB,
             };
             assert_eq!(tag, expected, "{}", format.0);
@@ -1416,6 +1435,54 @@ mod in_memory_tests {
                 embedded(ColorDescription::DISPLAY_P3, None, embed_icc),
                 embedded(ColorDescription::SRGB, None, embed_icc),
             );
+        }
+        // Code points stand in for a source profile that is not embedded.
+        let from_code_points = embedded(ColorDescription::DISPLAY_P3, None, false);
+        assert!(from_code_points.is_some());
+        let p3 = Some(display_p3_profile());
+        assert!(embedded(ColorDescription::DISPLAY_P3, p3, false) == from_code_points);
+    }
+
+    /// gamut-jxl reads no structured colour encoding back, so the stream is
+    /// compared with the one its encoder writes for the expected constant.
+    #[cfg(feature = "jxl-encode")]
+    #[test]
+    fn jxl_codestream_uses_the_structured_colour_encodings() {
+        use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb16};
+        use gamut_jxl::{ColorSpec, Effort, JxlEncoder};
+        use rawshift_image::formats::export::JxlEncodeConfig;
+
+        let mut image = synthetic_image();
+        let config = JxlEncodeConfig {
+            common: common(false, true, false),
+            lossless: true,
+            use_container: false,
+            coded_bit_depth: None,
+            ..Default::default()
+        };
+        let effort = Effort::from_level(config.effort).unwrap();
+        let options = EncodeOptions::Jxl(config);
+        for (code_points, spec) in [
+            ((1, 8), ColorSpec::LinearSrgb),
+            ((9, 16), ColorSpec::Pq),
+            ((9, 18), ColorSpec::Hlg),
+            // Display P3 with HLG has neither a constant nor a profile.
+            ((12, 18), ColorSpec::Srgb),
+        ] {
+            let samples = image.data().to_vec();
+            let pixels = ImageRef::<Rgb16>::new(&samples, Dimensions::new(4, 4).unwrap()).unwrap();
+            let mut expected = Vec::new();
+            JxlEncoder::lossless()
+                .with_effort(effort)
+                .with_color(spec)
+                .encode_image(pixels, &mut expected)
+                .unwrap();
+            image.set_color(
+                ColorDescription::from_code_points(code_points.0, code_points.1).unwrap(),
+            );
+            let bytes =
+                encode_rgb_image_to_vec(&image, &ImageMetadata::default(), &options).unwrap();
+            assert!(bytes == expected, "{code_points:?} is not {spec:?}");
         }
     }
 

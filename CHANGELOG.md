@@ -96,9 +96,12 @@ All entries below are **breaking**, grouped by area.
 - PNG, JPEG, WebP, AVIF, and JXL encode declares the image's own colour space,
   where it always embedded an sRGB profile. A source ICC profile that describes
   the samples is embedded verbatim. Without one, a tag other than sRGB is written
-  as code points (PNG `cICP`, AVIF `nclx`), even with `embed_icc` off, or as an
-  equivalent profile (JPEG, WebP, JXL). This includes `LINEAR_SRGB`. TIFF still
-  embeds an sRGB profile.
+  as code points (PNG `cICP`, AVIF `nclx`) or as an equivalent profile (JPEG,
+  WebP, JXL). This includes `LINEAR_SRGB`. With `embed_icc` off, PNG, AVIF, and
+  JXL still declare such a tag, from the code points alone. Code points that no
+  profile expresses, such as HLG, stay undeclared in a JPEG or WebP, and so does
+  HLG on primaries other than BT.2020 in a JXL; the encoder logs a warning. TIFF
+  still embeds an sRGB profile.
 - `convert_to_srgb` converts Display P3, BT.2020, and every other pair of known
   primaries with an SDR transfer, and clips what lies outside the sRGB gamut. It
   used to refuse all but linear sRGB. `REC2020`, which leaves its transfer

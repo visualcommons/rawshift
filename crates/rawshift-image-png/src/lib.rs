@@ -170,21 +170,26 @@ fn scale(value: u8) -> u16 {
     u16::from(value) * 257
 }
 
-/// Declares the colour space of the samples `encoder` will write.
+/// Declares that the samples `encoder` will write are in `color`, given the ICC
+/// profile in the image's metadata.
 ///
-/// Code points become a `cICP` chunk; a profile an `iCCP` one, unless
-/// `embed_icc` is off.
+/// A profile becomes an `iCCP` chunk and code points a `cICP` one, as
+/// [`declare_color`](rawshift_image_core::declare_color) chooses. With
+/// `embed_icc` off no profile is written: a colour space the source's profile
+/// describes is declared by its code points, and sRGB not at all.
 #[cfg(feature = "encode")]
 #[must_use]
 pub fn with_color(
     encoder: gamut_png::PngEncoder,
-    color: rawshift_image_core::DeclaredColor<'_>,
+    color: rawshift_image_core::ColorDescription,
+    icc: Option<&[u8]>,
     embed_icc: bool,
 ) -> gamut_png::PngEncoder {
     use rawshift_image_core::DeclaredColor;
 
     let srgb = rawshift_image_metadata::icc::IccProfile::srgb();
-    let profile = match color {
+    let icc = icc.filter(|_| embed_icc);
+    let profile = match rawshift_image_core::declare_color(color, icc) {
         DeclaredColor::CodePoints(color) => {
             // Every code point gamut-color models fits PNG's byte.
             let (primaries, transfer) = color.code_points();
@@ -225,7 +230,8 @@ impl rawshift_image_core::ImageEncoder for Png {
         let image = ImageRef::<Rgb16>::new(input.data(), dimensions).map_err(error)?;
         let mut encoder = with_color(
             gamut_png::PngEncoder::new(),
-            rawshift_image_core::declare_color(input.color(), metadata.icc_profile.as_deref()),
+            input.color(),
+            metadata.icc_profile.as_deref(),
             true,
         );
         if let Ok(exif) = ExifBuilder::new(metadata).build_bytes() {
