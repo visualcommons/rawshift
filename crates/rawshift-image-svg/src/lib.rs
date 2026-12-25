@@ -47,7 +47,9 @@ impl rawshift_image_core::ImageDecoder for Svg {
         resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
         let samples = pixmap
             .data()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|p| {
                 [
                     u16::from(p[0]) * 257,

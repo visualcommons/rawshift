@@ -1070,7 +1070,7 @@ mod tests {
             // the alpha auxiliary's luma plane (8-bit) merges 1:1.
             let (r, g, b) = ycbcr_to_rgb(y, cb, cr, ColorRange::Limited);
             assert_eq!((rgba.width(), rgba.height()), (2, 2));
-            for px in rgba.as_samples().chunks_exact(4) {
+            for &px in rgba.as_samples().as_chunks::<4>().0 {
                 assert_eq!(px, [r, g, b, alpha]);
             }
         }

@@ -340,7 +340,9 @@ pub fn is_xtrans_model(model: &str) -> bool {
 /// Unpack big-endian 16-bit pixel values from a byte slice.
 pub fn unpack_raw_16bit(raw_bytes: &[u8]) -> Vec<u16> {
     raw_bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
         .collect()
 }

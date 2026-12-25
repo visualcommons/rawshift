@@ -51,13 +51,22 @@ impl rawshift_image_core::ImageDecoder for Tiff {
         let rgb = match color {
             ColorType::RGB(_) => samples,
             ColorType::RGBA(_) => samples
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|p| [p[0], p[1], p[2]])
                 .collect(),
             ColorType::Gray(_) => samples.into_iter().flat_map(|v| [v; 3]).collect(),
-            ColorType::GrayA(_) => samples.chunks_exact(2).flat_map(|p| [p[0]; 3]).collect(),
+            ColorType::GrayA(_) => samples
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0]; 3])
+                .collect(),
             ColorType::CMYK(_) => samples
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .flat_map(|p| {
                     let k = 1.0 - f64::from(p[3]) / 65535.0;
                     [

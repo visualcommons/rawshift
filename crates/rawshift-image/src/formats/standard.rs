@@ -1706,7 +1706,7 @@ mod tests {
         assert_eq!(img.height(), 4);
         assert_eq!(img.data().len(), 4 * 4 * 3);
         // Grayscale: R == G == B for each pixel
-        for px in img.data().chunks_exact(3) {
+        for px in img.data().as_chunks::<3>().0 {
             assert_eq!(px[0], px[1]);
             assert_eq!(px[1], px[2]);
         }

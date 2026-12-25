@@ -841,14 +841,14 @@ fn parse_loop_filter_params(
     if fh.loop_filter_delta_enabled {
         fh.loop_filter_delta_update = r.flag()?;
         if fh.loop_filter_delta_update {
-            for i in 0..8 {
+            for delta in &mut fh.loop_filter_ref_deltas {
                 if r.flag()? {
-                    fh.loop_filter_ref_deltas[i] = r.su(7)?;
+                    *delta = r.su(7)?;
                 }
             }
-            for i in 0..2 {
+            for delta in &mut fh.loop_filter_mode_deltas {
                 if r.flag()? {
-                    fh.loop_filter_mode_deltas[i] = r.su(7)?;
+                    *delta = r.su(7)?;
                 }
             }
         }
@@ -892,10 +892,9 @@ fn parse_lr_params(
     let num_planes = if seq.mono_chrome { 1 } else { 3 };
     let mut uses_lr = false;
     let mut uses_chroma_lr = false;
-    for plane in 0..num_planes {
-        let lr_type = r.bits(2)? as usize;
-        fh.lr_type[plane] = REMAP_LR_TYPE[lr_type];
-        if fh.lr_type[plane] != 0 {
+    for (plane, lr_type) in fh.lr_type.iter_mut().take(num_planes).enumerate() {
+        *lr_type = REMAP_LR_TYPE[r.bits(2)? as usize];
+        if *lr_type != 0 {
             uses_lr = true;
             if plane > 0 {
                 uses_chroma_lr = true;
@@ -971,21 +970,21 @@ fn parse_film_grain_params(
     g.ar_coeff_lag = r.bits(2)?;
     let num_pos_luma = (2 * g.ar_coeff_lag * (g.ar_coeff_lag + 1)) as usize;
     let num_pos_chroma = if g.num_y_points > 0 {
-        for i in 0..num_pos_luma {
-            g.ar_coeffs_y[i] = r.bits(8)? as i32 - 128;
+        for coeff in &mut g.ar_coeffs_y[..num_pos_luma] {
+            *coeff = r.bits(8)? as i32 - 128;
         }
         num_pos_luma + 1
     } else {
         num_pos_luma
     };
     if g.chroma_scaling_from_luma || g.num_cb_points > 0 {
-        for i in 0..num_pos_chroma {
-            g.ar_coeffs_cb[i] = r.bits(8)? as i32 - 128;
+        for coeff in &mut g.ar_coeffs_cb[..num_pos_chroma] {
+            *coeff = r.bits(8)? as i32 - 128;
         }
     }
     if g.chroma_scaling_from_luma || g.num_cr_points > 0 {
-        for i in 0..num_pos_chroma {
-            g.ar_coeffs_cr[i] = r.bits(8)? as i32 - 128;
+        for coeff in &mut g.ar_coeffs_cr[..num_pos_chroma] {
+            *coeff = r.bits(8)? as i32 - 128;
         }
     }
     g.ar_coeff_shift_minus_6 = r.bits(2)?;
@@ -1561,6 +1560,65 @@ mod tests {
         stream.push(0x00);
         let err = parse_still_picture(&[], &stream).unwrap_err();
         assert!(err.0.contains("large-scale tile"), "{}", err.0);
+    }
+
+    /// Packs `(value, width)` fields MSB first, zero-padding the last byte.
+    fn pack_bits(fields: &[(u32, usize)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut pos = 0;
+        for &(value, width) in fields {
+            for shift in (0..width).rev() {
+                if pos % 8 == 0 {
+                    bytes.push(0);
+                }
+                let bit = ((value >> shift) & 1) as u8;
+                bytes[pos / 8] |= bit << (7 - pos % 8);
+                pos += 1;
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn loop_filter_deltas_update_only_flagged_entries() {
+        let fields = [
+            (10, 6), // loop_filter_level[0]
+            (11, 6), // loop_filter_level[1]
+            (12, 6), // loop_filter_level[2]
+            (13, 6), // loop_filter_level[3]
+            (5, 3),  // loop_filter_sharpness
+            (1, 1),  // loop_filter_delta_enabled
+            (1, 1),  // loop_filter_delta_update
+            // Reference deltas: update flag, then su(7) when it is set.
+            (1, 1),
+            (0x40, 7), // [0] = -64
+            (0, 1),    // [1] keeps 0
+            (1, 1),
+            (5, 7), // [2] = 5
+            (0, 1), // [3] keeps 0
+            (0, 1), // [4] keeps -1
+            (1, 1),
+            (63, 7), // [5] = 63
+            (0, 1),  // [6] keeps -1
+            (1, 1),
+            (0, 7), // [7] = 0, replacing -1
+            // Mode deltas.
+            (0, 1), // [0] keeps 0
+            (1, 1),
+            (0x7d, 7), // [1] = -3
+        ];
+        let data = pack_bits(&fields);
+        let mut r = BitReader::new(&data);
+        let mut fh = FrameHeader::default();
+        parse_loop_filter_params(&mut r, &SequenceHeader::default(), &mut fh, false).unwrap();
+
+        assert_eq!(fh.loop_filter_level, [10, 11, 12, 13]);
+        assert_eq!(fh.loop_filter_sharpness, 5);
+        assert!(fh.loop_filter_delta_enabled && fh.loop_filter_delta_update);
+        assert_eq!(fh.loop_filter_ref_deltas, [-64, 0, 5, 0, -1, 63, -1, 0]);
+        assert_eq!(fh.loop_filter_mode_deltas, [0, -3]);
+        let written: usize = fields.iter().map(|&(_, width)| width).sum();
+        assert_eq!(r.bit_pos(), written);
     }
 
     #[test]

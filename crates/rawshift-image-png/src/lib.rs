@@ -55,24 +55,32 @@ pub fn decode(data: &[u8], config: &PngDecodeConfig) -> RawResult<RgbImage> {
         PngImage::Gray16(image) => image.as_samples().iter().flat_map(|&v| [v; 3]).collect(),
         PngImage::GrayAlpha8(image) => image
             .as_samples()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|px| [scale(px[0]); 3])
             .collect(),
         PngImage::GrayAlpha16(image) => image
             .as_samples()
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|px| [px[0]; 3])
             .collect(),
         PngImage::Rgb8(image) => image.as_samples().iter().map(|&v| scale(v)).collect(),
         PngImage::Rgb16(image) => image.into_samples(),
         PngImage::Rgba8(image) => image
             .as_samples()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|px| [scale(px[0]), scale(px[1]), scale(px[2])])
             .collect(),
         PngImage::Rgba16(image) => image
             .as_samples()
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .flat_map(|px| [px[0], px[1], px[2]])
             .collect(),
         PngImage::Indexed8(image) => {

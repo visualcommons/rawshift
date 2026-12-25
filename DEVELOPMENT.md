@@ -5,7 +5,9 @@ Contributor and maintainer guide for `rawshift`. For library design rules see
 
 ## Building & testing
 
-The toolchain is pinned by [`rust-toolchain.toml`](rust-toolchain.toml) (1.92.0).
+Development uses the latest stable Rust ([`rust-toolchain.toml`](rust-toolchain.toml)).
+The MSRV is `rust-version` in the workspace `Cargo.toml`; CI's `msrv` job checks it
+with `cargo +<msrv>` against both the committed `Cargo.lock` and a fresh MSRV-aware resolution.
 
 ```sh
 cargo build --workspace
