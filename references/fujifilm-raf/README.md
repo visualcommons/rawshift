@@ -66,8 +66,11 @@ On older models the samples start directly.
 model, and [rawspeed] records them as hints in `data/cameras.xml`. Super CCD
 sensors are rotated by 45 degrees, and some models store two exposures.
 
-**X-Trans or Bayer** cannot be told from the model prefix. The X-A series, X-T100,
-and XF10 are Bayer [rawspeed]. Use tag `0x0131`, or the type field below.
+**X-Trans or Bayer** cannot be told from the model prefix. These X-branded
+models are Bayer in [rawspeed]'s `data/cameras.xml`: the X-A series, X-T100, X-T200,
+X-S1, X10, XF1, XF10, and the original X100, though its successors (X100S onwards)
+are X-Trans. The GFX bodies are also Bayer. Use tag `0x0131`, or the type field
+below.
 
 ### Compressed
 
@@ -91,7 +94,14 @@ A 16-byte big-endian header, in order:
 | 2 | Line count, height / 6 |
 
 A big-endian u32 size per block follows. For lossy files there is then one
-quantiser byte per block and line. Both tables are padded to 16 bytes.
+quantiser byte per block and line, stored block by block. The padding differs
+[LibRaw]:
+
+- The size table is padded to 16 bytes as a whole.
+- In the quantiser table, **each block's run** of line bytes is padded to 16, so the
+  table takes `blocks x align16(lines)` bytes. The compressed data follows it.
+
+The codec:
 
 - Each block is a vertical strip 768 pixels wide, and is independent of the others.
 - A line covers six sensor rows, for X-Trans and for Bayer.
@@ -112,7 +122,10 @@ Checked at `cf33081`, in `crates/rawshift-image-raf/src/decoder.rs`:
 - Skips 32 bytes, then reads big-endian u16 samples. Packed and compressed data
   are not handled.
 - Takes the size from the JPEG preview, or else assumes 6240 x 4168.
-- Decides X-Trans by model name, and counts the X-A series as X-Trans.
+- Decides X-Trans by model name (`is_xtrans_model`), which is wrong in both
+  directions. The X-A series, X-T100, X-T200, X-S1, and original X100 are Bayer but
+  count as X-Trans. The X-M1, X-M5, X20, X30, X70, XQ1, and XQ2 are X-Trans but
+  count as Bayer.
 - Assumes black 512.
 
 These come from reading the code. There is no RAF sample in the fixtures
