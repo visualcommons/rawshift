@@ -158,6 +158,9 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
 - Lossy AVIF encodes BT.709 4:2:0 instead of identity 4:4:4, and lossy WebP
   quality follows gamut's new curve: files change size and content at the same
   quality.
+- Lossy WebP encode searches harder by default (libwebp's default effort):
+  about three times slower than gamut-webp 0.3.1 on a 512×512 test image, for a
+  file about 30% smaller.
 - AVIF export keeps the `nclx` colour box when it embeds an ICC profile
   (it used to be replaced), so rawshift's own files decode. AVIF and HEIC
   metadata reads find an ICC profile that follows an `nclx` box.
