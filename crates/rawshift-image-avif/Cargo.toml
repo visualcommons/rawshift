@@ -14,7 +14,6 @@ rawshift-image-metadata = { workspace = true, features = ["exif"], optional = tr
 gamut-avif = { workspace = true }
 gamut-codec-abi = { workspace = true }
 gamut-core = { workspace = true }
-gamut-isobmff = { workspace = true }
 rawshift-hwdec = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 

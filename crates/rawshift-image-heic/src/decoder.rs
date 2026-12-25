@@ -24,7 +24,6 @@
 //! [`rawshift-hwdec`]: https://docs.rs/rawshift-hwdec
 
 use gamut_heic::{HeifContainer, HeifImage, HeifItem, HevcConfig};
-use gamut_isobmff::ColourInformation;
 
 use rawshift_image_core::RgbImage;
 use rawshift_image_core::metadata::{ImageMetadata, MetadataKey, MetadataNamespace, MetadataValue};
@@ -341,12 +340,8 @@ fn metadata_from_image(image: &HeifImage) -> ImageMetadata {
     md.xmp = image
         .xmp()
         .map(|item| item.as_isobmff_item().payload.clone());
-    md.icc_profile = primary.colour().and_then(|colour| match colour {
-        ColourInformation::RestrictedIcc(bytes) | ColourInformation::UnrestrictedIcc(bytes) => {
-            Some(bytes.clone())
-        }
-        _ => None,
-    });
+    // An ICC `colr` may sit on either side of an `nclx` one.
+    md.icc_profile = primary.icc_profile().map(<[u8]>::to_vec);
 
     let bit_depth = primary_bit_depth(image);
     if md.image.bit_depth == 0 {
@@ -647,7 +642,9 @@ mod hw {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gamut_isobmff::{IsoBmffImage, Item, ItemReference, Property, PropertyKind};
+    use gamut_isobmff::{
+        ColourInformation, IsoBmffImage, Item, ItemReference, Property, PropertyKind,
+    };
 
     /// Minimal valid `hvcC`: 23-byte header, 8-bit 4:2:0, lengthSizeMinusOne
     /// = 3 (4-byte NAL length prefixes), no parameter-set arrays.
@@ -734,6 +731,21 @@ mod tests {
                 bits_per_channel: vec![8, 8, 8],
             },
         ));
+
+        // A CICP `colr` with an ICC one after it.
+        for colour in [
+            ColourInformation::Nclx(gamut_core::Cicp {
+                color_primaries: 1,
+                transfer_characteristics: 13,
+                matrix_coefficients: 6,
+                full_range: false,
+            }),
+            ColourInformation::UnrestrictedIcc(b"icc".to_vec()),
+        ] {
+            primary
+                .properties
+                .push(Property::new(false, PropertyKind::Colour(colour)));
+        }
 
         let image = IsoBmffImage::new(
             *b"heic",
@@ -848,6 +860,7 @@ mod tests {
             md.get(MetadataNamespace::Heic, "has_alpha"),
             Some(&MetadataValue::U64(1))
         );
+        assert_eq!(md.icc_profile.as_deref(), Some(&b"icc"[..]));
     }
 
     /// Pixel decode of the synthetic container is honest about the build and

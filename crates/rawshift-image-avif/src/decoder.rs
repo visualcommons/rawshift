@@ -31,7 +31,6 @@ use gamut_avif::{
 use gamut_codec_abi::Registry;
 use gamut_core::convert::{AlphaPolicy, ConvertPolicy, convert};
 use gamut_core::{ImageBuf, Rgb16};
-use gamut_isobmff::ColourInformation;
 
 use rawshift_image_core::RgbImage;
 use rawshift_image_core::metadata::{ImageMetadata, MetadataKey, MetadataNamespace, MetadataValue};
@@ -338,12 +337,8 @@ fn metadata_from_image(image: &HeifImage) -> ImageMetadata {
     md.xmp = image
         .xmp()
         .map(|item| item.as_isobmff_item().payload.clone());
-    md.icc_profile = primary.colour().and_then(|colour| match colour {
-        ColourInformation::RestrictedIcc(bytes) | ColourInformation::UnrestrictedIcc(bytes) => {
-            Some(bytes.clone())
-        }
-        _ => None,
-    });
+    // An ICC `colr` may sit on either side of an `nclx` one.
+    md.icc_profile = primary.icc_profile().map(<[u8]>::to_vec);
 
     let bit_depth = primary_bit_depth(image);
     if md.image.bit_depth == 0 {
@@ -606,7 +601,9 @@ mod tests {
     use super::*;
     use gamut_avif::{AvifEncoder, BitDepth, ChromaSubsampling, Dimensions};
     use gamut_core::{Cicp, EncodeImage, ImageRef, Rgb8, Rgba8};
-    use gamut_isobmff::{IsoBmffImage, Item, ItemReference, Property, PropertyKind};
+    use gamut_isobmff::{
+        ColourInformation, IsoBmffImage, Item, ItemReference, Property, PropertyKind,
+    };
 
     /// A minimal `av1C`: marker+version, profile 0 / level 0, 8-bit 4:2:0.
     fn av1c_420() -> Vec<u8> {
