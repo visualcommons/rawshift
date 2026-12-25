@@ -420,7 +420,7 @@ fn encode_avif(
         .map_err(encoding_error)?;
 
     // EXIF / XMP are spliced into the encoded container as ISOBMFF items by
-    // rawshift's own muxer (`metadata::isobmff::insert_item`).
+    // rawshift's own muxer (`rawshift_image_metadata::isobmff`).
     if m.embed_exif {
         match ExifBuilder::new(metadata).append_to_avif(avif_bytes.clone()) {
             Ok(data) => avif_bytes = data,
