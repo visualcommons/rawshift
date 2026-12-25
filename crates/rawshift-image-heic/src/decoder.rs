@@ -23,6 +23,7 @@
 //!
 //! [`rawshift-hwdec`]: https://docs.rs/rawshift-hwdec
 
+use gamut_core::DecodeLimits;
 use gamut_heic::{HeifContainer, HeifImage, HeifItem, HevcConfig};
 
 use rawshift_image_core::RgbImage;
@@ -33,14 +34,17 @@ use rawshift_image_metadata::exif::ExifParser;
 /// The codec name reported in [`RawError::HwDecoderUnavailable`].
 const HEVC: &str = "HEVC";
 
-/// Map a gamut container-parse error into a [`RawError`].
-fn heic_err(context: &str, source: gamut_core::Error) -> RawError {
-    RawError::Format(FormatError::ImageDecode {
-        format: "HEIC",
-        message: format!("{context}: {source}"),
-    })
+/// Map a gamut error into a [`RawError`]: a refused budget and an unsupported
+/// feature keep their own variants, and the rest is a malformed file.
+fn heic_err(context: &'static str, source: gamut_core::Error) -> RawError {
+    match RawError::gamut_decode(context, source) {
+        RawError::Gamut { context, source } => RawError::Format(FormatError::ImageDecode {
+            format: "HEIC",
+            message: format!("{context}: {source}"),
+        }),
+        classified => classified,
+    }
 }
-
 /// The [`RawError::HwDecoderUnavailable`] for HEVC with `reason`.
 fn hw_unavailable(reason: &str) -> RawError {
     RawError::HwDecoderUnavailable {
@@ -93,6 +97,9 @@ pub struct HeicAuxImage {
 pub struct HeicFile {
     image: HeifImage,
     aux: Vec<HeicAuxImage>,
+    /// Read only where there is a decoder to hold to it.
+    #[cfg_attr(not(feature = "hw"), allow(dead_code))]
+    limits: DecodeLimits,
 }
 
 impl HeicFile {
@@ -109,7 +116,23 @@ impl HeicFile {
             .map_err(|e| heic_err("failed to parse HEIC container", e))?;
         let image = container.image().clone();
         let aux = enumerate_aux(&image);
-        Ok(Self { image, aux })
+        Ok(Self {
+            image,
+            aux,
+            limits: DecodeLimits::new(),
+        })
+    }
+
+    /// Holds every later decode from this file to `limits`.
+    ///
+    /// Each coded picture is checked against the size its container item
+    /// declares and again against the size its codestream declares, and a
+    /// derived image against its canvas, before memory is reserved for it. The
+    /// default is 32768 pixels per side and 2^28 pixels, with no byte budget.
+    #[must_use]
+    pub fn with_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Decode the primary image to a 16-bit RGB image.
@@ -121,8 +144,11 @@ impl HeicFile {
     ///
     /// # Errors
     /// Returns [`RawError::HwDecoderUnavailable`] when no hardware HEVC
-    /// decoder is available (probe with [`heic_hw_decode_available`]), and
-    /// [`RawError::Format`] for a malformed or unsupported image.
+    /// decoder is available (probe with [`heic_hw_decode_available`]),
+    /// [`RawError::Format`] for a malformed image, [`RawError::Unsupported`]
+    /// for a feature the pipeline does not handle, and
+    /// [`RawError::LimitExceeded`] for an image past the
+    /// [limits](Self::with_limits).
     pub fn decode_primary(&self) -> RawResult<RgbImage> {
         self.decode_item(self.image.primary_item().id())
     }
@@ -174,7 +200,7 @@ impl HeicFile {
                  on this target (see docs/SUPPORT.md)",
             ));
         };
-        hw::decode_item(&self.image, id, decoder)
+        hw::decode_item(&self.image, id, decoder, self.limits)
     }
 
     /// Without the `hw` feature there is no decoder to route to: pixel decode
@@ -415,8 +441,9 @@ mod hw {
         image: &HeifImage,
         id: u32,
         decoder: Box<dyn HwStillDecoder>,
+        limits: DecodeLimits,
     ) -> RawResult<RgbImage> {
-        let image = decode_rgb16(image, id, decoder).map_err(|error| {
+        let image = decode_rgb16(image, id, decoder, limits).map_err(|error| {
             if error.static_message() == Some(HW_UNAVAILABLE) {
                 super::hw_unavailable(error.detail().unwrap_or(HW_UNAVAILABLE))
             } else {
@@ -430,12 +457,14 @@ mod hw {
         image: &HeifImage,
         id: u32,
         decoder: Box<dyn HwStillDecoder>,
+        limits: DecodeLimits,
     ) -> GamutResult<ImageBuf<Rgb16>> {
         let mut backends: Registry<dyn HevcCodestreamDecoder + Send> = Registry::new();
         backends.push(Arc::new(Mutex::new(HwHevcAdapter { inner: decoder })));
         // Presented as libheif does (gamut-heic's own default): nearest
         // chroma, and premultiplied colour left as coded.
         let options = DecodeOptions::default()
+            .with_limits(limits)
             .with_chroma_upsampling(ChromaUpsampling::Nearest)
             .with_unpremultiply(false);
         let rgba = image.decode_item_rgba16::<Hevc>(id, &backends, options)?;
@@ -1083,7 +1112,8 @@ mod tests {
             let (y, cb, cr) = (81u8, 90u8, 240u8);
             let file = HeicFile::open(synthetic_heic()).unwrap();
             let decoder = Box::new(FakeHevcDecoder { y, cb, cr });
-            let rgb = hw::decode_item(&file.image, 1, decoder).expect("decode through the adapter");
+            let rgb = hw::decode_item(&file.image, 1, decoder, DecodeLimits::new())
+                .expect("decode through the adapter");
 
             // No `colr` in the synthetic container → gamut-heic's documented
             // BT.601 limited-range default.
@@ -1107,12 +1137,62 @@ mod tests {
             }
         }
 
+        /// The backend allocates its surface from the coded size, so it has to
+        /// be told the caller's budget.
+        #[test]
+        fn caller_budget_reaches_the_hardware() {
+            struct Expecting(DecodeLimits);
+            impl HwStillDecoder for Expecting {
+                fn decode_still(
+                    &mut self,
+                    request: &StillDecodeRequest<'_>,
+                ) -> Result<HwFrame, HwDecodeError> {
+                    assert_eq!(request.limits, self.0);
+                    Ok(hw_frame_i420(2, 2, 81, 90, 240))
+                }
+            }
+            let file = HeicFile::open(synthetic_heic()).unwrap();
+            let limits = DecodeLimits::new().with_max_pixels(4);
+            hw::decode_item(&file.image, 1, Box::new(Expecting(limits)), limits).unwrap();
+
+            // A container size past the budget never reaches the hardware.
+            let unreachable = Failing(|_| panic!("the image must be refused first"));
+            let err = hw::decode_item(
+                &file.image,
+                1,
+                Box::new(unreachable),
+                limits.with_max_pixels(3),
+            )
+            .unwrap_err();
+            assert!(matches!(err, RawError::LimitExceeded { .. }), "got: {err}");
+        }
+
+        /// A decoder can hand back a larger frame than the container declared.
+        #[test]
+        fn returned_frame_past_the_budget_is_refused() {
+            struct Oversized;
+            impl HwStillDecoder for Oversized {
+                fn decode_still(
+                    &mut self,
+                    _: &StillDecodeRequest<'_>,
+                ) -> Result<HwFrame, HwDecodeError> {
+                    Ok(hw_frame_i420(4, 4, 81, 90, 240))
+                }
+            }
+            let file = HeicFile::open(synthetic_heic()).unwrap();
+            let limits = DecodeLimits::new().with_max_pixels(4);
+            let err = hw::decode_item(&file.image, 1, Box::new(Oversized), limits).unwrap_err();
+            assert!(matches!(err, RawError::LimitExceeded { .. }), "got: {err}");
+        }
+
         /// The backend's own message must reach the caller, and an
         /// unavailable decoder must stay matchable.
         #[test]
         fn adapter_failures_map_to_rich_errors() {
             let file = HeicFile::open(synthetic_heic()).unwrap();
-            let decode = |decoder| hw::decode_item(&file.image, 1, Box::new(decoder)).unwrap_err();
+            let decode = |decoder| {
+                hw::decode_item(&file.image, 1, Box::new(decoder), DecodeLimits::new()).unwrap_err()
+            };
 
             let err = decode(Failing(|codec| HwDecodeError::Decode {
                 codec,
