@@ -17,6 +17,8 @@ use super::standard::StandardFormat;
 use crate::core::CodecId;
 
 pub use crate::core::{BitDepth, MetadataEmbedOptions};
+#[cfg(feature = "jxl-encode")]
+pub use rawshift_image_jxl::{JpegRecompressConfig, recompress_jpeg};
 pub use rawshift_image_tiff::TiffCompression;
 
 /// An output container format produced by an [`EncodeOptions`] variant.
@@ -325,13 +327,13 @@ impl Default for WebpEncodeConfig {
 ///
 /// Exposes exactly gamut-avif's encoder options: lossless (the default) or
 /// lossy AV1 intra coding, with a `0..=100` quality factor in lossy mode.
-/// Lossless codes identity-matrix 4:4:4; lossy codes BT.709 YCbCr 4:2:0. The
-/// encoder is given 8-bit RGB input, so `common.bit_depth` honours `BitDepth::Eight` and `BitDepth::Sixteen` (16-bit samples are
-/// down-converted to 8-bit, as with every 8-bit-only backend); `Ten` and
-/// `Twelve` return
-/// [`EncodeError::UnsupportedBitDepth`](crate::error::EncodeError::UnsupportedBitDepth)
-/// until 10/12-bit output is wired up
-/// ([visualcommons/rawshift#13](https://github.com/visualcommons/rawshift/issues/13)).
+/// Lossless codes identity-matrix 4:4:4; lossy codes BT.709 YCbCr 4:2:0.
+///
+/// `common.bit_depth` selects the coded depth: `BitDepth::Eight`,
+/// `BitDepth::Ten`, or `BitDepth::Twelve`. AV1 has no 16-bit samples, so
+/// `BitDepth::Sixteen` (the default) codes 8 bits, as with every 8-bit-only
+/// backend; ask for `Twelve` to keep the most precision. Each sample keeps its
+/// top bits, without rounding.
 ///
 /// Metadata is written by the encoder itself: the ICC profile beside the CICP
 /// colour box, and EXIF and XMP as items describing the primary image.
@@ -340,7 +342,7 @@ impl Default for WebpEncodeConfig {
 pub struct AvifEncodeConfig {
     /// Encoder-agnostic options (metadata embedding, bit depth).
     pub common: CommonEncodeOptions,
-    /// Lossless encoding (decoded output bit-exact to the 8-bit input). When
+    /// Lossless encoding (decoded output exact at the coded depth). When
     /// set, `quality` is ignored. Default: `true`, matching gamut-avif's
     /// default mode.
     pub lossless: bool,
