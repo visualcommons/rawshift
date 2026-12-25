@@ -93,6 +93,12 @@ All entries below are **breaking**, grouped by area.
   `UNSPECIFIED`. In AVIF and HEIC a profile outranks the code points beside it.
   `ImageProbe::color_space` reports the same. GIF, JXL, TIFF, SVG, and PPM are
   still tagged `SRGB`.
+- PNG, JPEG, WebP, AVIF, and JXL encode declares the image's own colour space,
+  where it always embedded an sRGB profile. A source ICC profile that describes
+  the samples is embedded verbatim. Without one, a tag other than sRGB is written
+  as code points (PNG `cICP`, AVIF `nclx`), even with `embed_icc` off, or as an
+  equivalent profile (JPEG, WebP, JXL). This includes `LINEAR_SRGB`. TIFF still
+  embeds an sRGB profile.
 
 #### Metadata stack
 

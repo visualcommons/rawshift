@@ -133,11 +133,15 @@ impl rawshift_image_core::ImageEncoder for Jpeg {
             .collect();
         let image = ImageRef::<Rgb8>::new(&samples, dimensions).map_err(error)?;
         let exif = ExifBuilder::new(metadata).build_bytes().ok();
-        let icc = IccProfile::srgb();
+        let srgb = IccProfile::srgb();
+        let color =
+            rawshift_image_core::declare_color(input.color(), metadata.icc_profile.as_deref());
         let mut encoder = JpegEncoder::new()
             .with_quality(90)
-            .with_subsampling(ChromaSubsampling::Cs420)
-            .with_icc_profile(icc.as_bytes());
+            .with_subsampling(ChromaSubsampling::Cs420);
+        if let Some(icc) = color.to_icc_profile(srgb.as_bytes()) {
+            encoder = encoder.with_icc_profile(&icc);
+        }
         if let Some(bytes) = exif.as_deref() {
             encoder = encoder.with_exif(bytes);
         }

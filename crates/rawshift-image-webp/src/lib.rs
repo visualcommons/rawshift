@@ -108,8 +108,13 @@ impl rawshift_image_core::ImageEncoder for WebP {
             .collect();
         let image = ImageRef::<Rgb8>::new(&samples, dimensions).map_err(encoding_error)?;
 
-        let icc = IccProfile::srgb();
-        let mut encoder = WebpEncoder::lossy(75).with_icc_profile(icc.as_bytes());
+        let srgb = IccProfile::srgb();
+        let color =
+            rawshift_image_core::declare_color(input.color(), metadata.icc_profile.as_deref());
+        let mut encoder = WebpEncoder::lossy(75);
+        if let Some(icc) = color.to_icc_profile(srgb.as_bytes()) {
+            encoder = encoder.with_icc_profile(&icc);
+        }
         if let Ok(exif) = ExifBuilder::new(metadata).build_bytes() {
             encoder = encoder.with_exif(&exif);
         }

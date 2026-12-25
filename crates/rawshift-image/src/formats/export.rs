@@ -368,9 +368,10 @@ impl Default for AvifEncodeConfig {
 /// and an optional coded-bit-depth override. Honours `BitDepth::Eight` and
 /// `BitDepth::Sixteen` output (true 16-bit — including mathematically lossless
 /// 16-bit round-trips). EXIF / XMP metadata is written by the encoder itself
-/// as container boxes, and an sRGB ICC profile (when
+/// as container boxes, and the ICC profile (when
 /// [`MetadataEmbedOptions::embed_icc`] is set) is embedded in the codestream's
-/// colour metadata.
+/// colour metadata. A colour space tagged only by its CICP code points is
+/// declared there whatever that option says.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct JxlEncodeConfig {

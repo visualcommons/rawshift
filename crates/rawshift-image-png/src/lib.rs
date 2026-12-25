@@ -170,6 +170,39 @@ fn scale(value: u8) -> u16 {
     u16::from(value) * 257
 }
 
+/// Declares the colour space of the samples `encoder` will write.
+///
+/// Code points become a `cICP` chunk; a profile an `iCCP` one, unless
+/// `embed_icc` is off.
+#[cfg(feature = "encode")]
+#[must_use]
+pub fn with_color(
+    encoder: gamut_png::PngEncoder,
+    color: rawshift_image_core::DeclaredColor<'_>,
+    embed_icc: bool,
+) -> gamut_png::PngEncoder {
+    use rawshift_image_core::DeclaredColor;
+
+    let srgb = rawshift_image_metadata::icc::IccProfile::srgb();
+    let profile = match color {
+        DeclaredColor::CodePoints(color) => {
+            // Every code point gamut-color models fits PNG's byte.
+            let (primaries, transfer) = color.code_points();
+            return encoder.with_cicp(gamut_png::Cicp::new(primaries as u8, transfer as u8, true));
+        }
+        DeclaredColor::Profile(profile) => profile,
+        DeclaredColor::Srgb => srgb.as_bytes(),
+    };
+    if embed_icc {
+        // "ICC Profile" is the conventional iCCP profile name.
+        encoder
+            .with_icc_profile_name("ICC Profile")
+            .with_icc_profile(profile)
+    } else {
+        encoder
+    }
+}
+
 #[cfg(feature = "encode")]
 impl rawshift_image_core::ImageEncoder for Png {
     type Options = ();
@@ -181,7 +214,7 @@ impl rawshift_image_core::ImageEncoder for Png {
         mut writer: W,
     ) -> RawResult<()> {
         use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb16};
-        use rawshift_image_metadata::{exif::ExifBuilder, icc::IccProfile};
+        use rawshift_image_metadata::exif::ExifBuilder;
         let error = |error: gamut_core::Error| {
             RawError::Encode(rawshift_image_core::EncodeError::Encoding {
                 format: "PNG",
@@ -190,10 +223,11 @@ impl rawshift_image_core::ImageEncoder for Png {
         };
         let dimensions = Dimensions::new(input.width(), input.height()).map_err(error)?;
         let image = ImageRef::<Rgb16>::new(input.data(), dimensions).map_err(error)?;
-        let icc = IccProfile::srgb();
-        let mut encoder = gamut_png::PngEncoder::new()
-            .with_icc_profile_name("ICC Profile")
-            .with_icc_profile(icc.as_bytes());
+        let mut encoder = with_color(
+            gamut_png::PngEncoder::new(),
+            rawshift_image_core::declare_color(input.color(), metadata.icc_profile.as_deref()),
+            true,
+        );
         if let Ok(exif) = ExifBuilder::new(metadata).build_bytes() {
             encoder = encoder.with_exif(&exif);
         }

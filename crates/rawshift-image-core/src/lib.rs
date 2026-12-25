@@ -10,7 +10,7 @@ mod rgb_image;
 
 use std::io::Write;
 
-pub use color_resolve::{ContainerColor, resolve_color};
+pub use color_resolve::{ContainerColor, DeclaredColor, declare_color, resolve_color};
 pub use error::{EncodeError, FormatError, ParseError, ProcessingError, RawError, RawResult};
 pub use rawshift_core::*;
 pub use rgb_image::RgbImage;
