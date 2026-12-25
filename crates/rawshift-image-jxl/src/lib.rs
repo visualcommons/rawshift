@@ -106,7 +106,12 @@ impl Default for JpegRecompressConfig {
 /// The JPEG's own DCT coefficients are carried over, so nothing is lost, and the
 /// result holds the reconstruction data (the `jbrd` box) from which libjxl's
 /// `djxl` rebuilds the original file bit for bit. It also decodes as an ordinary
-/// JPEG XL image. The JPEG's EXIF, XMP, and ICC profile come along unchanged.
+/// JPEG XL image. The JPEG's EXIF, XMP, and ICC profile are carried over.
+///
+/// The EXIF and XMP are stored Brotli-compressed, in `brob` boxes, where a normal
+/// JPEG XL encode writes plain `Exif` and `xml ` boxes. A reader has to support
+/// `brob` to see them: the metadata reader of `gamut-jxl` 1.0.0 does not, and
+/// refuses the file as unsupported. Decoding the image is not affected.
 ///
 /// A JPEG XL decoder applies the EXIF orientation itself, so a JPEG marked as
 /// rotated decodes upright here, where JPEG decode leaves the turning to the

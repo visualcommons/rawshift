@@ -1139,6 +1139,13 @@ mod recompress_tests {
             for wanted in [b"jbrd", b"Exif", b"xml "] {
                 assert!(boxes.contains(wanted), "{name}: {boxes:?}");
             }
+            // The documentation says that both are Brotli-compressed.
+            for compressed in [b"brobExif", b"brobxml "] {
+                assert!(
+                    jxl.windows(compressed.len()).any(|w| w == compressed),
+                    "{name}"
+                );
+            }
             assert!(jxl_has_icc(&jxl), "{name}");
         }
     }
