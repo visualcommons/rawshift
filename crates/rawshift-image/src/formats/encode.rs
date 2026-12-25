@@ -399,22 +399,8 @@ fn encode_avif(
     use crate::metadata::icc::IccProfile;
     use crate::metadata::xmp;
     use gamut_avif::AvifEncoder;
-    use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
+    use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8, Rgb16};
     use rawshift_image_core::DeclaredColor;
-
-    // This path codes 8-bit RGB: `Eight` and `Sixteen` are accepted
-    // (`Sixteen` is down-converted, as with every 8-bit-only path). 10/12-bit
-    // output (visualcommons/rawshift#13) is reported rather than silently
-    // degraded.
-    match cfg.common.bit_depth {
-        BitDepth::Eight | BitDepth::Sixteen => {}
-        other => {
-            return Err(RawError::Encode(EncodeError::UnsupportedBitDepth {
-                format: "AVIF (10/12-bit output pending visualcommons/rawshift#13)",
-                requested: other,
-            }));
-        }
-    }
 
     let encoding_error = |e: gamut_core::Error| {
         RawError::Encode(EncodeError::Encoding {
@@ -424,8 +410,6 @@ fn encode_avif(
     };
 
     let dims = Dimensions::new(image.width(), image.height()).map_err(encoding_error)?;
-    let samples = pack_rgb8(image);
-    let img = ImageRef::<Rgb8>::new(&samples, dims).map_err(encoding_error)?;
 
     let m = &cfg.common.metadata;
     let mut encoder = if cfg.lossless {
@@ -470,9 +454,29 @@ fn encode_avif(
     // Encode failures are domain errors, never panics — this runs on a worker
     // pool and a failed target must be reported, not crash the process.
     let mut avif_bytes = Vec::new();
-    encoder
-        .encode_image(img, &mut avif_bytes)
-        .map_err(encoding_error)?;
+    match cfg.common.bit_depth {
+        // AV1 codes no 16-bit samples, so `Sixteen` is down-converted to 8 bits,
+        // as on every 8-bit-only path.
+        BitDepth::Eight | BitDepth::Sixteen => {
+            let samples = pack_rgb8(image);
+            let img = ImageRef::<Rgb8>::new(&samples, dims).map_err(encoding_error)?;
+            encoder.encode_image(img, &mut avif_bytes)
+        }
+        // gamut-avif takes full-scale 16-bit samples and codes their top bits.
+        depth @ (BitDepth::Ten | BitDepth::Twelve) => {
+            let img = ImageRef::<Rgb16>::new(image.data(), dims).map_err(encoding_error)?;
+            encoder
+                .with_bit_depth(depth)
+                .encode_image(img, &mut avif_bytes)
+        }
+        other => {
+            return Err(RawError::Encode(EncodeError::UnsupportedBitDepth {
+                format: "AVIF",
+                requested: other,
+            }));
+        }
+    }
+    .map_err(encoding_error)?;
 
     Ok(avif_bytes)
 }
