@@ -298,12 +298,13 @@ fn decode_tiff(data: &[u8]) -> RawResult<RgbImage> {
 /// decode pipeline; the AV1 codestream is decoded by a rawshift-hwdec
 /// hardware decoder when one takes it, and in software otherwise.
 #[cfg(feature = "avif-decode")]
-fn decode_avif(data: &[u8]) -> RawResult<RgbImage> {
-    crate::formats::avif::AvifFile::open(data.to_vec())?.decode_primary()
+fn decode_avif(data: &[u8], cfg: &AvifDecodeConfig) -> RawResult<RgbImage> {
+    use rawshift_image_core::ImageDecoder;
+    rawshift_image_avif::Avif::decode(data, cfg)
 }
 
 #[cfg(not(feature = "avif-decode"))]
-fn decode_avif(_data: &[u8]) -> RawResult<RgbImage> {
+fn decode_avif(_data: &[u8], _cfg: &AvifDecodeConfig) -> RawResult<RgbImage> {
     Err(RawError::Unsupported(
         "AVIF decoding requires the `avif-decode` feature flag.".to_string(),
     ))
@@ -316,16 +317,16 @@ fn decode_avif(_data: &[u8]) -> RawResult<RgbImage> {
 /// hardware decoder. Without one (no `hw` feature, or no usable backend on
 /// this machine) this returns [`RawError::HwDecoderUnavailable`].
 #[cfg(feature = "heic-decode")]
-fn decode_heic(data: &[u8]) -> RawResult<RgbImage> {
-    crate::formats::heic::HeicFile::open(data.to_vec())?.decode_primary()
+fn decode_heic(data: &[u8], cfg: &HeicDecodeConfig) -> RawResult<RgbImage> {
+    use rawshift_image_core::ImageDecoder;
+    rawshift_image_heic::Heic::decode(data, cfg)
 }
 
 #[cfg(not(feature = "heic-decode"))]
-fn decode_heic(_data: &[u8]) -> RawResult<RgbImage> {
-    Err(RawError::Format(FormatError::ImageDecode {
-        format: "HEIC",
-        message: "HEIC decoding requires the `heic` feature flag.".to_string(),
-    }))
+fn decode_heic(_data: &[u8], _cfg: &HeicDecodeConfig) -> RawResult<RgbImage> {
+    Err(RawError::Unsupported(
+        "HEIC decoding requires the `heic-decode` feature flag.".to_string(),
+    ))
 }
 
 // ── SVG ──────────────────────────────────────────────────────────────────────
@@ -338,10 +339,9 @@ fn decode_svg(data: &[u8], cfg: &ResvgDecodeConfig) -> RawResult<RgbImage> {
 
 #[cfg(not(feature = "svg-decode"))]
 fn decode_svg(_data: &[u8], _cfg: &ResvgDecodeConfig) -> RawResult<RgbImage> {
-    Err(RawError::Format(FormatError::ImageDecode {
-        format: "SVG",
-        message: "SVG support requires the 'svg' feature flag".to_owned(),
-    }))
+    Err(RawError::Unsupported(
+        "SVG decoding requires the `svg-decode` feature flag.".to_string(),
+    ))
 }
 
 // ── APV ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -349,12 +349,11 @@ fn decode_svg(_data: &[u8], _cfg: &ResvgDecodeConfig) -> RawResult<RgbImage> {
 fn decode_apv(_data: &[u8]) -> RawResult<RgbImage> {
     // APV (All-intra Predictive Video codec) is an open format developed by Samsung.
     // No Rust decoder exists yet.
-    Err(RawError::Format(FormatError::ImageDecode {
-        format: "APV",
-        message: "APV codec decoding is not yet implemented. \
-                  The APV codec is an open format but no Rust decoder exists yet."
+    Err(RawError::Unsupported(
+        "APV codec decoding is not yet implemented. \
+         The APV codec is an open format but no Rust decoder exists yet."
             .to_string(),
-    }))
+    ))
 }
 
 // ── PPM ──────────────────────────────────────────────────────────────────────
@@ -371,31 +370,14 @@ pub use rawshift_image_png::PngDecodeConfig;
 
 pub use rawshift_image_svg::ResvgDecodeConfig;
 
-/// Macro to define an implementation config type that currently exposes no
-/// tunable parameters. The type is a stable home for future backend-specific
-/// options — adding fields later is a non-breaking change.
-macro_rules! empty_decode_config {
-    ($(#[$m:meta])* $name:ident, $lib:literal) => {
-        #[doc = concat!("Per-implementation configuration for the `", $lib, "` decoder.")]
-        ///
-        /// This backend currently exposes no tunable parameters that affect the
-        /// decoded output; the type exists so backend-specific options can be
-        /// added without breaking the API.
-        $(#[$m])*
-        #[derive(Debug, Clone, PartialEq, Eq, Default)]
-        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-        pub struct $name {}
-    };
-}
-
+pub use rawshift_image_avif::AvifDecodeConfig;
 pub use rawshift_image_gif::GifDecodeConfig;
+pub use rawshift_image_heic::HeicDecodeConfig;
 pub use rawshift_image_jpeg::JpegDecodeConfig;
 pub use rawshift_image_jxl::JxlDecodeConfig;
+pub use rawshift_image_ppm::ZunePpmDecodeConfig;
 pub use rawshift_image_tiff::TiffDecodeConfig;
 pub use rawshift_image_webp::WebpDecodeConfig;
-empty_decode_config!(AvifDecodeConfig, "gamut-avif");
-empty_decode_config!(HeicDecodeConfig, "gamut-heic + rawshift-hwdec");
-pub use rawshift_image_ppm::ZunePpmDecodeConfig;
 
 /// Selects the format a standard image is decoded as, and carries that
 /// format's decoder configuration.
@@ -570,8 +552,8 @@ pub fn decode_standard_image(data: &[u8], format: StandardFormat) -> RawResult<R
         StandardFormat::Jxl => decode_jxl(data),
         #[cfg(feature = "tiff-decode")]
         StandardFormat::Tiff => decode_tiff(data),
-        StandardFormat::Avif => decode_avif(data),
-        StandardFormat::Heic => decode_heic(data),
+        StandardFormat::Avif => decode_avif(data, &AvifDecodeConfig::default()),
+        StandardFormat::Heic => decode_heic(data, &HeicDecodeConfig::default()),
         StandardFormat::Svg => decode_svg(data, &ResvgDecodeConfig::default()),
         #[cfg(feature = "ppm-decode")]
         StandardFormat::Ppm => decode_ppm(data, &ZunePpmDecodeConfig::default()),
@@ -610,9 +592,9 @@ pub fn decode_standard_image_with(data: &[u8], options: &DecodeOptions) -> RawRe
         #[cfg(feature = "tiff-decode")]
         DecodeOptions::Tiff(_cfg) => decode_tiff(data),
         #[cfg(feature = "avif-decode")]
-        DecodeOptions::Avif(_cfg) => decode_avif(data),
+        DecodeOptions::Avif(cfg) => decode_avif(data, cfg),
         #[cfg(feature = "heic-decode")]
-        DecodeOptions::Heic(_cfg) => decode_heic(data),
+        DecodeOptions::Heic(cfg) => decode_heic(data, cfg),
         #[cfg(feature = "svg-decode")]
         DecodeOptions::Svg(cfg) => decode_svg(data, cfg),
         #[cfg(feature = "ppm-decode")]
@@ -2015,13 +1997,7 @@ mod tests {
         magic[8..12].copy_from_slice(b"apv1");
         let result = decode_standard_image(&magic, StandardFormat::Apv);
         assert!(result.is_err());
-        assert!(matches!(
-            result,
-            Err(RawError::Format(FormatError::ImageDecode {
-                format: "APV",
-                ..
-            }))
-        ));
+        assert!(matches!(result, Err(RawError::Unsupported(_))));
     }
 
     // ── SVG detection ─────────────────────────────────────────────────────
@@ -2053,13 +2029,7 @@ mod tests {
             let data = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"></svg>";
             let result = decode_standard_image(data, StandardFormat::Svg);
             assert!(result.is_err());
-            assert!(matches!(
-                result,
-                Err(RawError::Format(FormatError::ImageDecode {
-                    format: "SVG",
-                    ..
-                }))
-            ));
+            assert!(matches!(result, Err(RawError::Unsupported(_))));
         }
         // With the svg feature enabled, the test is skipped here (covered by feature-gated tests).
         #[cfg(feature = "svg-decode")]

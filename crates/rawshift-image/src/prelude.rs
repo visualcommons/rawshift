@@ -12,7 +12,8 @@
 //!   `get_camera_calibration`, `all_cameras`).
 //! - **`error`** — `RawError`, `ParseError`, `FormatError`, `ProcessingError`,
 //!   `EncodeError`, and `RawResult`.
-//! - **`formats`** — `RawFile`, `RawFormat`, `StandardFormat`,
+//! - **`formats`** — `RawFile`, `RawFormat`, `DngContainer`, `DecodeLimits`,
+//!   `StandardFormat`,
 //!   `decode_standard_image`, `detect_standard_format`,
 //!   `read_standard_image_metadata`, `DngEncodeConfig`, `EncodeOptions`,
 //!   `CommonEncodeOptions`, `OutputFormat`, and the per-format decode/encode
@@ -53,7 +54,7 @@ pub use crate::formats::export::{
 };
 // formats — decoders, format detection, encode/decode entry points
 pub use crate::formats::{
-    AvifDecodeConfig, DecodeOptions, GifDecodeConfig, HeicDecodeConfig, ImageProbe,
+    AvifDecodeConfig, DecodeLimits, DecodeOptions, GifDecodeConfig, HeicDecodeConfig, ImageProbe,
     JpegDecodeConfig, JxlDecodeConfig, PngDecodeConfig, ResvgDecodeConfig, StandardFormat,
     TiffDecodeConfig, WebpDecodeConfig, ZunePpmDecodeConfig, available_decoders,
     available_encoders, decode_standard_image, decode_standard_image_with, detect_standard_format,
@@ -69,6 +70,9 @@ pub use crate::formats::{AvifAuxImage, AvifAuxKind, AvifFile, avif_hw_decode_ava
 
 #[cfg(feature = "heic-decode")]
 pub use crate::formats::{HeicAuxImage, HeicAuxKind, HeicFile, heic_hw_decode_available};
+
+#[cfg(feature = "dng-decode")]
+pub use crate::formats::{DngChunks, DngContainer, DngFile, DngImageLayout};
 
 #[cfg(feature = "dng-encode")]
 pub use crate::formats::{DngEncodeConfig, export_dng};

@@ -77,7 +77,20 @@ translation layer over NVDEC**.
 
 Container parsing, metadata, and auxiliary-image enumeration always work on
 every target, and AVIF pixels decode in software, except streams that use intra
-block copy or film grain, which fail with an error. HEIC pixel decode without a
-compiled-in, runtime-probed backend fails with the matchable
+block copy or film grain, which fail with `RawError::Unsupported`. HEIC pixel
+decode without a compiled-in, runtime-probed backend fails with the matchable
 `RawError::HwDecoderUnavailable`; hardware capability is exposed honestly via
 `heic_hw_decode_available()` / `avif_hw_decode_available()`.
+
+### Limits and refusals
+
+AVIF and HEIC decode hold each picture to the caller's `DecodeLimits`, against
+the size its container declares and again against the size its codestream
+declares. A picture past them fails with `RawError::LimitExceeded`, except that a
+hardware decoder reports the refusal of a coded size as a failed decode
+(`RawError::Format`).
+
+`RawError::is_unsupported()` is true for a file this build or machine has no
+decoder for: `RawError::HwDecoderUnavailable`, and `RawError::Unsupported` for a
+codec, compression, or coding tool nothing here decodes, such as lossy JPEG in a
+DNG. It is false for a malformed file and for a refused budget.
