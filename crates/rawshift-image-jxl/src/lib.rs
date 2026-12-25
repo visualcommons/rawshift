@@ -108,6 +108,10 @@ impl Default for JpegRecompressConfig {
 /// `djxl` rebuilds the original file bit for bit. It also decodes as an ordinary
 /// JPEG XL image. The JPEG's EXIF, XMP, and ICC profile come along unchanged.
 ///
+/// A JPEG XL decoder applies the EXIF orientation itself, so a JPEG marked as
+/// rotated decodes upright here, where JPEG decode leaves the turning to the
+/// caller. Do not apply the orientation in the EXIF a second time.
+///
 /// # Errors
 ///
 /// [`RawError::Unsupported`](rawshift_image_core::RawError::Unsupported) for a
