@@ -227,6 +227,57 @@ mod dng {
         ));
     }
 
+    /// Compression 7 is also the code of baseline JPEG previews, which gamut
+    /// keeps compressed whatever their size.
+    #[test]
+    fn an_undecoded_jpeg_preview_costs_no_budget() {
+        // A 20000 x 15000 preview, past the default budget, whose strip is a
+        // JPEG header with the frame marker `sof`.
+        let file = |sof: u8| {
+            let raw_strip = [7u8; 8 * 8 * 3 * 2];
+            let jpeg = [
+                0xFF, 0xD8, 0xFF, sof, 0, 11, 8, 0x3A, 0x98, 0x4E, 0x20, 1, 1, 0x11, 0, 0xFF, 0xD9,
+            ];
+            let mut ifd = linear_ifd();
+            ifd.set(tags::COMPRESSION, Value::Short(vec![1]));
+            ifd.set(tags::ROWS_PER_STRIP, Value::Long(vec![8]));
+            let mut place = |offset: usize| {
+                let long = |value: usize| Value::Long(vec![value as u32]);
+                ifd.set(tags::STRIP_OFFSETS, long(offset));
+                ifd.set(tags::STRIP_BYTE_COUNTS, long(raw_strip.len()));
+                let mut preview = Ifd::new();
+                preview.set(tags::NEW_SUBFILE_TYPE, long(1));
+                preview.set(tags::IMAGE_WIDTH, long(20_000));
+                preview.set(tags::IMAGE_LENGTH, long(15_000));
+                preview.set(tags::BITS_PER_SAMPLE, Value::Short(vec![8]));
+                preview.set(tags::PHOTOMETRIC_INTERPRETATION, Value::Short(vec![1]));
+                preview.set(tags::COMPRESSION, Value::Short(vec![7]));
+                preview.set(tags::STRIP_OFFSETS, long(offset + raw_strip.len()));
+                preview.set(tags::STRIP_BYTE_COUNTS, long(jpeg.len()));
+                let mut ifd0 = ifd.clone();
+                ifd0.set_sub_ifd(tags::SUB_IFDS, vec![preview]);
+                write(vec![ifd0])
+            };
+            let offset = place(0).len();
+            let mut data = place(offset);
+            data.extend(raw_strip);
+            data.extend(jpeg);
+            data
+        };
+
+        let baseline = file(0xC0);
+        assert!(!open(&baseline).images()[1].is_decodable());
+        within(MIB, || decode(&baseline)).expect("the preview is not decoded");
+
+        // Lossless, the same preview would be decoded.
+        let lossless = file(0xC3);
+        assert!(open(&lossless).images()[1].is_decodable());
+        assert!(matches!(
+            within(MIB, || decode(&lossless)),
+            Err(RawError::LimitExceeded { .. })
+        ));
+    }
+
     // ── what a compressed strip expands to (#82) ────────────────────────────
 
     /// A zlib stream of `len` zero bytes, 258 of them to every 13 bits.

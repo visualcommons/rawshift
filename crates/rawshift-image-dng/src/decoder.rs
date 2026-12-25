@@ -123,8 +123,8 @@ pub enum DngChunks {
     },
 }
 
-/// What one image IFD of a DNG declares about itself. Nothing here has been
-/// checked against the image data.
+/// What one image IFD of a DNG declares about itself. None of the fields has
+/// been checked against the image data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DngImageLayout {
@@ -143,12 +143,14 @@ pub struct DngImageLayout {
     pub new_subfile_type: u32,
     /// The strips or tiles holding the pixels.
     pub chunks: DngChunks,
+    /// See [`Self::is_decodable`].
+    decodable: bool,
 }
 
 impl DngImageLayout {
-    /// The layout `ifd` declares, or `None` when it holds no image: no strips
-    /// or tiles, or no usable dimensions.
-    fn of(ifd: &Ifd) -> Option<Self> {
+    /// The layout `ifd` declares in the file `data`, or `None` when it holds no
+    /// image: no strips or tiles, or no usable dimensions.
+    fn of(ifd: &Ifd, data: &[u8]) -> Option<Self> {
         let number = |tag| ifd.get_u32(tag);
         let count = |tag| ifd.get(tag).map(|value| value.count() as usize);
         let chunks = match count(tags::TILE_OFFSETS) {
@@ -161,15 +163,31 @@ impl DngImageLayout {
                 count: count(tags::STRIP_OFFSETS)?,
             },
         };
+        let compression = number(tags::COMPRESSION).unwrap_or(1);
+        // The conversion also accepts codes DNG gives no meaning, by their TIFF
+        // aliases; only a code that maps back to itself is DNG's own.
+        let scheme = u16::try_from(compression).ok().and_then(|code| {
+            let scheme = gamut_dng::Compression::try_from(code).ok()?;
+            (u16::from(scheme) == code).then_some(scheme)
+        });
+        let decodable = match scheme {
+            // One code for every JPEG process, of which gamut decodes one.
+            Some(gamut_dng::Compression::Jpeg) => {
+                !first_chunk(ifd, data).is_some_and(is_undecodable_jpeg)
+            }
+            Some(scheme) => gamut_dng::is_decodable(scheme),
+            None => false,
+        };
         Some(Self {
             dimensions: Dimensions::new(number(tags::IMAGE_WIDTH)?, number(tags::IMAGE_LENGTH)?)
                 .ok()?,
             samples_per_pixel: number(dng_tags::SAMPLES_PER_PIXEL).unwrap_or(1),
             bits_per_sample: ifd::first_u32(ifd, tags::BITS_PER_SAMPLE).unwrap_or(1),
-            compression: number(tags::COMPRESSION).unwrap_or(1),
+            compression,
             photometric_interpretation: number(tags::PHOTOMETRIC_INTERPRETATION),
             new_subfile_type: number(tags::NEW_SUBFILE_TYPE).unwrap_or(0),
             chunks,
+            decodable,
         })
     }
 
@@ -188,17 +206,62 @@ impl DngImageLayout {
     /// Whether [`DngContainer::decode`] has a decoder for the compression. An
     /// image it has none for stays in its compressed form, and a raw image it
     /// has none for fails with [`RawError::Unsupported`].
+    ///
+    /// Compression 7 covers lossless JPEG, which has a decoder, and the DCT
+    /// JPEG of most previews, which has none. The first strip or tile's frame
+    /// header tells them apart; without a readable one this is `true`.
     pub fn is_decodable(&self) -> bool {
-        // The conversion also accepts codes DNG gives no meaning, by their TIFF
-        // aliases; only a code that maps back to itself is DNG's own.
-        u16::try_from(self.compression)
-            .ok()
-            .and_then(|code| {
-                let scheme = gamut_dng::Compression::try_from(code).ok()?;
-                (u16::from(scheme) == code).then_some(scheme)
-            })
-            .is_some_and(gamut_dng::is_decodable)
+        self.decodable
     }
+}
+
+/// The bytes of the first strip or tile `ifd` locates in `data`.
+fn first_chunk<'a>(ifd: &Ifd, data: &'a [u8]) -> Option<&'a [u8]> {
+    let (offsets, counts) = if ifd.get(tags::TILE_OFFSETS).is_some() {
+        (tags::TILE_OFFSETS, tags::TILE_BYTE_COUNTS)
+    } else {
+        (tags::STRIP_OFFSETS, tags::STRIP_BYTE_COUNTS)
+    };
+    let first = |tag| usize::try_from(*ifd.get_u64_vec(tag)?.first()?).ok();
+    let start = first(offsets)?;
+    data.get(start..start.checked_add(first(counts)?)?)
+}
+
+/// The most marker segments [`is_undecodable_jpeg`] reads, so that directories
+/// sharing one long run of segments cost a bounded walk each.
+const MAX_JPEG_SEGMENTS: usize = 256;
+
+/// Whether a JPEG's first frame header names a process other than lossless
+/// Huffman (SOF3), the only one gamut-dng decodes.
+///
+/// `true` takes the image out of the decode budget, so it is returned only for
+/// a stream gamut's lossless decoder refuses at that same header. Anything
+/// unclear is `false`: no frame header, bytes between segments, or too many
+/// segments.
+fn is_undecodable_jpeg(jpeg: &[u8]) -> bool {
+    let Some(mut rest) = jpeg.strip_prefix(&[0xFF, 0xD8]) else {
+        return false;
+    };
+    for _ in 0..MAX_JPEG_SEGMENTS {
+        let &[0xFF, marker, high, low, ..] = rest else {
+            return false;
+        };
+        match marker {
+            // SOF3; DHT and JPG share the SOF range (T.81 Table B.1).
+            0xC3 => return false,
+            0xC4 | 0xC8 => {}
+            0xC0..=0xCF => return true,
+            // EOI, SOS: the headers ended. Fill bytes: not worth following.
+            0xD9 | 0xDA | 0xFF => return false,
+            _ => {}
+        }
+        let length = usize::from(u16::from_be_bytes([high, low]));
+        let Some(next) = rest.get(2 + length..) else {
+            return false;
+        };
+        rest = next;
+    }
+    false
 }
 
 /// An opened DNG whose images have not been decoded.
@@ -252,8 +315,10 @@ impl<R: Read + Seek> DngContainer<R> {
     /// `limits` applies to their sum: `max_pixels` to the pixels of every image
     /// that will be decoded, and `max_image_bytes` to their 16-bit samples.
     /// `max_width` and `max_height` hold each image, and each tile must fit the
-    /// budget by itself. An image without a decoder
-    /// ([`DngImageLayout::is_decodable`]) stays compressed and costs nothing.
+    /// budget by itself. An image without a decoder for its compression
+    /// ([`DngImageLayout::is_decodable`]), such as a baseline JPEG preview, stays
+    /// compressed and costs nothing. One that stays compressed for another
+    /// reason, such as floating-point samples, is still counted.
     ///
     /// The budget does not cover the file itself, nor the copy of the raw image
     /// [`DngFile::decode_raw`] or [`DngFile::decode_linear_raw`] returns.
@@ -337,7 +402,7 @@ fn image_layouts(data: &[u8]) -> RawResult<Vec<DngImageLayout>> {
                 (child, depth)
             }
         };
-        images.extend(DngImageLayout::of(&ifd));
+        images.extend(DngImageLayout::of(&ifd, data));
         if depth < MAX_SUB_IFD_DEPTH
             && let Some(offsets) = ifd.get_u64_vec(tags::SUB_IFDS)
         {
@@ -1194,6 +1259,34 @@ mod tests {
                 .unwrap();
             assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
         }
+    }
+
+    #[test]
+    fn only_a_clear_dct_frame_header_is_undecodable() {
+        let segment = |marker: u8, body: &[u8]| {
+            let length = (body.len() as u16 + 2).to_be_bytes();
+            [&[0xFF, marker], &length[..], body].concat()
+        };
+        let jpeg = |segments: &[Vec<u8>]| [&[0xFF, 0xD8], &segments.concat()[..]].concat();
+        let (app1, table) = (segment(0xE1, b"Exif\0\0"), segment(0xC4, &[0; 17]));
+        let frame = |marker| segment(marker, &[8, 0, 1, 0, 1, 1, 1, 0x11, 0]);
+
+        for process in [0xC0, 0xC1, 0xC2, 0xC9, 0xCF] {
+            let data = jpeg(&[app1.clone(), table.clone(), frame(process)]);
+            assert!(is_undecodable_jpeg(&data), "SOF marker {process:#X}");
+            assert!(!is_undecodable_jpeg(&data[1..]), "no SOI");
+        }
+        // The first frame header decides, and anything unclear stays in the
+        // budget.
+        assert!(!is_undecodable_jpeg(&jpeg(&[frame(0xC3), frame(0xC0)])));
+        assert!(!is_undecodable_jpeg(&jpeg(&[vec![0], frame(0xC0)])));
+        assert!(!is_undecodable_jpeg(&jpeg(std::slice::from_ref(&app1))));
+        assert!(!is_undecodable_jpeg(&jpeg(&[vec![0xFF, 0xE1, 0xFF, 0xFF]])));
+        assert!(!is_undecodable_jpeg(&[]));
+        let mut long = vec![app1; MAX_JPEG_SEGMENTS];
+        long.push(frame(0xC0));
+        assert!(!is_undecodable_jpeg(&jpeg(&long)));
+        assert!(is_undecodable_jpeg(&jpeg(&long[1..])));
     }
 
     #[test]

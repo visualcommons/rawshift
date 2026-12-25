@@ -60,7 +60,9 @@ All entries below are **breaking**, grouped by area.
   refuses the file before decoding any.
 - `DngFile::parse` and `RawFile::open` now hold a DNG's images **together** to
   the default 2^28 pixels, where the raw image and the previews each had that
-  much. A larger file needs `DngContainer::decode` with a larger budget.
+  much. A larger file needs `DngContainer::decode` with a larger budget. An image
+  with no decoder, such as a baseline JPEG preview, stays compressed and is not
+  counted.
 - `RawFile::open_as` opens a file as one named RAW family and refuses any other
   with `RawError::FormatMismatch`.
 - `AvifDecodeConfig` and `HeicDecodeConfig` carry `DecodeLimits`, and
