@@ -894,6 +894,13 @@ mod jxl_tests {
         ] {
             encode(bits, storage).unwrap_or_else(|error| panic!("{bits} bits: {error}"));
         }
+        // A supported depth still has to match the sample width.
+        for (bits, storage) in [(8, BitDepth::Sixteen), (10, BitDepth::Eight)] {
+            assert!(
+                encode(bits, storage).is_err(),
+                "{bits} bits with {storage:?} samples must be rejected"
+            );
+        }
     }
 }
 

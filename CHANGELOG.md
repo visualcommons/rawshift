@@ -172,8 +172,8 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   metadata reads find an ICC profile that follows an `nclx` box.
 - `IccProfile::append_to_avif` and `IccError` are removed: gamut's AVIF encoder
   writes the profile.
-- JXL `coded_bit_depth` accepts 8, 10, 12 or 16 bits; other values are an
-  error.
+- JXL `coded_bit_depth` accepts 10, 12 or 16 bits with 16-bit samples (the
+  default), and 8 with 8-bit samples; anything else is an error.
 - DNG files without colour calibration (monochrome ones) now open, with the
   colour fields of their metadata `None`. DNG export stays uncompressed.
 - `read_standard_image_metadata` reads PNG metadata without decoding pixels.

@@ -388,9 +388,10 @@ pub struct JxlEncodeConfig {
     /// it. Embedding EXIF or XMP switches to the container automatically;
     /// otherwise the output is a bare codestream. Default: `false`.
     pub use_container: bool,
-    /// Declared coded bit depth N (8, 10, 12 or 16): 16-bit samples then carry N-bit
-    /// code values (`0..=2^N - 1`) instead of full-range 16-bit. `None` (the
-    /// default) declares the storage width.
+    /// Declared coded bit depth N: 10, 12 or 16 with 16-bit samples, which then
+    /// carry N-bit code values (`0..=2^N - 1`) instead of full-range 16-bit; only
+    /// 8 with [`BitDepth::Eight`] in `common.bit_depth`. Any other pairing is an
+    /// encode error. `None` (the default) declares the storage width.
     pub coded_bit_depth: Option<u8>,
 }
 
