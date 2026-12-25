@@ -149,6 +149,8 @@ impl StandardFormat {
             StandardFormat::Avif => true,
             #[cfg(feature = "jxl-encode")]
             StandardFormat::Jxl => true,
+            #[cfg(feature = "tiff-encode")]
+            StandardFormat::Tiff => true,
             _ => false,
         }
     }
@@ -287,9 +289,9 @@ fn decode_jxl(data: &[u8]) -> RawResult<RgbImage> {
 // ── TIFF ─────────────────────────────────────────────────────────────────────
 
 #[cfg(feature = "tiff-decode")]
-fn decode_tiff(data: &[u8]) -> RawResult<RgbImage> {
+fn decode_tiff(data: &[u8], cfg: &TiffDecodeConfig) -> RawResult<RgbImage> {
     use rawshift_image_core::ImageDecoder;
-    rawshift_image_tiff::Tiff::decode(data, &Default::default())
+    rawshift_image_tiff::Tiff::decode(data, cfg)
 }
 
 // ── AVIF ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -384,9 +386,9 @@ pub use rawshift_image_webp::WebpDecodeConfig;
 ///
 /// The enum is *format-keyed*: each variant names one format, and there is no
 /// backend-selection axis — gamut is the decoder for every migrated format.
-/// Where a non-gamut backend remains (the `tiff` crate pending an upstream
-/// migration; `gif`/`resvg`/`zune-ppm` as permanent exceptions), the
-/// configuration struct names it honestly, but the variant stays format-named.
+/// Where a non-gamut backend remains (`gif`/`resvg`/`zune-ppm` as permanent
+/// exceptions), the configuration struct names it honestly, but the variant
+/// stays format-named.
 ///
 /// Use [`DecodeOptions::default_for`] to obtain the default configuration for
 /// a format. RAW formats are intentionally absent — they are decoded through
@@ -412,7 +414,7 @@ pub enum DecodeOptions {
     /// GIF via the `gif` crate.
     #[cfg(feature = "gif-decode")]
     Gif(GifDecodeConfig),
-    /// TIFF via the `tiff` crate.
+    /// TIFF via `gamut-tiff` (1-, 8-, and 16-bit pages; alpha is dropped).
     #[cfg(feature = "tiff-decode")]
     Tiff(TiffDecodeConfig),
     /// AVIF via `gamut-avif` (container/pipeline and software AV1 decode),
@@ -476,7 +478,7 @@ impl DecodeOptions {
             #[cfg(feature = "gif-decode")]
             DecodeOptions::Gif(_) => CodecId::new("gif/gif"),
             #[cfg(feature = "tiff-decode")]
-            DecodeOptions::Tiff(_) => CodecId::new("tiff/tiff"),
+            DecodeOptions::Tiff(_) => CodecId::new("tiff/gamut"),
             #[cfg(feature = "avif-decode")]
             DecodeOptions::Avif(_) => CodecId::new("avif/gamut"),
             #[cfg(feature = "heic-decode")]
@@ -551,7 +553,7 @@ pub fn decode_standard_image(data: &[u8], format: StandardFormat) -> RawResult<R
         #[cfg(feature = "jxl-decode")]
         StandardFormat::Jxl => decode_jxl(data),
         #[cfg(feature = "tiff-decode")]
-        StandardFormat::Tiff => decode_tiff(data),
+        StandardFormat::Tiff => decode_tiff(data, &TiffDecodeConfig::default()),
         StandardFormat::Avif => decode_avif(data, &AvifDecodeConfig::default()),
         StandardFormat::Heic => decode_heic(data, &HeicDecodeConfig::default()),
         StandardFormat::Svg => decode_svg(data, &ResvgDecodeConfig::default()),
@@ -590,7 +592,7 @@ pub fn decode_standard_image_with(data: &[u8], options: &DecodeOptions) -> RawRe
         #[cfg(feature = "gif-decode")]
         DecodeOptions::Gif(_cfg) => decode_gif(data),
         #[cfg(feature = "tiff-decode")]
-        DecodeOptions::Tiff(_cfg) => decode_tiff(data),
+        DecodeOptions::Tiff(cfg) => decode_tiff(data, cfg),
         #[cfg(feature = "avif-decode")]
         DecodeOptions::Avif(cfg) => decode_avif(data, cfg),
         #[cfg(feature = "heic-decode")]
@@ -1009,7 +1011,7 @@ mod probe_tests {
 /// | Format | Metadata source |
 /// |--------|----------------|
 /// | JPEG   | APP1 EXIF + APP1 XMP + APP2 ICC segments (requires `jpeg`) |
-/// | TIFF   | IFD0 EXIF tags |
+/// | TIFF   | IFD0 EXIF tags, plus ICC, XMP, and IPTC (requires `tiff`) |
 /// | WebP   | gamut-webp EXIF + ICC + XMP chunks (requires `webp-decode` or `webp-encode`) |
 /// | AVIF   | gamut-avif Exif + ICC + XMP items (requires `avif-decode`) |
 /// | PNG    | eXIf + iCCP + XMP iTXt chunks (requires `png`) |
@@ -1057,6 +1059,12 @@ pub fn read_standard_image_metadata(
     #[cfg(any(feature = "webp-decode", feature = "webp-encode"))]
     if format == StandardFormat::WebP {
         return read_webp_metadata(data);
+    }
+
+    // gamut-tiff adds the ICC, XMP, and IPTC blocks to the EXIF directories.
+    #[cfg(any(feature = "tiff-decode", feature = "tiff-encode"))]
+    if format == StandardFormat::Tiff {
+        return rawshift_image_tiff::read_metadata(data);
     }
 
     let container = match format {
@@ -1603,22 +1611,30 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Build a minimal valid TIFF file (2×2 RGB, 8-bit) in memory using the tiff crate encoder.
+    /// Encode one uncompressed TIFF page.
+    fn encode_tiff_page<P: gamut_core::Pixel>(
+        samples: &[P::Sample],
+        width: u32,
+        height: u32,
+    ) -> Vec<u8>
+    where
+        gamut_tiff::TiffEncoder: gamut_core::EncodeImage<P>,
+    {
+        use gamut_core::EncodeImage;
+        let dims = gamut_core::Dimensions::new(width, height).unwrap();
+        let image = gamut_core::ImageRef::<P>::new(samples, dims).unwrap();
+        gamut_tiff::TiffEncoder::new().encode_to_vec(image).unwrap()
+    }
+
+    /// Build a minimal valid TIFF file (2×2 RGB, 8-bit) in memory.
     fn make_minimal_tiff_rgb8() -> Vec<u8> {
-        use std::io::Cursor;
-        use tiff::encoder::{TiffEncoder, colortype::RGB8};
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut enc = TiffEncoder::new(&mut cursor).unwrap();
-            let pixels: Vec<u8> = vec![
-                255, 0, 0, // red
-                0, 255, 0, // green
-                0, 0, 255, // blue
-                255, 255, 255, // white
-            ];
-            enc.write_image::<RGB8>(2, 2, &pixels).unwrap();
-        }
-        cursor.into_inner()
+        let pixels: Vec<u8> = vec![
+            255, 0, 0, // red
+            0, 255, 0, // green
+            0, 0, 255, // blue
+            255, 255, 255, // white
+        ];
+        encode_tiff_page::<gamut_core::Rgb8>(&pixels, 2, 2)
     }
 
     #[test]
@@ -1652,15 +1668,8 @@ mod tests {
 
     /// Build a grayscale TIFF (4×4, 8-bit) in memory.
     fn make_tiff_gray8() -> Vec<u8> {
-        use std::io::Cursor;
-        use tiff::encoder::{TiffEncoder, colortype::Gray8};
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut enc = TiffEncoder::new(&mut cursor).unwrap();
-            let pixels: Vec<u8> = (0..16).map(|i| (i * 17) as u8).collect();
-            enc.write_image::<Gray8>(4, 4, &pixels).unwrap();
-        }
-        cursor.into_inner()
+        let pixels: Vec<u8> = (0..16).map(|i| (i * 17) as u8).collect();
+        encode_tiff_page::<gamut_core::Gray8>(&pixels, 4, 4)
     }
 
     #[test]
@@ -1679,20 +1688,13 @@ mod tests {
 
     /// Build an RGBA TIFF (2×2, 8-bit) in memory.
     fn make_tiff_rgba8() -> Vec<u8> {
-        use std::io::Cursor;
-        use tiff::encoder::{TiffEncoder, colortype::RGBA8};
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut enc = TiffEncoder::new(&mut cursor).unwrap();
-            let pixels: Vec<u8> = vec![
-                255, 0, 0, 128, // red, half alpha
-                0, 255, 0, 255, // green, full alpha
-                0, 0, 255, 0, // blue, zero alpha
-                255, 255, 255, 255, // white, full alpha
-            ];
-            enc.write_image::<RGBA8>(2, 2, &pixels).unwrap();
-        }
-        cursor.into_inner()
+        let pixels: Vec<u8> = vec![
+            255, 0, 0, 128, // red, half alpha
+            0, 255, 0, 255, // green, full alpha
+            0, 0, 255, 0, // blue, zero alpha
+            255, 255, 255, 255, // white, full alpha
+        ];
+        encode_tiff_page::<gamut_core::Rgba8>(&pixels, 2, 2)
     }
 
     #[test]
@@ -1711,20 +1713,13 @@ mod tests {
 
     /// Build a 16-bit RGB TIFF (2×2) in memory.
     fn make_tiff_rgb16() -> Vec<u8> {
-        use std::io::Cursor;
-        use tiff::encoder::{TiffEncoder, colortype::RGB16};
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut enc = TiffEncoder::new(&mut cursor).unwrap();
-            let pixels: Vec<u16> = vec![
-                65535, 0, 0, // red
-                0, 65535, 0, // green
-                0, 0, 65535, // blue
-                32768, 32768, 32768, // gray
-            ];
-            enc.write_image::<RGB16>(2, 2, &pixels).unwrap();
-        }
-        cursor.into_inner()
+        let pixels: Vec<u16> = vec![
+            65535, 0, 0, // red
+            0, 65535, 0, // green
+            0, 0, 65535, // blue
+            32768, 32768, 32768, // gray
+        ];
+        encode_tiff_page::<gamut_core::Rgb16>(&pixels, 2, 2)
     }
 
     #[test]
@@ -1901,9 +1896,10 @@ mod tests {
         assert!(StandardFormat::Png.supports_encode());
         assert!(StandardFormat::Jpeg.supports_encode());
         assert!(StandardFormat::WebP.supports_encode());
+        #[cfg(feature = "tiff-encode")]
+        assert!(StandardFormat::Tiff.supports_encode());
         // Formats without encoding support
         assert!(!StandardFormat::Gif.supports_encode());
-        assert!(!StandardFormat::Tiff.supports_encode());
         assert!(!StandardFormat::Heic.supports_encode());
         assert!(!StandardFormat::Apv.supports_encode());
     }

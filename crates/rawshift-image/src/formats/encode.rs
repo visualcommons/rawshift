@@ -24,7 +24,7 @@ use super::export::WebPMode;
 /// Encode a linear RGB image to an in-memory byte buffer.
 ///
 /// This is the core encode entry point — every output format (PNG, JPEG, WebP,
-/// AVIF, JXL, DNG) is supported, with EXIF/ICC/XMP metadata embedded according
+/// AVIF, JXL, TIFF, DNG) is supported, with EXIF/ICC/XMP metadata embedded according
 /// to the encoder's [`CommonEncodeOptions`](super::export::CommonEncodeOptions).
 ///
 /// `image` must contain 16-bit RGB data normalized to `[0, 65535]`.
@@ -45,6 +45,8 @@ pub fn encode_rgb_image_to_vec(
         EncodeOptions::Avif(cfg) => encode_avif(image, metadata, cfg),
         #[cfg(feature = "jxl-encode")]
         EncodeOptions::Jxl(cfg) => encode_jxl(image, metadata, cfg),
+        #[cfg(feature = "tiff-encode")]
+        EncodeOptions::Tiff(cfg) => encode_tiff(image, metadata, cfg),
         #[cfg(feature = "dng-encode")]
         EncodeOptions::Dng(cfg) => {
             let mut buf = std::io::Cursor::new(Vec::new());
@@ -540,4 +542,22 @@ fn encode_jxl(
     }
 
     Ok(output)
+}
+
+// ── TIFF ──────────────────────────────────────────────────────────────────────
+
+#[cfg(feature = "tiff-encode")]
+fn encode_tiff(
+    image: &RgbImage,
+    metadata: &ImageMetadata,
+    cfg: &super::export::TiffEncodeConfig,
+) -> RawResult<Vec<u8>> {
+    use rawshift_image_core::ImageEncoder;
+    use rawshift_image_tiff::{Tiff, TiffEncodeOptions};
+    let options = TiffEncodeOptions {
+        compression: cfg.compression,
+        bit_depth: cfg.common.bit_depth,
+        metadata: cfg.common.metadata,
+    };
+    Tiff::encode_to_vec(image, metadata, &options)
 }

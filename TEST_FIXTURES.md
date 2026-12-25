@@ -153,7 +153,7 @@ python3 scripts/test_coverage_report.py
 | PNG    | Complete | EXIF + ICC + XMP                    |
 | WebP   | Complete | EXIF + ICC + XMP                    |
 | GIF    | Complete | None (format limitation)            |
-| TIFF   | Complete | None (tiff crate encoder, no embed) |
+| TIFF   | Complete | None (the fixture carries no blocks) |
 | SVG    | Complete | None (not raster metadata)          |
 | AVIF   | Feature  | EXIF + ICC + XMP (`avif-encode`)    |
 | JXL    | Feature  | EXIF + ICC + XMP (`jxl-encode`)     |
@@ -220,8 +220,8 @@ passes even without test data.
       has no JXL case yet (decode itself is covered by the
       `export_format_tests` round-trips)
 - [ ] TIFF metadata — library reads EXIF from TIFF but no metadata is embedded
-      in the TIFF test fixture (tiff crate encoder doesn't use encode_rgb_image
-      path; TIFF is a blocked migration — gamut#299/#300, rawshift#22)
+      in the TIFF test fixture (the round trip through rawshift's own encoder is
+      covered by `export_format_tests`)
 
 ### Metadata coverage gaps
 - [ ] IPTC metadata — not implemented in rawshift at all

@@ -52,6 +52,7 @@ fn main() {
             "webp-encode",
             "avif-encode",
             "jxl-encode",
+            "tiff-encode",
             "dng-encode",
         ],
     );

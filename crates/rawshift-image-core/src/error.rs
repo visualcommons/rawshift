@@ -142,8 +142,8 @@ impl RawError {
 /// Whether the message of an `Unsupported` gamut error reports a decode limit.
 ///
 /// gamut gives a limit refusal the kind of an unsupported feature, so the
-/// message is the only thing that tells the two apart. The DNG, AVIF, and HEIC
-/// crates' tests provoke real size refusals, so a reworded one fails there.
+/// message is the only thing that tells the two apart. The DNG, AVIF, HEIC, and
+/// TIFF crates' tests provoke real size refusals, so a reworded one fails there.
 fn is_limit_refusal(message: &str) -> bool {
     [
         "DecodeLimits::max_",           // gamut-heif: ispe, grid, overlay, buffers
@@ -153,6 +153,7 @@ fn is_limit_refusal(message: &str) -> bool {
         "exceeds the decode limits",    // gamut-dng: decoded bytes
         "exceed the configured limit",  // gamut-av1: sequence-header dimensions
         "exceeds the configured limit", // gamut-av1: decoded bytes, tiles
+        "exceeds the size limit",       // gamut-tiff: stored bytes, tiles
     ]
     .iter()
     .any(|phrase| message.contains(phrase))

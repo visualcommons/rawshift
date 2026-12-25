@@ -7,9 +7,8 @@
 //! and permanent exceptions are named by their configuration struct rather
 //! than by extra enum variants.
 //!
-//! `EncodeOptions` is `#[non_exhaustive]` so formats whose encoders are
-//! pending upstream (e.g. TIFF encode via gamut-tiff) can be added without a
-//! breaking change.
+//! `EncodeOptions` is `#[non_exhaustive]` so that a format can gain an encoder
+//! without a breaking change.
 
 #[cfg(feature = "dng-encode")]
 use crate::formats::dng_export::DngEncodeConfig;
@@ -18,6 +17,7 @@ use super::standard::StandardFormat;
 use crate::core::CodecId;
 
 pub use crate::core::{BitDepth, MetadataEmbedOptions};
+pub use rawshift_image_tiff::TiffCompression;
 
 /// An output container format produced by an [`EncodeOptions`] variant.
 ///
@@ -36,6 +36,8 @@ pub enum OutputFormat {
     Avif,
     /// JPEG XL.
     Jxl,
+    /// TIFF.
+    Tiff,
     /// Adobe Digital Negative.
     Dng,
 }
@@ -49,6 +51,7 @@ impl OutputFormat {
             OutputFormat::WebP => "WebP",
             OutputFormat::Avif => "AVIF",
             OutputFormat::Jxl => "JPEG XL",
+            OutputFormat::Tiff => "TIFF",
             OutputFormat::Dng => "DNG",
         }
     }
@@ -61,6 +64,7 @@ impl OutputFormat {
             OutputFormat::WebP => "webp",
             OutputFormat::Avif => "avif",
             OutputFormat::Jxl => "jxl",
+            OutputFormat::Tiff => "tiff",
             OutputFormat::Dng => "dng",
         }
     }
@@ -407,6 +411,21 @@ impl Default for JxlEncodeConfig {
     }
 }
 
+/// Configuration for the `gamut-tiff` TIFF encoder (pure Rust, lossless).
+///
+/// Writes one RGB page. EXIF, XMP, and the ICC profile are written by the
+/// encoder itself into the page's own directory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TiffEncodeConfig {
+    /// Encoder-agnostic options (metadata embedding, bit depth).
+    ///
+    /// TIFF honours `BitDepth::Eight` and `BitDepth::Sixteen`.
+    pub common: CommonEncodeOptions,
+    /// How the image data is compressed. Default: Deflate.
+    pub compression: TiffCompression,
+}
+
 // ── EncodeOptions ─────────────────────────────────────────────────────────────
 
 /// Selects the output format and carries its encoder configuration.
@@ -434,6 +453,9 @@ pub enum EncodeOptions {
     /// (requires `jxl-encode`).
     #[cfg(feature = "jxl-encode")]
     Jxl(JxlEncodeConfig),
+    /// TIFF via `gamut-tiff` (requires `tiff-encode`).
+    #[cfg(feature = "tiff-encode")]
+    Tiff(TiffEncodeConfig),
     /// DNG via the in-repo encoder (requires `dng-encode`).
     #[cfg(feature = "dng-encode")]
     Dng(DngEncodeConfig),
@@ -483,6 +505,12 @@ impl EncodeOptions {
         Self::Jxl(JxlEncodeConfig::default())
     }
 
+    /// TIFF with default configuration (16-bit, Deflate).
+    #[cfg(feature = "tiff-encode")]
+    pub fn tiff() -> Self {
+        Self::Tiff(TiffEncodeConfig::default())
+    }
+
     /// DNG with default configuration.
     #[cfg(feature = "dng-encode")]
     pub fn dng() -> Self {
@@ -502,6 +530,8 @@ impl EncodeOptions {
             EncodeOptions::Avif(_) => OutputFormat::Avif,
             #[cfg(feature = "jxl-encode")]
             EncodeOptions::Jxl(_) => OutputFormat::Jxl,
+            #[cfg(feature = "tiff-encode")]
+            EncodeOptions::Tiff(_) => OutputFormat::Tiff,
             #[cfg(feature = "dng-encode")]
             EncodeOptions::Dng(_) => OutputFormat::Dng,
             // Unreachable: with no encode feature enabled `EncodeOptions` has
@@ -524,6 +554,8 @@ impl EncodeOptions {
             EncodeOptions::Avif(_) => CodecId::new("avif/gamut"),
             #[cfg(feature = "jxl-encode")]
             EncodeOptions::Jxl(_) => CodecId::new("jxl/gamut"),
+            #[cfg(feature = "tiff-encode")]
+            EncodeOptions::Tiff(_) => CodecId::new("tiff/gamut"),
             #[cfg(feature = "dng-encode")]
             EncodeOptions::Dng(_) => CodecId::new("dng/rawshift"),
             #[allow(unreachable_patterns)]
@@ -547,6 +579,8 @@ impl EncodeOptions {
             EncodeOptions::Avif(c) => c.common,
             #[cfg(feature = "jxl-encode")]
             EncodeOptions::Jxl(c) => c.common,
+            #[cfg(feature = "tiff-encode")]
+            EncodeOptions::Tiff(c) => c.common,
             #[cfg(feature = "dng-encode")]
             EncodeOptions::Dng(c) => CommonEncodeOptions {
                 metadata: MetadataEmbedOptions {
@@ -578,6 +612,8 @@ impl EncodeOptions {
             StandardFormat::Avif => Some(EncodeOptions::avif()),
             #[cfg(feature = "jxl-encode")]
             StandardFormat::Jxl => Some(EncodeOptions::jxl()),
+            #[cfg(feature = "tiff-encode")]
+            StandardFormat::Tiff => Some(EncodeOptions::tiff()),
             _ => None,
         }
     }
@@ -611,8 +647,23 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "tiff-encode")]
+    fn tiff_defaults_to_deflate() {
+        let opts = EncodeOptions::default_for(StandardFormat::Tiff).unwrap();
+        assert_eq!(opts.format(), OutputFormat::Tiff);
+        assert_eq!(opts.codec_id().id, "tiff/gamut");
+        assert_eq!(opts.common().bit_depth, BitDepth::Sixteen);
+        let EncodeOptions::Tiff(config) = opts else {
+            panic!("not TIFF options");
+        };
+        assert_eq!(config.compression, TiffCompression::Deflate);
+    }
+
+    #[test]
     fn output_format_names_and_extensions() {
         assert_eq!(OutputFormat::Jxl.name(), "JPEG XL");
         assert_eq!(OutputFormat::Avif.extension(), "avif");
+        assert_eq!(OutputFormat::Tiff.name(), "TIFF");
+        assert_eq!(OutputFormat::Tiff.extension(), "tiff");
     }
 }

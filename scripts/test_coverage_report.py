@@ -43,7 +43,7 @@ STANDARD_DECODERS = [
     {"format": "jpeg", "label": "JPEG", "impl": "full",        "ext": ["jpg", "jpeg"]},
     {"format": "png",  "label": "PNG",  "impl": "full",        "ext": ["png"]},
     {"format": "gif",  "label": "GIF",  "impl": "decode-only", "ext": ["gif"]},
-    {"format": "tiff", "label": "TIFF", "impl": "decode-only", "ext": ["tiff", "tif"]},
+    {"format": "tiff", "label": "TIFF", "impl": "full",        "ext": ["tiff", "tif"]},
     {"format": "webp", "label": "WebP", "impl": "full",        "ext": ["webp"]},
     {"format": "svg",  "label": "SVG",  "impl": "gated",       "ext": ["svg"]},
     {"format": "jxl",  "label": "JXL",  "impl": "full",        "ext": ["jxl"]},

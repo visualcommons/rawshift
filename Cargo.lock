@@ -411,26 +411,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fax"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f05de7d48f37cd6730705cbca900770cab77a89f413d23e100ad7fad7795a0ab"
-dependencies = [
- "fax_derive",
-]
-
-[[package]]
-name = "fax_derive"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0aca10fb742cb43f9e7bb8467c91aa9bcb8e3ffbc6a6f7389bb93ffc920577d"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn",
-]
-
-[[package]]
 name = "fdeflate"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -727,6 +707,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9cdcd26a4d7d17752ed0c18e768de5838fa144cc64ef1bd61df6dfa9433f6d96"
 dependencies = [
  "gamut-core",
+]
+
+[[package]]
+name = "gamut-tiff"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "946535f529f050e2099d0293b4d61742837e2c759af0ced6914e70ab8b5fe213"
+dependencies = [
+ "gamut-bitstream",
+ "gamut-core",
+ "gamut-deflate",
+ "gamut-exif",
+ "gamut-ifd",
 ]
 
 [[package]]
@@ -1224,6 +1217,7 @@ dependencies = [
  "gamut-jxl",
  "gamut-metadata",
  "gamut-png",
+ "gamut-tiff",
  "gamut-webp",
  "gamut-xmp",
  "gif",
@@ -1255,7 +1249,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
- "tiff",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1470,9 +1463,12 @@ dependencies = [
 name = "rawshift-image-tiff"
 version = "0.1.1"
 dependencies = [
+ "gamut-core",
+ "gamut-tiff",
  "rawshift-image-core",
+ "rawshift-image-metadata",
  "serde",
- "tiff",
+ "tracing",
 ]
 
 [[package]]
@@ -1564,7 +1560,7 @@ dependencies = [
  "svgtypes",
  "tiny-skia",
  "usvg",
- "zune-jpeg 0.4.21",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1798,20 +1794,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f60246a4944f24f6e018aa17cdeffb7818b76356965d03b07d6a9886e8962185"
 dependencies = [
  "cfg-if",
-]
-
-[[package]]
-name = "tiff"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52"
-dependencies = [
- "fax",
- "flate2",
- "half",
- "quick-error",
- "weezl",
- "zune-jpeg 0.5.12",
 ]
 
 [[package]]
@@ -2208,15 +2190,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29ce2c8a9384ad323cf564b67da86e21d3cfdff87908bc1223ed5c99bc792713"
 dependencies = [
  "zune-core 0.4.12",
-]
-
-[[package]]
-name = "zune-jpeg"
-version = "0.5.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "410e9ecef634c709e3831c2cfdb8d9c32164fae1c67496d5b68fff728eec37fe"
-dependencies = [
- "zune-core 0.5.1",
 ]
 
 [[package]]

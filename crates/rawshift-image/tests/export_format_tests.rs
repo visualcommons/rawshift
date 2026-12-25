@@ -774,6 +774,82 @@ mod avif_tests {
 }
 
 // ============================================================================
+// TIFF Export Tests
+// ============================================================================
+
+#[cfg(all(feature = "tiff-encode", feature = "tiff-decode"))]
+mod tiff_tests {
+    use super::*;
+    use rawshift_image::formats::export::{TiffCompression, TiffEncodeConfig};
+    use rawshift_image::formats::{
+        StandardFormat, decode_standard_image, detect_standard_format, read_standard_image_metadata,
+    };
+
+    /// The configured depth reaches the file: 16-bit pixels are exact, 8-bit ones
+    /// keep their high byte, and other depths are refused.
+    #[test]
+    fn pixels_round_trip_at_the_configured_depth() {
+        let samples: Vec<u16> = (0..16 * 8 * 3).map(|v: u32| (v * 171) as u16).collect();
+        let img = RgbImage::new(16, 8, samples.clone()).unwrap();
+        let encode = |compression, bit_depth| {
+            let options = EncodeOptions::Tiff(TiffEncodeConfig {
+                common: CommonEncodeOptions {
+                    bit_depth,
+                    ..CommonEncodeOptions::default()
+                },
+                compression,
+            });
+            encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &options)
+        };
+        let decode = |data: &[u8]| {
+            assert_eq!(detect_standard_format(data), Some(StandardFormat::Tiff));
+            let image = decode_standard_image(data, StandardFormat::Tiff).unwrap();
+            image.data().to_vec()
+        };
+
+        let deflate = encode(TiffCompression::Deflate, BitDepth::Sixteen).unwrap();
+        let stored = encode(TiffCompression::None, BitDepth::Sixteen).unwrap();
+        assert_eq!(decode(&deflate), samples);
+        assert_eq!(decode(&stored), samples);
+        assert!(deflate.len() < stored.len());
+
+        let eight = encode(TiffCompression::Deflate, BitDepth::Eight).unwrap();
+        let expected: Vec<u16> = samples.iter().map(|v| (v >> 8) * 257).collect();
+        assert_eq!(decode(&eight), expected);
+
+        assert!(encode(TiffCompression::Deflate, BitDepth::Twelve).is_err());
+    }
+
+    /// EXIF, XMP, and ICC come back exactly when the options ask for them, and a
+    /// malformed XMP packet is left out.
+    #[test]
+    fn metadata_round_trips() {
+        let read = |metadata: &ImageMetadata, exif, icc, xmp| {
+            let options = EncodeOptions::Tiff(TiffEncodeConfig {
+                common: common(exif, icc, xmp),
+                ..TiffEncodeConfig::default()
+            });
+            let data = encode_rgb_image_to_vec(&synthetic_image(), metadata, &options).unwrap();
+            read_standard_image_metadata(&data, StandardFormat::Tiff)
+        };
+
+        let all = read(&sample_metadata(), true, true, true);
+        assert_sample_metadata(&all);
+        assert!(all.icc_profile.is_some());
+
+        let none = read(&sample_metadata(), false, false, false);
+        assert_eq!(none.camera.make, "");
+        assert_eq!((none.xmp, none.icc_profile), (None, None));
+
+        let malformed = ImageMetadata {
+            xmp: Some(b"not xmp".to_vec()),
+            ..ImageMetadata::default()
+        };
+        assert_eq!(read(&malformed, true, true, true).xmp, None);
+    }
+}
+
+// ============================================================================
 // JXL Export Tests
 // ============================================================================
 

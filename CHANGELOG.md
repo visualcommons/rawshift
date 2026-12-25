@@ -91,8 +91,8 @@ All entries below are **breaking**, grouped by area.
   `gamut_metadata::Metadata` bridge (`to_gamut`/`from_gamut`).
   `ExifParser`'s container-format parameter is now the `ExifContainer` enum;
   EXIF built for embedding widens ISO to LONG instead of truncating past
-  u16; XMP appends validate packets and reject malformed input
-  (`XmpError::Invalid`) instead of embedding garbage.
+  u16; malformed XMP packets are left out of an export instead of being
+  embedded.
 - Codec-side metadata extraction: JPEG (APP1/APP2 via `gamut_jpeg::metadata`),
   PNG (eXIf/iCCP/iTXt via `gamut_png`), AVIF/HEIC (container items) now also
   surface ICC and XMP where the old paths read EXIF alone; the hand-rolled
@@ -158,16 +158,34 @@ All entries below are **breaking**, grouped by area.
   export rebuilt on `gamut_dng::DngEncoder`. `DngExportConfig` →
   `DngEncodeConfig`. DNG 1.7 JXL raw data reports decoded bit depth 16
   (full-range, reference-SDK semantics).
-- **ARW/CR2/NEF/CR3** IFD walking → gamut-ifd (CR3's ISOBMFF box walker stays
-  in-repo pending gamut#301). New numeric `ParseError::MissingTag(u16)`
+- **TIFF** → gamut-tiff both directions, replacing the `tiff` crate.
+  - Encode is new: `EncodeOptions::Tiff(TiffEncodeConfig)` and
+    `OutputFormat::Tiff` behind `tiff-encode` (on by default), with
+    `compression` one of `Deflate` (default), `Lzw`, `PackBits`, and `None`, at
+    16 bits (default) or 8. EXIF, XMP, and an sRGB ICC profile are embedded.
+  - Decode covers 1-, 8-, and 16-bit grey, RGB, palette, and CMYK pages.
+    Palette pages are newly supported. 2-, 4-, and 32-bit, floating-point,
+    planar, YCbCr, and JPEG-compressed pages, some of which the `tiff` crate
+    read, are now `RawError::Unsupported`.
+  - Associated alpha is divided out of the colour before it is dropped. 16-bit
+    CMYK is converted from its 8-bit rescaling.
+  - `TiffDecodeConfig` gains `limits: DecodeLimits`, and metadata reads add ICC,
+    XMP, and IPTC to EXIF. Codec id `tiff/gamut` both ways.
+- **AVIF EXIF and XMP** are written by gamut-avif as items. XMP used to be a
+  trailing top-level `xml ` box that no reader, rawshift's included, looked at.
+- **CR3** boxes are read by gamut-isobmff, from at most the first 16 MiB of the
+  file. A CR3 whose `moov` box ends past that is refused; Canon writes it ahead
+  of the image data.
+- **RAF** dimensions in the embedded EXIF are read by gamut-ifd.
+- **ARW/CR2/NEF/CR3** IFD walking → gamut-ifd. New numeric `ParseError::MissingTag(u16)`
   replaces the `TiffTag`-typed variant; corrupt top-level value offsets now
   fail at parse instead of on first touch.
 - **v1 API finalization** (#37): the option enums are strictly format-keyed —
   `DecodeOptions::WebpLibwebp`/`SvgResvg`/`PpmZune` →
   `WebP`/`Svg`/`Ppm`, and `EncodeOptions::PngGamut`/`WebpLibwebp` →
   `Png`/`WebP`. Backend names survive only in the config struct names of the
-  un-migrated/exception backends (`TiffDecodeConfig`, `GifDecodeConfig`,
-  `ResvgDecodeConfig`, `ZunePpmDecodeConfig`). The never-wired "planned
+  exception backends (`GifDecodeConfig`, `ResvgDecodeConfig`,
+  `ZunePpmDecodeConfig`). The never-wired "planned
   backend" config structs (`LibjpegTurboEncodeConfig`, `MozjpegEncodeConfig`,
   `SvtAv1EncodeConfig`) are deleted — alternative encoder backends contradict
   the upstream-first policy; encoder improvements go to gamut.
@@ -221,8 +239,7 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   `container-embed`, `tiff-parser` (replaced by `ifd-parser` over gamut-ifd),
   `heic-vendored`, and every `*-vendored` linking flag. Retained tier-4
   aliases: `gif-decode-gif`/`svg-decode-resvg`/`ppm-decode-zune` (permanent
-  exceptions) and `tiff-decode-tiff` (blocked migration: gamut#299/#300 via
-  rawshift#22). The migrated `webp-decode-libwebp` and
+  exceptions). The migrated `tiff-decode-tiff`, `webp-decode-libwebp` and
   `webp-encode-libwebp` aliases are removed.
 - `--all-features` is no longer a valid build invocation by design: the
   hardware backend pins (`hw-videotoolbox`/`hw-vaapi`/`hw-mediacodec`) are
@@ -275,9 +292,8 @@ hung off them:
   `image` (with its dav1d subtree leaving the lockfile), and the direct
   `jpegxl-src` dependency (it remains only as gamut-jxl-sys's own pinned
   build-dependency). `zune-core`/`zune-ppm` stay — PPM is a permanent
-  exception; `tiff` stays pending its blocked upstream migration
-  (rawshift#22); `gif` and `resvg` are permanent exceptions. `libwebp-sys`
-  and the in-repo unsafe WebP wrapper are removed in favor of gamut-webp.
+  exception, as are `gif` and `resvg`. `tiff` is replaced by gamut-tiff, and
+  `libwebp-sys` and the in-repo unsafe WebP wrapper are removed in favor of gamut-webp.
 - *(deps, metadata/containers)* `little_exif`, `img-parts`, `binrw` — with
   the whole in-repo binrw TIFF layer: the `tiff/` module and its public
   `TiffParser`/`TiffWriter`/`TiffValue`/`TiffTag` API.
@@ -291,6 +307,7 @@ hung off them:
 
 ### Fixed
 
+- Big-endian SHORT dimensions in a RAF's embedded EXIF read correctly.
 - The synthesised sRGB ICC profile's `desc` element was a malformed
   `textDescriptionType`; the gamut-icc-built profile is spec-valid (pinned by
   a test parsing back colorants and TRC).
