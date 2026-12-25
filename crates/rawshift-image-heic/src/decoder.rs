@@ -25,10 +25,13 @@
 
 use gamut_core::DecodeLimits;
 use gamut_heic::{HeifContainer, HeifImage, HeifItem, HevcConfig};
+use gamut_isobmff::ColourInformation;
 
 use rawshift_image_core::RgbImage;
 use rawshift_image_core::metadata::{ImageMetadata, MetadataKey, MetadataNamespace, MetadataValue};
-use rawshift_image_core::{FormatError, RawError, RawResult};
+use rawshift_image_core::{
+    ColorDescription, ContainerColor, FormatError, RawError, RawResult, resolve_color,
+};
 use rawshift_image_metadata::exif::ExifParser;
 
 /// The codec name reported in [`RawError::HwDecoderUnavailable`].
@@ -191,9 +194,16 @@ impl HeicFile {
         }
     }
 
+    /// Decode one item and tag it with its colour space.
+    fn decode_item(&self, id: u32) -> RawResult<RgbImage> {
+        let mut image = self.decode_pixels(id)?;
+        image.set_color(item_color(&self.image, id));
+        Ok(image)
+    }
+
     /// Decode one item through the hardware HEVC decoder.
     #[cfg(feature = "hw")]
-    fn decode_item(&self, id: u32) -> RawResult<RgbImage> {
+    fn decode_pixels(&self, id: u32) -> RawResult<RgbImage> {
         let Some(decoder) = rawshift_hwdec::decoder(rawshift_hwdec::HwCodec::Hevc) else {
             return Err(hw_unavailable(
                 "no hardware HEVC decode backend is compiled in or usable at runtime \
@@ -206,7 +216,7 @@ impl HeicFile {
     /// Without the `hw` feature there is no decoder to route to: pixel decode
     /// is honestly unavailable (container/metadata paths above still work).
     #[cfg(not(feature = "hw"))]
-    fn decode_item(&self, _id: u32) -> RawResult<RgbImage> {
+    fn decode_pixels(&self, _id: u32) -> RawResult<RgbImage> {
         Err(hw_unavailable(
             "rawshift was built without the `hw` feature; HEIC pixel decode requires \
              a hardware HEVC decoder (rawshift-hwdec)",
@@ -229,6 +239,60 @@ pub fn heic_hw_decode_available() -> bool {
     #[cfg(not(feature = "hw"))]
     {
         false
+    }
+}
+
+/// The colour space a HEIC file declares for its primary image, without decoding
+/// pixels.
+///
+/// Returns [`ColorDescription::SRGB`] when the file declares nothing, and
+/// [`ColorDescription::UNSPECIFIED`] when it cannot be parsed or its colour space
+/// has no CICP expression.
+#[must_use]
+pub fn probe_heic_color(data: &[u8]) -> ColorDescription {
+    match HeifContainer::parse(data) {
+        Ok(container) => {
+            let image = container.image();
+            item_color(image, image.primary_item().id())
+        }
+        Err(_) => ColorDescription::UNSPECIFIED,
+    }
+}
+
+/// The colour space of one item, from its own `colr` boxes.
+///
+/// An item without one — typically a thumbnail — takes the primary image's.
+/// The samples of an auxiliary image (alpha, depth, gain map) are not colours,
+/// so it stays unspecified unless it carries a `colr` itself.
+fn item_color(image: &HeifImage, id: u32) -> ColorDescription {
+    let item = image.item(id);
+    if let Some(declared) = item.as_ref().and_then(declared_color) {
+        return resolve_color(declared);
+    }
+    if item.is_some_and(|item| item.auxiliary_type().is_some()) {
+        return ColorDescription::UNSPECIFIED;
+    }
+    resolve_color(declared_color(&image.primary_item()).unwrap_or_default())
+}
+
+/// What an item's `colr` boxes declare, if it has any.
+///
+/// An item may carry an ICC profile and an `nclx` pair at once. The profile is
+/// then the colour space, and the pair only names the YCbCr matrix and what a
+/// reader without colour management should assume (ISO/IEC 23008-12 §6.5.5).
+fn declared_color<'a>(item: &HeifItem<'a>) -> Option<ContainerColor<'a>> {
+    if let Some(icc) = item.icc_profile() {
+        return Some(ContainerColor {
+            cicp: None,
+            icc: Some(icc),
+        });
+    }
+    match item.presentation_colour()? {
+        ColourInformation::Nclx(cicp) => Some(ContainerColor {
+            cicp: Some((cicp.color_primaries, cicp.transfer_characteristics)),
+            icc: None,
+        }),
+        _ => None,
     }
 }
 
@@ -671,9 +735,7 @@ mod hw {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gamut_isobmff::{
-        ColourInformation, IsoBmffImage, Item, ItemReference, Property, PropertyKind,
-    };
+    use gamut_isobmff::{IsoBmffImage, Item, ItemReference, Property, PropertyKind};
 
     /// Minimal valid `hvcC`: 23-byte header, 8-bit 4:2:0, lengthSizeMinusOne
     /// = 3 (4-byte NAL length prefixes), no parameter-set arrays.
@@ -864,6 +926,60 @@ mod tests {
             gain.aux_type.as_deref(),
             Some("urn:com:apple:photo:2020:aux:hdrgainmap")
         );
+    }
+
+    /// The synthetic container with the `colr` boxes of `item` replaced.
+    fn with_colr(data: &[u8], item: u32, boxes: Vec<ColourInformation>) -> Vec<u8> {
+        let mut image = IsoBmffImage::parse(data).unwrap();
+        let item = image.items.iter_mut().find(|i| i.id == item).unwrap();
+        item.properties
+            .retain(|p| !matches!(*p.kind, PropertyKind::Colour(_)));
+        item.properties.extend(
+            boxes
+                .into_iter()
+                .map(|colr| Property::new(false, PropertyKind::Colour(colr))),
+        );
+        image.to_bytes().unwrap()
+    }
+
+    fn nclx(color: ColorDescription) -> ColourInformation {
+        let (color_primaries, transfer_characteristics) = color.code_points();
+        ColourInformation::Nclx(gamut_core::Cicp {
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients: 6,
+            full_range: true,
+        })
+    }
+
+    #[test]
+    fn items_report_the_colour_space_of_their_colr_boxes() {
+        let p3 = ColorDescription::DISPLAY_P3;
+        let probe = |boxes| probe_heic_color(&with_colr(&synthetic_heic(), 1, boxes));
+        assert_eq!(probe(vec![nclx(p3)]), p3);
+        assert_eq!(probe(vec![]), ColorDescription::SRGB);
+        // The profile is the colour space, whichever box comes first.
+        let icc = || ColourInformation::UnrestrictedIcc(b"unclassifiable".to_vec());
+        assert_eq!(probe(vec![nclx(p3), icc()]), ColorDescription::UNSPECIFIED);
+        assert_eq!(probe(vec![icc(), nclx(p3)]), ColorDescription::UNSPECIFIED);
+        assert_eq!(
+            probe_heic_color(b"not a container"),
+            ColorDescription::UNSPECIFIED
+        );
+
+        // Neither auxiliary has a `colr` of its own.
+        let mut data = with_colr(&synthetic_heic(), 1, vec![nclx(p3)]);
+        for item in [2, 3, 4] {
+            data = with_colr(&data, item, vec![]);
+        }
+        let file = HeicFile::open(data).unwrap();
+        let color = |kind| {
+            let aux = file.aux_images().iter().find(|a| a.kind == kind).unwrap();
+            item_color(&file.image, aux.item_id)
+        };
+        assert_eq!(color(HeicAuxKind::Thumbnail), p3);
+        assert_eq!(color(HeicAuxKind::DepthMap), ColorDescription::UNSPECIFIED);
+        assert_eq!(color(HeicAuxKind::GainMap), ColorDescription::UNSPECIFIED);
     }
 
     #[test]

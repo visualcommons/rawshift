@@ -84,6 +84,16 @@ All entries below are **breaking**, grouped by area.
 - DNG opcode counts and the shared IFD walk no longer reserve memory, or copy a
   value, more often than the file's own bytes allow.
 
+#### Colour spaces
+
+- A decoded PNG, JPEG, WebP, AVIF, or HEIC is tagged with the colour space its
+  container declares, where every image used to be tagged `SRGB`. The tag comes
+  from the CICP code points, or from an ICC profile for sRGB, Display P3, or
+  BT.2020; a colour space with no CICP expression, such as Adobe RGB, is
+  `UNSPECIFIED`. In AVIF and HEIC a profile outranks the code points beside it.
+  `ImageProbe::color_space` reports the same. GIF, JXL, TIFF, SVG, and PPM are
+  still tagged `SRGB`.
+
 #### Metadata stack
 
 - little_exif → gamut-exif/gamut-icc/gamut-xmp for all EXIF parse/build, ICC

@@ -45,6 +45,8 @@ pub fn decode(data: &[u8], _config: &JpegDecodeConfig) -> RawResult<RgbImage> {
     let decoder = JpegDecoder::new();
     let info = decoder.info(data).map_err(jpeg_err)?;
     if info.components == 4 {
+        // The embedded profile describes the CMYK samples, not the RGB made
+        // from them here, so it does not decide the tag.
         let decoded: ImageBuf<Cmyk8> = decoder.decode_image(data).map_err(jpeg_err)?;
         let dims = decoded.dimensions();
         let samples = decoded
@@ -60,15 +62,37 @@ pub fn decode(data: &[u8], _config: &JpegDecodeConfig) -> RawResult<RgbImage> {
                 ]
             })
             .collect();
-        return RgbImage::new(dims.width(), dims.height(), samples);
+        return RgbImage::with_color(
+            dims.width(),
+            dims.height(),
+            samples,
+            rawshift_image_core::ColorDescription::SRGB,
+        );
     }
     let decoded: ImageBuf<Rgb8> = decoder.decode_image(data).map_err(jpeg_err)?;
     let dims = decoded.dimensions();
-    RgbImage::new(
+    RgbImage::with_color(
         dims.width(),
         dims.height(),
         decoded.as_samples().iter().map(|&v| scale(v)).collect(),
+        probe_color(data),
     )
+}
+
+/// The colour space a JPEG's embedded ICC profile describes, sRGB without one.
+///
+/// Walks the marker segments; no entropy-coded data is decoded.
+#[cfg(feature = "decode")]
+#[must_use]
+pub fn probe_color(data: &[u8]) -> rawshift_image_core::ColorDescription {
+    let icc = gamut_jpeg::JpegDecoder::new()
+        .metadata(data)
+        .ok()
+        .and_then(|meta| meta.icc);
+    rawshift_image_core::resolve_color(rawshift_image_core::ContainerColor {
+        cicp: None,
+        icc: icc.as_deref(),
+    })
 }
 
 #[cfg(feature = "decode")]

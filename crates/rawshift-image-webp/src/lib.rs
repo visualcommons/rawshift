@@ -54,7 +54,28 @@ pub fn decode(data: &[u8], _config: &WebpDecodeConfig) -> RawResult<RgbImage> {
         .iter()
         .map(|&value| u16::from(value) * 257)
         .collect();
-    RgbImage::new(dimensions.width(), dimensions.height(), samples)
+    RgbImage::with_color(
+        dimensions.width(),
+        dimensions.height(),
+        samples,
+        probe_color(data),
+    )
+}
+
+/// The colour space a WebP's embedded ICC profile describes, sRGB without one.
+///
+/// Walks the RIFF chunks; no image data is decoded.
+#[cfg(feature = "decode")]
+#[must_use]
+pub fn probe_color(data: &[u8]) -> rawshift_image_core::ColorDescription {
+    let icc = gamut_webp::WebpDecoder::new()
+        .metadata(data)
+        .ok()
+        .and_then(|meta| meta.icc);
+    rawshift_image_core::resolve_color(rawshift_image_core::ContainerColor {
+        cicp: None,
+        icc: icc.as_deref(),
+    })
 }
 
 #[cfg(feature = "encode")]

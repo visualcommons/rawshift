@@ -53,6 +53,7 @@ pub fn decode(data: &[u8], config: &PngDecodeConfig) -> RawResult<RgbImage> {
         })
     })?;
     let (width, height) = (decoded.header.width, decoded.header.height);
+    let color = declared_color(&decoded.metadata);
     let samples = match decoded.image {
         PngImage::Gray8(image) => image
             .as_samples()
@@ -113,7 +114,32 @@ pub fn decode(data: &[u8], config: &PngDecodeConfig) -> RawResult<RgbImage> {
             }));
         }
     };
-    RgbImage::new(width, height, samples)
+    RgbImage::with_color(width, height, samples, color)
+}
+
+/// The colour space a PNG's `cICP` chunk or, without one, its `iCCP` profile
+/// describes; sRGB with neither.
+///
+/// Reads the chunks and inflates the profile; no image data is decoded.
+/// Returns [`UNSPECIFIED`](rawshift_image_core::ColorDescription::UNSPECIFIED)
+/// for a file whose chunks cannot be read.
+#[cfg(feature = "decode")]
+#[must_use]
+pub fn probe_color(data: &[u8]) -> rawshift_image_core::ColorDescription {
+    match gamut_png::metadata(data) {
+        Ok(png) => declared_color(&png),
+        Err(_) => rawshift_image_core::ColorDescription::UNSPECIFIED,
+    }
+}
+
+#[cfg(feature = "decode")]
+fn declared_color(png: &gamut_png::PngMetadata) -> rawshift_image_core::ColorDescription {
+    rawshift_image_core::resolve_color(rawshift_image_core::ContainerColor {
+        cicp: png
+            .cicp
+            .map(|cicp| (cicp.color_primaries.into(), cicp.transfer_function.into())),
+        icc: png.icc_profile.as_ref().map(|icc| icc.profile.as_slice()),
+    })
 }
 
 #[cfg(feature = "decode")]
