@@ -3,45 +3,65 @@
 Contributor and maintainer guide for `rawshift`. For library design rules see
 [PRINCIPLES.md](PRINCIPLES.md); for test data see [TEST_FIXTURES.md](TEST_FIXTURES.md).
 
-## Building & testing
+## Setup
 
-Development uses the latest stable Rust ([`rust-toolchain.toml`](rust-toolchain.toml)).
-The MSRV is `rust-version` in the workspace `Cargo.toml`; CI's `msrv` job checks it
-with `cargo +<msrv>` against both the committed `Cargo.lock` and a fresh MSRV-aware resolution.
+Development uses the latest stable Rust ([`rust-toolchain.toml`](rust-toolchain.toml)),
+installed by [rustup](https://rustup.rs). [mise](https://mise.jdx.dev) provides the
+other pinned tools and runs every task:
 
 ```sh
-cargo build --workspace
-cargo test  --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all
+mise trust && mise install
+mise run setup   # register the git hooks
 ```
 
-Some features link system libraries and need fixtures; see CI (`.github/workflows/ci.yml`)
-and [TEST_FIXTURES.md](TEST_FIXTURES.md) for the full matrix.
+`rawshift-image/full` builds libjxl from source, which also needs `cmake`, `clang` and
+libclang from the system package manager. See the "Install system libraries" step in
+[`ci.yml`](.github/workflows/ci.yml).
+
+## Gates
+
+Each gate is defined once, as a task in [`mise.toml`](mise.toml). The git hooks
+([`hk.pkl`](hk.pkl)) and CI call the same tasks. `mise tasks` lists them all.
+
+| Tier                    | When                 | Runs                                                                              |
+| ----------------------- | -------------------- | --------------------------------------------------------------------------------- |
+| pre-commit hook         | every commit         | formatting only, fixed and re-staged                                              |
+| pre-push hook           | every push           | format check, and Clippy on default features                                      |
+| `mise run verify`       | before a PR          | Clippy and tests with `rawshift-image/full`                                       |
+| `mise run verify:heavy` | before a release     | MSRV, compile boundaries, docs, Miri, benchmarks, publish rehearsal               |
+
+- Neither hook runs tests or downloads fixtures. `mise run test`, and so `verify`,
+  does both.
+- Builds are capped at four parallel jobs, so that building libjxl fits in about 7 GB of
+  memory. Set `CARGO_BUILD_JOBS` to change it, e.g. `CARGO_BUILD_JOBS=12 mise run verify`.
+- The MSRV is `rust-version` in the workspace `Cargo.toml`. `mise run check:msrv` checks it
+  with `cargo +<msrv>`, against both the committed `Cargo.lock` and a fresh MSRV-aware
+  resolution.
+- `mise run check:publish` needs a clean working tree, because `cargo publish` does.
 
 ## Releasing
 
 Releases are automated with [release-plz](https://release-plz.dev). It reads
-[Conventional Commits](https://www.conventionalcommits.org) on `master`,
-proposes the next version and changelog in a **Release PR**, and on merge
-publishes to crates.io, tags the commit, and cuts a GitHub release.
+[Conventional Commits](https://www.conventionalcommits.org) on `master` and proposes the
+next version and changelog in a **Release PR**. Merging that PR, and nothing else,
+publishes to crates.io, tags the commit, and creates a GitHub release.
 
 ### Model
 
-- **One version, in lockstep.** All four crates (`rawshift`, `rawshift-core`,
-  `rawshift-image`, `rawshift-video`) share a single version via
-  `version.workspace = true` and are released together.
-- **One changelog.** A single root [`CHANGELOG.md`](CHANGELOG.md) aggregates
-  every crate's changes (the `rawshift` facade owns it via `changelog_include`
-  in [`release-plz.toml`](release-plz.toml)). It already contains the `0.1.0`
-  entry; release-plz inserts each new version above it. Commit grouping is
-  release-plz's default — customize it later with a `[changelog]` section in
-  `release-plz.toml` (e.g. to skip merge commits) if desired.
-- **One tag + one release per version:** `vX.Y.Z` (e.g. `v0.1.0`), owned by the
-  facade.
-- **No publish tokens in steady state.** Publishing uses crates.io
-  [Trusted Publishing](https://crates.io/docs/trusted-publishing) (OIDC), so no
-  `CARGO_REGISTRY_TOKEN` secret is stored. The workflow only needs `id-token: write`.
+- **One version, in lockstep.** The workspace has 25 publishable crates: the `rawshift`
+  facade, `rawshift-core`, `rawshift-hwdec`, `rawshift-image`, and 21 `rawshift-image-*`
+  crates. They share one version through `version.workspace = true` and are released
+  together. `rawshift-video` is parked (`publish = false`) and never released.
+- **One changelog.** A single root [`CHANGELOG.md`](CHANGELOG.md) aggregates every crate's
+  changes. The facade owns it through `changelog_include` in
+  [`release-plz.toml`](release-plz.toml), so a new crate must be added to that list.
+- **One tag and one GitHub release per version:** `vX.Y.Z`, owned by the facade.
+- **Only a Release PR merge publishes.** With `release_always = false`, the release job does
+  nothing on any other push to `master`. release-plz recognises its own PRs by their
+  `release-plz-` branch prefix, so never use that prefix for another branch.
+- **No stored publish token.** Publishing uses crates.io
+  [Trusted Publishing](https://crates.io/docs/trusted-publishing) (OIDC). The workflow only
+  needs `id-token: write`.
 
 ### Conventional commits → version bump
 
@@ -60,84 +80,66 @@ the new version.
 ### Steady-state flow
 
 1. Merge conventional-commit PRs into `master` as usual.
-2. The `release-plz-pr` job opens/updates a **Release PR** ("chore: release vX.Y.Z")
-   that bumps `[workspace.package] version` and updates `CHANGELOG.md`.
-3. Review and merge the Release PR.
-4. The `release-plz-release` job publishes the crates (core → image/video →
-   rawshift), pushes the `vX.Y.Z` tag, and creates the GitHub release.
+2. The `release-plz-pr` job opens or updates the **Release PR** ("chore: release vX.Y.Z"),
+   which bumps `[workspace.package] version` and updates `CHANGELOG.md`. It then starts CI
+   on that branch, because GitHub starts none for a branch pushed with the default token.
+3. Check that CI passed on the Release PR's head commit, especially **Package (all
+   publishable crates)**, then merge it.
+4. The `release-plz-release` job publishes the crates in dependency order, pushes the
+   `vX.Y.Z` tag, and creates the GitHub release.
 
-> **Note:** the Release PR is opened with the default `GITHUB_TOKEN`, so CI
-> (`ci.yml`) does **not** run on it. The change is already CI-verified on
-> `master` before the PR is cut. To run CI on Release PRs, switch the workflow
-> to a GitHub App token / PAT via the action's `token:` input.
+The Package job runs `cargo publish --workspace --dry-run`: it packages every crate and
+builds each one from its package. The release job therefore publishes without building again
+(`publish_no_verify`). That keeps 25 publishes inside the 30-minute life of the one
+trusted-publishing token they share.
 
-## One-time setup (bootstrap)
+## One-time setup
 
-crates.io trusted publishing **cannot create a brand-new crate** — a Trusted
-Publisher can only be configured on a crate that already exists. So the very
-first `0.1.0` publish is done manually, once. Everything after is automated.
+In the repository, under Settings → Actions → General → *Workflow permissions*, check
+**"Allow GitHub Actions to create and approve pull requests."**
 
-Do this in order:
+### Adding a crate
 
-1. **Enable PR automation.** Repo → Settings → Actions → General → *Workflow
-   permissions* → check **"Allow GitHub Actions to create and approve pull
-   requests."**
+Trusted Publishing cannot create a crate: a Trusted Publisher can only be configured on a
+crate that already exists. Before the first release that contains a new crate, a maintainer
+publishes it by hand once:
 
-2. **Create a temporary crates.io token** with the `publish-new` and
-   `publish-update` scopes (used only for steps 3–4, then deleted):
-   ```sh
-   cargo login   # paste the token when prompted
-   ```
-
-3. **Publish `0.1.0` manually, in dependency order** (each waits for crates.io
-   to index the previous one):
-   ```sh
-   cargo publish -p rawshift-core
-   cargo publish -p rawshift-image
-   cargo publish -p rawshift-video
-   cargo publish -p rawshift
-   ```
-   Tip: `cargo publish --dry-run -p <crate>` first to catch packaging issues.
-
-4. **Tag the baseline** so release-plz has a starting point for changelog diffs
-   (subsequent tags are created automatically):
-   ```sh
-   git tag v0.1.0
-   git push origin v0.1.0
-   ```
-
-5. **Configure a Trusted Publisher for each of the four crates** on crates.io
-   (crate → Settings → Trusted Publishing → Add GitHub):
+1. Create a crates.io token with the `publish-new` scope and run `cargo login`.
+2. From a scratch directory outside this repository, publish a minimal crate with the new
+   name at version `0.0.0`, so that no real version number is used up. crates.io accepts 5
+   new crates in a burst, then one every 10 minutes.
+3. Configure its Trusted Publisher (crate → Settings → Trusted Publishing → Add GitHub):
    - Repository owner: `visualcommons`
    - Repository name: `rawshift`
    - Workflow filename: `release-plz.yml`
    - Environment: *(leave blank)*
-
-6. **Delete the temporary token** (crates.io → Account Settings → API Tokens,
-   and `cargo logout`). Steady-state publishing no longer needs it.
-
-After this, pushing releasable commits to `master` drives the whole pipeline.
+4. Revoke the token (crates.io → Account Settings → API Tokens) and run `cargo logout`.
+5. Add the crate to `changelog_include` in [`release-plz.toml`](release-plz.toml).
 
 ## Local / manual operations
 
+- **Rehearse the publish:** `mise run check:publish`.
 - **Preview the next release** without touching GitHub (run on a scratch branch):
   ```sh
-  cargo install release-plz   # once
-  release-plz update          # writes version + CHANGELOG.md changes locally
-  git diff                    # inspect, then `git checkout .` to discard
+  mise x release-plz -- release-plz update   # writes version + CHANGELOG.md changes locally
+  git diff                                   # inspect, then `git checkout .` to discard
   ```
-- **Emergency manual publish** (e.g. trusted publishing unavailable): repeat the
-  bootstrap step 3 publish order with a valid token, then tag manually.
+- **Emergency manual publish** (e.g. trusted publishing unavailable): with a token scoped to
+  `publish-update`, run `cargo publish --workspace` on the merged Release PR's commit. Cargo
+  publishes in dependency order. Then push the `vX.Y.Z` tag and create the GitHub release by
+  hand.
 
 ## Troubleshooting
 
-- **Release PR not appearing:** confirm step 1 (PR automation) is enabled and the
+- **Release PR not appearing:** confirm the workflow permission above is enabled and the
   commits since the last tag include a releasable type (`feat`/`fix`/breaking).
-- **`error: crate ... does not exist` on first OIDC publish:** the crate was never
-  bootstrapped — finish the manual `0.1.0` publish (bootstrap step 3) first.
-- **Publish fails mid-way:** crates.io indexing can lag; re-run the
-  `release-plz-release` job — release-plz skips already-published crates and
-  resumes with the rest.
+- **The release job says "current commit is not from a release PR":** expected on every push
+  that is not a Release PR merge.
+- **Publishing a crate fails on authentication or a missing crate:** it was never published
+  by hand, or it has no Trusted Publisher. See [Adding a crate](#adding-a-crate).
+- **Publish fails mid-way:** re-run the failed `release-plz-release` job on the Release PR's
+  merge commit. release-plz skips the crates already published and continues with the rest,
+  and the tag and GitHub release come last because the facade depends on every other crate.
 - **A crate didn't bump with the others:** verify all crates use
   `version.workspace = true`; if a crate still lags, add `version_group = "rawshift"`
   to every `[[package]]` block in [`release-plz.toml`](release-plz.toml).

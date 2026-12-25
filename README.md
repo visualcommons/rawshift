@@ -158,38 +158,29 @@ It is important that development velocity is maintained regardless of project co
 
 ### Setup
 
-Install [lefthook](https://github.com/evilmartians/lefthook) and activate the pre-commit and pre-push hooks:
+Install [mise](https://mise.jdx.dev), then the pinned tools and the git hooks:
 
 ```sh
-# macOS / Homebrew
-brew install lefthook
-
-# Linux (Homebrew on Linux)
-brew install lefthook
-
-# via cargo
-cargo install lefthook
-
-# then install the hooks
-lefthook install
+mise trust && mise install
+mise run setup
 ```
 
-The pre-commit hook runs `cargo fmt --check` and `cargo clippy`.
-The pre-push hook runs the full test suite.
+The pre-commit hook formats the staged code. The pre-push hook checks formatting
+and runs Clippy on default features. Neither runs the tests.
 
 ### Testing
 
 ```sh
-# whole workspace, default features
-cargo test --workspace
+# before a pull request: Clippy and tests with all image formats
+mise run verify
 
-# everything, all image formats
-just test-all
+# whole workspace, default features
+mise run test:default
 ```
 
-Fixture-based integration tests need test data — `just setup-test-data` fetches
-real fixtures and generates synthetic ones. See the `justfile` for the full set
-of recipes (`just build-image`, `just build-video`, `just test-features`, …).
+Both fetch the real fixtures and generate the synthetic ones first. `mise tasks`
+lists every task, and [DEVELOPMENT.md](DEVELOPMENT.md) describes the gate tiers,
+system dependencies, and releases.
 
 ## Sovereignty
 
