@@ -658,7 +658,6 @@ impl EncodeOptions {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any_standard_encode)]
     use super::*;
 
     #[test]
