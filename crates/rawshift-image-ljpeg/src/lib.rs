@@ -632,16 +632,14 @@ impl LjpegDecoder {
     /// Reads `n` bits, up to 16, with those past the end of the data as zeros.
     #[inline]
     fn bits(pump: &mut BitPump, n: u32) -> i32 {
-        // Past the end, the pump leaves bits it has already returned above the
-        // lowest `n`.
-        (pump.get_bits(n) & ((1 << n) - 1)) as i32
+        pump.get_bits(n) as i32
     }
 
     /// Decodes the next Huffman symbol, or `None` for an invalid code.
     #[inline]
     fn huffman_symbol(pump: &mut BitPump, table: &HuffmanTable) -> Option<i32> {
         // Fast path: use 8-bit lookup
-        let peek8 = (pump.peek(8) & 0xFF) as usize;
+        let peek8 = pump.peek(8) as usize;
 
         if peek8 < table.lookup.len() {
             let (symbol, bits) = table.lookup[peek8];

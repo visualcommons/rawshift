@@ -113,7 +113,7 @@ impl<'a> BitPump<'a> {
     /// * `n` - Number of bits to peek (0-32)
     ///
     /// # Returns
-    /// The next `n` bits as a u32.
+    /// The next `n` bits as a u32, with those past the end of the data as zeros.
     #[inline]
     pub fn peek(&mut self, n: u32) -> u32 {
         if n == 0 {
@@ -124,8 +124,10 @@ impl<'a> BitPump<'a> {
             self.fill();
         }
         if self.bits_left < n {
-            // Not enough data - return what we have padded with zeros
-            return (self.bits as u32) << (n - self.bits_left);
+            // Not enough data - return what we have padded with zeros. The buffer
+            // still holds consumed bits above the lowest `bits_left`.
+            let left = self.bits & ((1u64 << self.bits_left) - 1);
+            return (left << (n - self.bits_left)) as u32;
         }
         ((self.bits >> (self.bits_left - n)) & ((1u64 << n) - 1)) as u32
     }
@@ -154,7 +156,7 @@ impl<'a> BitPump<'a> {
     /// * `n` - Number of bits to read (0-32)
     ///
     /// # Returns
-    /// The next `n` bits as a u32.
+    /// The next `n` bits as a u32, with those past the end of the data as zeros.
     #[inline]
     pub fn get_bits(&mut self, n: u32) -> u32 {
         let val = self.peek(n);
@@ -208,6 +210,42 @@ mod tests {
         assert!(!pump.overrun());
         pump.get_bits(1);
         assert!(pump.overrun());
+    }
+
+    /// Every read of 1 to 32 bits, after every count of bits already consumed.
+    /// The data is mostly ones, so a consumed bit that is returned again shows.
+    #[test]
+    fn test_bit_pump_pads_short_reads_with_zeros() {
+        let data = [0xFE; 5];
+        // The 40 bits of data, then 32 zeros.
+        let padded = 0xFE_FEFE_FEFEu128 << 32;
+        for consumed in 0..=40 {
+            for n in 1..=32 {
+                let mut pump = BitPump::new(&data);
+                for _ in 0..consumed {
+                    pump.consume(1);
+                }
+                let expected = (padded >> (72 - consumed - n)) & ((1 << n) - 1);
+                assert_eq!(
+                    u128::from(pump.peek(n)),
+                    expected,
+                    "{n} bits after {consumed}"
+                );
+                assert_eq!(
+                    u128::from(pump.get_bits(n)),
+                    expected,
+                    "{n} bits after {consumed}"
+                );
+                assert_eq!(pump.overrun(), consumed + n > 40);
+            }
+        }
+    }
+
+    #[test]
+    fn test_bit_pump_empty_data_reads_zeros() {
+        for n in 0..=32 {
+            assert_eq!(BitPump::new(&[]).get_bits(n), 0, "{n} bits");
+        }
     }
 
     #[test]
