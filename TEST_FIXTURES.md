@@ -20,14 +20,10 @@ and XMP metadata embedded. The HEIC fixture is generated with external tools
 (`heif-enc`, see `tests/heic_hw_decode.rs` module docs) because rawshift is
 deliberately HEIC decode-only.
 
-> **Post-gamut-migration note:** the standard-format encoders are now gamut
-> backends (gamut-jpeg, gamut-png, gamut-avif, gamut-jxl — replacing
-> zune-jpeg/jpegli, the `png`/zune-png stack, ravif/libaom, and the libjxl
-> glue; HEIC dropped libheif for gamut-heic + rawshift-hwdec). Encoded bytes
-> differ from pre-migration outputs, so locally generated fixtures from
-> before the migration are stale — re-run `mise run fixtures:generate` to
-> refresh them. `expected.json` ground truth
-> is byte-format-independent and remains valid.
+> **After a gamut update:** the JPEG, PNG, WebP, TIFF, AVIF, and JXL fixtures are
+> written by gamut encoders, whose output bytes change between releases. Re-run
+> `mise run fixtures:generate` to refresh them. The `expected.json` ground truth
+> does not depend on the encoded bytes and stays valid.
 
 ---
 
@@ -141,7 +137,9 @@ Formats with metadata (JPEG, PNG, WebP, AVIF) include a `metadata` block:
 }
 ```
 
-Formats without metadata support (GIF, SVG, TIFF) omit the `metadata` block.
+The GIF and SVG fixtures omit the `metadata` block because rawshift reads no
+metadata from those formats. The TIFF and JXL ones omit it because the generator
+does not write it (see [Metadata coverage gaps](#metadata-coverage-gaps)).
 
 ---
 
@@ -241,12 +239,12 @@ opens is logged as `opened fixture <path>`.
 ### Metadata coverage gaps
 - [ ] IPTC metadata — read from TIFF only, as raw bytes (`iptc_raw`); no other
       format reads it, and no encoder writes it
-- [ ] ICC profile round-trip — `export_format_tests` reads a source profile back
-      byte for byte from PNG, JPEG, WebP, AVIF, and JXL; TIFF embeds only an sRGB
-      profile
+- [ ] EXIF and XMP from JXL — rawshift reads only the ICC profile of a JXL.
+      gamut-jxl 1.0 can read the `Exif` and `xml ` boxes
+      (`JxlDecoder::metadata`), but rawshift does not call it yet
 - [ ] XMP round-trip — tests read the packet back from AVIF, JPEG, TIFF, and
       WebP (WebP only that one is present); the PNG export test only looks for the
-      written chunk, and JXL metadata is not read at all
+      written chunk
 - [ ] Custom ICC profiles — tests decode Adobe RGB and Display P3 profiles, but
       they are built by gamut-icc or by hand; no camera or phone file is used
 - [ ] Metadata loss detection — no tests verify what metadata is lost per format

@@ -72,8 +72,8 @@ pub enum RawError {
     /// Error surfaced by a gamut primitive (buffer/dimension validation,
     /// codec-independent invariants).
     ///
-    /// `context` names the rawshift operation that invoked gamut, since the
-    /// upstream error alone rarely identifies the call site.
+    /// `context` names the rawshift operation that invoked gamut. `source` says
+    /// where gamut failed: its `origin`, `byte_offset`, and `detail`, where known.
     #[error("{context}: {source}")]
     Gamut {
         /// The rawshift operation that invoked gamut.

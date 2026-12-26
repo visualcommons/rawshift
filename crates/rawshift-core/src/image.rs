@@ -3,8 +3,8 @@
 //! This module defines the fundamental structures for representing image
 //! dimensions, coordinates, and raw sensor data. Pixel dimensions are gamut's
 //! [`Dimensions`]; the sensor-specific vocabulary ([`RawImage`],
-//! [`CfaPattern`], [`XTransPattern`]) is rawshift's own — a Bayer/X-Trans
-//! mosaic has no gamut equivalent.
+//! [`CfaPattern`], [`XTransPattern`]) is rawshift's own, because gamut models a
+//! sensor mosaic only as the contents of a DNG (`gamut_dng::RawImage`).
 
 /// Image dimensions in pixels (re-exported from `gamut-core`).
 ///

@@ -17,7 +17,7 @@ Image processing is messy and no single library could do it all (e.g., accurate 
 rawshift is both a wrapper for image and video encoding/decoding needs, as well as implementations for various (often proprietary) RAW formats validated against specific camera bodies.
 
 The key priorities in order are:
-- **Porting and stabilizing capabilities into Rust:** A number of formats (e.g. HEIF, AV1) still depend on C/C++ libraries that are much more mature and battle-tested. It is unreasonable to port them in the short term and it is equally important to actively avoid implementations that are vibe-coded or that have dubious code licensing. The goal is to eventually support portable Rust equivalents that have the same features and performance characteristics of the benchmark implementations.
+- **Porting and stabilizing capabilities into Rust:** Most codecs, AV1 still images included, are now pure Rust through [gamut](https://github.com/visualcommons/gamut). JPEG XL encoding still wraps the reference C++ library, and HEVC (HEIC) pixels are decoded only by platform hardware decoders. It is unreasonable to port everything in the short term and it is equally important to actively avoid implementations that are vibe-coded or that have dubious code licensing. The goal is to eventually support portable Rust equivalents that have the same features and performance characteristics of the benchmark implementations.
 - **Output Quality:** Porting to Rust expands our test coverage and allows us to contribute to dependent libraries for feature parity. We validate these improvements by testing decoding against our camera database and encoding against our user base.
 - **Performance:** Given mature and feature-complete libraries, we optimize the cost of common operations for various tasks end-to-end (e.g. format transcoding, metadata modification)
 
@@ -98,8 +98,8 @@ There is no `video` feature: video is parked for v1 (see [Video](#video)).
 The facade does **not** re-export per-format flags. Cargo cannot forward a child
 crate's features, so re-listing them would be duplicated, rot-prone state — and
 a build that wants only video should never have to reason about image flags. For
-fine-grained control (individual formats, alternative codec backends) depend
-on `rawshift-image` directly.
+fine-grained control over individual formats, depend on `rawshift-image`
+directly.
 
 ### Per-crate feature systems
 
@@ -117,7 +117,9 @@ them here would duplicate state that drifts. See each crate's README:
 
 *A device is officially supported if we have thoroughly tested compatibility for it.*
 
-> Compatibility is verified against the **default decoder implementation** for each format (the named library for that format in the [`rawshift-image` support table](./crates/rawshift-image/README.md#format-support)). Non-default implementations selected via implementation feature flags are not covered by this list.
+> Compatibility is verified against the decoder named for each format in the [`rawshift-image` support table](./crates/rawshift-image/README.md#format-support).
+
+> This list predates v0.2.0, which replaced most decoders. What v0.2.0 was tested on is in [docs/SUPPORT.md](./docs/SUPPORT.md#what-v020-was-tested-on); a revised list is [#88](https://github.com/visualcommons/rawshift/issues/88).
 
 > The **Image Formats** column lists formats with verified decode support. The **Video Formats** column lists formats produced by the device that are on the [video roadmap](#video) — these are not yet implemented or verified.
 
@@ -147,7 +149,7 @@ The workspace dependency table is the single point where upstream behaviour ente
    `cargo test -p rawshift-image --features full` must pass, including
    fixture-driven tests. Do not use workspace-wide `--all-features`: it
    deliberately enables mutually exclusive platform hardware backends.
-4. **Full benchmark run.** Run the criterion benches (`decode`, `demosaic`, `pipeline`) against the pre-update baseline. Unexplained regressions block the update.
+4. **Full benchmark run.** Run the criterion benches (`decode`, `demosaic`, `pipeline`) before and after the update on one idle machine, as [docs/BENCHMARKS.md](docs/BENCHMARKS.md) describes. Unexplained regressions block the update.
 5. **CHANGELOG note.** Any behavioural change — decoder output bytes, error variants, metadata round-trip fidelity — gets a `CHANGELOG.md` entry. A pure no-op update is recorded as such.
 
 Crates are added to `[workspace.dependencies]` **lazily**, as each migration issue starts consuming one, so the dependency list stays an accurate record of what rawshift actually uses.

@@ -7,8 +7,8 @@ This crate carries the full per-format feature system described below. Most
 consumers should depend on the [`rawshift`](https://crates.io/crates/rawshift)
 facade (which re-exports this crate behind a coarse `image` feature) rather than
 depending on `rawshift-image` directly. Depend on this crate directly only when
-you need fine-grained control — individual formats, alternative codec backends,
-or an explicit hardware-decode backend pin (`hw-*`).
+you need fine-grained control — individual formats, or an explicit
+hardware-decode backend pin (`hw-*`).
 
 Format implementations live in independently publishable `rawshift-image-*`
 leaf crates. This crate is the compatibility aggregator: its existing features
@@ -33,8 +33,8 @@ types and `FormatSniffer`/`ImageDecoder`/`ImageEncoder` contracts from
 | WebP         | [gamut-webp](https://github.com/visualcommons/gamut) (Stable)                             | [gamut-webp](https://github.com/visualcommons/gamut) (Stable)                                      | Pure Rust VP8/VP8L; EXIF/XMP/ICC metadata in both directions. |
 | GIF          | [gif](https://github.com/image-rs/image-gif) (Stable)                                    | Not planned                                                                                      | Permanent exception to the gamut migration (AGENTS.md). |
 | TIFF         | [gamut-tiff](https://github.com/visualcommons/gamut) (Stable)                              | [gamut-tiff](https://github.com/visualcommons/gamut) (Stable)                                      | Pure Rust. Decode: first page, 1/8/16-bit grey, RGB, palette, and CMYK; uncompressed, PackBits, LZW, Deflate, and CCITT. 32-bit, floating-point, planar, YCbCr, and JPEG-compressed pages are unsupported. Encode: 8/16-bit RGB, Deflate by default. EXIF/XMP/ICC both ways. |
-| JXL          | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                               | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                                       | Decode is pure Rust (jxl-rs); encode wraps the reference libjxl, cmake-built and statically linked by gamut-jxl-sys. |
-| AVIF         | [gamut-avif](https://github.com/visualcommons/gamut), with [rawshift-hwdec](../rawshift-hwdec) hardware AV1 tried first under `hw` (Functional) | [gamut-avif](https://github.com/visualcommons/gamut) (Functional)                                  | Pure Rust, no system AV1 library. Decode: 8/10/12-bit, 4:2:0 and 4:4:4, in software on every target; with `hw`/`hw-*`, AV1 Profile 0 goes to the hardware decoder first. The software decoder refuses streams that use intra block copy or film grain. Encode: 8-bit RGB, lossless (4:4:4) or lossy (4:2:0) AV1 intra; 10/12-bit encode is [rawshift#13](https://github.com/visualcommons/rawshift/issues/13). |
+| JXL          | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                               | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                                       | Decode is pure Rust (jxl-rs) and reads the ICC profile, but not yet EXIF or XMP; encode wraps the reference libjxl, cmake-built and statically linked by gamut-jxl-sys, and can repack a JPEG losslessly (`recompress_jpeg`). |
+| AVIF         | [gamut-avif](https://github.com/visualcommons/gamut), with [rawshift-hwdec](../rawshift-hwdec) hardware AV1 tried first under `hw` (Functional) | [gamut-avif](https://github.com/visualcommons/gamut) (Functional)                                  | Pure Rust, no system AV1 library. Decode: 8/10/12-bit, 4:2:0 and 4:4:4, in software on every target; with `hw`/`hw-*`, AV1 Profile 0 goes to the hardware decoder first. The software decoder refuses streams that use intra block copy or film grain. An image whose only colour box is an ICC profile does not decode yet ([#93](https://github.com/visualcommons/rawshift/issues/93)). Encode: 8-bit (default), 10-bit, or 12-bit RGB, lossless (4:4:4) or lossy (4:2:0) AV1 intra. |
 | HEIC         | [gamut-heic](https://github.com/visualcommons/gamut) container/pipeline + [rawshift-hwdec](../rawshift-hwdec) hardware HEVC (Functional) | Not planned                                                                                      | Requires `heic` feature. Container, metadata, and auxiliary enumeration always work; pixel decode needs a hardware HEVC backend (`hw`/`hw-*`) and reports `HwDecoderUnavailable` without one. |
 | SVG          | [resvg/tiny-skia](https://github.com/linebender/resvg) (Functional)                      | Not planned                                                                                      | Permanent exception to the gamut migration (AGENTS.md). |
 | PPM          | [zune-ppm](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-ppm) (Functional) | Not planned                                                                                    | Netpbm family: P5, P6, P7, PFM. Permanent exception to the gamut migration (AGENTS.md). |
@@ -75,8 +75,7 @@ layer has collapsed to three retained aliases — the permanent exceptions
      and pulls it directly, with no tier-4 layer below it. (`jxl-encode` wraps
      the reference libjxl, which `gamut-jxl-sys` cmake-builds and links
      statically — it needs cmake and a C++ toolchain. `avif-encode` is pure
-     Rust: 8-bit RGB, lossless or lossy AV1 intra; 10/12-bit AVIF encode is
-     [rawshift#13](https://github.com/visualcommons/rawshift/issues/13).
+     Rust: 8-, 10-, or 12-bit RGB, lossless or lossy AV1 intra.
      `avif-decode` is pure Rust and needs no `hw` flag; `heic-decode` reads
      containers and metadata on its own, and its pixel decode needs a hardware
      HEVC backend — see the `hw` flags under tier 5.)

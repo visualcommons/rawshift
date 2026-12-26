@@ -27,7 +27,7 @@ rawshift/                      facade — features: image (default), serde, hw, 
 ## rawshift-core
 
 Charter: only types needed by both image and (future) video.
-Modules: `geometry`, `sensor`, `color`, `codec`, `metadata`.
+Modules: `image` (geometry and sensor types), `color`, `codec`, `metadata`.
 
 | Type | v1 disposition |
 | --- | --- |
@@ -36,17 +36,16 @@ Modules: `geometry`, `sensor`, `color`, `codec`, `metadata`.
 | `RawImage`(+Builder), `CfaPattern`, `XTransPattern`, `white_level_from_bit_depth` | kept unchanged (sensor domain); bridge to `gamut_dng` types lives in rawshift-image |
 | `RgbImage` | deleted from rawshift-core → rawshift-image-core wrapper over `ImageBuf<Rgb16>` |
 | `pixel.rs` (`Sample`/`FromF32`/`Rgb<S>`/`Rgba<S>`) | deleted → re-export gamut-core `Sample`/`Pixel` markers; f32 stays transform-internal scratch |
-| `ColorSpace` | deleted → new `ColorDescription` (CICP primaries+transfer pair; consts `SRGB`, `LINEAR_SRGB` (pipeline working space), `DISPLAY_P3`, `REC2020`, `UNSPECIFIED`; ICC-authoritative spaces such as Adobe RGB map to `UNSPECIFIED` with the preserved ICC profile as the authority); manual serde via CICP code points until gamut derives land |
-| `BitDepth` | deleted → re-export `gamut_color::BitDepth` (gated on upstream adding `Sixteen`) |
+| `ColorSpace` | deleted → new `ColorDescription` (CICP primaries+transfer pair; consts `SRGB`, `LINEAR_SRGB` (pipeline working space), `DISPLAY_P3`, `REC2020`, `UNSPECIFIED`; ICC-authoritative spaces such as Adobe RGB map to `UNSPECIFIED` with the preserved ICC profile as the authority); manual serde via CICP code points, because gamut's own derives write variant names |
+| `BitDepth` | deleted → re-export `gamut_color::BitDepth` |
 | `CodecId`/`CodecInfo`/`CodecDirection`, `MetadataEmbedOptions` | kept (no gamut equivalent; video-shared / policy layer) |
 | `ImageMetadata` + typed structs + `extra` table, `MetadataValue/Key/Namespace/Entry`, `URational`/`SRational` | kept — camera color science is rawshift's domain; gamut-metadata is the carrier; bridge `to_gamut`/`from_gamut` in rawshift-image |
 | `MetadataExtractor` | kept, renamed `ExtractMetadata` (collision with gamut trait) |
 | `IccProfile` | deleted → gamut-icc profile type (full ICC.1:2022) |
 
 Root re-exports: gamut-core (`Dimensions, ImageBuf, ImageRef, Sample, Pixel,
-ColorModel`, pixel markers) and gamut-color (`ColourPrimaries,
-TransferCharacteristics, MatrixCoefficients, ColorRange, BitDepth,
-ChromaSubsampling`).
+ColorModel`, pixel markers) and gamut-color (`ColorPrimaries,
+TransferCharacteristics, BitDepth`).
 
 ## High-level image API
 
@@ -66,14 +65,16 @@ pub struct RgbImage { buf: ImageBuf<Rgb16>, color: ColorDescription,
   image is tagged from its CICP code points or ICC profile, `UNSPECIFIED` where
   CICP cannot express it, with the ICC preserved in metadata. JXL is also
   `UNSPECIFIED` where it has no profile, because gamut-jxl does not report its
-  structured colour encodings. GIF, SVG, and PPM are tagged sRGB. `decode_jxl_partial` dropped until gamut-jxl supports truncated
-  streams.
+  structured colour encodings (gamut#1388). GIF, SVG, and PPM are tagged sRGB.
+  `decode_jxl_partial` is gone: gamut-jxl 1.0 decodes truncated streams
+  (`JxlDecoder::decode_partial`), but rawshift has no API for it yet.
 - Encode: `encode_rgb_image{,_to_vec,_to_writer}(image, metadata, …, options)`.
-- RAW: `RawFile<R>::{open, format, metadata, thumbnail, decode_raw, process,
-  export, is_linear_raw_dng}`; `ProcessingOptions` unchanged.
+- RAW: `RawFile<R>::{open, open_as, format, metadata, thumbnail, decode_raw,
+  process, export, is_linear_raw_dng}`; `ProcessingOptions` unchanged.
 - Working format: u16 interleaved end-to-end; f32 transform-internal only.
-- Errors: `RawError` gains `Gamut { context, source: gamut_core::Error }` and
-  `HwDecoderUnavailable { codec, reason }`; backend-specific variants deleted.
+- Errors: `RawError` gains `Gamut { context, source: gamut_core::Error }`,
+  `HwDecoderUnavailable { codec, reason }`, `LimitExceeded { context, reason }`,
+  and `FormatMismatch { expected, found }`; backend-specific variants deleted.
 - Registry: `available_decoders/encoders()` report the compiled backends with
   hand-maintained pinned versions. The HEIC entry reports the
   container/pipeline decoder (always compiled with the feature); whether the
@@ -94,7 +95,7 @@ rawshift-owned mirrors of committed gamut knobs; see the tables below.
 | `Png` | `max_width`, `max_height`, `max_image_bytes`, `max_metadata_bytes` (all None = gamut defaults; hostile-input resource guards) |
 | `Svg` | `dpi: f32` (96.0) |
 | `Avif`, `Heic`, `Tiff` | `limits: DecodeLimits` (gamut defaults: 32768 pixels per side, 2^28 pixels, no byte budget) |
-| `Jpeg`, `WebP`, `Jxl`, `Gif`, `Ppm` | — (empty config types reserved for future knobs; JPEG decode resource guards are an upstream ask, gamut#306) |
+| `Jpeg`, `WebP`, `Jxl`, `Gif`, `Ppm` | — (empty config types reserved for future knobs. JPEG, WebP, and JXL decode under gamut's default limits; rawshift does not expose their `with_limits` yet) |
 
 ### EncodeOptions
 
@@ -103,29 +104,30 @@ rawshift-owned mirrors of committed gamut knobs; see the tables below.
 | `Png` | `common`, `compression` (Default), `filter` (MinSumAbs), `auto_reduce` (false) |
 | `Jpeg` | `common`, `quality: u8` (90), `subsampling` (4:2:0), `progressive` (false), `restart_interval: u16` (0), `density` (1:1 aspect ratio) |
 | `WebP` | `common`, `mode` (Lossy), `quality: u8` (75, lossy only) |
-| `Avif` | `common`, `lossless: bool` (true), `quality: u8` (80, lossy only); 10/12-bit output is rawshift#13 |
+| `Avif` | `common`, `lossless: bool` (true), `quality: u8` (80, lossy only); `common.bit_depth` of `Ten` or `Twelve` codes that depth, `Eight` and `Sixteen` code 8 bits |
 | `Jxl` | `common`, `lossless: bool` (true), `distance: f32` (1.0), `effort: u8` (7), `use_container` (false), `coded_bit_depth` (None) |
 | `Tiff` | `common`, `compression` (Deflate; or `Lzw`, `PackBits`, `None`) |
-| `Dng` | `software`, `embed_exif` (true), `embed_gps` (own config shape; LinearRaw 16-bit uncompressed) |
+| `Dng` | `software`, `embed_exif`, `embed_gps`, `c2pa_reserve` (own config shape; LinearRaw 16-bit uncompressed). `software` and `embed_gps` have no effect yet |
 
 `CommonEncodeOptions { metadata: MetadataEmbedOptions (all true), bit_depth:
-BitDepth (Sixteen where supported) }`.
+BitDepth (Sixteen where supported), c2pa_reserve: Option<usize> (None) }`.
 
 ## Format capability matrix
 
 | Format | Decode | Encode | Backend |
 | --- | --- | --- | --- |
-| JPEG | ✅ | ✅ | gamut JPEG (upstream #28) |
-| PNG | ✅ | ✅ | gamut-png (decoder upstream) |
+| JPEG | ✅ | ✅ | gamut-jpeg |
+| PNG | ✅ | ✅ | gamut-png |
 | WebP | ✅ | ✅ | gamut-webp (pure Rust VP8/VP8L) |
 | JXL | ✅ (pure Rust) | ✅ (libjxl via gamut-jxl-sys) | gamut-jxl |
 | TIFF | ✅ (1/8/16-bit) | ✅ (8/16-bit RGB) | gamut-tiff |
-| AVIF | ✅ software, hardware first under `hw` | ✅ (Rgb8, lossless or lossy; 10/12-bit is rawshift#13) | gamut-avif, plus rawshift-hwdec AV1 under `hw` |
+| AVIF | ✅ software, hardware first under `hw` | ✅ (8/10/12-bit RGB, lossless or lossy) | gamut-avif, plus rawshift-hwdec AV1 under `hw` |
 | HEIC | ✅ hardware | — | gamut-heic container + rawshift-hwdec HEVC |
 | DNG | ✅ | ✅ | gamut-dng |
 | GIF / SVG / PPM | ✅ | — | `gif` / `resvg` / `zune-ppm` (permanent exceptions) |
 | APV | detect-only | — | magic bytes |
-| ARW / CR2 / CR3 / CRW / NEF / RAF | ✅ (in-repo) | — | gamut-ifd / gamut-isobmff engines + rawshift tag catalogue (CRW: in-repo CIFF) |
+| ARW / CR2 / NEF / RAF | ✅ (in-repo; the storage variants in [SUPPORT.md](./SUPPORT.md#limits-and-refusals)) | — | gamut-ifd engine + rawshift tag catalogue |
+| CR3 / CRW | metadata only | — | gamut-isobmff + gamut-ifd (CR3); in-repo CIFF reader (CRW) |
 
 ## Feature flags & compile boundaries
 
@@ -165,7 +167,8 @@ pub enum HwCodec  { Hevc, Av1 }
 pub enum HwBackend { VideoToolbox, Vaapi, MediaCodec }
 pub enum CodecConfig<'a> { Hvcc(&'a [u8]), Av1c(&'a [u8]) } // variant implies the codec
 pub struct StillDecodeRequest<'a> { config: CodecConfig<'a>,
-    payload /* NAL units | OBUs */, width, height, bit_depth, chroma /* advisory */ }
+    payload /* NAL units | OBUs */, width, height, bit_depth, chroma /* advisory */,
+    limits: DecodeLimits }
 pub struct DecodedFrame { /* validated: format (Nv12|P010|I420|I010), width,
     height, bit_depth, range, planes — constructed via DecodedFrame::new only */ }
 pub trait HwStillDecoder: Send { fn decode_still(&mut self, req: &StillDecodeRequest<'_>) -> Result<DecodedFrame, HwDecodeError>; }
@@ -174,10 +177,10 @@ pub fn backend() -> Option<HwBackend>;
 pub fn available_codecs() -> &'static [HwCodec];
 ```
 
-- HEIC: gamut-heic parses the container (landed upstream in #238) → hwdec
+- HEIC: gamut-heic parses the container → hwdec
   decodes items → tile stitch + irot/imir/clap in safe Rust → YCbCr→RGB via
   gamut-color CICP → `RgbImage`.
-- AVIF: same pipeline (landed upstream in gamut#250): gamut-avif parses the
+- AVIF: same pipeline: gamut-avif parses the
   container → hwdec decodes items via av1C + OBU payload, or gamut's software
   AV1 decoder where no hardware takes them → grid stitch + alpha merge +
   irot/imir/clap in gamut-avif → `RgbImage`.
@@ -191,10 +194,9 @@ The binrw `tiff/` module (public `TiffParser`/`TiffWriter`/`TiffValue`) is
 deleted along with the `binrw` dependency. ARW/CR2/NEF (+ RAF metadata) are
 built on `gamut_ifd`; CR3 box walking is gamut-isobmff's; CRW keeps its
 CIFF reader; DNG moves wholesale to gamut-dng. rawshift keeps a private
-vendor tag catalogue (Sony SR2, Nikon maker, DNG tags). The swap is gated on
-upstream capability (RAW-grade parsing) **and** `chore`-labeled hardening
-verification (bounds/cycle checks, byte completeness, fuzz coverage) matching
-the current parser's guarantees.
+vendor tag catalogue (Sony SR2, Nikon maker, DNG tags). The swap waited for
+gamut to parse camera files and to be hardened against hostile ones (gamut#262
+and gamut#264, both closed).
 
 ## Dependencies deleted
 

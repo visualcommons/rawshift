@@ -30,12 +30,16 @@
 //!
 //! ## Supported Formats
 //!
-//! ### RAW Formats (full pipeline)
+//! ### RAW Formats
+//!
+//! ARW and DNG are tested on camera files. CR2, NEF, and RAF decode only the
+//! storage variants listed in `docs/SUPPORT.md`, and are tested on synthetic
+//! files only.
 //! - Sony ARW (lossless, uncompressed, and lossy ARW 2; not ARW 1, ARW 6, M/S
 //!   sizes, or pixel shift)
 //! - Adobe DNG (v1.7, including Apple ProRAW)
 //! - Canon CR2
-//! - Canon CR3 (metadata + format detection; pixel decode pending CRX codec)
+//! - Canon CR3 and CRW (metadata only)
 //! - Nikon NEF
 //! - Fujifilm RAF
 //!

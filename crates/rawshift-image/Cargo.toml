@@ -108,8 +108,7 @@ gif            = { version = "0.13",   optional = true }
 clap = { version = "4.5", features = ["derive"] }
 criterion = { version = "0.5", features = ["html_reports"] }
 eyre = "0.6.12"
-# dng_check exercises the gamut-ifd tree directly (structural DNG assertions
-# feeding visualcommons/gamut#174).
+# dng_check exercises the gamut-ifd tree directly (structural DNG assertions).
 gamut-ifd = { workspace = true, features = ["bigtiff"] }
 # export_format_tests reads back the ICC profile gamut-jxl embeds in the JXL
 # codestream (`JxlDecoder::embedded_icc_profile`) — a box-scan cannot see it.

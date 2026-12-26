@@ -7,12 +7,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-v1 is the gamut migration release: rawshift's generic ground — image
-primitives, colour, containers, metadata, and the migrated codecs — now comes
-from the published [gamut](https://github.com/visualcommons/gamut) crates.
-**Release shape:** v1 is publishable to crates.io now that every direct gamut
-dependency is a registry package. 0.x source compatibility is a non-goal (see
-`docs/V1_DESIGN.md`).
+### About v0.2.0
+
+rawshift's generic ground — image primitives, colour, containers, metadata, and
+most codecs — now comes from the published
+[gamut](https://github.com/visualcommons/gamut) crates, in their 2026-12-25
+release. Much of the public API changed, and source compatibility with 0.1 was not
+a goal.
+
+**New**
+
+- AVIF decodes in software on every target, at 8, 10, and 12 bits, and encodes at
+  the same depths.
+- Uncompressed and lossy Sony ARW files decode, and the lens correction arrays of
+  an ARW are readable.
+- A JPEG can be repacked as JPEG XL without loss, and TIFF can be written.
+- Images keep the colour space of their file through decode and encode. Display P3
+  and BT.2020 convert to sRGB.
+- Untrusted RAW, TIFF, AVIF, and HEIC files can be held to a memory budget.
+- C2PA manifest stores can be read, and space can be reserved for a signer.
+- Every image format is its own crate, `rawshift-image-*`.
+
+**Changes most callers will meet.** The sections below have the details.
+
+- `Size` is now `Dimensions`, which cannot be zero. `ColorSpace` is now
+  `ColorDescription`, and `RgbImage` has accessors instead of public fields.
+- `DecodeOptions` and `EncodeOptions` name formats, not libraries.
+- A decoded image is no longer always tagged `SRGB`. An encoder no longer always
+  embeds an sRGB profile.
+- `Demosaic::demosaic` returns a `Result`.
+- The `ImageDecoder` options of ARW, CR2, NEF, and RAF are `DecodeLimits`, and those
+  of AVIF, HEIC, and DNG are config types that hold one. In earlier commits on
+  `master` they were `()`.
+- `RawError` has the new variants `Gamut`, `HwDecoderUnavailable`,
+  `LimitExceeded`, and `FormatMismatch`. A file this build cannot decode is
+  `Unsupported`, where several cases used to read as a malformed file.
+- 2-, 4-, and 32-bit, floating-point, planar, YCbCr, and JPEG-compressed TIFFs are
+  `Unsupported`.
+- `ImageMetadata`, `ArwMetadata`, `CommonEncodeOptions`, and `DngEncodeConfig` have
+  new public fields. Code that lists every field has to add them.
+- HEIC pixels need a hardware HEVC decoder. libheif is gone.
+
+**Speed.** See `docs/BENCHMARKS.md` for measurements before and after the gamut
+upgrade.
+
+**Not verified**
+
+- HEIC pixel decode and every hardware decoder (VAAPI): no GPU was available. The
+  containers, metadata, and the code around the decoders are tested.
+  VideoToolbox and MediaCodec have no implementation yet.
+- CR2, CR3, CRW, NEF, and RAF: tested on synthetic files only
+  ([#88](https://github.com/visualcommons/rawshift/issues/88)).
+- C2PA stores written by a real signer.
+
+**Known limits**
+
+- An AVIF or HEIC whose only colour box is an ICC profile does not decode
+  ([#93](https://github.com/visualcommons/rawshift/issues/93)).
+- A JPEG XL without an ICC profile is tagged `UNSPECIFIED`
+  ([#111](https://github.com/visualcommons/rawshift/issues/111)).
 
 ### Changed
 
@@ -40,15 +93,16 @@ All entries below are **breaking**, grouped by area.
   (ICC-authoritative spaces map to `UNSPECIFIED`; the preserved ICC profile
   is the authority); `MetadataExtractor` → `ExtractMetadata` (rename, same
   contract).
-- `RgbImage` moved from rawshift-core to rawshift-image as a validated
+- `RgbImage` moved from rawshift-core to rawshift-image-core (re-exported by
+  rawshift-image) as a validated
   wrapper over `gamut_core::ImageBuf<Rgb16>` carrying `ColorDescription`,
   baseline exposure, and default crop. The public `data` field becomes
   `data()`/`data_mut()`; construction is fallible (`new`/`with_color` enforce
   `len == w*h*3`); the mutate-then-`set_size` two-step is replaced by the
   atomic validated `replace_data`.
 - New error surface: `RawError::Gamut { context, source: gamut_core::Error }`
-  names the rawshift operation that invoked gamut (structured upstream
-  context is gamut#254), and `RawError::HwDecoderUnavailable { codec, reason }`
+  names the rawshift operation that invoked gamut (the source error carries
+  gamut's own context), and `RawError::HwDecoderUnavailable { codec, reason }`
   reports missing hardware decode. Backend-specific error variants
   (`EncodeError::Jpeg`/`Jpegli`/`Jxl`) are gone.
 
@@ -184,7 +238,7 @@ All entries below are **breaking**, grouped by area.
   `EncodeOptions::Jpeg(JpegEncodeConfig)` (quality, subsampling, progressive,
   restart interval, JFIF density). Codec id `jpeg/gamut`. Quality `0` no
   longer remaps to 90; default subsampling is 4:2:0. jpegli perceptual
-  parity is tracked upstream (gamut#19/#29/#30).
+  parity is tracked upstream (gamut#19).
 - **PNG** → gamut-png both directions. Decode: every colour type and bit
   depth incl. Adam7, 16-bit native; `DecodeOptions::PngZune(ZunePngDecodeConfig)`
   → `DecodeOptions::Png(PngDecodeConfig)` exposing gamut's hostile-input
@@ -201,9 +255,9 @@ All entries below are **breaking**, grouped by area.
   flow through gamut-webp and the gamut-metadata bridge, replacing the manual
   WebP EXIF scanner.
 - **JPEG XL** → gamut-jxl. Decode replaces `jxl-oxide` (pure Rust);
-  `decode_jxl_partial` is removed until truncated-stream decode lands
-  upstream (gamut#256); animated and premultiplied-alpha streams are now
-  rejected. Encode collapses `zune-jpegxl` and the in-repo libjxl glue onto
+  `decode_jxl_partial` is removed, so rawshift no longer decodes truncated
+  streams; animated and premultiplied-alpha streams are now rejected.
+  Encode collapses `zune-jpegxl` and the in-repo libjxl glue onto
   gamut-jxl's encode feature (libjxl vendored hermetically by gamut-jxl-sys);
   one `JxlEncodeConfig` (lossless default, distance, effort, container,
   coded bit depth) — the 16-bit default now encodes true 16-bit lossless.
@@ -358,10 +412,10 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
 - *(image)* gamut consumed as versioned crates.io dependencies managed in the
   workspace `Cargo.toml` (see the upstream-first policy in `AGENTS.md` and the
   update procedure in the README).
-- *(bench)* First codec benches: JPEG and PNG encode+decode round-trips on
-  the gamut backends, plus gated HEIC/AVIF hardware-decode benches that
-  self-generate fixtures via heif-enc/avifenc and skip cleanly without the
-  tools or a GPU (`docs/BENCHMARKS.md` records the post-migration baseline).
+- *(bench)* First codec benches: JPEG, PNG, WebP, and TIFF encode+decode
+  round-trips on the gamut backends, plus gated HEIC/AVIF hardware-decode benches
+  that self-generate fixtures via heif-enc/avifenc and skip cleanly without the
+  tools or a GPU (`docs/BENCHMARKS.md` records the results).
 - *(examples)* `avif_inspect` example; all examples verified against the
   migrated backends with `--features full`.
 - *(ci)* Compile-boundary jobs: invalid feature × target combinations must
@@ -386,7 +440,7 @@ hung off them:
 - *(build)* The vendored `google/jpegli` submodule (and `.gitmodules`), the
   in-repo libjxl bindgen glue, and the `bindgen`/`cc`/`cmake`/`pkg-config`
   build-dependencies.
-- *(image)* `decode_jxl_partial` (until gamut#256); the hand-rolled JPEG
+- *(image)* `decode_jxl_partial`; the hand-rolled JPEG
   APP1, PNG eXIf, and WebP RIFF EXIF scanners;
   `ExifContainer::Jpeg`/`Png`/`WebP`/`Avif` read paths;
   the never-implemented "planned backend" encode config structs.
