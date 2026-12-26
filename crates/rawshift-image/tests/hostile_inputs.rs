@@ -233,13 +233,14 @@ mod dng {
         ));
     }
 
-    /// Compression 7 is also the code of baseline JPEG previews, which gamut
-    /// keeps compressed whatever their size.
+    /// Compression 7 is the code of lossless and of DCT JPEG. gamut decodes both
+    /// in a preview, but a LinearRaw image only when it is lossless, and keeps
+    /// it compressed otherwise.
     #[test]
-    fn an_undecoded_jpeg_preview_costs_no_budget() {
-        // A 20000 x 15000 preview, past the default budget, whose strip is a
+    fn an_undecoded_jpeg_image_costs_no_budget() {
+        // A 20000 x 15000 image, past the default budget, whose strip is a
         // JPEG header with the frame marker `sof`.
-        let file = |sof: u8| {
+        let file = |sof: u8, photometric: u16| {
             let raw_strip = [7u8; 8 * 8 * 3 * 2];
             let jpeg = [
                 0xFF, 0xD8, 0xFF, sof, 0, 11, 8, 0x3A, 0x98, 0x4E, 0x20, 1, 1, 0x11, 0, 0xFF, 0xD9,
@@ -256,7 +257,10 @@ mod dng {
                 preview.set(tags::IMAGE_WIDTH, long(20_000));
                 preview.set(tags::IMAGE_LENGTH, long(15_000));
                 preview.set(tags::BITS_PER_SAMPLE, Value::Short(vec![8]));
-                preview.set(tags::PHOTOMETRIC_INTERPRETATION, Value::Short(vec![1]));
+                preview.set(
+                    tags::PHOTOMETRIC_INTERPRETATION,
+                    Value::Short(vec![photometric]),
+                );
                 preview.set(tags::COMPRESSION, Value::Short(vec![7]));
                 preview.set(tags::STRIP_OFFSETS, long(offset + raw_strip.len()));
                 preview.set(tags::STRIP_BYTE_COUNTS, long(jpeg.len()));
@@ -271,17 +275,18 @@ mod dng {
             data
         };
 
-        let baseline = file(0xC0);
-        assert!(!open(&baseline).images()[1].is_decodable());
-        within(MIB, || decode(&baseline)).expect("the preview is not decoded");
+        let undecoded = file(0xC0, 34892);
+        assert!(!open(&undecoded).images()[1].is_decodable());
+        within(MIB, || decode(&undecoded)).expect("the image is not decoded");
 
-        // Lossless, the same preview would be decoded.
-        let lossless = file(0xC3);
-        assert!(open(&lossless).images()[1].is_decodable());
-        assert!(matches!(
-            within(MIB, || decode(&lossless)),
-            Err(RawError::LimitExceeded { .. })
-        ));
+        // Lossless, or as a grey preview, the same image would be decoded.
+        for decoded in [file(0xC3, 34892), file(0xC3, 1), file(0xC0, 1)] {
+            assert!(open(&decoded).images()[1].is_decodable());
+            assert!(matches!(
+                within(MIB, || decode(&decoded)),
+                Err(RawError::LimitExceeded { .. })
+            ));
+        }
     }
 
     // ── what a compressed strip expands to (#82) ────────────────────────────
@@ -513,8 +518,8 @@ mod dng {
             preview.set(tags::BITS_PER_SAMPLE, Value::Short(vec![8]));
             preview.set(tags::ROWS_PER_STRIP, Value::Long(vec![1]));
             preview.set(tags::PHOTOMETRIC_INTERPRETATION, Value::Short(vec![1]));
-            // Lossy JPEG.
-            preview.set(tags::COMPRESSION, Value::Short(vec![34892]));
+            // LZW, which DNG does not define.
+            preview.set(tags::COMPRESSION, Value::Short(vec![5]));
             preview.set(
                 tags::STRIP_OFFSETS,
                 Value::Long(vec![offset as u32; STRIPS]),

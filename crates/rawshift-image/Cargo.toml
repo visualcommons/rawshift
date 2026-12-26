@@ -51,7 +51,7 @@ gamut-exif     = { workspace = true, optional = true }
 # tree). `bigtiff` is enabled so BigTIFF-shaped containers parse (DNG 1.7
 # permits 64-bit offsets).
 gamut-ifd      = { workspace = true, optional = true, features = ["bigtiff"] }
-# gamut-dng backs DNG decode (DngDecoder: uncompressed/Deflate/lossless-JPEG/
+# gamut-dng backs DNG decode (DngDecoder: uncompressed/Deflate/JPEG/
 # JPEG XL raw data, RawLevels, CameraProfile) and encode (DngEncoder). JPEG XL
 # *decode* is built in (pure Rust); the `jxl-encode` feature (libjxl, cmake +
 # C++ toolchain) is deliberately not enabled — rawshift only writes
@@ -215,7 +215,7 @@ jxl-decode  = ["dep:gamut-jxl", "gamut-jxl/decode", "rawshift-image-jxl/decode"]
 jxl-encode  = ["dep:gamut-jxl", "gamut-jxl/encode", "exif", "rawshift-image-jxl/encode"]
 gif-decode  = ["gif-decode-gif"]
 # TIFF is backed directly by gamut-tiff, inside `rawshift-image-tiff` (no tier-4
-# layer). Decode covers 1-, 8-, and 16-bit pages; encode writes 8- or 16-bit RGB,
+# layer). Decode covers 1-, 8-, and 16-bit pages and 4-bit grey; encode writes 8- or 16-bit RGB,
 # Deflate-compressed by default. `exif` supplies the EXIF model both ways.
 tiff-decode = ["exif", "rawshift-image-tiff/decode"]
 tiff-encode = ["exif", "rawshift-image-tiff/encode"]

@@ -405,7 +405,7 @@ pub enum DecodeOptions {
     /// GIF via the `gif` crate.
     #[cfg(feature = "gif-decode")]
     Gif(GifDecodeConfig),
-    /// TIFF via `gamut-tiff` (1-, 8-, and 16-bit pages; alpha is dropped).
+    /// TIFF via `gamut-tiff` (1-, 8-, and 16-bit pages, and 4-bit grey; alpha is dropped).
     #[cfg(feature = "tiff-decode")]
     Tiff(TiffDecodeConfig),
     /// AVIF via `gamut-avif` (container/pipeline and software AV1 decode),

@@ -1,7 +1,7 @@
 //! Adobe DNG (Digital Negative) format support.
 //!
-//! Raw-image decoding (uncompressed, Deflate, lossless JPEG, and DNG 1.7
-//! JPEG XL — the iPhone ProRAW scheme) is backed by [`gamut_dng::DngDecoder`];
+//! Raw-image decoding (uncompressed, Deflate, lossless and lossy JPEG, and
+//! DNG 1.7 JPEG XL — the iPhone ProRAW scheme) is backed by [`gamut_dng::DngDecoder`];
 //! the EXIF/GPS/thumbnail tree walk reuses the shared [`gamut_ifd`] helpers in
 //! [`rawshift_image_ifd`]. DNG tag semantics that gamut-dng does not type yet
 //! (NoiseProfile, ProfileToneCurve) are read from the decoder's verbatim
@@ -47,7 +47,8 @@ pub struct DngMetadata {
     pub bit_depth: u8,
     /// Samples per pixel (1 for CFA, 3 for LinearRaw RGB)
     pub samples_per_pixel: u8,
-    /// Compression type (1 = uncompressed, 7 = lossless JPEG, 52546 = JPEG XL)
+    /// Compression type (1 = uncompressed, 7 = lossless JPEG,
+    /// 34892 = lossy JPEG, 52546 = JPEG XL)
     pub compression: u16,
     /// Photometric interpretation (32803=CFA, 34892=LinearRaw)
     pub photometric_interpretation: u16,
@@ -170,10 +171,14 @@ impl DngImageLayout {
             let scheme = gamut_dng::Compression::try_from(code).ok()?;
             (u16::from(scheme) == code).then_some(scheme)
         });
+        let photometric_interpretation = number(tags::PHOTOMETRIC_INTERPRETATION);
         let decodable = match scheme {
-            // One code for every JPEG process, of which gamut decodes one.
+            // One code for every JPEG process. gamut decodes only the lossless
+            // one in a raw image, and the DCT ones in the usual previews. Any
+            // other image counts as decodable, so the budget errs on the high side.
             Some(gamut_dng::Compression::Jpeg) => {
-                !first_chunk(ifd, data).is_some_and(is_undecodable_jpeg)
+                !matches!(photometric_interpretation, Some(CFA | LINEAR_RAW))
+                    || !first_chunk(ifd, data).is_some_and(is_dct_jpeg)
             }
             Some(scheme) => gamut_dng::is_decodable(scheme),
             None => false,
@@ -184,7 +189,7 @@ impl DngImageLayout {
             samples_per_pixel: number(dng_tags::SAMPLES_PER_PIXEL).unwrap_or(1),
             bits_per_sample: ifd::first_u32(ifd, tags::BITS_PER_SAMPLE).unwrap_or(1),
             compression,
-            photometric_interpretation: number(tags::PHOTOMETRIC_INTERPRETATION),
+            photometric_interpretation,
             new_subfile_type: number(tags::NEW_SUBFILE_TYPE).unwrap_or(0),
             chunks,
             decodable,
@@ -207,9 +212,10 @@ impl DngImageLayout {
     /// image it has none for stays in its compressed form, and a raw image it
     /// has none for fails with [`RawError::Unsupported`].
     ///
-    /// Compression 7 covers lossless JPEG, which has a decoder, and the DCT
-    /// JPEG of most previews, which has none. The first strip or tile's frame
-    /// header tells them apart; without a readable one this is `true`.
+    /// Compression 7 covers lossless JPEG, which always has a decoder, and DCT
+    /// JPEG, which has one in a preview but not in a raw image. The first strip
+    /// or tile's frame header tells them apart; without a readable one this is
+    /// `true`.
     pub fn is_decodable(&self) -> bool {
         self.decodable
     }
@@ -227,18 +233,22 @@ fn first_chunk<'a>(ifd: &Ifd, data: &'a [u8]) -> Option<&'a [u8]> {
     data.get(start..start.checked_add(first(counts)?)?)
 }
 
-/// The most marker segments [`is_undecodable_jpeg`] reads, so that directories
+/// `PhotometricInterpretation` of the two kinds of raw image (DNG 1.7.1).
+const CFA: u32 = 32803;
+const LINEAR_RAW: u32 = 34892;
+
+/// The most marker segments [`is_dct_jpeg`] reads, so that directories
 /// sharing one long run of segments cost a bounded walk each.
 const MAX_JPEG_SEGMENTS: usize = 256;
 
 /// Whether a JPEG's first frame header names a process other than lossless
-/// Huffman (SOF3), the only one gamut-dng decodes.
+/// Huffman (SOF3), the only one gamut-dng decodes in a raw image.
 ///
-/// `true` takes the image out of the decode budget, so it is returned only for
+/// `true` takes a raw image out of the decode budget, so it is returned only for
 /// a stream gamut's lossless decoder refuses at that same header. Anything
 /// unclear is `false`: no frame header, bytes between segments, or too many
 /// segments.
-fn is_undecodable_jpeg(jpeg: &[u8]) -> bool {
+fn is_dct_jpeg(jpeg: &[u8]) -> bool {
     let Some(mut rest) = jpeg.strip_prefix(&[0xFF, 0xD8]) else {
         return false;
     };
@@ -316,7 +326,7 @@ impl<R: Read + Seek> DngContainer<R> {
     /// that will be decoded, and `max_image_bytes` to their 16-bit samples.
     /// `max_width` and `max_height` hold each image, and each tile must fit the
     /// budget by itself. An image without a decoder for its compression
-    /// ([`DngImageLayout::is_decodable`]), such as a baseline JPEG preview, stays
+    /// ([`DngImageLayout::is_decodable`]), such as one DNG does not define, stays
     /// compressed and costs nothing. One that stays compressed for another
     /// reason, such as floating-point samples, is still counted.
     ///
@@ -1239,6 +1249,49 @@ mod tests {
         );
     }
 
+    /// A preview stored as baseline JPEG is decoded, so it takes its share of
+    /// the budget. The same coding in a raw image has no decoder and takes none.
+    #[test]
+    fn budget_covers_a_jpeg_preview() {
+        let raw = gamut_dng::RawImage::new_cfa(
+            Dimensions::new(32, 24).unwrap(),
+            16,
+            (2, 2),
+            vec![0, 1, 1, 2],
+            vec![0; 32 * 24],
+        )
+        .unwrap();
+        let mut data = Vec::new();
+        DngEncoder::new()
+            .with_preview(gamut_dng::DngPreview::Jpeg {
+                quality: 90,
+                max_dimension: None,
+            })
+            .encode(&raw, &test_profile(), &mut data)
+            .unwrap();
+
+        let container = DngContainer::open(Cursor::new(data.clone())).unwrap();
+        let [preview, raw] = container.images() else {
+            panic!("a preview and a raw image, got {:?}", container.images());
+        };
+        assert_eq!(preview.compression, 7);
+        assert!(preview.is_decodable());
+        let bytes = (preview.decoded_bytes() + raw.decoded_bytes()) as usize;
+
+        let limits = DecodeLimits::new().with_max_image_bytes(bytes);
+        let dng = container.decode(limits).unwrap();
+        assert_eq!(dng.decoded.sub_images.len(), 1);
+        let refused = DngContainer::open(Cursor::new(data.clone()))
+            .unwrap()
+            .decode(limits.with_max_image_bytes(bytes - 1));
+        assert!(matches!(refused, Err(RawError::LimitExceeded { .. })));
+
+        let as_raw = open_edited(&data, |ifd0| {
+            ifd0.set(tags::PHOTOMETRIC_INTERPRETATION, Value::Short(vec![34892]));
+        });
+        assert!(!as_raw.images()[0].is_decodable());
+    }
+
     /// gamut refuses a raw tile past the limits itself; that refusal keeps its
     /// meaning.
     #[test]
@@ -1271,7 +1324,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_clear_dct_frame_header_is_undecodable() {
+    fn only_a_clear_dct_frame_header_is_dct() {
         let segment = |marker: u8, body: &[u8]| {
             let length = (body.len() as u16 + 2).to_be_bytes();
             [&[0xFF, marker], &length[..], body].concat()
@@ -1282,20 +1335,20 @@ mod tests {
 
         for process in [0xC0, 0xC1, 0xC2, 0xC9, 0xCF] {
             let data = jpeg(&[app1.clone(), table.clone(), frame(process)]);
-            assert!(is_undecodable_jpeg(&data), "SOF marker {process:#X}");
-            assert!(!is_undecodable_jpeg(&data[1..]), "no SOI");
+            assert!(is_dct_jpeg(&data), "SOF marker {process:#X}");
+            assert!(!is_dct_jpeg(&data[1..]), "no SOI");
         }
         // The first frame header decides, and anything unclear stays in the
         // budget.
-        assert!(!is_undecodable_jpeg(&jpeg(&[frame(0xC3), frame(0xC0)])));
-        assert!(!is_undecodable_jpeg(&jpeg(&[vec![0], frame(0xC0)])));
-        assert!(!is_undecodable_jpeg(&jpeg(std::slice::from_ref(&app1))));
-        assert!(!is_undecodable_jpeg(&jpeg(&[vec![0xFF, 0xE1, 0xFF, 0xFF]])));
-        assert!(!is_undecodable_jpeg(&[]));
+        assert!(!is_dct_jpeg(&jpeg(&[frame(0xC3), frame(0xC0)])));
+        assert!(!is_dct_jpeg(&jpeg(&[vec![0], frame(0xC0)])));
+        assert!(!is_dct_jpeg(&jpeg(std::slice::from_ref(&app1))));
+        assert!(!is_dct_jpeg(&jpeg(&[vec![0xFF, 0xE1, 0xFF, 0xFF]])));
+        assert!(!is_dct_jpeg(&[]));
         let mut long = vec![app1; MAX_JPEG_SEGMENTS];
         long.push(frame(0xC0));
-        assert!(!is_undecodable_jpeg(&jpeg(&long)));
-        assert!(is_undecodable_jpeg(&jpeg(&long[1..])));
+        assert!(!is_dct_jpeg(&jpeg(&long)));
+        assert!(is_dct_jpeg(&jpeg(&long[1..])));
     }
 
     #[test]
@@ -1314,8 +1367,8 @@ mod tests {
             .with_preview(gamut_dng::DngPreview::None)
             .encode(&raw, &test_profile(), &mut data)
             .unwrap();
-        // Lossy JPEG, which has no decoder, and a code DNG does not define.
-        for compression in [34892, 9] {
+        // LZW, which is TIFF's alone, and a code neither defines.
+        for compression in [5, 9] {
             let container = open_edited(&data, |ifd0| {
                 ifd0.set(tags::COMPRESSION, Value::Short(vec![compression]));
             });
