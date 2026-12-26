@@ -159,6 +159,33 @@ fn arw_default_development_keeps_highlights() {
     }
 }
 
+/// These photographs are detailed and large enough to overflow the size field that
+/// only WebP effort 0 never fills: the first at efforts 2 to 6 and this quality, the
+/// second at 1 to 6.
+#[cfg(feature = "webp-encode")]
+#[test]
+fn arw_exports_to_lossy_webp_at_high_quality() {
+    use rawshift_image::formats::encode_rgb_image_to_vec;
+    use rawshift_image::formats::export::EncodeOptions;
+
+    for name in ["_JIC7790", "_JIC7792"] {
+        let Some(reader) = open_fixture(&format!("SONY/ILCE-6700/{name}.ARW")) else {
+            continue;
+        };
+        let mut raw = RawFile::open(reader).unwrap();
+        let metadata = raw.metadata();
+        let image = raw.process(&ProcessingOptions::default()).unwrap();
+
+        let mut options = EncodeOptions::webp_lossy();
+        if let EncodeOptions::WebP(config) = &mut options {
+            config.quality = 95;
+        }
+        let encoded = encode_rgb_image_to_vec(&image, &metadata, &options)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(&encoded[8..12], b"WEBP", "{name}");
+    }
+}
+
 /// The expected values are the ones ExifTool reads from the same files.
 #[test]
 fn arw_lens_correction_metadata() {
