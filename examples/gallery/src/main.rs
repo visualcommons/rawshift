@@ -4,7 +4,7 @@
 //! end to end, including hardware-accelerated HEIC/AVIF decode.
 //!
 //! Pick images from the filesystem; each one is decoded, re-encoded through
-//! every selected output format with every parameter exposed, written to the
+//! every selected output format with adjustable settings, written to the
 //! system temp directory, and decoded back. The results are shown side by side
 //! per source, with a numeric comparison against the original — or, where a
 //! stage failed, the error text inside an empty placeholder.

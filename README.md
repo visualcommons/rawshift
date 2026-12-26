@@ -36,7 +36,7 @@ develop a RAW, dump metadata, inspect an AVIF/HEIC container).
 
 For an end-to-end view there is a GUI, [`examples/gallery`](examples/gallery):
 pick images and each is decoded, re-encoded through every selected output
-format with every parameter exposed, written to the temp directory, decoded
+format with adjustable settings, written to the temp directory, decoded
 back, and shown side by side against the source with PSNR / max-delta /
 bit-exact verdicts. It also reports which hardware decode backend is active.
 

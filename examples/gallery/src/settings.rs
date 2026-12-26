@@ -3,9 +3,9 @@
 //! One entry per output format rawshift can encode, each holding that format's
 //! real configuration struct from
 //! [`rawshift_image::formats::export`] — not a parallel copy of it. The UI
-//! mutates those structs directly, so every parameter the library exposes is
-//! reachable from the window and none can silently drift out of sync with the
-//! library's defaults.
+//! mutates those structs directly, so no setting can silently drift out of sync
+//! with the library's defaults. JPEG density, JPEG XL coded bit depth, and the
+//! C2PA settings have no control in the window and keep those defaults.
 //!
 //! Deliberately free of `iced` types: the headless runner and the unit tests
 //! drive this module directly.

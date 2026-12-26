@@ -4,10 +4,13 @@ A cross-platform GUI that demonstrates rawshift's decode and encode paths end
 to end, including hardware-accelerated HEIC/AVIF decode.
 
 Pick images from the filesystem. Each one is decoded, re-encoded through every
-selected output format with every parameter exposed, written to the system temp
+selected output format with adjustable settings, written to the system temp
 directory, and decoded back. Results are shown side by side per source with a
 numeric comparison against the original — or, where a stage failed, the error
 text inside an empty placeholder.
+
+The settings panel has no control for JPEG density, JPEG XL coded bit depth, or
+C2PA. Those keep the library's defaults.
 
 ```sh
 mise run gallery                          # the window

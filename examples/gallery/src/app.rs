@@ -545,7 +545,8 @@ fn choices<T: Clone + PartialEq>(
     (options, selected)
 }
 
-/// The parameter controls for one format — every field the config exposes.
+/// The parameter controls for one format. [`crate::settings`] names the fields
+/// that have none.
 fn config_controls(index: usize, config: &FormatConfig) -> Element<'_, Message> {
     let edit = move |e: ConfigEdit| Message::ConfigChanged(index, e);
     match config {
