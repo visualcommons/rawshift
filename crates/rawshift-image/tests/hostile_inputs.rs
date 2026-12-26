@@ -780,6 +780,35 @@ mod tiff_raw {
             ));
         }
 
+        /// Each tile fails in the lossless JPEG decoder, which used to panic.
+        #[test]
+        fn a_damaged_lossless_tile_is_malformed() {
+            // Exactly one bit for each sample, so any cut leaves too few.
+            let jpeg = flat_jpeg(&[(16, 16)], 32);
+            let scan_end = jpeg.len() - 2;
+            let whole = tiled((16, 16), (16, 16), 1, &jpeg);
+            assert!(decode::<Arw>(MIB, &whole, DecodeLimits::new()).is_ok());
+
+            let mut tiles: Vec<Vec<u8>> = (1..scan_end).map(|n| jpeg[..n].to_vec()).collect();
+            tiles.push(vec![0xFF, 0xD8, 0xFF, 0xC4]);
+            tiles.push(vec![0xFF, 0xD8, 0xFF, 0xC4, 0xFF, 0xFF]);
+            // The table's one symbol becomes a difference of 255 bits.
+            let mut category = jpeg.clone();
+            let sos = jpeg.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+            category[sos - 1] = 0xFF;
+            tiles.push(category);
+
+            for tile in tiles {
+                let data = tiled((16, 16), (16, 16), 1, &tile);
+                let result = decode::<Arw>(MIB, &data, DecodeLimits::new());
+                assert!(
+                    matches!(result, Err(RawError::Format(_))),
+                    "{} bytes: {result:?}",
+                    tile.len()
+                );
+            }
+        }
+
         /// Uncompressed and lossy data hold every sample they stand for, so the
         /// file pays for them. The caller's budget still applies.
         #[test]
