@@ -1679,6 +1679,7 @@ mod tests {
     }
 
     /// Encode one uncompressed TIFF page.
+    #[cfg(feature = "tiff-decode")]
     fn encode_tiff_page<P: gamut_core::Pixel>(
         samples: &[P::Sample],
         width: u32,
@@ -1694,6 +1695,7 @@ mod tests {
     }
 
     /// Build a minimal valid TIFF file (2×2 RGB, 8-bit) in memory.
+    #[cfg(feature = "tiff-decode")]
     fn make_minimal_tiff_rgb8() -> Vec<u8> {
         let pixels: Vec<u8> = vec![
             255, 0, 0, // red
@@ -1704,6 +1706,7 @@ mod tests {
         encode_tiff_page::<gamut_core::Rgb8>(&pixels, 2, 2)
     }
 
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_decode_dimensions() {
         let tiff_data = make_minimal_tiff_rgb8();
@@ -1714,6 +1717,7 @@ mod tests {
         assert_eq!(img.data().len(), 2 * 2 * 3);
     }
 
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_decode_first_pixel_is_red() {
         let tiff_data = make_minimal_tiff_rgb8();
@@ -1723,6 +1727,7 @@ mod tests {
         assert_eq!(img.data()[2], u8_to_u16(0), "B of top-left pixel");
     }
 
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_detect_then_decode() {
         let tiff_data = make_minimal_tiff_rgb8();
@@ -1734,11 +1739,13 @@ mod tests {
     }
 
     /// Build a grayscale TIFF (4×4, 8-bit) in memory.
+    #[cfg(feature = "tiff-decode")]
     fn make_tiff_gray8() -> Vec<u8> {
         let pixels: Vec<u8> = (0..16).map(|i| (i * 17) as u8).collect();
         encode_tiff_page::<gamut_core::Gray8>(&pixels, 4, 4)
     }
 
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_decode_grayscale_expands_to_rgb() {
         let tiff_data = make_tiff_gray8();
@@ -1754,6 +1761,7 @@ mod tests {
     }
 
     /// Build an RGBA TIFF (2×2, 8-bit) in memory.
+    #[cfg(feature = "tiff-decode")]
     fn make_tiff_rgba8() -> Vec<u8> {
         let pixels: Vec<u8> = vec![
             255, 0, 0, 128, // red, half alpha
@@ -1764,6 +1772,7 @@ mod tests {
         encode_tiff_page::<gamut_core::Rgba8>(&pixels, 2, 2)
     }
 
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_decode_rgba_drops_alpha() {
         let tiff_data = make_tiff_rgba8();
@@ -1779,6 +1788,7 @@ mod tests {
     }
 
     /// Build a 16-bit RGB TIFF (2×2) in memory.
+    #[cfg(feature = "tiff-decode")]
     fn make_tiff_rgb16() -> Vec<u8> {
         let pixels: Vec<u16> = vec![
             65535, 0, 0, // red
@@ -1789,6 +1799,7 @@ mod tests {
         encode_tiff_page::<gamut_core::Rgb16>(&pixels, 2, 2)
     }
 
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_decode_16bit_preserves_values() {
         let tiff_data = make_tiff_rgb16();
@@ -1938,37 +1949,44 @@ mod tests {
 
     #[test]
     fn supports_decode_standard_formats() {
-        assert!(StandardFormat::Gif.supports_decode());
-        assert!(StandardFormat::Jpeg.supports_decode());
-        assert!(StandardFormat::Png.supports_decode());
-        assert!(StandardFormat::WebP.supports_decode());
-        assert!(StandardFormat::Jxl.supports_decode());
-        assert!(StandardFormat::Tiff.supports_decode());
-        // AVIF decode requires the `avif-decode` feature
-        #[cfg(feature = "avif-decode")]
-        assert!(StandardFormat::Avif.supports_decode());
-        #[cfg(not(feature = "avif-decode"))]
-        assert!(!StandardFormat::Avif.supports_decode());
-        // HEIC decode requires the `heic` feature
-        #[cfg(feature = "heic-decode")]
-        assert!(StandardFormat::Heic.supports_decode());
-        #[cfg(not(feature = "heic-decode"))]
-        assert!(!StandardFormat::Heic.supports_decode());
-        // Stubbed formats
-        assert!(!StandardFormat::Apv.supports_decode());
+        let all = [
+            (StandardFormat::Gif, cfg!(feature = "gif-decode")),
+            (StandardFormat::Jpeg, cfg!(feature = "jpeg-decode")),
+            (StandardFormat::Png, cfg!(feature = "png-decode")),
+            (StandardFormat::WebP, cfg!(feature = "webp-decode")),
+            (StandardFormat::Jxl, cfg!(feature = "jxl-decode")),
+            (StandardFormat::Tiff, cfg!(feature = "tiff-decode")),
+            (StandardFormat::Avif, cfg!(feature = "avif-decode")),
+            (StandardFormat::Heic, cfg!(feature = "heic-decode")),
+            (StandardFormat::Svg, cfg!(feature = "svg-decode")),
+            (StandardFormat::Ppm, cfg!(feature = "ppm-decode")),
+            // Stubbed formats
+            (StandardFormat::Apv, false),
+        ];
+        for (format, expected) in all {
+            assert_eq!(format.supports_decode(), expected, "{format}");
+        }
     }
 
     #[test]
     fn supports_encode_standard_formats() {
-        assert!(StandardFormat::Png.supports_encode());
-        assert!(StandardFormat::Jpeg.supports_encode());
-        assert!(StandardFormat::WebP.supports_encode());
-        #[cfg(feature = "tiff-encode")]
-        assert!(StandardFormat::Tiff.supports_encode());
-        // Formats without encoding support
-        assert!(!StandardFormat::Gif.supports_encode());
-        assert!(!StandardFormat::Heic.supports_encode());
-        assert!(!StandardFormat::Apv.supports_encode());
+        let all = [
+            (StandardFormat::Png, cfg!(feature = "png-encode")),
+            (StandardFormat::Jpeg, cfg!(feature = "jpeg-encode")),
+            (StandardFormat::WebP, cfg!(feature = "webp-encode")),
+            (StandardFormat::Avif, cfg!(feature = "avif-encode")),
+            (StandardFormat::Jxl, cfg!(feature = "jxl-encode")),
+            (StandardFormat::Tiff, cfg!(feature = "tiff-encode")),
+            // Formats without encoding support
+            (StandardFormat::Gif, false),
+            (StandardFormat::Heic, false),
+            (StandardFormat::Svg, false),
+            (StandardFormat::Ppm, false),
+            (StandardFormat::Apv, false),
+        ];
+        for (format, expected) in all {
+            assert_eq!(format.supports_encode(), expected, "{format}");
+        }
     }
 
     // ── HEIC detection and decode ─────────────────────────────────────────
