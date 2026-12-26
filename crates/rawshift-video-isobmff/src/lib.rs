@@ -1,6 +1,6 @@
 //! MP4, M4V and QuickTime (MOV) support for rawshift.
 //!
-//! The box layer is [`mp4_atom`] — MIT, pure Rust, no build script, so it
+//! The box layer is `mp4-atom` — MIT, pure Rust, no build script, so it
 //! compiles on every target in `docs/SUPPORT.md`. It performs no
 //! interpretation, so rawshift owns the parts that give a container meaning:
 //! the sample index reconstructed from the `stbl` tables, the track

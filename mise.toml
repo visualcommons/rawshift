@@ -163,6 +163,9 @@ run = """
 set -euo pipefail
 cargo build -p rawshift-video --features full
 cargo build -p rawshift-video --no-default-features --features mp4,mkv
+# The workspace tests build these two crates without their features.
+cargo test -p rawshift-video --features video
+cargo test -p rawshift-video-hwdec --features h264,hevc
 
 tree=$(cargo tree -p rawshift-video --features full --prefix none --no-dedupe)
 echo "$tree"
@@ -172,11 +175,23 @@ if grep -qiE 'rawshift-image|zune-|libheif|libwebp|img-parts|little_exif|resvg|r
 fi
 echo "OK: video build is free of image crates"
 
-if grep -rnE --include='*.rs' \
-  '^[[:space:]]*pub (fn|struct|enum|trait|type|const)[^;{]*(symphonia_[a-z_]*|mp4_atom|rawshift_hwdec)::' \
-  crates/rawshift-video/src crates/rawshift-video-core/src \
-  crates/rawshift-video-isobmff/src crates/rawshift-video-matroska/src \
-  crates/rawshift-video-hwdec/src; then
+# rustdoc resolves imports, aliases, and private modules, which a search of the
+# source does not. It links a type only where that crate's own pages exist, so the
+# dependencies are documented too, in a directory of their own without stale pages.
+# symphonia's blanket sample conversions are listed on every type and are not ours.
+docs=target/video-api
+rm -rf "$docs/doc"
+cargo doc --target-dir "$docs" --features rawshift-video/full -p rawshift-video \
+  -p rawshift-video-core -p rawshift-video-isobmff -p rawshift-video-matroska \
+  -p rawshift-video-hwdec
+for backend in mp4_atom symphonia_core symphonia_format_mkv rawshift_hwdec; do
+  if [ ! -d "$docs/doc/$backend" ]; then
+    echo "::error::no documentation for $backend, so its types cannot be found"
+    exit 1
+  fi
+done
+if grep -rnoE 'href="[^"]*(mp4_atom|symphonia_[a-z_]+|rawshift_hwdec)/[^"]*' \
+  "$docs"/doc/rawshift_video* | grep -v 'symphonia_core/audio/conv'; then
   echo "::error::a backend type appears in a public signature"
   exit 1
 fi
