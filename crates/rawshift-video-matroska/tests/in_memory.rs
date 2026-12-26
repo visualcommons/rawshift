@@ -68,9 +68,30 @@ fn block(track: u8, relative: i16, frame: &[u8]) -> Vec<u8> {
     element(&[0xa3], &body)
 }
 
+/// Where the cues are, and whether they name the first block of the cluster or
+/// only the cluster.
+#[derive(Clone, Copy, Debug)]
+struct Cues {
+    at_end: bool,
+    relative: bool,
+}
+
 /// A file of `tracks` and of clusters given as a start time and blocks, with a
 /// cue at the start of every cluster.
 fn file(doctype: &str, tracks: &[Vec<u8>], clusters: &[(u64, Vec<Vec<u8>>)]) -> Vec<u8> {
+    let cues = Cues {
+        at_end: false,
+        relative: false,
+    };
+    file_with(doctype, tracks, clusters, cues)
+}
+
+fn file_with(
+    doctype: &str,
+    tracks: &[Vec<u8>],
+    clusters: &[(u64, Vec<Vec<u8>>)],
+    layout: Cues,
+) -> Vec<u8> {
     let info = [
         uint(&[0x2a, 0xd7, 0xb1], 1_000_000), // one tick is a millisecond
         element(&[0x44, 0x89], &4_000f64.to_be_bytes()),
@@ -96,7 +117,10 @@ fn file(doctype: &str, tracks: &[Vec<u8>], clusters: &[(u64, Vec<Vec<u8>>)]) -> 
         let points: Vec<_> = clusters
             .iter()
             .map(|(time, cluster)| {
-                let at = [uint(&[0xf7], VIDEO.into()), uint(&[0xf1], position)].concat();
+                let mut at = [uint(&[0xf7], VIDEO.into()), uint(&[0xf1], position)].concat();
+                if layout.relative {
+                    at.extend(uint(&[0xf0], uint(&[0xe7], *time).len() as u64));
+                }
                 position += cluster.len() as u64;
                 element(
                     &[0xbb],
@@ -106,9 +130,27 @@ fn file(doctype: &str, tracks: &[Vec<u8>], clusters: &[(u64, Vec<Vec<u8>>)]) -> 
             .collect();
         element(&[0x1c, 0x53, 0xbb, 0x6b], &points.concat())
     };
-    let first_cluster = segment.len() + cues(0).len();
-    segment.extend(cues(first_cluster as u64));
-    segment.extend(clusters.iter().flat_map(|(_, bytes)| bytes));
+    let bytes = clusters.iter().flat_map(|(_, bytes)| bytes);
+    if layout.at_end {
+        // As ffmpeg writes it: a seek head first, which points to the cues.
+        let seek_head = |position: usize| {
+            let seek = [
+                element(&[0x53, 0xab], &[0x1c, 0x53, 0xbb, 0x6b]),
+                uint(&[0x53, 0xac], position as u64),
+            ];
+            let seek = element(&[0x4d, 0xbb], &seek.concat());
+            element(&[0x11, 0x4d, 0x9b, 0x74], &seek)
+        };
+        let first_cluster = seek_head(0).len() + segment.len();
+        segment.extend(bytes);
+        let head = seek_head(seek_head(0).len() + segment.len());
+        segment.splice(0..0, head);
+        segment.extend(cues(first_cluster as u64));
+    } else {
+        let first_cluster = segment.len() + cues(0).len();
+        segment.extend(cues(first_cluster as u64));
+        segment.extend(bytes);
+    }
 
     [
         element(
@@ -326,6 +368,60 @@ fn a_seek_on_a_track_without_keyframe_marks_lands_on_its_last_packet_in_time() {
     ];
     let mut demuxer = open(file("webm", &tracks, &[(0, blocks)]));
     assert_eq!(seek(&mut demuxer, 79), (40, 1, false));
+}
+
+#[test]
+fn a_seek_keeps_the_times_of_a_cluster_whose_cue_names_a_block() {
+    let tracks = [
+        track(VIDEO, "V_AV1", Some((64, 48)), &[]),
+        track(AUDIO, "A_OPUS", None, &[]),
+    ];
+    // Clusters longer than their own start time, with a packet of each track
+    // every second and a keyframe every four.
+    let clusters: Vec<_> = [0..1, 1..6, 6..11, 11..14u8]
+        .into_iter()
+        .map(|seconds| {
+            let start = seconds.start;
+            let blocks = seconds.flat_map(|n| {
+                let relative = i16::from(n - start) * 1_000;
+                [
+                    block(VIDEO, relative, &av1(n % 4 == 0, n)),
+                    block(AUDIO, relative, &[n]),
+                ]
+            });
+            (u64::from(start) * 1_000, blocks.collect())
+        })
+        .collect();
+
+    for (at_end, relative) in [(false, false), (false, true), (true, false), (true, true)] {
+        let cues = Cues { at_end, relative };
+        let bytes = file_with("matroska", &tracks, &clusters, cues);
+        let mut demuxer = open(bytes);
+        let whole = drain(&mut demuxer);
+        assert_eq!(whole.len(), 28, "{cues:?}");
+        for (id, step) in [(VIDEO, 4), (AUDIO, 1)] {
+            for to in (0..14_000).step_by(250) {
+                let landing = to / 1_000 / step * step;
+                let landed = demuxer
+                    .seek(
+                        TrackId::new(id.into()),
+                        SeekTo::Timestamp(to),
+                        SeekMode::Precise,
+                    )
+                    .expect("seeks");
+                assert_eq!(landed, landing * 1_000, "{cues:?}, track {id} to {to}");
+                let start = whole
+                    .iter()
+                    .position(|&(track, pts, ..)| (track, pts) == (id, landed))
+                    .expect("a packet of the file");
+                assert_eq!(
+                    drain(&mut demuxer),
+                    whole[start..],
+                    "{cues:?}, track {id} to {to}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

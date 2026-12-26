@@ -52,7 +52,7 @@ impl MatroskaDemuxer {
     where
         R: Read + Seek + Send + Sync + 'static,
     {
-        let source = SharedSource::new(source);
+        let source = SharedSource::new(source)?;
         let reader = open_reader(&source)?;
 
         let tracks = reader.tracks().iter().map(bridge::map_track).collect();

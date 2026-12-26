@@ -16,6 +16,11 @@
 //! that point, a few times over. A video codec other than those four has no
 //! recognisable keyframes, so a seek lands on its last packet in time.
 //!
+//! The backend gives packets the wrong time after a jump to a cue that names a
+//! block inside its cluster, as ffmpeg and mkvmerge write them. Opening a file
+//! therefore reads the cues once more and hides the names of those blocks, so
+//! that the backend reads the cluster from its start.
+//!
 //! # Not covered
 //!
 //! Matroska states display rotation in `Video/Projection` and colour in
@@ -32,6 +37,7 @@
 #![warn(missing_docs)]
 
 mod bridge;
+mod cues;
 mod demux;
 mod keyframe;
 mod sniff;

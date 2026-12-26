@@ -26,6 +26,7 @@ use rawshift_video_core::{
     VideoCodecId, VideoError, VideoResult, VideoTrack, nal,
 };
 
+use crate::cues;
 use crate::keyframe::is_keyframe;
 
 /// The time base rawshift assumes when a track states none: milliseconds.
@@ -58,17 +59,31 @@ struct Shared {
 pub struct SharedSource {
     shared: Arc<Mutex<Shared>>,
     position: u64,
+    /// Where element ids read as [`cues::VOID`] instead, in order.
+    hidden: Arc<[u64]>,
 }
 
 impl SharedSource {
-    /// A view of `source` that starts at its first byte.
-    pub fn new<R: Read + Seek + Send + Sync + 'static>(source: R) -> Self {
+    /// A view of `source` that starts at its first byte, and hides from its
+    /// index what the backend misreads; see [`cues`].
+    ///
+    /// # Errors
+    ///
+    /// Any failure of `source`, except that it ends too soon.
+    pub fn new<R: Read + Seek + Send + Sync + 'static>(source: R) -> std::io::Result<Self> {
+        let mut view = Self::unchanged(source);
+        view.hidden = cues::relative_positions(view.clone())?.into();
+        Ok(view)
+    }
+
+    fn unchanged<R: Read + Seek + Send + Sync + 'static>(source: R) -> Self {
         Self {
             shared: Arc::new(Mutex::new(Shared {
                 source: Box::new(source),
                 position: None,
             })),
             position: 0,
+            hidden: Arc::default(),
         }
     }
 
@@ -88,6 +103,10 @@ impl Read for SharedSource {
         let position = self.position + count as u64;
         shared.position = Some(position);
         drop(shared);
+        let next = self.hidden.partition_point(|&at| at < self.position);
+        for at in self.hidden[next..].iter().take_while(|&&at| at < position) {
+            buf[(at - self.position) as usize] = cues::VOID;
+        }
         self.position = position;
         Ok(count)
     }
@@ -424,7 +443,8 @@ mod tests {
 
     #[test]
     fn views_of_one_source_keep_positions_of_their_own() {
-        let mut first = SharedSource::new(std::io::Cursor::new((0..=9u8).collect::<Vec<_>>()));
+        let mut first =
+            SharedSource::unchanged(std::io::Cursor::new((0..=9u8).collect::<Vec<_>>()));
         let mut second = first.clone();
         let read = |source: &mut SharedSource| {
             let mut byte = [0];
