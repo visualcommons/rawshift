@@ -62,8 +62,11 @@ pub struct RgbImage { buf: ImageBuf<Rgb16>, color: ColorDescription,
 - Detection/probe: `detect_standard_format`, `probe_standard_image`,
   `read_standard_image_metadata` (shapes kept; `Dimensions`/`ColorDescription`).
 - Decode: `decode_standard_image(_with)`; everything normalizes to `Rgb16`
-  (u8×257, gray expanded, alpha dropped, sRGB-tagged, ICC preserved in
-  metadata). `decode_jxl_partial` dropped until gamut-jxl supports truncated
+  (u8×257, gray expanded, alpha dropped) and keeps the file's colour space: the
+  image is tagged from its CICP code points or ICC profile, `UNSPECIFIED` where
+  CICP cannot express it, with the ICC preserved in metadata. JXL is also
+  `UNSPECIFIED` where it has no profile, because gamut-jxl does not report its
+  structured colour encodings. GIF, SVG, and PPM are tagged sRGB. `decode_jxl_partial` dropped until gamut-jxl supports truncated
   streams.
 - Encode: `encode_rgb_image{,_to_vec,_to_writer}(image, metadata, …, options)`.
 - RAW: `RawFile<R>::{open, format, metadata, thumbnail, decode_raw, process,

@@ -34,8 +34,99 @@ impl rawshift_image_core::ImageDecoder for Jxl {
                 )
             })?;
         let dims = decoded.dimensions();
-        rawshift_image_core::RgbImage::new(dims.width(), dims.height(), decoded.into_samples())
+        rawshift_image_core::RgbImage::with_color(
+            dims.width(),
+            dims.height(),
+            decoded.into_samples(),
+            probe_color(data),
+        )
     }
+}
+
+/// The colour space of the samples a JPEG XL stream decodes to.
+///
+/// - A stream coded in its original colour space, as every lossless one is, has
+///   the space its ICC profile describes.
+/// - An XYB (lossy) stream with a profile is sRGB: the decoder renders it to sRGB,
+///   and the profile describes the image before it was encoded.
+/// - A stream without a profile names its colour space in a structured encoding,
+///   which `gamut-jxl` 1.0 does not report. It may be sRGB, Display P3, or PQ, so
+///   it is [`UNSPECIFIED`](rawshift_image_core::ColorDescription::UNSPECIFIED).
+///   That includes most lossy files, because libjxl replaces a profile that a
+///   structured encoding expresses, such as an sRGB one.
+///
+/// Reads the image headers; no pixels are decoded. Headers that cannot be read
+/// give `UNSPECIFIED` too.
+#[cfg(feature = "decode")]
+#[must_use]
+pub fn probe_color(data: &[u8]) -> rawshift_image_core::ColorDescription {
+    use rawshift_image_core::{ColorDescription, ContainerColor, resolve_color};
+
+    match embedded_profile(data) {
+        Some((icc, true)) => resolve_color(ContainerColor {
+            cicp: None,
+            icc: Some(&icc),
+        }),
+        Some((_, false)) => ColorDescription::SRGB,
+        None => ColorDescription::UNSPECIFIED,
+    }
+}
+
+/// The ICC profile that describes the samples a JPEG XL stream decodes to.
+///
+/// `None` for an XYB (lossy) stream, whose profile does not describe them (see
+/// [`probe_color`]), and for a stream without a profile or with unreadable headers.
+#[cfg(feature = "decode")]
+#[must_use]
+pub fn read_icc_profile(data: &[u8]) -> Option<Vec<u8>> {
+    embedded_profile(data).and_then(|(icc, describes_samples)| describes_samples.then_some(icc))
+}
+
+/// The embedded ICC profile, and whether it describes the decoded samples.
+#[cfg(feature = "decode")]
+fn embedded_profile(data: &[u8]) -> Option<(Vec<u8>, bool)> {
+    let decoder = gamut_jxl::JxlDecoder::new();
+    let icc = decoder.embedded_icc_profile(data).ok()??;
+    let info = decoder.info(data).ok()?;
+    Some((icc, info.uses_original_profile))
+}
+
+/// Declare on `encoder` the colour space of samples tagged `color`, given the ICC
+/// profile in the image's metadata.
+///
+/// A profile *is* the stream's colour encoding, and a stream without one says
+/// sRGB. Code points are therefore written whatever `embed_icc` says: as
+/// gamut-jxl's own constant where it has one, else as a profile. With `embed_icc`
+/// off, they also stand in for a source profile that describes them.
+///
+/// `None` for code points that neither a constant nor a profile expresses, such as
+/// HLG on primaries other than BT.2020. `encoder` as it is then declares sRGB.
+#[cfg(feature = "encode")]
+#[must_use]
+pub fn with_color(
+    encoder: &gamut_jxl::JxlEncoder,
+    color: rawshift_image_core::ColorDescription,
+    icc: Option<&[u8]>,
+    embed_icc: bool,
+) -> Option<gamut_jxl::JxlEncoder> {
+    use gamut_jxl::ColorSpec;
+    use rawshift_image_core::DeclaredColor;
+
+    let encoder = encoder.clone();
+    let declared = rawshift_image_core::declare_color(color, icc.filter(|_| embed_icc));
+    match declared {
+        DeclaredColor::Srgb if !embed_icc => return Some(encoder),
+        DeclaredColor::CodePoints(color) => match color.code_points() {
+            (1, 8) => return Some(encoder.with_color(ColorSpec::LinearSrgb)),
+            (9, 16) => return Some(encoder.with_color(ColorSpec::Pq)),
+            (9, 18) => return Some(encoder.with_color(ColorSpec::Hlg)),
+            _ => {}
+        },
+        _ => {}
+    }
+    let srgb = rawshift_image_metadata::icc::IccProfile::srgb();
+    let icc = declared.to_icc_profile(srgb.as_bytes())?;
+    Some(encoder.with_icc_profile(&icc))
 }
 
 #[cfg(feature = "encode")]
@@ -50,7 +141,7 @@ impl rawshift_image_core::ImageEncoder for Jxl {
     ) -> rawshift_image_core::RawResult<()> {
         use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb16};
         use gamut_jxl::{Container, JxlEncoder};
-        use rawshift_image_metadata::{exif::ExifBuilder, icc::IccProfile};
+        use rawshift_image_metadata::exif::ExifBuilder;
         let error = |error: gamut_core::Error| {
             rawshift_image_core::RawError::Encode(rawshift_image_core::EncodeError::Encoding {
                 format: "JXL",
@@ -59,10 +150,15 @@ impl rawshift_image_core::ImageEncoder for Jxl {
         };
         let dimensions = Dimensions::new(input.width(), input.height()).map_err(error)?;
         let image = ImageRef::<Rgb16>::new(input.data(), dimensions).map_err(error)?;
-        let icc = IccProfile::srgb();
-        let mut encoder = JxlEncoder::lossless()
-            .with_icc_profile(icc.as_bytes())
-            .with_container(Container::IsoBmff);
+        let mut encoder = JxlEncoder::lossless().with_container(Container::IsoBmff);
+        if let Some(declared) = with_color(
+            &encoder,
+            input.color(),
+            metadata.icc_profile.as_deref(),
+            true,
+        ) {
+            encoder = declared;
+        }
         if let Ok(exif) = ExifBuilder::new(metadata).build_bytes() {
             encoder = encoder.with_exif(&exif);
         }

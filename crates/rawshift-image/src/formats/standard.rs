@@ -611,7 +611,7 @@ pub fn decode_standard_image_with(data: &[u8], options: &DecodeOptions) -> RawRe
 
 /// Whether `format`'s decoder tags the image with the container's colour space.
 ///
-/// The others (GIF, JXL, TIFF, SVG, PPM, APV) do not read one, and their images
+/// The others (GIF, SVG, PPM, APV) do not read one, and their images
 /// take the sRGB default.
 const fn decoder_resolves_color(format: StandardFormat) -> bool {
     matches!(
@@ -619,6 +619,8 @@ const fn decoder_resolves_color(format: StandardFormat) -> bool {
         StandardFormat::Png
             | StandardFormat::Jpeg
             | StandardFormat::WebP
+            | StandardFormat::Jxl
+            | StandardFormat::Tiff
             | StandardFormat::Avif
             | StandardFormat::Heic
     )
@@ -628,8 +630,9 @@ const fn decoder_resolves_color(format: StandardFormat) -> bool {
 ///
 /// The tag of a decoder in [`decoder_resolves_color`] is kept, including
 /// [`UNSPECIFIED`](crate::core::ColorDescription::UNSPECIFIED): the source then
-/// has a colour space with no CICP expression, and the authority on it is the
-/// profile that [`read_standard_image_metadata`] returns in
+/// has a colour space with no CICP expression, or one that the decoder cannot
+/// report. The authority on it is the profile, if any, that
+/// [`read_standard_image_metadata`] returns in
 /// [`ImageMetadata::icc_profile`](crate::core::ImageMetadata).
 fn default_to_srgb(format: StandardFormat, mut image: RgbImage) -> RgbImage {
     if !decoder_resolves_color(format) {
@@ -741,6 +744,10 @@ fn probe_color(data: &[u8], format: StandardFormat) -> crate::core::ColorDescrip
         StandardFormat::Png => rawshift_image_png::probe_color(data),
         #[cfg(feature = "webp-decode")]
         StandardFormat::WebP => rawshift_image_webp::probe_color(data),
+        #[cfg(feature = "jxl-decode")]
+        StandardFormat::Jxl => rawshift_image_jxl::probe_color(data),
+        #[cfg(feature = "tiff-decode")]
+        StandardFormat::Tiff => rawshift_image_tiff::probe_color(data),
         #[cfg(feature = "avif-decode")]
         StandardFormat::Avif => rawshift_image_avif::probe_avif_color(data),
         #[cfg(feature = "heic-decode")]
@@ -1056,7 +1063,8 @@ mod probe_tests {
 /// | AVIF   | gamut-avif Exif + ICC + XMP items (requires `avif-decode`) |
 /// | PNG    | eXIf + iCCP + XMP iTXt chunks (requires `png`) |
 /// | HEIC   | HEIF Exif + ICC + XMP items (requires the `heic` feature) |
-/// | GIF / JXL / SVG / APV | returns empty metadata |
+/// | JXL    | ICC profile only, where it describes the decoded samples (requires `jxl-decode`) |
+/// | GIF / SVG / APV | returns empty metadata |
 /// When the `exif` feature is disabled the crate has no EXIF parser, so this
 /// degrades to returning empty metadata for every format.
 #[cfg(feature = "exif")]
@@ -1105,6 +1113,16 @@ pub fn read_standard_image_metadata(
     #[cfg(any(feature = "tiff-decode", feature = "tiff-encode"))]
     if format == StandardFormat::Tiff {
         return rawshift_image_tiff::read_metadata(data);
+    }
+
+    // JXL: only the profile is read, because the colour tag of a decoded image
+    // defers to it.
+    #[cfg(feature = "jxl-decode")]
+    if format == StandardFormat::Jxl {
+        return crate::core::metadata::ImageMetadata {
+            icc_profile: rawshift_image_jxl::read_icc_profile(data),
+            ..Default::default()
+        };
     }
 
     let container = match format {

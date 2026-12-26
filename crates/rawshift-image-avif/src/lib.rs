@@ -47,6 +47,39 @@ impl rawshift_image_core::ImageDecoder for Avif {
     }
 }
 
+/// Declare on `encoder` the colour space of samples tagged `color`, given the ICC
+/// profile in the image's metadata.
+///
+/// The `nclx` colour box is always written, because decoders need it to pick the
+/// YCbCr matrix, so it must not contradict a profile beside it: next to one with
+/// no CICP expression it says "unspecified". Without a source profile, a tag other
+/// than sRGB is written as code points alone. `embed_icc` turns off the profiles
+/// only.
+#[cfg(feature = "encode")]
+#[must_use]
+pub fn with_color(
+    encoder: gamut_avif::AvifEncoder,
+    color: rawshift_image_core::ColorDescription,
+    icc: Option<&[u8]>,
+    embed_icc: bool,
+) -> gamut_avif::AvifEncoder {
+    use rawshift_image_core::{ColorDescription, DeclaredColor};
+
+    let srgb = rawshift_image_metadata::icc::IccProfile::srgb();
+    let (code_points, profile) = match rawshift_image_core::declare_color(color, icc) {
+        DeclaredColor::Srgb => (ColorDescription::SRGB, Some(srgb.as_bytes())),
+        DeclaredColor::Profile(profile) => (color, Some(profile)),
+        DeclaredColor::CodePoints(color) => (color, None),
+    };
+    let encoder = encoder
+        .with_primaries(code_points.primaries)
+        .with_transfer(code_points.transfer);
+    match profile.filter(|_| embed_icc) {
+        Some(profile) => encoder.with_icc_profile(profile),
+        None => encoder,
+    }
+}
+
 #[cfg(feature = "encode")]
 impl rawshift_image_core::ImageEncoder for Avif {
     type Options = ();
@@ -58,7 +91,7 @@ impl rawshift_image_core::ImageEncoder for Avif {
         mut writer: W,
     ) -> rawshift_image_core::RawResult<()> {
         use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
-        use rawshift_image_metadata::{exif::ExifBuilder, icc::IccProfile, xmp};
+        use rawshift_image_metadata::{exif::ExifBuilder, xmp};
         let error = |error: gamut_core::Error| {
             rawshift_image_core::RawError::Encode(rawshift_image_core::EncodeError::Encoding {
                 format: "AVIF",
@@ -72,8 +105,12 @@ impl rawshift_image_core::ImageEncoder for Avif {
             .map(|value| (value >> 8) as u8)
             .collect();
         let image = ImageRef::<Rgb8>::new(&samples, dimensions).map_err(error)?;
-        let mut encoder =
-            gamut_avif::AvifEncoder::lossless().with_icc_profile(IccProfile::srgb().as_bytes());
+        let mut encoder = with_color(
+            gamut_avif::AvifEncoder::lossless(),
+            input.color(),
+            metadata.icc_profile.as_deref(),
+            true,
+        );
         if let Ok(exif) = ExifBuilder::new(metadata).build_bytes() {
             encoder = encoder.with_exif(&exif);
         }
