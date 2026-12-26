@@ -10,21 +10,23 @@
 //! slice parser can report VAAPI's `slice_data_byte_offset` /
 //! `slice_data_num_emu_prevn_bytes` pair.
 
-/// Error type for all header parsing: a static description of what was
-/// malformed or out of scope. Converted to `HwDecodeError::Decode` at the
-/// backend boundary.
+/// Why a header was not parsed, with a static description.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ParseError(pub &'static str);
-
-impl std::fmt::Display for ParseError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
+pub enum HeaderError {
+    /// The bitstream is malformed: `HwDecodeError::Decode` at the backend
+    /// boundary.
+    ParseError(&'static str),
+    /// The bitstream uses a feature this backend does not decode, which says
+    /// nothing against it: `HwDecodeError::Unavailable` at the backend
+    /// boundary.
+    OutOfScope(&'static str),
 }
 
-pub type PResult<T> = Result<T, ParseError>;
+pub use HeaderError::{OutOfScope, ParseError};
 
-const OVERRUN: ParseError = ParseError("bitstream ended inside a syntax element");
+pub type PResult<T> = Result<T, HeaderError>;
+
+const OVERRUN: HeaderError = ParseError("bitstream ended inside a syntax element");
 
 /// An MSB-first bit reader over a byte slice.
 #[derive(Debug, Clone)]
@@ -104,6 +106,16 @@ impl<'a> BitReader<'a> {
         let v = self.ue()?;
         if v > max {
             return Err(ParseError(what));
+        }
+        Ok(v)
+    }
+
+    /// `ue(v)` with an inclusive upper bound that is this backend's, not the
+    /// specification's.
+    pub fn ue_in_scope(&mut self, max: u32, what: &'static str) -> PResult<u32> {
+        let v = self.ue()?;
+        if v > max {
+            return Err(OutOfScope(what));
         }
         Ok(v)
     }

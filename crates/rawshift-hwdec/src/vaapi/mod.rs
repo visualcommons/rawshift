@@ -16,9 +16,11 @@
 //!   tiling, optional film grain, 8/10-bit 4:2:0 or monochrome → NV12 /
 //!   P010.
 //!
-//! Streams outside this scope fail with a descriptive
-//! [`HwDecodeError::Decode`]; hardware/driver rejections surface the libva
-//! status string.
+//! Streams outside this scope, and geometries the driver opens no session for,
+//! fail with a descriptive [`HwDecodeError::Unavailable`]. A picture past the
+//! request's limits is [`HwDecodeError::LimitExceeded`]. Malformed streams and
+//! failures of an accepted job are [`HwDecodeError::Decode`]. Driver rejections
+//! surface the libva status string.
 //!
 //! ## GPU vendor coverage
 //!
@@ -43,7 +45,7 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::sync::OnceLock;
 
-use crate::bitstream::{av1, bits, hevc};
+use crate::bitstream::{av1, bits, check_limits, decode_err, header_err, hevc, unavailable};
 use crate::{
     CodecConfig, ColorRange, DecodedFrame, HwBackend, HwCodec, HwDecodeError, HwStillDecoder,
     PixelFormat, Plane, StillDecodeRequest,
@@ -302,12 +304,21 @@ impl HwStillDecoder for VaapiStillDecoder {
     }
 }
 
-/// Shorthand for a decode-stage failure.
-fn decode_err(codec: HwCodec, message: impl Into<String>) -> HwDecodeError {
-    HwDecodeError::Decode {
-        codec,
-        message: message.into(),
-    }
+/// The VA profile, surface format, and fourcc that decode `sps`.
+fn hevc_surface(sps: &hevc::Sps) -> bits::PResult<(sys::VAProfile, u32, u32)> {
+    sps.require_main10()?;
+    Ok(match sps.bit_depth_luma.max(sps.bit_depth_chroma) {
+        8 => (
+            sys::VA_PROFILE_HEVC_MAIN,
+            sys::VA_RT_FORMAT_YUV420,
+            sys::VA_FOURCC_NV12,
+        ),
+        _ => (
+            sys::VA_PROFILE_HEVC_MAIN10,
+            sys::VA_RT_FORMAT_YUV420_10,
+            sys::VA_FOURCC_P010,
+        ),
+    })
 }
 
 impl VaapiStillDecoder {
@@ -681,7 +692,7 @@ impl VaapiStillDecoder {
         request: &StillDecodeRequest<'_>,
     ) -> Result<DecodedFrame, HwDecodeError> {
         let codec = HwCodec::Hevc;
-        let err = |e: bits::ParseError| decode_err(codec, e.0);
+        let err = |e| header_err(codec, e);
 
         let hvcc = hevc::parse_hvcc(hvcc_bytes).map_err(err)?;
         let payload_nals =
@@ -698,7 +709,7 @@ impl VaapiStillDecoder {
                 hevc::NAL_PPS => pps = Some(hevc::parse_pps(nal).map_err(err)?),
                 t if hevc::is_irap(t) => slices.push(nal),
                 t if t < 32 => {
-                    return Err(decode_err(
+                    return Err(unavailable(
                         codec,
                         "HEVC non-IRAP coded slice is outside the still-picture scope",
                     ));
@@ -712,41 +723,17 @@ impl VaapiStillDecoder {
             return Err(decode_err(codec, "stream carries no coded slice"));
         }
 
-        if sps.chroma_format_idc > 1 {
-            return Err(decode_err(
-                codec,
-                "HEVC 4:2:2/4:4:4 chroma is outside the still-picture scope (Main/Main10)",
-            ));
-        }
-        let (profile, rt_format, fourcc) = match sps.bit_depth_luma.max(sps.bit_depth_chroma) {
-            8 => (
-                sys::VA_PROFILE_HEVC_MAIN,
-                sys::VA_RT_FORMAT_YUV420,
-                sys::VA_FOURCC_NV12,
-            ),
-            9 | 10 => (
-                sys::VA_PROFILE_HEVC_MAIN10,
-                sys::VA_RT_FORMAT_YUV420_10,
-                sys::VA_FOURCC_P010,
-            ),
-            _ => {
-                return Err(decode_err(
-                    codec,
-                    "HEVC bit depth above 10 is outside the Main/Main10 scope",
-                ));
-            }
-        };
+        let (profile, rt_format, fourcc) = hevc_surface(&sps).map_err(err)?;
         let caps = probe();
         let profile_supported = match profile {
             sys::VA_PROFILE_HEVC_MAIN => caps.hevc_main,
             _ => caps.hevc_main10,
         };
         if !profile_supported {
-            return Err(HwDecodeError::Unavailable {
+            return Err(unavailable(
                 codec,
-                reason: "the driver lacks the required HEVC profile (Main/Main10) at VLD"
-                    .to_string(),
-            });
+                "the driver lacks the required HEVC profile (Main/Main10) at VLD",
+            ));
         }
 
         // Parse every slice header up front (fail before touching the GPU).
@@ -768,8 +755,11 @@ impl VaapiStillDecoder {
             fourcc,
             num_surfaces: 1,
         };
+        check_limits(codec, &request.limits, key.width, key.height)?;
         let (context, surface) = {
-            let session = self.session(key).map_err(|m| decode_err(codec, m))?;
+            // A driver that opens no session for this geometry has not taken
+            // the stream.
+            let session = self.session(key).map_err(|m| unavailable(codec, m))?;
             (session.context, session.surfaces[0])
         };
 
@@ -834,11 +824,11 @@ impl VaapiStillDecoder {
         request: &StillDecodeRequest<'_>,
     ) -> Result<DecodedFrame, HwDecodeError> {
         let codec = HwCodec::Av1;
-        let err = |e: bits::ParseError| decode_err(codec, e.0);
+        let err = |e| header_err(codec, e);
 
         let av1c = av1::parse_av1c(av1c_bytes).map_err(err)?;
         if av1c.seq_profile != 0 {
-            return Err(decode_err(
+            return Err(unavailable(
                 codec,
                 "AV1 profile 1/2 (av1C) is outside the VAAPI backend scope (Profile 0 only)",
             ));
@@ -848,13 +838,10 @@ impl VaapiStillDecoder {
         let (rt_format, fourcc) = match pic.seq.bit_depth {
             8 => (sys::VA_RT_FORMAT_YUV420, sys::VA_FOURCC_NV12),
             10 => (sys::VA_RT_FORMAT_YUV420_10, sys::VA_FOURCC_P010),
-            _ => return Err(decode_err(codec, "AV1 bit depth outside 8/10")),
+            _ => return Err(unavailable(codec, "AV1 bit depth outside 8/10")),
         };
         if !probe().av1_profile0 {
-            return Err(HwDecodeError::Unavailable {
-                codec,
-                reason: "the driver lacks AV1 Profile 0 at VLD".to_string(),
-            });
+            return Err(unavailable(codec, "the driver lacks AV1 Profile 0 at VLD"));
         }
 
         let width = pic.fh.upscaled_width;
@@ -870,8 +857,11 @@ impl VaapiStillDecoder {
             // picture into a second display surface.
             num_surfaces: if apply_grain { 2 } else { 1 },
         };
+        check_limits(codec, &request.limits, width, height)?;
         let (context, decode_surface, display_surface) = {
-            let session = self.session(key).map_err(|m| decode_err(codec, m))?;
+            // A driver that opens no session for this geometry has not taken
+            // the stream: callers may hand it to a software decoder.
+            let session = self.session(key).map_err(|m| unavailable(codec, m))?;
             let decode = session.surfaces[0];
             let display = if apply_grain {
                 session.surfaces[1]
@@ -981,6 +971,35 @@ mod tests {
         assert_eq!(plane.data, vec![0x11, 0x12, 0x21, 0x22]);
         assert_eq!(plane.stride, 2);
         assert!(copy_plane(&data, 1, 6, 1, 1, 2, 2).is_none(), "row overrun");
+    }
+
+    /// A valid HEVC stream outside Main/Main10 has no decoder here; that must
+    /// not read as a malformed file.
+    #[test]
+    fn streams_out_of_scope_are_unavailable_not_failed() {
+        let surface = |chroma_format_idc, bit_depth| {
+            let sps = hevc::Sps {
+                chroma_format_idc,
+                bit_depth_luma: bit_depth,
+                bit_depth_chroma: 8,
+                ..Default::default()
+            };
+            hevc_surface(&sps)
+                .map(|(profile, ..)| profile)
+                .map_err(|e| header_err(HwCodec::Hevc, e))
+        };
+        assert_eq!(surface(1, 8).unwrap(), sys::VA_PROFILE_HEVC_MAIN);
+        assert_eq!(surface(0, 10).unwrap(), sys::VA_PROFILE_HEVC_MAIN10);
+        for (chroma, depth) in [(2, 8), (3, 8), (1, 12)] {
+            let err = surface(chroma, depth).unwrap_err();
+            assert!(
+                matches!(err, HwDecodeError::Unavailable { .. }),
+                "got: {err}"
+            );
+        }
+
+        let err = header_err(HwCodec::Hevc, bits::ParseError("truncated"));
+        assert!(matches!(err, HwDecodeError::Decode { .. }), "got: {err}");
     }
 
     #[test]

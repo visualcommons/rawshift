@@ -14,5 +14,6 @@ categories = ["multimedia::images", "parser-implementations"]
 [dependencies]
 rawshift-core = { workspace = true }
 rawshift-image-core = { workspace = true }
+gamut-core = { workspace = true }
 gamut-ifd = { workspace = true, features = ["bigtiff"] }
 tracing = { workspace = true }

@@ -1,80 +1,70 @@
-//! Resolving the colour space a container declared for a decoded image.
+//! Colour spaces in containers: resolving what one declared, and choosing what
+//! an encoder declares.
 //!
-//! Every standard decoder produces display-referred RGB, but *which* RGB is a
-//! property of the source container, not of the decoder. This module turns the
-//! two things a container can say — a CICP code-point pair, and/or an embedded
-//! ICC profile — into the [`ColorDescription`] tag carried by
-//! [`RgbImage`](crate::RgbImage).
+//! Every standard decoder produces RGB, but *which* RGB is a property of the
+//! source container, not of the decoder. This module turns the two things a
+//! container can say — a CICP code-point pair, and an embedded ICC profile —
+//! into the [`ColorDescription`] tag carried by [`RgbImage`](crate::RgbImage).
 //!
 //! # Precedence
 //!
-//! 1. An explicit CICP code-point pair from the container (an AVIF/HEIC `colr`
-//!    `nclx` box, a PNG `cICP` chunk) is authoritative and used directly.
+//! 1. A CICP pair that gamut-color models is used directly.
 //! 2. Otherwise an embedded ICC profile is inspected:
 //!    - a `cicp` tag inside the profile (ICC.1:2022 §10.3) is used directly;
-//!    - a matrix/TRC profile whose colorants and curves are sRGB resolves to
-//!      [`ColorDescription::SRGB`], or to
-//!      [`ColorDescription::LINEAR_SRGB`] when its curves are linear;
+//!    - a matrix/TRC profile with BT.709, Display P3, or BT.2020 colorants and
+//!      an sRGB, BT.709-family, or linear curve resolves to that pair;
 //!    - anything else resolves to [`ColorDescription::UNSPECIFIED`].
-//! 3. With neither, the result is [`ColorDescription::SRGB`] — the documented
-//!    default for standard delivery formats.
+//! 3. With no profile, a pair that gamut-color does not model resolves to
+//!    [`ColorDescription::UNSPECIFIED`], and no declaration at all to
+//!    [`ColorDescription::SRGB`], the default of the delivery formats.
 //!
-//! Step 2's final case is deliberate, not a shortfall. [`ColorDescription`] is
-//! a CICP pair, and ICC-authoritative spaces such as Adobe RGB and ProPhoto RGB
-//! have no faithful CICP expression; inventing a code-point pair for them would
-//! misdescribe the samples. `UNSPECIFIED` is what that type documents for
-//! exactly this case, and the profile itself is preserved verbatim in
+//! That is PNG's order, where `cICP` outranks `iCCP`. HEIF has the opposite
+//! one: a profile outranks the `nclx` pair beside it, so the AVIF and HEIC
+//! decoders pass the pair only when there is no profile.
+//!
+//! `UNSPECIFIED` is deliberate, not a shortfall. [`ColorDescription`] is a CICP
+//! pair, and ICC-authoritative spaces such as Adobe RGB and ProPhoto RGB have no
+//! CICP expression; inventing a pair for them would misdescribe the samples. The
+//! profile itself is preserved verbatim in
 //! [`ImageMetadata::icc_profile`](rawshift_core::metadata::ImageMetadata).
 
-use rawshift_core::{ColorDescription, ColourPrimaries, TransferCharacteristics};
+use std::borrow::Cow;
 
-/// The sRGB colorants, chromatically adapted to the ICC PCS illuminant (D50) —
-/// the `rXYZ` / `gXYZ` / `bXYZ` triplets a conforming sRGB matrix/TRC profile
-/// carries.
-const SRGB_COLORANTS_D50: [[f64; 3]; 3] = [
-    [0.436_07, 0.222_49, 0.013_92],
-    [0.385_15, 0.716_86, 0.096_04],
-    [0.143_07, 0.060_61, 0.714_10],
-];
+use gamut_color::{linalg, matrix, transfer};
+use gamut_icc::{ColorSpace, Curve, IccProfile, KnownTag, TagData};
+use rawshift_core::{ColorDescription, ColorPrimaries, TransferCharacteristics};
 
 /// Tolerance for a colorant match.
 ///
 /// Wide enough to accept every sRGB profile in circulation, which disagree by
 /// more than rounding: the ICC's own releases put the green colorant's Z at
 /// 0.09708, while the HP/Microsoft "sRGB IEC61966-2.1" profile that most
-/// encoders (rawshift's own included) embed puts it at 0.09500. The midpoint
-/// above is 0.00104 from each, so 4e-3 clears both with room to spare.
+/// encoders (rawshift's own included) embed puts it at 0.09500.
 ///
-/// It stays far from a false positive: the nearest other common space is
-/// Display P3, whose red colorant X differs from sRGB's by 0.079 — twenty
-/// times this tolerance. Adobe RGB differs by 0.17.
+/// It stays far from a false positive: the nearest pair of recognised spaces,
+/// sRGB and Display P3, differ by 0.079 in the red colorant's X.
 const COLORANT_TOLERANCE: f64 = 4e-3;
 
-/// Tolerance for a sampled or parametric tone curve against the sRGB EOTF.
+/// Tolerance for a sampled or parametric tone curve against a known transfer.
 ///
-/// sRGB profiles express the curve as the ICC parametric type-3 function or as
-/// a sampled 1024- or 4096-entry table, and those disagree by a few parts in a
-/// thousand at the sample points. Pure-gamma curves do not go through this
-/// path — see [`is_srgb_curve`].
+/// Profiles express the same curve as a parametric function or as a 1024- or
+/// 4096-entry table, and those disagree by a few parts in a thousand.
+/// Pure-gamma curves do not go through this path — see [`curve_transfer`].
 const CURVE_TOLERANCE: f64 = 5e-3;
 
-/// The gamma range accepted as an sRGB approximation.
+/// The gamma range accepted as an approximation of the sRGB curve, on BT.709
+/// colorants only.
 ///
 /// A `curveType` with a single entry is a pure power law, which is how most v2
-/// profiles approximate sRGB — rawshift's own embedded profile uses the
-/// `u8Fixed8` value 0x0238 (2.21875). The true sRGB curve is not a power law,
-/// so this is matched by exponent range rather than by sampling: at the toe a
-/// 2.2 power law and the sRGB EOTF differ by more than [`CURVE_TOLERANCE`].
+/// sRGB profiles approximate the curve — rawshift's own embedded profile uses
+/// the `u8Fixed8` value 0x0238 (2.21875). The sRGB curve is not a power law, so
+/// this is matched by exponent rather than by sampling.
 const SRGB_GAMMA_RANGE: std::ops::RangeInclusive<f64> = 2.1..=2.3;
 
 /// The gamma range accepted as linear.
 const LINEAR_GAMMA_RANGE: std::ops::RangeInclusive<f64> = 0.99..=1.01;
 
-/// Points at which a curve is compared against the sRGB EOTF.
-///
-/// Both ends are included even though nearly every curve matches there — they
-/// cheaply reject a curve that is not normalised — along with four interior
-/// points spread across the range.
+/// Points at which a curve is compared against a known transfer.
 const CURVE_SAMPLES: [f64; 6] = [0.0, 0.04, 0.25, 0.5, 0.75, 1.0];
 
 /// What a container declared about an image's colour space.
@@ -83,48 +73,10 @@ const CURVE_SAMPLES: [f64; 6] = [0.0, 0.04, 0.25, 0.5, 0.75, 1.0];
 /// produced. Build one per decode and pass it to [`resolve_color`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ContainerColor<'a> {
-    /// A CICP `(colour_primaries, transfer_characteristics)` pair, when the
-    /// container carried one explicitly.
+    /// The CICP `(primaries, transfer)` pair, when the container carried one.
     pub cicp: Option<(u16, u16)>,
     /// The embedded ICC profile, unparsed.
     pub icc: Option<&'a [u8]>,
-}
-
-impl<'a> ContainerColor<'a> {
-    /// A container that declared nothing about colour.
-    pub fn none() -> Self {
-        Self::default()
-    }
-
-    /// A container that declared only an ICC profile.
-    pub fn icc(profile: &'a [u8]) -> Self {
-        Self {
-            cicp: None,
-            icc: Some(profile),
-        }
-    }
-
-    /// A container that declared only a CICP code-point pair.
-    pub fn cicp(primaries: u16, transfer: u16) -> Self {
-        Self {
-            cicp: Some((primaries, transfer)),
-            icc: None,
-        }
-    }
-
-    /// Attach an ICC profile to an existing declaration.
-    #[must_use]
-    pub fn with_icc(mut self, profile: Option<&'a [u8]>) -> Self {
-        self.icc = profile;
-        self
-    }
-
-    /// Attach a CICP pair to an existing declaration.
-    #[must_use]
-    pub fn with_cicp(mut self, cicp: Option<(u16, u16)>) -> Self {
-        self.cicp = cicp;
-        self
-    }
 }
 
 /// Resolve the [`ColorDescription`] to tag a decoded image with.
@@ -133,320 +85,437 @@ impl<'a> ContainerColor<'a> {
 /// fails: a malformed or unclassifiable ICC profile resolves to
 /// [`ColorDescription::UNSPECIFIED`], because a profile rawshift cannot
 /// classify is no reason to reject an otherwise good decode.
+#[must_use]
 pub fn resolve_color(declared: ContainerColor<'_>) -> ColorDescription {
-    if let Some(color) = declared.cicp.and_then(from_code_points) {
+    let unspecified = ColorDescription::UNSPECIFIED;
+    // "Unspecified, unspecified" is what a container writes when it has nothing
+    // to say, so it must not shadow a profile that does.
+    let pair = declared
+        .cicp
+        .filter(|&pair| pair != unspecified.code_points());
+    if let Some((primaries, transfer)) = pair
+        && let Some(color) = ColorDescription::from_code_points(primaries, transfer)
+    {
         return color;
     }
-
-    let Some(bytes) = declared.icc else {
-        // Nothing declared: standard delivery formats are sRGB by convention.
-        return ColorDescription::SRGB;
-    };
-
-    let Ok(profile) = gamut_icc::IccProfile::parse(bytes) else {
-        return ColorDescription::UNSPECIFIED;
-    };
-
-    if let Some(color) = cicp_tag(&profile) {
-        return color;
+    match (declared.icc, pair) {
+        (Some(icc), _) => IccProfile::parse(icc)
+            .ok()
+            .and_then(|profile| profile_color(&profile))
+            .unwrap_or(unspecified),
+        (None, Some(_)) => unspecified,
+        (None, None) => ColorDescription::SRGB,
     }
-    classify_matrix_trc(&profile).unwrap_or(ColorDescription::UNSPECIFIED)
 }
 
-/// Build a `ColorDescription` from a code-point pair, rejecting the pair that
-/// says nothing.
-///
-/// `(2, 2)` is CICP's "unspecified/unspecified", which a container writes when
-/// it has no information. Treating that as a declaration would shadow an ICC
-/// profile that does carry the answer, so it is rejected and the caller falls
-/// through to the profile.
-fn from_code_points((primaries, transfer): (u16, u16)) -> Option<ColorDescription> {
-    let color = ColorDescription::from_code_points(primaries, transfer)?;
-    (color != ColorDescription::UNSPECIFIED).then_some(color)
+/// The CICP pair a profile describes, if there is one.
+fn profile_color(profile: &IccProfile) -> Option<ColorDescription> {
+    if let Some(TagData::Cicp(cicp)) = profile.get(KnownTag::Cicp)
+        && let Some(color) =
+            ColorDescription::from_code_points(cicp.color_primaries, cicp.transfer_characteristics)
+        && color != ColorDescription::UNSPECIFIED
+    {
+        return Some(color);
+    }
+    let primaries = [
+        ColorPrimaries::Bt709,
+        ColorPrimaries::DisplayP3,
+        ColorPrimaries::Bt2020,
+    ]
+    .into_iter()
+    .find(|&primaries| has_colorants(profile, primaries))?;
+
+    let transfer = curve_transfer(profile, KnownTag::RedTrc, primaries)?;
+    let agrees = |tag| curve_transfer(profile, tag, primaries) == Some(transfer);
+    (agrees(KnownTag::GreenTrc) && agrees(KnownTag::BlueTrc)).then_some(ColorDescription {
+        primaries,
+        transfer,
+    })
 }
 
-/// Read a `cicp` tag out of a profile, if it carries one.
-///
-/// ICC.1:2022 §10.3 lets a profile state its colour space as CICP code points
-/// directly, which is both cheaper and less ambiguous than inferring it from
-/// the colorants.
-fn cicp_tag(profile: &gamut_icc::IccProfile) -> Option<ColorDescription> {
-    let gamut_icc::TagData::Cicp(cicp) = profile.get(gamut_icc::KnownTag::Cicp)? else {
-        return None;
+/// Whether a profile's colorants are those of `primaries`, adapted to the ICC
+/// connection space's D50 white.
+fn has_colorants(profile: &IccProfile, primaries: ColorPrimaries) -> bool {
+    let expected = primaries.chromaticities().and_then(|space| {
+        let to_xyz = matrix::rgb_to_xyz_matrix(&space.primaries, space.white)?;
+        let adapt = matrix::bradford_adapt(space.white, matrix::D50)?;
+        Some(linalg::mat_mul3(&adapt, &to_xyz))
+    });
+    let Some(expected) = expected else {
+        return false;
     };
-    from_code_points((
-        u16::from(cicp.colour_primaries),
-        u16::from(cicp.transfer_characteristics),
-    ))
-}
-
-/// Classify a matrix/TRC profile whose colorants are sRGB's.
-///
-/// Returns `None` when the profile is not matrix/TRC at all (it is LUT-based,
-/// or not RGB), when its colorants are some other space, or when its curves
-/// are neither sRGB nor linear.
-fn classify_matrix_trc(profile: &gamut_icc::IccProfile) -> Option<ColorDescription> {
-    use gamut_icc::KnownTag::{
-        BlueColorant, BlueTrc, GreenColorant, GreenTrc, RedColorant, RedTrc,
-    };
-
-    let colorants = [
-        (RedColorant, SRGB_COLORANTS_D50[0]),
-        (GreenColorant, SRGB_COLORANTS_D50[1]),
-        (BlueColorant, SRGB_COLORANTS_D50[2]),
-    ];
-    for (tag, expected) in colorants {
-        let gamut_icc::TagData::Xyz(values) = profile.get(tag)? else {
-            return None;
+    [
+        KnownTag::RedColorant,
+        KnownTag::GreenColorant,
+        KnownTag::BlueColorant,
+    ]
+    .into_iter()
+    .enumerate()
+    .all(|(channel, tag)| {
+        let Some(TagData::Xyz(values)) = profile.get(tag) else {
+            return false;
         };
-        let actual = values.first()?.to_f64();
-        if !close(actual, expected, COLORANT_TOLERANCE) {
-            return None;
-        }
-    }
+        values.first().is_some_and(|value| {
+            value
+                .to_f64()
+                .iter()
+                .zip(&expected)
+                .all(|(actual, row)| (actual - row[channel]).abs() <= COLORANT_TOLERANCE)
+        })
+    })
+}
 
-    let curves = [RedTrc, GreenTrc, BlueTrc];
-    if curves.iter().all(|&tag| is_srgb_curve(profile, tag)) {
-        Some(ColorDescription::SRGB)
-    } else if curves.iter().all(|&tag| is_linear_curve(profile, tag)) {
-        Some(ColorDescription::LINEAR_SRGB)
+/// The transfer that one tone curve tag of a profile on `primaries` encodes.
+fn curve_transfer(
+    profile: &IccProfile,
+    tag: KnownTag,
+    primaries: ColorPrimaries,
+) -> Option<TransferCharacteristics> {
+    use TransferCharacteristics::{Bt709, Bt2020_10, Linear, Srgb};
+
+    // H.273 gives BT.709 and BT.2020 one curve under separate code points.
+    let bt709_family = if primaries == ColorPrimaries::Bt2020 {
+        Bt2020_10
     } else {
-        None
-    }
-}
-
-/// Whether one TRC tag is the sRGB transfer curve, or the pure-gamma curve
-/// commonly used to approximate it.
-fn is_srgb_curve(profile: &gamut_icc::IccProfile, tag: gamut_icc::KnownTag) -> bool {
-    match profile.get(tag) {
-        // A single-entry `curveType` is a power law. The sRGB EOTF is not one,
-        // so match it by exponent rather than by sampling.
-        Some(gamut_icc::TagData::Curve(gamut_icc::Curve::Gamma(g))) => {
-            SRGB_GAMMA_RANGE.contains(&g.to_f64())
+        Bt709
+    };
+    let sampled = |eval: &dyn Fn(f64) -> f64| {
+        [Srgb, bt709_family, Linear].into_iter().find(|&transfer| {
+            transfer::standard_eotf_for(transfer).is_some_and(|eotf| {
+                CURVE_SAMPLES
+                    .into_iter()
+                    .all(|x| (eval(x) - eotf(x)).abs() <= CURVE_TOLERANCE)
+            })
+        })
+    };
+    match profile.get(tag)? {
+        TagData::Curve(Curve::Gamma(gamma)) => {
+            let gamma = gamma.to_f64();
+            if LINEAR_GAMMA_RANGE.contains(&gamma) {
+                Some(Linear)
+            } else if primaries == ColorPrimaries::Bt709 && SRGB_GAMMA_RANGE.contains(&gamma) {
+                Some(Srgb)
+            } else {
+                None
+            }
         }
-        Some(gamut_icc::TagData::Curve(curve)) => samples_match(|x| curve.eval(x)),
-        Some(gamut_icc::TagData::ParametricCurve(curve)) => samples_match(|x| curve.eval(x)),
-        _ => false,
+        TagData::Curve(curve) => sampled(&|x| curve.eval(x)),
+        TagData::ParametricCurve(curve) => sampled(&|x| curve.eval(x)),
+        _ => None,
     }
 }
 
-/// Whether one TRC tag is the identity (a linear transfer).
-fn is_linear_curve(profile: &gamut_icc::IccProfile, tag: gamut_icc::KnownTag) -> bool {
-    match profile.get(tag) {
-        Some(gamut_icc::TagData::Curve(gamut_icc::Curve::Identity)) => true,
-        Some(gamut_icc::TagData::Curve(gamut_icc::Curve::Gamma(g))) => {
-            LINEAR_GAMMA_RANGE.contains(&g.to_f64())
+/// The transfer to decode samples tagged `color` with.
+///
+/// That is the tag's own, except that an unspecified transfer on BT.2020
+/// primaries — [`ColorDescription::REC2020`] — means the BT.2020 10-bit curve.
+/// BT.2020 defines no other: H.273 gives its 12-bit code point the same one. On
+/// other primaries it stays unspecified.
+#[must_use]
+pub fn effective_transfer(color: ColorDescription) -> TransferCharacteristics {
+    match (color.primaries, color.transfer) {
+        (ColorPrimaries::Bt2020, TransferCharacteristics::Unspecified) => {
+            TransferCharacteristics::Bt2020_10
         }
-        _ => false,
+        (_, transfer) => transfer,
     }
 }
 
-/// Whether a curve tracks the sRGB EOTF across [`CURVE_SAMPLES`].
-fn samples_match(eval: impl Fn(f64) -> f64) -> bool {
-    CURVE_SAMPLES
-        .into_iter()
-        .all(|x| (eval(x) - gamut_color::transfer::srgb_eotf(x)).abs() <= CURVE_TOLERANCE)
+/// How an encoder declares the colour space of the samples it writes.
+///
+/// Choose one with [`declare_color`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeclaredColor<'a> {
+    /// sRGB, for which every encoder embeds rawshift's own profile.
+    Srgb,
+    /// The source's ICC profile, to embed verbatim.
+    Profile(&'a [u8]),
+    /// CICP code points. A container without a field for them takes the
+    /// equivalent profile from [`to_icc_profile`](Self::to_icc_profile).
+    CodePoints(ColorDescription),
 }
 
-/// Component-wise comparison within `tolerance`.
-fn close(a: [f64; 3], b: [f64; 3], tolerance: f64) -> bool {
-    a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= tolerance)
+/// Choose how to declare samples tagged `color`, given the ICC profile in the
+/// image's metadata.
+///
+/// The profile is used when it describes these samples: when it resolves to
+/// `color`, or when `color` is [`ColorDescription::UNSPECIFIED`], which is how a
+/// decoder tags a colour space that only a profile can express. Any other
+/// profile describes something else — a developed RAW is sRGB while its metadata
+/// may hold the camera's profile — and so does one that is not an RGB profile,
+/// because the samples always are RGB.
+///
+/// Without a usable profile, `UNSPECIFIED` samples are assumed to be sRGB.
+#[must_use]
+pub fn declare_color(color: ColorDescription, icc: Option<&[u8]>) -> DeclaredColor<'_> {
+    let is_unspecified = color == ColorDescription::UNSPECIFIED;
+    if let Some(bytes) = icc
+        && let Ok(profile) = IccProfile::parse(bytes)
+        && profile.header.data_color_space == ColorSpace::Rgb
+    {
+        let describes_samples = profile_color(&profile).is_some_and(|described| {
+            described.primaries == color.primaries
+                && described.transfer == effective_transfer(color)
+        });
+        if is_unspecified || describes_samples {
+            return DeclaredColor::Profile(bytes);
+        }
+    }
+    if is_unspecified || color == ColorDescription::SRGB {
+        DeclaredColor::Srgb
+    } else {
+        DeclaredColor::CodePoints(color)
+    }
 }
 
-/// Whether rawshift can currently convert samples in `color` to sRGB.
-///
-/// [`convert_to_srgb`] handles the sRGB and linear transfers on BT.709
-/// primaries. Wide-gamut primaries need a colour-management engine, which is
-/// not wired into the library yet — see the crate documentation.
-///
-/// [`convert_to_srgb`]: https://docs.rs/rawshift-image/latest/rawshift_image/transforms/fn.convert_to_srgb.html
-pub fn is_convertible_to_srgb(color: ColorDescription) -> bool {
-    matches!(
-        color.primaries,
-        ColourPrimaries::Bt709 | ColourPrimaries::Unspecified
-    ) && matches!(
-        color.transfer,
-        TransferCharacteristics::Srgb
-            | TransferCharacteristics::Linear
-            | TransferCharacteristics::Unspecified
-    )
+impl<'a> DeclaredColor<'a> {
+    /// The declaration as an ICC profile, given rawshift's sRGB one.
+    ///
+    /// `None` for code points that no matrix/TRC profile expresses, such as HLG
+    /// or unspecified primaries. An encoder with no other field for them then
+    /// writes no declaration, and readers assume sRGB. Convert the samples first
+    /// to avoid that.
+    #[must_use]
+    pub fn to_icc_profile(self, srgb: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+        match self {
+            Self::Srgb => Some(Cow::Borrowed(srgb)),
+            Self::Profile(profile) => Some(Cow::Borrowed(profile)),
+            Self::CodePoints(color) => {
+                let profile = IccProfile::from_cicp(gamut_core::Cicp {
+                    color_primaries: color.primaries.code_point(),
+                    transfer_characteristics: effective_transfer(color).code_point(),
+                    matrix_coefficients: 0,
+                    full_range: true,
+                })?;
+                profile.to_bytes().ok().map(Cow::Owned)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use gamut_icc::{
-        ColorSpace, Curve, DeviceClass, IccProfile, ProfileHeader, S15Fixed16, Signature, TagData,
-        U8Fixed8, XyzNumber,
+        DeviceClass, ParametricCurve, ProfileHeader, S15Fixed16, Signature, Tag, U8Fixed8,
+        XyzNumber,
     };
 
-    /// Build a matrix/TRC profile from explicit colorants and one shared TRC,
-    /// so each test states exactly the profile shape it is about.
-    fn matrix_trc_profile(colorants: [[f64; 3]; 3], trc: TagData) -> Vec<u8> {
+    /// A matrix/TRC profile with one shared tone curve.
+    fn profile(colorants: [[f64; 3]; 3], trc: TagData) -> Vec<u8> {
         let xyz = |v: [f64; 3]| TagData::Xyz(vec![XyzNumber::from_f64(v)]);
         IccProfile {
             header: ProfileHeader::new(DeviceClass::Display, ColorSpace::Rgb),
             tags: vec![
-                (Signature(*b"rXYZ"), xyz(colorants[0])),
-                (Signature(*b"gXYZ"), xyz(colorants[1])),
-                (Signature(*b"bXYZ"), xyz(colorants[2])),
-                (Signature(*b"rTRC"), trc.clone()),
-                (Signature(*b"gTRC"), trc.clone()),
-                (Signature(*b"bTRC"), trc),
+                Tag::new(Signature(*b"rXYZ"), xyz(colorants[0])),
+                Tag::new(Signature(*b"gXYZ"), xyz(colorants[1])),
+                Tag::new(Signature(*b"bXYZ"), xyz(colorants[2])),
+                Tag::new(Signature(*b"rTRC"), trc.clone()),
+                Tag::new(Signature(*b"gTRC"), trc.clone()),
+                Tag::new(Signature(*b"bTRC"), trc),
             ],
         }
         .to_bytes()
         .expect("hand-built matrix/TRC fixture serialises")
     }
 
-    /// Gamma 2.21875 — the `u8Fixed8` value rawshift's own embedded sRGB
-    /// profile uses.
+    /// Gamma 2.21875, the value rawshift's own embedded sRGB profile uses.
     fn gamma_22() -> TagData {
         TagData::Curve(Curve::Gamma(U8Fixed8(0x0238)))
     }
 
-    /// The true sRGB curve as ICC parametric function type 3.
-    fn srgb_parametric() -> TagData {
-        let p = |v: f64| S15Fixed16((v * 65536.0).round() as i32);
-        TagData::ParametricCurve(gamut_icc::ParametricCurve {
+    /// An ICC parametric function type 3.
+    fn parametric(params: [f64; 5]) -> TagData {
+        TagData::ParametricCurve(ParametricCurve {
             function_type: 3,
-            params: vec![
-                p(2.4),
-                p(1.0 / 1.055),
-                p(0.055 / 1.055),
-                p(1.0 / 12.92),
-                p(0.04045),
-            ],
+            params: params
+                .iter()
+                .map(|v| S15Fixed16((v * 65536.0).round() as i32))
+                .collect(),
         })
     }
 
-    /// The HP/Microsoft "sRGB IEC61966-2.1" colorants — the variant rawshift
-    /// itself embeds, whose green Z is 0.09500 rather than the ICC's 0.09708.
-    const HP_SRGB_COLORANTS: [[f64; 3]; 3] = [
+    fn srgb_curve() -> TagData {
+        parametric([2.4, 1.0 / 1.055, 0.055 / 1.055, 1.0 / 12.92, 0.04045])
+    }
+
+    fn bt709_curve() -> TagData {
+        parametric([1.0 / 0.45, 1.0 / 1.0993, 0.0993 / 1.0993, 1.0 / 4.5, 0.081])
+    }
+
+    /// The HP/Microsoft "sRGB IEC61966-2.1" colorants, which rawshift embeds.
+    const HP_SRGB: [[f64; 3]; 3] = [
         [0.436_07, 0.222_49, 0.013_92],
         [0.385_15, 0.716_86, 0.095_00],
         [0.143_07, 0.060_61, 0.714_07],
     ];
-
     /// The ICC's own sRGB colorants.
-    const ICC_SRGB_COLORANTS: [[f64; 3]; 3] = [
+    const ICC_SRGB: [[f64; 3]; 3] = [
         [0.436_07, 0.222_49, 0.013_92],
         [0.385_15, 0.716_87, 0.097_08],
         [0.143_07, 0.060_61, 0.714_10],
     ];
-
-    /// Display P3, D50-adapted — the nearest space that must NOT be mistaken
-    /// for sRGB.
-    const DISPLAY_P3_COLORANTS: [[f64; 3]; 3] = [
+    /// The colorants of Apple's Display P3 profile.
+    const DISPLAY_P3: [[f64; 3]; 3] = [
         [0.515_12, 0.241_20, -0.001_05],
-        [0.291_98, 0.692_24, 0.041_89],
+        [0.291_98, 0.692_25, 0.041_89],
         [0.157_10, 0.066_57, 0.784_07],
     ];
-
+    /// BT.2020, D50-adapted.
+    const BT2020: [[f64; 3]; 3] = [
+        [0.673_46, 0.279_03, -0.001_94],
+        [0.165_66, 0.675_34, 0.029_98],
+        [0.125_05, 0.045_61, 0.796_86],
+    ];
     /// Adobe RGB (1998), D50-adapted.
-    const ADOBE_RGB_COLORANTS: [[f64; 3]; 3] = [
+    const ADOBE_RGB: [[f64; 3]; 3] = [
         [0.609_74, 0.311_11, 0.019_47],
         [0.205_28, 0.625_67, 0.060_87],
         [0.149_19, 0.063_22, 0.744_57],
     ];
 
+    fn resolve(cicp: Option<(u16, u16)>, icc: Option<&[u8]>) -> ColorDescription {
+        resolve_color(ContainerColor { cicp, icc })
+    }
+
     #[test]
     fn nothing_declared_defaults_to_srgb() {
-        assert_eq!(
-            resolve_color(ContainerColor::none()),
-            ColorDescription::SRGB
-        );
+        assert_eq!(resolve(None, None), ColorDescription::SRGB);
+        assert_eq!(resolve(Some((2, 2)), None), ColorDescription::SRGB);
     }
 
     #[test]
-    fn explicit_cicp_wins() {
-        let (p, t) = ColorDescription::DISPLAY_P3.code_points();
-        assert_eq!(
-            resolve_color(ContainerColor::cicp(p, t)),
-            ColorDescription::DISPLAY_P3
-        );
+    fn a_modelled_pair_wins_over_the_profile() {
+        let icc = profile(ICC_SRGB, srgb_curve());
+        for color in [ColorDescription::DISPLAY_P3, ColorDescription::REC2020] {
+            assert_eq!(resolve(Some(color.code_points()), Some(&icc)), color);
+        }
     }
 
     #[test]
-    fn unspecified_cicp_falls_through_to_the_profile() {
-        let profile = matrix_trc_profile(ICC_SRGB_COLORANTS, srgb_parametric());
-        // (2, 2) is CICP "unspecified": it must not shadow the profile.
-        let declared = ContainerColor::cicp(2, 2).with_icc(Some(&profile));
-        assert_eq!(resolve_color(declared), ColorDescription::SRGB);
+    fn a_pair_that_says_nothing_falls_through_to_the_profile() {
+        let icc = profile(DISPLAY_P3, srgb_curve());
+        for pair in [(2, 2), (250, 250)] {
+            assert_eq!(
+                resolve(Some(pair), Some(&icc)),
+                ColorDescription::DISPLAY_P3
+            );
+        }
+    }
+
+    /// DCI-P3 (primaries 11, transfer 17) is a declaration that is not sRGB.
+    #[test]
+    fn an_unmodelled_pair_is_not_reported_as_srgb() {
+        assert_eq!(resolve(Some((11, 17)), None), ColorDescription::UNSPECIFIED);
     }
 
     #[test]
-    fn unassigned_cicp_falls_through() {
-        // 250 is not an assigned CICP primaries code point.
-        assert_eq!(
-            resolve_color(ContainerColor::cicp(250, 250)),
-            ColorDescription::SRGB
-        );
+    fn profiles_with_a_cicp_expression_are_recognised() {
+        let color =
+            |primaries, transfer| ColorDescription::from_code_points(primaries, transfer).unwrap();
+        let linear = || TagData::Curve(Curve::Identity);
+        for (colorants, curve, expected) in [
+            (ICC_SRGB, srgb_curve(), ColorDescription::SRGB),
+            // rawshift's own profile: other colorants, and a pure gamma.
+            (HP_SRGB, gamma_22(), ColorDescription::SRGB),
+            (ICC_SRGB, linear(), ColorDescription::LINEAR_SRGB),
+            (ICC_SRGB, bt709_curve(), color(1, 1)),
+            (DISPLAY_P3, srgb_curve(), ColorDescription::DISPLAY_P3),
+            (DISPLAY_P3, linear(), color(12, 8)),
+            (BT2020, bt709_curve(), color(9, 14)),
+        ] {
+            assert_eq!(resolve(None, Some(&profile(colorants, curve))), expected);
+        }
     }
 
     #[test]
-    fn icc_srgb_profile_is_recognised() {
-        let profile = matrix_trc_profile(ICC_SRGB_COLORANTS, srgb_parametric());
-        assert_eq!(
-            resolve_color(ContainerColor::icc(&profile)),
-            ColorDescription::SRGB
-        );
-    }
-
-    /// The regression that motivated [`COLORANT_TOLERANCE`]: rawshift embeds
-    /// the HP/Microsoft sRGB variant with a gamma-2.2 curve, so failing to
-    /// recognise it would make rawshift's own encode output round-trip as
-    /// `UNSPECIFIED`.
-    #[test]
-    fn rawshift_own_srgb_profile_is_recognised() {
-        let profile = matrix_trc_profile(HP_SRGB_COLORANTS, gamma_22());
-        assert_eq!(
-            resolve_color(ContainerColor::icc(&profile)),
-            ColorDescription::SRGB
-        );
+    fn profiles_without_a_cicp_expression_are_unspecified() {
+        for icc in [
+            profile(ADOBE_RGB, gamma_22()),
+            // A pure gamma stands for the sRGB curve on sRGB's primaries only.
+            profile(DISPLAY_P3, gamma_22()),
+            b"not a profile".to_vec(),
+        ] {
+            assert_eq!(resolve(None, Some(&icc)), ColorDescription::UNSPECIFIED);
+        }
     }
 
     #[test]
-    fn linear_srgb_profile_is_recognised() {
-        let profile = matrix_trc_profile(ICC_SRGB_COLORANTS, TagData::Curve(Curve::Identity));
-        assert_eq!(
-            resolve_color(ContainerColor::icc(&profile)),
-            ColorDescription::LINEAR_SRGB
-        );
+    fn a_cicp_tag_in_the_profile_is_read() {
+        let pq = gamut_core::Cicp {
+            color_primaries: 9,
+            transfer_characteristics: 16,
+            matrix_coefficients: 0,
+            full_range: true,
+        };
+        let icc = IccProfile::from_cicp(pq).unwrap().to_bytes().unwrap();
+        assert_eq!(resolve(None, Some(&icc)).code_points(), (9, 16));
     }
 
     #[test]
-    fn display_p3_profile_is_not_mistaken_for_srgb() {
-        let profile = matrix_trc_profile(DISPLAY_P3_COLORANTS, srgb_parametric());
-        assert_eq!(
-            resolve_color(ContainerColor::icc(&profile)),
-            ColorDescription::UNSPECIFIED
-        );
+    fn a_profile_is_embedded_only_when_it_describes_the_samples() {
+        let srgb = profile(ICC_SRGB, srgb_curve());
+        let p3 = profile(DISPLAY_P3, srgb_curve());
+        let bt2020 = profile(BT2020, bt709_curve());
+        let adobe = profile(ADOBE_RGB, gamma_22());
+        for (color, icc) in [
+            (ColorDescription::SRGB, &srgb),
+            (ColorDescription::DISPLAY_P3, &p3),
+            // Its transfer is unspecified, and read as the profile's.
+            (ColorDescription::REC2020, &bt2020),
+            (ColorDescription::UNSPECIFIED, &adobe),
+        ] {
+            assert_eq!(declare_color(color, Some(icc)), DeclaredColor::Profile(icc));
+        }
+        for other in [None, Some(adobe.as_slice()), Some(b"junk")] {
+            assert_eq!(
+                declare_color(ColorDescription::SRGB, other),
+                DeclaredColor::Srgb
+            );
+            for color in [
+                ColorDescription::DISPLAY_P3,
+                ColorDescription::REC2020,
+                ColorDescription::LINEAR_SRGB,
+            ] {
+                assert_eq!(
+                    declare_color(color, other),
+                    DeclaredColor::CodePoints(color)
+                );
+            }
+        }
+    }
+
+    /// A greyscale source decodes to RGB samples, which its profile cannot
+    /// describe.
+    #[test]
+    fn a_profile_that_is_not_rgb_or_not_readable_is_not_embedded() {
+        let gray = IccProfile {
+            header: ProfileHeader::new(DeviceClass::Display, ColorSpace::Gray),
+            tags: vec![Tag::new(Signature(*b"kTRC"), gamma_22())],
+        }
+        .to_bytes()
+        .unwrap();
+        for icc in [None, Some(gray.as_slice()), Some(b"junk")] {
+            assert_eq!(
+                declare_color(ColorDescription::UNSPECIFIED, icc),
+                DeclaredColor::Srgb
+            );
+        }
     }
 
     #[test]
-    fn adobe_rgb_profile_is_unspecified() {
-        let profile = matrix_trc_profile(ADOBE_RGB_COLORANTS, gamma_22());
-        assert_eq!(
-            resolve_color(ContainerColor::icc(&profile)),
-            ColorDescription::UNSPECIFIED
-        );
-    }
-
-    #[test]
-    fn malformed_profile_is_unspecified_not_an_error() {
-        assert_eq!(
-            resolve_color(ContainerColor::icc(b"not a profile")),
-            ColorDescription::UNSPECIFIED
-        );
-    }
-
-    #[test]
-    fn srgb_and_linear_srgb_are_convertible() {
-        assert!(is_convertible_to_srgb(ColorDescription::SRGB));
-        assert!(is_convertible_to_srgb(ColorDescription::LINEAR_SRGB));
-        assert!(is_convertible_to_srgb(ColorDescription::UNSPECIFIED));
-        assert!(!is_convertible_to_srgb(ColorDescription::DISPLAY_P3));
-        assert!(!is_convertible_to_srgb(ColorDescription::REC2020));
+    fn code_points_become_an_equivalent_profile() {
+        let to_profile = |color| DeclaredColor::CodePoints(color).to_icc_profile(b"srgb");
+        for (color, expected) in [
+            (ColorDescription::DISPLAY_P3, (12, 13)),
+            (ColorDescription::REC2020, (9, 14)),
+        ] {
+            let icc = to_profile(color).unwrap();
+            assert_eq!(resolve(None, Some(&icc)).code_points(), expected);
+        }
+        let hlg = ColorDescription::from_code_points(9, 18).unwrap();
+        assert_eq!(to_profile(hlg), None);
+        let srgb = DeclaredColor::Srgb.to_icc_profile(b"srgb");
+        assert_eq!(srgb.as_deref(), Some(&b"srgb"[..]));
     }
 }

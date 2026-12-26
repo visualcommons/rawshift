@@ -27,6 +27,12 @@
 //!
 //! Both emit 8-bit or 10-bit 4:2:0 → `Nv12` / `P010` (see [`pixels`]).
 //!
+//! Streams outside this scope, and pictures VideoToolbox opens no session for,
+//! fail with [`HwDecodeError::Unavailable`]. A picture past the request's limits
+//! is [`HwDecodeError::LimitExceeded`], refused before a session is created.
+//! Malformed streams and failures of an accepted job are
+//! [`HwDecodeError::Decode`].
+//!
 //! ## Binding choice
 //!
 //! This backend uses the generated [`objc2`](https://github.com/madsmtm/objc2)
@@ -67,7 +73,7 @@ use objc2_video_toolbox::{
     VTDecompressionSession, VTIsHardwareDecodeSupported,
 };
 
-use self::status::{NO_ERR, OSStatus, decode_err, map_status};
+use self::status::{NO_ERR, OSStatus, decode_err, map_status, session_err};
 use crate::{
     CodecConfig, DecodedFrame, HwBackend, HwCodec, HwDecodeError, HwStillDecoder,
     StillDecodeRequest,
@@ -398,25 +404,14 @@ impl VideoToolboxStillDecoder {
         // gets reported, because that is the one that describes the real
         // problem.
         if status != NO_ERR && specification.is_some() {
-            let hardware_status = status;
             let (retry_status, retry_raw) = create_session(None);
             if retry_status == NO_ERR {
                 status = retry_status;
                 raw = retry_raw;
-            } else {
-                return Err(map_status(
-                    self.codec,
-                    "VTDecompressionSessionCreate",
-                    hardware_status,
-                ));
             }
         }
         if status != NO_ERR {
-            return Err(map_status(
-                self.codec,
-                "VTDecompressionSessionCreate",
-                status,
-            ));
+            return Err(session_err(self.codec, status));
         }
         let session_ptr = NonNull::new(raw).ok_or_else(|| {
             decode_err(
@@ -586,6 +581,7 @@ mod tests {
             height: 64,
             bit_depth: 8,
             chroma: crate::ChromaSubsampling::Cs420,
+            limits: crate::DecodeLimits::new(),
         };
         let err = decoder
             .decode_still(&request)
@@ -604,6 +600,7 @@ mod tests {
             height: 64,
             bit_depth: 8,
             chroma: crate::ChromaSubsampling::Cs420,
+            limits: crate::DecodeLimits::new(),
         };
         let err = decoder
             .decode_still(&request)

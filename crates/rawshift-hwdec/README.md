@@ -11,8 +11,14 @@ This is the **only** crate in the workspace where platform FFI may live
 on every unsafe block). The **VideoToolbox and VAAPI backends are
 implemented**; MediaCodec lands as a separate issue. On builds/targets with no
 backend the crate compiles a no-backend stub: `decoder()` returns `None`,
-`backend()` returns `None`, `available_codecs()` is empty, and dependants
-surface `HwDecoderUnavailable`.
+`backend()` returns `None`, and `available_codecs()` is empty; HEIC decode then
+surfaces `HwDecoderUnavailable`, while AVIF decodes in software.
+
+A `StillDecodeRequest` carries the caller's `gamut_core::DecodeLimits`, and a
+backend refuses a picture over them with `HwDecodeError::LimitExceeded` before
+allocating a surface. A backend that cannot take a stream at all answers
+`HwDecodeError::Unavailable`, which tells a caller with a software decoder to
+use it.
 
 ## VideoToolbox backend (macOS / iOS)
 
@@ -74,8 +80,8 @@ Still-picture scope:
 
 | Codec | Profiles | Output |
 | --- | --- | --- |
-| HEVC (HEIC) | Main, Main 10 — IRAP intra, 4:2:0/monochrome, tiles/WPP OK; scaling lists and range/SCC extensions are rejected with a clear error | NV12 (8-bit), P010 (10-bit) |
-| AV1 (AVIF) | Profile 0 (Main) — one intra frame, any tiling, film grain OK; profiles 1/2 and large-scale tile rejected | NV12 (8-bit), P010 (10-bit) |
+| HEVC (HEIC) | Main, Main 10 — IRAP intra, 4:2:0/monochrome, tiles/WPP OK; scaling lists and range/SCC extensions are `Unavailable` | NV12 (8-bit), P010 (10-bit) |
+| AV1 (AVIF) | Profile 0 (Main) — one intra frame, any tiling, film grain OK; profiles 1/2 and large-scale tile are `Unavailable` | NV12 (8-bit), P010 (10-bit) |
 
 ### GPU vendors — including NVIDIA
 
@@ -102,6 +108,6 @@ justification in [`docs/SUPPORT.md`](../../docs/SUPPORT.md).
 The device tests (`tests/videotoolbox_device.rs`, `tests/vaapi_device.rs`) run
 real decodes and skip gracefully when the machine has no decoder for the
 codec, so CI stays green without ever exercising hardware. That means CI does
-**not** cover decode correctness: run `just test-hw` locally, which is the
+**not** cover decode correctness: run `mise run test:hw` locally, which is the
 documented pre-release gate (see "Pre-release hardware verification" in
 `DEVELOPMENT.md`).

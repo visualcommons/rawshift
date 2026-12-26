@@ -16,7 +16,7 @@ struct Args {
     #[arg(required = true)]
     input: PathBuf,
 
-    /// Output image path (extension determines format: png, jpg, webp, avif, jxl, dng)
+    /// Output image path (extension determines format: png, jpg, webp, tiff, avif, jxl, dng)
     #[arg(required = true)]
     output: PathBuf,
 
@@ -116,6 +116,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("png") => EncodeOptions::png(),
         Some("jpg") | Some("jpeg") => EncodeOptions::jpeg(),
         Some("webp") => EncodeOptions::webp_lossy(),
+        #[cfg(feature = "tiff-encode")]
+        Some("tif" | "tiff") => EncodeOptions::tiff(),
         #[cfg(feature = "avif-encode")]
         Some("avif") => EncodeOptions::avif(),
         #[cfg(feature = "jxl-encode")]

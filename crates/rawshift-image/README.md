@@ -7,8 +7,8 @@ This crate carries the full per-format feature system described below. Most
 consumers should depend on the [`rawshift`](https://crates.io/crates/rawshift)
 facade (which re-exports this crate behind a coarse `image` feature) rather than
 depending on `rawshift-image` directly. Depend on this crate directly only when
-you need fine-grained control — individual formats, alternative codec backends,
-or an explicit hardware-decode backend pin (`hw-*`).
+you need fine-grained control — individual formats, or an explicit
+hardware-decode backend pin (`hw-*`).
 
 Format implementations live in independently publishable `rawshift-image-*`
 leaf crates. This crate is the compatibility aggregator: its existing features
@@ -21,20 +21,20 @@ types and `FormatSniffer`/`ImageDecoder`/`ImageEncoder` contracts from
 
 | Format       | Decoding                                                                                 | Encoding                                                                                         | Notes                                     |
 | ------------ | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ | ----------------------------------------- |
-| Sony ARW     | [gamut-ifd](https://github.com/visualcommons/gamut) structure + in-repo LJPEG (Stabilizing) | N/A                                                                                              |                                           |
-| Canon CR2    | [gamut-ifd](https://github.com/visualcommons/gamut) structure + in-repo LJPEG (Incomplete)  | N/A                                                                                              | No test fixtures.                         |
-| Canon CR3    | In-repo ISOBMFF box walk + [gamut-ifd](https://github.com/visualcommons/gamut) for embedded TIFF (Incomplete) | N/A                                                                            | Metadata only. CRX codec not implemented. |
-| Canon CRW    | Custom CIFF parser (Incomplete)                                                          | N/A                                                                                              | Detection only. No pixel decode.          |
+| Sony ARW     | [gamut-ifd](https://github.com/visualcommons/gamut) structure + in-repo LJPEG (Stabilizing) | N/A                                                                                              | Lossless, uncompressed, and lossy (ARW 2). ARW 1, ARW 6, M/S sizes, and pixel shift are unsupported. |
+| Canon CR2    | [gamut-ifd](https://github.com/visualcommons/gamut) structure + in-repo LJPEG (Incomplete)  | N/A                                                                                              | No test fixtures. No sRaw or mRaw.        |
+| Canon CR3    | [gamut-isobmff](https://github.com/visualcommons/gamut) boxes + [gamut-ifd](https://github.com/visualcommons/gamut) for embedded TIFF (Incomplete) | N/A                                                                            | Metadata only. CRX codec not implemented. |
+| Canon CRW    | Custom CIFF parser (Incomplete)                                                          | N/A                                                                                              | Metadata only. No pixel decode.           |
 | Adobe DNG    | [gamut-dng](https://github.com/visualcommons/gamut) (Stabilizing)                          | [gamut-dng](https://github.com/visualcommons/gamut) `DngEncoder` (Stabilizing)                     | Includes Apple ProRAW (DNG 1.7 + JXL).    |
-| Nikon NEF    | [gamut-ifd](https://github.com/visualcommons/gamut) structure (Incomplete)                  | N/A                                                                                              | No test fixtures.                         |
-| Fujifilm RAF | Custom RAF parser (Incomplete)                                                           | N/A                                                                                              | No test fixtures.                         |
+| Nikon NEF    | [gamut-ifd](https://github.com/visualcommons/gamut) structure (Incomplete)                  | N/A                                                                                              | No test fixtures. Unpacked samples only.  |
+| Fujifilm RAF | Custom RAF parser (Incomplete)                                                           | N/A                                                                                              | No test fixtures. Unpacked samples only.  |
 | JPEG         | [gamut-jpeg](https://github.com/visualcommons/gamut) (Stable)                             | [gamut-jpeg](https://github.com/visualcommons/gamut) (Stable)                                      | Pure Rust. Decode: baseline + progressive, grayscale/YCbCr/RGB/CMYK/YCCK. Encode: baseline or progressive 8-bit DCT (quality/subsampling/restart/density); APP1/APP2 EXIF/XMP/ICC both ways. |
 | PNG          | [gamut-png](https://github.com/visualcommons/gamut) (Stable)                              | [gamut-png](https://github.com/visualcommons/gamut) (Stable)                                       | Pure Rust. Decode: every colour type/bit depth incl. Adam7, eXIf/iCCP/XMP extraction, resource guards. Encode: 8/16-bit RGB, eXIf/iCCP/XMP chunks. |
 | WebP         | [gamut-webp](https://github.com/visualcommons/gamut) (Stable)                             | [gamut-webp](https://github.com/visualcommons/gamut) (Stable)                                      | Pure Rust VP8/VP8L; EXIF/XMP/ICC metadata in both directions. |
 | GIF          | [gif](https://github.com/image-rs/image-gif) (Stable)                                    | Not planned                                                                                      | Permanent exception to the gamut migration (AGENTS.md). |
-| TIFF         | [tiff](https://github.com/image-rs/image-tiff) (Stable)                                  | Not planned                                                                                      | gamut-tiff migration blocked upstream ([gamut#299](https://github.com/visualcommons/gamut/issues/299)/[#300](https://github.com/visualcommons/gamut/issues/300), tracked by [rawshift#22](https://github.com/visualcommons/rawshift/issues/22)). |
-| JXL          | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                               | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                                       | Decode is pure Rust (jxl-rs); encode wraps the reference libjxl, cmake-built and statically linked by gamut-jxl-sys. |
-| AVIF         | [gamut-avif](https://github.com/visualcommons/gamut) container/pipeline + [rawshift-hwdec](../rawshift-hwdec) hardware AV1 (Functional) | [gamut-avif](https://github.com/visualcommons/gamut) (Functional)                                  | Decode: container, metadata, and auxiliary enumeration always work; pixel decode needs a hardware AV1 backend (`hw`/`hw-*`, AV1 Profile 0) and reports `HwDecoderUnavailable` without one — software fallback is post-v1 ([gamut#259](https://github.com/visualcommons/gamut/issues/259)); 10/12-bit presentation pending [gamut#303](https://github.com/visualcommons/gamut/issues/303). Encode via gamut (pure Rust; 8-bit RGB, lossless/lossy AV1 intra, 4:4:4). 10/12-bit encode temporarily unavailable, pending [gamut#251](https://github.com/visualcommons/gamut/issues/251). |
+| TIFF         | [gamut-tiff](https://github.com/visualcommons/gamut) (Stable)                              | [gamut-tiff](https://github.com/visualcommons/gamut) (Stable)                                      | Pure Rust. Decode: first page, 1/8/16-bit grey, RGB, palette, and CMYK, and 4-bit grey; uncompressed, PackBits, LZW, Deflate, CCITT, and JPEG. 32-bit and floating-point pages, and YCbCr ones without JPEG compression, are unsupported. Encode: 8/16-bit RGB, Deflate by default. EXIF/XMP/ICC both ways. |
+| JXL          | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                               | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                                       | Decode is pure Rust (jxl-rs) and reads the ICC profile, but not yet EXIF or XMP; encode wraps the reference libjxl, cmake-built and statically linked by gamut-jxl-sys, and can repack a JPEG losslessly (`recompress_jpeg`). |
+| AVIF         | [gamut-avif](https://github.com/visualcommons/gamut), with [rawshift-hwdec](../rawshift-hwdec) hardware AV1 tried first under `hw` (Functional) | [gamut-avif](https://github.com/visualcommons/gamut) (Functional)                                  | Pure Rust, no system AV1 library. Decode: 8/10/12-bit, 4:2:0 and 4:4:4, in software on every target; with `hw`/`hw-*`, AV1 Profile 0 goes to the hardware decoder first. The software decoder refuses streams that use intra block copy or film grain. An image whose only colour box is an ICC profile does not decode yet ([#93](https://github.com/visualcommons/rawshift/issues/93)). Encode: 8-bit (default), 10-bit, or 12-bit RGB, lossless (4:4:4) or lossy (4:2:0) AV1 intra. |
 | HEIC         | [gamut-heic](https://github.com/visualcommons/gamut) container/pipeline + [rawshift-hwdec](../rawshift-hwdec) hardware HEVC (Functional) | Not planned                                                                                      | Requires `heic` feature. Container, metadata, and auxiliary enumeration always work; pixel decode needs a hardware HEVC backend (`hw`/`hw-*`) and reports `HwDecoderUnavailable` without one. |
 | SVG          | [resvg/tiny-skia](https://github.com/linebender/resvg) (Functional)                      | Not planned                                                                                      | Permanent exception to the gamut migration (AGENTS.md). |
 | PPM          | [zune-ppm](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-ppm) (Functional) | Not planned                                                                                    | Netpbm family: P5, P6, P7, PFM. Permanent exception to the gamut migration (AGENTS.md). |
@@ -53,47 +53,42 @@ under [Feature Flags](#feature-flags).
 Cargo features are organised in tiers, from high-level bundles down to
 infrastructure flags. gamut is the backend: every gamut-backed direction
 feature pulls its `gamut-*` crate directly, so the tier-4 implementation
-layer has collapsed to four retained aliases — the permanent exceptions
-(GIF/SVG/PPM) and the blocked TIFF migration listed under tier 4 below.
+layer has collapsed to three retained aliases — the permanent exceptions
+(GIF/SVG/PPM) listed under tier 4 below.
 
 1. **Bundle features** — coarse, ready-made groupings.
-   - `default` — `jpeg`, `png`, `webp`, `jxl-decode`, `gif-decode`, `tiff-decode`, `ppm-decode`.
+   - `default` — `jpeg`, `png`, `webp`, `jxl-decode`, `gif-decode`, `tiff`, `ppm-decode`.
    - `full` — every format, `serde`, all RAW formats, and `hw`.
    - `experimental` — all RAW formats (`raw-stabilizing` + `raw-incomplete`).
    - `raw-stabilizing` — RAW formats with test fixtures and working decode (ARW, DNG).
    - `raw-incomplete` — RAW formats still missing fixtures or pixel decode (CR2, CR3, CRW, NEF, RAF).
 2. **Format features** — one per image format; enables decode **and** encode for
    that format (or decode only, where encode is unsupported).
-   - `jpeg`, `png`, `webp`, `jxl`, `avif`, `dng`
-   - `gif`, `tiff`, `heic`, `svg`, `ppm` — decode-only
+   - `jpeg`, `png`, `webp`, `jxl`, `avif`, `tiff`, `dng`
+   - `gif`, `heic`, `svg`, `ppm` — decode-only
    - `arw`, `cr2`, `cr3`, `crw`, `nef`, `raf` — RAW, decode-only
 3. **Direction features** — one per format per direction.
    - gamut-backed formats: `jpeg-decode`, `jpeg-encode`, `png-decode`,
      `png-encode`, `webp-decode`, `webp-encode`, `jxl-decode`, `jxl-encode`, `avif-decode`, `avif-encode`,
-     `heic-decode` — each has a single gamut-backed implementation
-     (`gamut-jpeg` / `gamut-png` / `gamut-webp` / `gamut-jxl` / `gamut-avif` / `gamut-heic`)
+     `tiff-decode`, `tiff-encode`, `heic-decode` — each has a single gamut-backed implementation
+     (`gamut-jpeg` / `gamut-png` / `gamut-webp` / `gamut-jxl` / `gamut-avif` / `gamut-tiff` / `gamut-heic`)
      and pulls it directly, with no tier-4 layer below it. (`jxl-encode` wraps
      the reference libjxl, which `gamut-jxl-sys` cmake-builds and links
      statically — it needs cmake and a C++ toolchain. `avif-encode` is pure
-     Rust: 8-bit RGB, lossless or lossy AV1 intra; 10/12-bit AVIF encode is
-     temporarily unavailable, pending
-     [gamut#251](https://github.com/visualcommons/gamut/issues/251).
-     `avif-decode` is container/metadata pure Rust; its pixel decode needs a
-     hardware AV1 backend — see the `hw` flags under tier 5.)
-   - Exception/blocked formats: `gif-decode`, `tiff-decode`, `svg-decode`,
-     `ppm-decode` — each is an alias for its
+     Rust: 8-, 10-, or 12-bit RGB, lossless or lossy AV1 intra.
+     `avif-decode` is pure Rust and needs no `hw` flag; `heic-decode` reads
+     containers and metadata on its own, and its pixel decode needs a hardware
+     HEVC backend — see the `hw` flags under tier 5.)
+   - Exception formats: `gif-decode`, `svg-decode`, `ppm-decode` — each is an alias for its
      retained tier-4 implementation feature (see tier 4).
    - RAW formats: `arw-decode`, `cr2-decode`, `cr3-decode`, `crw-decode`,
      `dng-decode`, `dng-encode`, `nef-decode`, `raf-decode` — RAW formats have a
      single in-repo implementation, so there is no tier-4 layer below them.
-4. **Implementation features** — four retained aliases, named
+4. **Implementation features** — three retained aliases, named
    `format-direction-impl`. The gamut migrations collapsed this tier for every
-   gamut-backed format; these remain, each for a named reason:
+   gamut-backed format; these remain:
    - `gif-decode-gif`, `svg-decode-resvg`, `ppm-decode-zune` — permanent
      exceptions to the gamut migration (AGENTS.md upstream-first policy).
-   - `tiff-decode-tiff` — gamut-tiff migration blocked upstream
-     ([gamut#299](https://github.com/visualcommons/gamut/issues/299)/[#300](https://github.com/visualcommons/gamut/issues/300),
-     tracked by [rawshift#22](https://github.com/visualcommons/rawshift/issues/22)).
 5. **Infrastructure / linking features** — cross-cutting, not tied to one format.
    - `ifd-parser` — the gamut-ifd TIFF/IFD structure engine used by the
      TIFF-based RAW decoders and format detection.
@@ -108,8 +103,8 @@ layer has collapsed to four retained aliases — the permanent exceptions
      get a build warning and the no-backend stub.
    - `hw-videotoolbox` / `hw-vaapi` / `hw-mediacodec` — pin one explicit
      backend; **`compile_error!` on any other target** (verified feature
-     flags). Without any `hw` flag, `heic` and `avif` are valid
-     container/metadata-only builds whose pixel decode returns
+     flags). Without any `hw` flag, AVIF decodes in software and `heic` is a
+     valid container/metadata-only build whose pixel decode returns
      `RawError::HwDecoderUnavailable`.
 
    The `zune-runtime` / `exif` features are pulled in automatically by the

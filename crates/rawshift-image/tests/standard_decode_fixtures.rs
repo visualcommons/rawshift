@@ -13,6 +13,7 @@ use rawshift_image::formats::{
 use serde::Deserialize;
 use std::path::PathBuf;
 
+#[cfg(feature = "webp-decode")]
 #[path = "fixtures/libwebp_metadata.rs"]
 mod libwebp_metadata;
 
@@ -60,7 +61,9 @@ fn decode_and_read_metadata_from_libwebp_fixture() {
     assert_eq!((image.width(), image.height()), (1, 1));
     assert_eq!(image.data(), &[0x1212, 0x5656, 0x9a9a]);
 
-    let chunks = gamut_webp::metadata(&data).expect("fixture RIFF metadata");
+    let chunks = gamut_webp::WebpDecoder::new()
+        .metadata(&data)
+        .expect("fixture RIFF metadata");
     assert!(chunks.exif.is_some());
     assert!(chunks.icc.is_some());
     assert!(chunks.xmp.is_some());
@@ -208,6 +211,7 @@ fn detect_heic_from_file() {
 // Decode Dimensions from File
 // ============================================================================
 
+#[allow(dead_code)] // unused when the formats that check it are compiled out
 fn assert_decode_dimensions(format_dir: &str, expected_format: StandardFormat) {
     let gt = match load_standard_ground_truth(format_dir) {
         Some(gt) => gt,
@@ -244,26 +248,31 @@ fn assert_decode_dimensions(format_dir: &str, expected_format: StandardFormat) {
     );
 }
 
+#[cfg(feature = "jpeg-decode")]
 #[test]
 fn decode_jpeg_dimensions_from_file() {
     assert_decode_dimensions("jpeg", StandardFormat::Jpeg);
 }
 
+#[cfg(feature = "png-decode")]
 #[test]
 fn decode_png_dimensions_from_file() {
     assert_decode_dimensions("png", StandardFormat::Png);
 }
 
+#[cfg(feature = "gif-decode")]
 #[test]
 fn decode_gif_dimensions_from_file() {
     assert_decode_dimensions("gif", StandardFormat::Gif);
 }
 
+#[cfg(feature = "tiff-decode")]
 #[test]
 fn decode_tiff_dimensions_from_file() {
     assert_decode_dimensions("tiff", StandardFormat::Tiff);
 }
 
+#[cfg(feature = "webp-decode")]
 #[test]
 fn decode_webp_dimensions_from_file() {
     assert_decode_dimensions("webp", StandardFormat::WebP);
@@ -275,52 +284,10 @@ fn decode_svg_dimensions_from_file() {
     assert_decode_dimensions("svg", StandardFormat::Svg);
 }
 
-/// AVIF pixel decode is hardware-only (gamut-avif container + rawshift-hwdec
-/// AV1, #33) and the fixture is rawshift's own lossless output — identity
-/// 4:4:4, AV1 **Profile 1** — while today's hardware backends decode
-/// Profile 0 only. So the pixel step is asserted adaptively: real dimensions
-/// where the machine's decoder covers Profile 1, and the honest, matchable
-/// error otherwise (`HwDecoderUnavailable` with no decoder; the backend's
-/// profile-scope `Format` error with a Profile-0-only one). Hardware
-/// Profile 0 end-to-end pixel assertions live in `tests/avif_hw_decode.rs`.
-#[cfg(feature = "avif")]
-fn assert_avif_fixture_decode(gt: &StandardGroundTruth, data: &[u8]) {
-    use rawshift_image::error::RawError;
-    match decode_standard_image(data, StandardFormat::Avif) {
-        Ok(img) => {
-            assert_eq!((img.width(), img.height()), (gt.width, gt.height));
-            assert_eq!(
-                img.data().len(),
-                (gt.width * gt.height * gt.channels) as usize
-            );
-        }
-        Err(RawError::HwDecoderUnavailable { codec: "AV1", .. }) => {
-            eprintln!("AVIF fixture pixel decode unavailable: no hardware AV1 decoder");
-        }
-        Err(err @ RawError::Format(_)) => {
-            let msg = err.to_string();
-            assert!(
-                msg.to_lowercase().contains("profile"),
-                "a hardware decoder rejecting the Profile 1 fixture must name \
-                 its profile scope, got: {msg}"
-            );
-            eprintln!("AVIF fixture pixel decode outside hardware scope: {msg}");
-        }
-        Err(other) => panic!("unexpected AVIF fixture decode error: {other}"),
-    }
-}
-
 #[cfg(feature = "avif")]
 #[test]
 fn decode_avif_dimensions_from_file() {
-    let gt = match load_standard_ground_truth("avif") {
-        Some(gt) => gt,
-        None => return,
-    };
-    let path = test_data_path(&format!("avif/{}", gt.file_name));
-    skip_if_missing!(path);
-    let data = std::fs::read(&path).unwrap();
-    assert_avif_fixture_decode(&gt, &data);
+    assert_decode_dimensions("avif", StandardFormat::Avif);
 }
 
 #[cfg(feature = "heic")]
@@ -333,6 +300,7 @@ fn decode_heic_dimensions_from_file() {
 // Full Detect + Decode Pipeline from File
 // ============================================================================
 
+#[allow(dead_code)] // unused when the formats that check it are compiled out
 fn assert_detect_then_decode(format_dir: &str, expected_format: StandardFormat) {
     let gt = match load_standard_ground_truth(format_dir) {
         Some(gt) => gt,
@@ -358,26 +326,31 @@ fn assert_detect_then_decode(format_dir: &str, expected_format: StandardFormat) 
     assert_eq!(img.height(), gt.height);
 }
 
+#[cfg(feature = "jpeg-decode")]
 #[test]
 fn detect_then_decode_jpeg_from_file() {
     assert_detect_then_decode("jpeg", StandardFormat::Jpeg);
 }
 
+#[cfg(feature = "png-decode")]
 #[test]
 fn detect_then_decode_png_from_file() {
     assert_detect_then_decode("png", StandardFormat::Png);
 }
 
+#[cfg(feature = "gif-decode")]
 #[test]
 fn detect_then_decode_gif_from_file() {
     assert_detect_then_decode("gif", StandardFormat::Gif);
 }
 
+#[cfg(feature = "tiff-decode")]
 #[test]
 fn detect_then_decode_tiff_from_file() {
     assert_detect_then_decode("tiff", StandardFormat::Tiff);
 }
 
+#[cfg(feature = "webp-decode")]
 #[test]
 fn detect_then_decode_webp_from_file() {
     assert_detect_then_decode("webp", StandardFormat::WebP);
@@ -392,21 +365,7 @@ fn detect_then_decode_svg_from_file() {
 #[cfg(feature = "avif")]
 #[test]
 fn detect_then_decode_avif_from_file() {
-    let gt = match load_standard_ground_truth("avif") {
-        Some(gt) => gt,
-        None => return,
-    };
-    let path = test_data_path(&format!("avif/{}", gt.file_name));
-    skip_if_missing!(path);
-    let data = std::fs::read(&path).unwrap();
-    assert_eq!(
-        detect_standard_format(&data),
-        Some(StandardFormat::Avif),
-        "AVIF: detection should match expected format"
-    );
-    // Pixel decode is adaptive to the machine's hardware AV1 scope — see
-    // `assert_avif_fixture_decode`.
-    assert_avif_fixture_decode(&gt, &data);
+    assert_detect_then_decode("avif", StandardFormat::Avif);
 }
 
 #[cfg(feature = "heic")]
@@ -419,6 +378,7 @@ fn detect_then_decode_heic_from_file() {
 // Pixel Value Verification
 // ============================================================================
 
+#[cfg(feature = "png-decode")]
 #[test]
 fn decode_png_pixel_values_from_file() {
     let gt = match load_standard_ground_truth("png") {
@@ -438,6 +398,7 @@ fn decode_png_pixel_values_from_file() {
     assert_eq!(img.data()[2], 0, "PNG first pixel B should be 0");
 }
 
+#[cfg(feature = "tiff-decode")]
 #[test]
 fn decode_tiff_pixel_values_from_file() {
     let gt = match load_standard_ground_truth("tiff") {
@@ -456,6 +417,7 @@ fn decode_tiff_pixel_values_from_file() {
     assert_eq!(img.data()[2], 0, "TIFF first pixel B should be 0");
 }
 
+#[cfg(feature = "gif-decode")]
 #[test]
 fn decode_gif_first_pixel_from_file() {
     let gt = match load_standard_ground_truth("gif") {
@@ -478,6 +440,7 @@ fn decode_gif_first_pixel_from_file() {
 // Metadata Round-Trip Verification
 // ============================================================================
 
+#[allow(dead_code)] // unused when the formats that check it are compiled out
 fn assert_metadata_extraction(format_dir: &str, expected_format: StandardFormat) {
     let gt = match load_standard_ground_truth(format_dir) {
         Some(gt) => gt,
@@ -540,16 +503,19 @@ fn assert_metadata_extraction(format_dir: &str, expected_format: StandardFormat)
     }
 }
 
+#[cfg(any(feature = "jpeg-decode", feature = "jpeg-encode"))]
 #[test]
 fn read_metadata_jpeg_from_file() {
     assert_metadata_extraction("jpeg", StandardFormat::Jpeg);
 }
 
+#[cfg(any(feature = "png-decode", feature = "png-encode"))]
 #[test]
 fn read_metadata_png_from_file() {
     assert_metadata_extraction("png", StandardFormat::Png);
 }
 
+#[cfg(any(feature = "webp-decode", feature = "webp-encode"))]
 #[test]
 fn read_metadata_webp_from_file() {
     assert_metadata_extraction("webp", StandardFormat::WebP);

@@ -15,7 +15,7 @@
 #![cfg(hwdec_backend = "vaapi")]
 
 use rawshift_hwdec::{
-    ChromaSubsampling, CodecConfig, DecodedFrame, HwBackend, HwCodec, PixelFormat,
+    ChromaSubsampling, CodecConfig, DecodeLimits, DecodedFrame, HwBackend, HwCodec, PixelFormat,
     StillDecodeRequest, available_codecs, backend, decoder,
 };
 use std::process::Command;
@@ -185,6 +185,7 @@ fn decode_generated_hevc(pix_fmt: &str, tag: &str) -> Option<DecodedFrame> {
         height: 64,
         bit_depth: if pix_fmt.contains("10") { 10 } else { 8 },
         chroma: ChromaSubsampling::Cs420,
+        limits: DecodeLimits::new(),
     };
     Some(
         decoder
@@ -336,6 +337,7 @@ fn vaapi_decodes_real_av1_profile0_to_nv12() {
         height: 64,
         bit_depth: 8,
         chroma: ChromaSubsampling::Cs420,
+        limits: DecodeLimits::new(),
     };
     let frame = decoder.decode_still(&request).expect("hardware AV1 decode");
     assert_eq!((frame.width(), frame.height()), (64, 64));
@@ -368,6 +370,7 @@ fn vaapi_rejects_garbage_bitstream() {
         height: 0,
         bit_depth: 8,
         chroma: ChromaSubsampling::Cs420,
+        limits: DecodeLimits::new(),
     };
     let err = decoder.decode_still(&request).unwrap_err();
     eprintln!("VAAPI correctly rejected garbage: {err}");

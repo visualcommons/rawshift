@@ -11,7 +11,9 @@ const LIBWEBP_METADATA_WEBP_HEX: &str = "524946469002000057454250565038580a00000
 pub fn libwebp_metadata_webp() -> Vec<u8> {
     LIBWEBP_METADATA_WEBP_HEX
         .as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let digit = |byte: u8| match byte {
                 b'0'..=b'9' => byte - b'0',

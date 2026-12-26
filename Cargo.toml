@@ -29,12 +29,9 @@ members = [
     "crates/rawshift-video",
 ]
 # `examples/gallery` is deliberately NOT a member. It is a `publish = false`
-# demonstration GUI whose only git dependency (gamut-cmm, see its manifest)
-# drags in the gamut repository's `aom`/`dav1d` submodules — a ~1.4 GB
-# checkout. A workspace member would impose that fetch on every job that
-# resolves the workspace, including ones excluding it by name, because Cargo
-# still reads every member manifest to build the resolve graph. Standalone, it
-# is built only by `just gallery*` and the dedicated `gallery` CI job.
+# demonstration GUI, and a member would put iced, wgpu, and winit into the
+# workspace's lockfile and into every `--workspace` build. Standalone, it is
+# built only by the `gallery*` tasks in mise.toml and the `gallery` CI job.
 exclude = ["examples/gallery"]
 
 [workspace.package]
@@ -49,25 +46,28 @@ homepage = "https://github.com/visualcommons/rawshift"
 # gamut — upstream home for image primitives, color, metadata, container
 # parsing, and codecs (see AGENTS.md "Upstream-First Policy"). Crates are
 # added here lazily, as each migration issue starts consuming one.
-gamut-core = "2.0.1"
-gamut-color = "2.0.0"
-gamut-exif = "1.0.0"
-gamut-ifd = "2.0.1"
-gamut-dng = "1.0.0"
-gamut-metadata = "1.0.0"
-gamut-xmp = "1.0.0"
-gamut-icc = "1.0.0"
-gamut-jpeg = "0.1.0"
+gamut-core = "4.0.0"
+gamut-color = "4.0.0"
+gamut-exif = "3.0.0"
+gamut-ifd = "4.0.0"
+gamut-dng = "2.0.0"
+gamut-metadata = "3.0.0"
+gamut-xmp = "3.0.0"
+gamut-icc = "3.0.0"
+gamut-jpeg = "1.0.0"
 # default-features off: gamut-jxl defaults to decode+encode; rawshift's
 # `jxl-decode` / `jxl-encode` features select the halves explicitly.
-gamut-jxl = { version = "0.4.0", default-features = false }
-gamut-png = "0.1.0"
-gamut-webp = "0.3.1"
-gamut-avif = "1.1.0"
-gamut-heic = "0.2.2"
-# Dev-only in rawshift-image: constructs synthetic HEIF containers for the
-# backend-less HEIC enumeration/decode-pipeline tests.
-gamut-isobmff = "2.0.1"
+gamut-jxl = { version = "1.0.0", default-features = false }
+gamut-png = "1.0.0"
+gamut-webp = "1.0.0"
+gamut-tiff = "2.0.0"
+gamut-avif = "3.0.0"
+gamut-heic = "0.3.0"
+# Registry — the ordered backend list gamut-avif / gamut-heic decode items through.
+gamut-codec-abi = "1.0.0"
+# Walks CR3 boxes. Dev-only elsewhere: constructs synthetic HEIF containers for
+# the backend-less HEIC enumeration/decode-pipeline tests.
+gamut-isobmff = "4.0.0"
 
 # Shared infrastructure dependencies (used across multiple workspace crates).
 thiserror = "2.0"
@@ -102,8 +102,54 @@ rawshift-image-tiff = { path = "crates/rawshift-image-tiff", version = "0.1.1", 
 rawshift-image-webp = { path = "crates/rawshift-image-webp", version = "0.1.1", default-features = false }
 rawshift-video = { path = "crates/rawshift-video", version = "0.1.1" }
 
+# TEMPORARY: gamut from git, while rawshift and gamut are developed together. The
+# version requirements above stay in force, so removing this block (and running
+# `cargo update`) returns to the published crates. Until then rawshift cannot be
+# released. See "Upstream dependency: gamut" in README.md.
+#
+# Every gamut crate in Cargo.lock is listed, all at one commit: a crate left out would
+# come from crates.io beside its git copy, and their types would not match.
+[patch.crates-io]
+gamut-av1       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-avif      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-bitstream = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-codec-abi = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-color     = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-core      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-deflate   = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-dng       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-dsp       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-exif      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-heic      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-heif      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-icc       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-ifd       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-iptc      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-isobmff   = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-jpeg      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-jxl       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-jxl-sys   = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-metadata  = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-png       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-riff      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-tiff      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-webp      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-xmp       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+
 # Profiles must live at the workspace root — Cargo ignores profiles declared in
 # member manifests.
+
+# Line tables only for workspace crates and no debug info for Rust dependencies,
+# so `target/` stays small under fast iteration. Workspace backtraces keep
+# file:line; dependency frames keep symbol names but lose file:line. For full
+# debug info, use `CARGO_PROFILE_DEV_DEBUG=2` (workspace) and
+# `cargo --config 'profile.dev.package."*".debug=2' ...` (dependencies).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
@@ -113,9 +159,13 @@ inherits = "release"
 debug = 1
 incremental = true
 
+# opt-level 3 because some suites are dominated by run time. Debug info matches
+# `[profile.dev]`: line tables here, and dependencies inherit its `package."*"`
+# override (full debug info: `CARGO_PROFILE_TEST_DEBUG=2` plus the `--config`
+# above).
 [profile.test]
 opt-level = 3
-debug = 1
+debug = "line-tables-only"
 incremental = true
 
 [profile.bench]

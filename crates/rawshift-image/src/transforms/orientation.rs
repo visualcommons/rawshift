@@ -152,8 +152,8 @@ pub fn rotate_90_ccw(image: &mut RgbImage) {
 pub fn apply_crop(image: &mut RgbImage, crop: Rect) {
     let x = crop.origin.x as usize;
     let y = crop.origin.y as usize;
-    let w = crop.size.width as usize;
-    let h = crop.size.height as usize;
+    let w = crop.size.width() as usize;
+    let h = crop.size.height() as usize;
 
     if x + w <= image.width() as usize && y + h <= image.height() as usize {
         let img_width = image.width() as usize;
@@ -262,13 +262,7 @@ mod tests {
         let mut img = make_image(4, 4, data);
         apply_crop(
             &mut img,
-            Rect::new(
-                Point::new(1, 1),
-                Dimensions {
-                    width: 2,
-                    height: 2,
-                },
-            ),
+            Rect::new(Point::new(1, 1), Dimensions::new(2, 2).unwrap()),
         );
         assert_eq!(img.width(), 2);
         assert_eq!(img.height(), 2);
@@ -283,13 +277,7 @@ mod tests {
         let original_size = img.size();
         apply_crop(
             &mut img,
-            Rect::new(
-                Point::new(3, 3),
-                Dimensions {
-                    width: 2,
-                    height: 2,
-                },
-            ),
+            Rect::new(Point::new(3, 3), Dimensions::new(2, 2).unwrap()),
         );
         // Should be unchanged
         assert_eq!(img.size(), original_size);

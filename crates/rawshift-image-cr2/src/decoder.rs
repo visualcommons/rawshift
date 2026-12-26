@@ -6,29 +6,35 @@
 //! ## Format Structure
 //!
 //! CR2 is a TIFF-based format with 4 IFDs:
-//! - IFD 0: Small JPEG thumbnail + basic metadata (Make, Model)
-//! - IFD 1: Larger JPEG preview image
-//! - IFD 2: Additional metadata
-//! - IFD 3: Main raw data (LJPEG-compressed CFA data)
+//! - IFD 0: Reduced JPEG, Make, Model, Exif, and MakerNote
+//! - IFD 1: JPEG thumbnail
+//! - IFD 2: Small RGB image
+//! - IFD 3: Sensor data (LJPEG-compressed CFA data)
 //!
 //! The raw data IFD (index 3) contains:
 //! - `Compression = 6` (JPEG/LJPEG)
 //! - `StripOffsets` / `StripByteCounts` pointing to the LJPEG data
 //! - Canon-specific `CR2Slice` tag (0xC640) for slice reconstruction
 //!
+//! It may have no dimensions. The components of the LJPEG data are neighbouring
+//! pixels of a row, and its samples run down the sensor slice by slice. See
+//! `references/canon-cr2/README.md` for the sources.
+//!
 //! IFD structure walking is backed by [`gamut_ifd`].
 
 use std::io::{Read, Seek};
 use std::marker::PhantomData;
 
+use gamut_core::DecodeLimits;
 use gamut_ifd::{Ifd, Value};
 
 use rawshift_image_core::image::{
-    CfaPattern, Dimensions, RawImage, Rect, white_level_from_bit_depth,
+    CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
 };
 use rawshift_image_core::{FormatError, ParseError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
 use rawshift_image_ifd::tags;
+use rawshift_image_ljpeg::{FrameInfo, LjpegDecoder};
 
 /// Magic marker bytes: byte offset 8-10 in a CR2 file.
 /// Bytes 8-9 = "CR", byte 10 = 0x02 (CR2 version).
@@ -36,11 +42,123 @@ const CR2_MAGIC_OFFSET: usize = 8;
 const CR2_MAGIC: [u8; 3] = [b'C', b'R', 0x02];
 
 /// Compression type value for JPEG (used in IFD 3).
-const COMPRESSION_JPEG: u16 = 6;
+const COMPRESSION_JPEG: u32 = 6;
 
-/// Tag ID for Canon CR2Slice (0xC640). Reserved for future slice reconstruction.
-#[allow(dead_code)]
+/// Index of the IFD that holds the sensor data.
+const RAW_IFD: usize = 3;
+
+/// Tag ID for Canon CR2Slice: `[n, w, last]`, for `n` slices of width `w`
+/// followed by one of width `last`.
 const TAG_CR2_SLICE: u16 = 0xC640;
+
+fn cr2_error(message: impl Into<String>) -> RawError {
+    RawError::Format(FormatError::Cr2(message.into()))
+}
+
+/// The vertical slices of the sensor. The sample stream holds every row of the
+/// first slice, then every row of the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slices {
+    /// Number of slices before the last one.
+    count: usize,
+    /// Width of each of those.
+    width: usize,
+    /// Width of the last slice.
+    last: usize,
+}
+
+impl Slices {
+    /// Reads the slices of `ifd`, or `None` when the sensor is one slice.
+    fn from_ifd(ifd: &Ifd) -> RawResult<Option<Self>> {
+        let Some(value) = ifd.get(TAG_CR2_SLICE) else {
+            return Ok(None);
+        };
+        match value.as_u32_vec().as_deref() {
+            Some(&[0, 0, last]) if last != 0 => Ok(None),
+            Some(&[count @ 0..=0xFFFF, width @ 1..=0xFFFF, last @ 1..=0xFFFF]) => Ok(Some(Self {
+                count: count as usize,
+                width: width as usize,
+                last: last as usize,
+            })),
+            _ => Err(cr2_error(format!("Invalid slices: {value:?}"))),
+        }
+    }
+
+    fn total_width(self) -> u64 {
+        self.count as u64 * self.width as u64 + self.last as u64
+    }
+
+    /// Lays `stream` out as rows of [`total_width`](Self::total_width) samples.
+    /// Its length must be a multiple of that.
+    fn assemble(self, stream: &[u16]) -> Vec<u16> {
+        let row = self.total_width() as usize;
+        let height = stream.len() / row;
+        let mut output = vec![0; stream.len()];
+        let mut rest = stream;
+        let mut x = 0;
+        for slice in 0..=self.count {
+            let width = if slice < self.count {
+                self.width
+            } else {
+                self.last
+            };
+            let (samples, after) = rest.split_at(width * height);
+            for (from, to) in samples
+                .chunks_exact(width)
+                .zip(output.chunks_exact_mut(row))
+            {
+                to[x..x + width].copy_from_slice(from);
+            }
+            rest = after;
+            x += width;
+        }
+        output
+    }
+}
+
+/// Refuses an `ifd` that states another compression than JPEG.
+fn check_compression(ifd: &Ifd) -> RawResult<()> {
+    match ifd::first_u32(ifd, tags::COMPRESSION) {
+        None | Some(COMPRESSION_JPEG) => Ok(()),
+        Some(other) => Err(RawError::Unsupported(format!("CR2 compression {other}"))),
+    }
+}
+
+/// Finds the sensor size, which IFD 3 may leave out.
+///
+/// The JPEG frame states the number of samples but not always the shape: one of
+/// its lines can hold two sensor rows. The dimensions of the IFD come first if
+/// they agree with that number, then the width of the slices, then the frame.
+fn sensor_size(ifd: &Ifd, frame: &FrameInfo, slices: Option<Slices>) -> RawResult<Dimensions> {
+    let stated = ifd::dimensions(ifd);
+    let (width, height) = (u64::from(frame.width), u64::from(frame.height));
+    // Three components are subsampled YCbCr, whose frame is the picture size.
+    if frame.components.len() == 3 {
+        return stated.or_else(|_| dimensions(width, height));
+    }
+    let line = width * frame.components.len() as u64;
+    let samples = line * height;
+    if let Ok(size) = stated
+        && u64::from(size.width()) * u64::from(size.height()) == samples
+    {
+        return Ok(size);
+    }
+    let width = slices.map_or(line, Slices::total_width);
+    if width == 0 || !samples.is_multiple_of(width) {
+        return Err(cr2_error(format!(
+            "{samples} samples do not fill rows of {width}"
+        )));
+    }
+    dimensions(width, samples / width)
+}
+
+fn dimensions(width: u64, height: u64) -> RawResult<Dimensions> {
+    u32::try_from(width)
+        .ok()
+        .zip(u32::try_from(height).ok())
+        .and_then(|(width, height)| Dimensions::new(width, height).ok())
+        .ok_or_else(|| cr2_error(format!("Invalid sensor size: {width}x{height}")))
+}
 
 /// Metadata extracted from a Canon CR2 file.
 #[derive(Debug, Clone)]
@@ -75,6 +193,7 @@ pub struct Cr2File<R> {
     ifds: Vec<Ifd>,
     /// Extracted metadata
     metadata: Option<Cr2Metadata>,
+    limits: DecodeLimits,
     /// The reader type this file was parsed from.
     _reader: PhantomData<R>,
 }
@@ -106,6 +225,7 @@ impl<R: Read + Seek> Cr2File<R> {
             data,
             ifds: tree.ifds,
             metadata: None,
+            limits: DecodeLimits::new(),
             _reader: PhantomData,
         };
 
@@ -121,38 +241,20 @@ impl<R: Read + Seek> Cr2File<R> {
 
     /// Get the raw data IFD (IFD 3).
     ///
-    /// In CR2, IFD 3 contains the LJPEG-compressed raw sensor data.
-    /// It is identified by `Compression = 6` (JPEG) and large sensor dimensions.
-    fn raw_ifd(&self) -> Option<&Ifd> {
-        // IFD 3 is the raw IFD in all known CR2 files
-        if self.ifds.len() >= 4 {
-            let ifd = &self.ifds[3];
-            // Validate that this IFD has JPEG compression and non-trivial dimensions
-            let compression = ifd::first_u32(ifd, tags::COMPRESSION).unwrap_or(0) as u16;
-            let width = ifd::first_u32(ifd, tags::IMAGE_WIDTH).unwrap_or(0);
-            let height = ifd::first_u32(ifd, tags::IMAGE_LENGTH).unwrap_or(0);
+    /// No other IFD stands in for it: the largest JPEG of the rest is the preview.
+    fn raw_ifd(&self) -> RawResult<&Ifd> {
+        self.ifds
+            .get(RAW_IFD)
+            .ok_or_else(|| cr2_error("Could not find raw data IFD (IFD 3)"))
+    }
 
-            if compression == COMPRESSION_JPEG && width > 0 && height > 0 {
-                return Some(ifd);
-            }
-        }
-
-        // Fallback: search all IFDs for one with JPEG compression and large dimensions
-        let mut best: Option<(usize, u64)> = None;
-        for (idx, ifd) in self.ifds.iter().enumerate() {
-            let compression = ifd::first_u32(ifd, tags::COMPRESSION).unwrap_or(0) as u16;
-            if compression != COMPRESSION_JPEG {
-                continue;
-            }
-            let width = ifd::first_u32(ifd, tags::IMAGE_WIDTH).unwrap_or(0);
-            let height = ifd::first_u32(ifd, tags::IMAGE_LENGTH).unwrap_or(0);
-            let pixels = width as u64 * height as u64;
-            if pixels > 0 && (best.is_none() || best.unwrap().1 < pixels) {
-                best = Some((idx, pixels));
-            }
-        }
-
-        best.map(|(idx, _)| &self.ifds[idx])
+    /// Holds a later [`decode_raw`](Self::decode_raw) to `limits`.
+    ///
+    /// The default is 32768 pixels per side and 2^28 pixels, with no byte budget.
+    #[must_use]
+    pub fn with_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Get the extracted metadata.
@@ -184,26 +286,38 @@ impl<R: Read + Seek> Cr2File<R> {
         let model = ifd::ascii_tag(ifd0, tags::MODEL).unwrap_or_default();
 
         // Get the raw IFD (IFD 3)
-        let raw_ifd = self.raw_ifd().ok_or_else(|| {
-            RawError::Format(FormatError::Cr2(
-                "Could not find raw data IFD (IFD 3)".to_string(),
-            ))
-        })?;
+        let raw_ifd = self.raw_ifd()?;
 
-        // Extract dimensions from raw IFD
-        let width = ifd::first_u32(raw_ifd, tags::IMAGE_WIDTH)
-            .ok_or(RawError::Parse(ParseError::MissingTag(tags::IMAGE_WIDTH)))?;
+        // Get raw data location from StripOffsets / StripByteCounts
+        // (CR2 uses a single strip for the raw data)
+        let location = |tag| raw_ifd.get(tag).and_then(Value::as_u64).unwrap_or(0);
+        let raw_data_offset = location(tags::STRIP_OFFSETS);
+        let raw_data_size = location(tags::STRIP_BYTE_COUNTS);
+        if raw_data_offset == 0 || raw_data_size == 0 {
+            return Err(cr2_error(
+                "No raw data strip found in IFD 3 (missing StripOffsets/StripByteCounts)",
+            ));
+        }
 
-        let height = ifd::first_u32(raw_ifd, tags::IMAGE_LENGTH)
-            .ok_or(RawError::Parse(ParseError::MissingTag(tags::IMAGE_LENGTH)))?;
-
-        let sensor_size = Dimensions { width, height };
-
-        // Extract bit depth
-        let bit_depth = raw_ifd
-            .get(tags::BITS_PER_SAMPLE)
-            .and_then(Value::as_u32)
-            .unwrap_or(14) as u8; // Canon CR2 default is 14-bit
+        // The JPEG frame header states the size and depth, which the IFD may not.
+        // A file cut short, or of another compression, still opens for its metadata
+        // if the IFD has them.
+        let strip = usize::try_from(raw_data_offset)
+            .ok()
+            .and_then(|start| self.data.get(start..))
+            .unwrap_or_default();
+        let stated_depth = ifd::first_u32(raw_ifd, tags::BITS_PER_SAMPLE);
+        let (sensor_size, bit_depth) = match LjpegDecoder::read_frame(strip) {
+            Ok(frame) => (
+                sensor_size(raw_ifd, &frame, Slices::from_ifd(raw_ifd)?)?,
+                frame.precision,
+            ),
+            Err(error) => (
+                ifd::dimensions(raw_ifd)
+                    .map_err(|_| check_compression(raw_ifd).err().unwrap_or(error))?,
+                stated_depth.unwrap_or(14) as u8, // Canon CR2 default is 14-bit
+            ),
+        };
 
         // Extract CFA pattern (Canon cameras typically use RGGB)
         let cfa_pattern = raw_ifd
@@ -214,7 +328,7 @@ impl<R: Read + Seek> Cr2File<R> {
             .unwrap_or(CfaPattern::Rggb);
 
         // Use full sensor size as active area (CR2 doesn't typically have an ActiveArea tag)
-        let active_area = Rect::from_coords(0, 0, width, height);
+        let active_area = Rect::new(Point::ORIGIN, sensor_size);
 
         // Extract black level (try DNG-style BlackLevel tag 0xC61A, synthesize if absent)
         let black_levels = if let Some(value) = raw_ifd.get(tags::BLACK_LEVEL) {
@@ -237,24 +351,6 @@ impl<R: Read + Seek> Cr2File<R> {
 
         // Synthesize white level from bit depth
         let white_level = white_level_from_bit_depth(bit_depth);
-
-        // Get raw data location from StripOffsets / StripByteCounts
-        // (CR2 uses a single strip for the raw data)
-        let (raw_data_offset, raw_data_size) = if let (Some(offsets), Some(counts)) = (
-            raw_ifd.get(tags::STRIP_OFFSETS),
-            raw_ifd.get(tags::STRIP_BYTE_COUNTS),
-        ) {
-            (offsets.as_u64().unwrap_or(0), counts.as_u64().unwrap_or(0))
-        } else {
-            (0, 0)
-        };
-
-        if raw_data_offset == 0 || raw_data_size == 0 {
-            return Err(RawError::Format(FormatError::Cr2(
-                "No raw data strip found in IFD 3 (missing StripOffsets/StripByteCounts)"
-                    .to_string(),
-            )));
-        }
 
         self.metadata = Some(Cr2Metadata {
             make,
@@ -283,11 +379,20 @@ impl<R: Read + Seek> Cr2File<R> {
 
     /// Decode the raw image data into a [`RawImage`].
     ///
-    /// Reads the LJPEG-compressed data from `raw_data_offset` and decodes it.
+    /// Reads the LJPEG-compressed data from `raw_data_offset`, decodes it, and
+    /// puts its slices side by side.
+    ///
+    /// # Errors
+    /// [`RawError::Unsupported`] for sRaw and mRaw, which hold YCbCr, and for a
+    /// compression other than JPEG, and [`RawError::LimitExceeded`] for an image
+    /// past the [limits](Self::with_limits).
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
         let metadata = self.metadata.as_ref().cloned().ok_or_else(|| {
             RawError::Format(FormatError::Cr2("Metadata not extracted".to_string()))
         })?;
+
+        let raw_ifd = self.raw_ifd()?;
+        check_compression(raw_ifd)?;
 
         // Read the LJPEG-compressed data
         let data = ifd::read_range(
@@ -296,25 +401,28 @@ impl<R: Read + Seek> Cr2File<R> {
             metadata.raw_data_size as usize,
         )?;
 
-        // Decode with LJPEG decoder
-        use rawshift_image_ljpeg::LjpegDecoder;
-        let mut decoder = LjpegDecoder::new();
-        decoder.set_dimensions(metadata.sensor_size.width, metadata.sensor_size.height);
+        if LjpegDecoder::read_frame(data)?.components.len() == 3 {
+            return Err(RawError::Unsupported("CR2 sRaw or mRaw (YCbCr)".into()));
+        }
+        // The JPEG frame has as many samples as the image.
+        let size = metadata.sensor_size;
+        ifd::check_budget("CR2 decode", size.width(), size.height(), self.limits)?;
+        let slices = Slices::from_ifd(raw_ifd)?;
+        let mut pixels = LjpegDecoder::new().decode_samples(data)?;
 
-        let pixels = decoder.decode(data)?;
-
-        let expected = metadata
-            .sensor_size
-            .num_pixels()
-            .expect("sensor pixel count overflows usize");
-        if pixels.len() != expected {
-            return Err(RawError::Format(FormatError::Cr2(format!(
-                "Decoded {} pixels, expected {} ({}x{})",
+        let width = slices.map_or(u64::from(size.width()), Slices::total_width);
+        if width != u64::from(size.width())
+            || pixels.len() as u64 != width * u64::from(size.height())
+        {
+            return Err(cr2_error(format!(
+                "{} samples in slices of {width} in total do not fill {}x{}",
                 pixels.len(),
-                expected,
-                metadata.sensor_size.width,
-                metadata.sensor_size.height,
-            ))));
+                size.width(),
+                size.height(),
+            )));
+        }
+        if let Some(slices) = slices {
+            pixels = slices.assemble(&pixels);
         }
 
         Ok(RawImage::builder(
@@ -375,6 +483,7 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for Cr2File<R> {
             dng_color: DngColorInfo::default(),
             dng_calibration: DngCalibrationInfo::default(),
             dng_profile: DngProfileInfo::default(),
+            sony_lens_correction: SonyLensCorrection::default(),
             image: ImageInfo {
                 orientation: None,
                 bit_depth: m.map(|x| x.bit_depth).unwrap_or(14),
@@ -383,13 +492,15 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for Cr2File<R> {
                     .unwrap_or_default(),
                 white_level: m.map(|x| x.white_level as u32),
                 default_crop_origin: m.map(|x| (x.active_area.origin.x, x.active_area.origin.y)),
-                default_crop_size: m.map(|x| (x.active_area.size.width, x.active_area.size.height)),
+                default_crop_size: m
+                    .map(|x| (x.active_area.size.width(), x.active_area.size.height())),
             },
             xmp: None,
             icc_profile: None,
             exif_raw: None,
             makernote_raw: None,
             iptc_raw: None,
+            c2pa: None,
             extra: Vec::new(),
         }
     }
@@ -483,11 +594,8 @@ mod tests {
         let meta = Cr2Metadata {
             make: "Canon".to_string(),
             model: "Canon EOS 5D Mark III".to_string(),
-            sensor_size: Dimensions {
-                width: 5760,
-                height: 3840,
-            },
-            active_area: Rect::from_coords(0, 0, 5760, 3840),
+            sensor_size: Dimensions::new(5760, 3840).unwrap(),
+            active_area: Rect::from_coords(0, 0, 5760, 3840).unwrap(),
             bit_depth: 14,
             cfa_pattern: CfaPattern::Rggb,
             black_levels: [2048, 2048, 2048, 2048],
@@ -498,8 +606,8 @@ mod tests {
 
         assert_eq!(meta.make, "Canon");
         assert_eq!(meta.model, "Canon EOS 5D Mark III");
-        assert_eq!(meta.sensor_size.width, 5760);
-        assert_eq!(meta.sensor_size.height, 3840);
+        assert_eq!(meta.sensor_size.width(), 5760);
+        assert_eq!(meta.sensor_size.height(), 3840);
         assert_eq!(meta.bit_depth, 14);
         assert_eq!(meta.cfa_pattern, CfaPattern::Rggb);
         assert_eq!(meta.black_levels, [2048, 2048, 2048, 2048]);
@@ -632,5 +740,266 @@ mod tests {
             matches!(result, Err(RawError::Format(FormatError::Cr2(_)))),
             "Canon Make with no raw IFD should produce Cr2Error"
         );
+    }
+
+    // -------------------------------------------------------------------------
+    // Sensor data layout
+    // -------------------------------------------------------------------------
+
+    /// A 14-bit lossless JPEG with predictor 1, whose `samples` fill lines of
+    /// `line` samples. Every category has the 5-bit code of its own number.
+    fn encode_ljpeg(components: usize, line: usize, samples: &[u16]) -> Vec<u8> {
+        let n = components as u8;
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xC4, 0, 19 + 16, 0];
+        out.extend((1..=16).map(|length| if length == 5 { 16 } else { 0 }));
+        out.extend(0..16u8);
+        out.extend([0xFF, 0xC3, 0, 8 + 3 * n, 14]);
+        out.extend(((samples.len() / line) as u16).to_be_bytes());
+        out.extend(((line / components) as u16).to_be_bytes());
+        out.push(n);
+        out.extend((1..=n).flat_map(|id| [id, 0x11, 0]));
+        out.extend([0xFF, 0xDA, 0, 6 + 2 * n, n]);
+        out.extend((1..=n).flat_map(|id| [id, 0]));
+        out.extend([1, 0, 0]);
+
+        let mut bits = Vec::new();
+        let mut put = |value: u32, length: u32| {
+            bits.extend((0..length).rev().map(|i| (value >> i & 1) as u8));
+        };
+        for (i, &sample) in samples.iter().enumerate() {
+            let predicted = match (i % line >= components, i >= line) {
+                (true, _) => samples[i - components].into(),
+                (false, true) => samples[i - line].into(),
+                (false, false) => 1 << 13,
+            };
+            let diff = i32::from(sample) - predicted;
+            let category = 32 - diff.unsigned_abs().leading_zeros();
+            put(category, 5);
+            put((diff - i32::from(diff < 0)) as u32, category);
+        }
+        bits.resize(bits.len().next_multiple_of(8), 1);
+        for byte in bits.chunks(8) {
+            let byte = byte.iter().fold(0, |byte, bit| byte << 1 | bit);
+            out.push(byte);
+            if byte == 0xFF {
+                out.push(0);
+            }
+        }
+        out.extend([0xFF, 0xD9]);
+        out
+    }
+
+    /// A CR2 with `jpeg` as its sensor data, and a larger JPEG preview in IFD 0.
+    /// `edit` changes IFD 3.
+    fn build_cr2(jpeg: &[u8], edit: impl Fn(&mut Ifd)) -> Vec<u8> {
+        use gamut_ifd::{ByteOrder, TiffFile, Variant, write};
+
+        let build = |offset: u32| {
+            let mut ifd0 = Ifd::new();
+            ifd0.set(tags::MAKE, Value::Ascii("Canon".into()));
+            ifd0.set(tags::MODEL, Value::Ascii("Canon EOS 450D".into()));
+            ifd0.set(tags::IMAGE_WIDTH, Value::Short(vec![4272]));
+            ifd0.set(tags::IMAGE_LENGTH, Value::Short(vec![2848]));
+            ifd0.set(tags::COMPRESSION, Value::Short(vec![6]));
+            let mut raw = Ifd::new();
+            raw.set(tags::COMPRESSION, Value::Short(vec![6]));
+            raw.set(tags::STRIP_OFFSETS, Value::Long(vec![offset]));
+            raw.set(
+                tags::STRIP_BYTE_COUNTS,
+                Value::Long(vec![jpeg.len() as u32]),
+            );
+            edit(&mut raw);
+            let mut thumbnail = Ifd::new();
+            thumbnail.set(tags::COMPRESSION, Value::Short(vec![6]));
+            let ifds = vec![ifd0, thumbnail.clone(), thumbnail, raw];
+            write(&TiffFile::new(
+                ByteOrder::LittleEndian,
+                Variant::Classic,
+                ifds,
+            ))
+            .unwrap()
+        };
+        let mut data = build(1);
+        data = build(data.len() as u32);
+        data.extend(jpeg);
+        data
+    }
+
+    fn slices(value: [u16; 3]) -> impl Fn(&mut Ifd) {
+        move |raw| raw.set(TAG_CR2_SLICE, Value::Short(value.to_vec()))
+    }
+
+    fn open(data: Vec<u8>) -> RawResult<Cr2File<Cursor<Vec<u8>>>> {
+        Cr2File::parse(Cursor::new(data))
+    }
+
+    /// The stream order of `image`, `width` samples to a row, cut at `widths`.
+    fn slice(image: &[u16], width: usize, widths: &[usize]) -> Vec<u16> {
+        let mut stream = Vec::new();
+        let mut x = 0;
+        for &w in widths {
+            for row in image.chunks(width) {
+                stream.extend(&row[x..x + w]);
+            }
+            x += w;
+        }
+        stream
+    }
+
+    fn image(samples: u16) -> Vec<u16> {
+        (0..samples).map(|i| i * 97 % 16384).collect()
+    }
+
+    #[test]
+    fn slices_are_put_side_by_side() {
+        // Slices of 6, 6, and 4 against JPEG lines of 16: no boundary lines up.
+        let image = image(16 * 6);
+        let stream = slice(&image, 16, &[6, 6, 4]);
+        for components in [1, 2, 4] {
+            let jpeg = encode_ljpeg(components, 16, &stream);
+            let mut file = open(build_cr2(&jpeg, slices([2, 6, 4]))).unwrap();
+            let raw = file.decode_raw().unwrap();
+            assert_eq!((raw.width(), raw.height()), (16, 6));
+            assert_eq!(raw.data, image, "{components} components");
+        }
+    }
+
+    #[test]
+    fn without_slices_components_are_neighbours_in_a_row() {
+        let image = image(8 * 4);
+        for components in [1, 2, 4] {
+            let jpeg = encode_ljpeg(components, 8, &image);
+            for data in [
+                build_cr2(&jpeg, |_| {}),
+                build_cr2(&jpeg, slices([0, 0, 8])),
+            ] {
+                let raw = open(data).unwrap().decode_raw().unwrap();
+                assert_eq!((raw.width(), raw.height()), (8, 4));
+                assert_eq!(raw.data, image);
+            }
+        }
+    }
+
+    /// The EOS 5D Mark IV arrangement: a JPEG line is two sensor rows.
+    #[test]
+    fn a_jpeg_line_can_hold_two_sensor_rows() {
+        let image = image(8 * 4);
+        let jpeg = encode_ljpeg(4, 16, &image);
+        let stated = |raw: &mut Ifd| {
+            raw.set(tags::IMAGE_WIDTH, Value::Short(vec![8]));
+            raw.set(tags::IMAGE_LENGTH, Value::Short(vec![4]));
+        };
+        let raw = open(build_cr2(&jpeg, stated)).unwrap().decode_raw();
+        assert_eq!(raw.unwrap().data, image);
+
+        let sliced = encode_ljpeg(4, 16, &slice(&image, 8, &[4, 4]));
+        let raw = open(build_cr2(&sliced, slices([1, 4, 4])))
+            .unwrap()
+            .decode_raw()
+            .unwrap();
+        assert_eq!((raw.width(), raw.height()), (8, 4));
+        assert_eq!(raw.data, image);
+    }
+
+    #[test]
+    fn size_and_depth_come_from_the_frame_not_the_preview() {
+        let mut jpeg = encode_ljpeg(2, 8, &image(8 * 4));
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC3]).unwrap();
+        jpeg[sof + 4] = 12;
+        let file = open(build_cr2(&jpeg, |_| {})).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert_eq!(metadata.sensor_size, Dimensions::new(8, 4).unwrap());
+        assert_eq!((metadata.bit_depth, metadata.white_level), (12, 4095));
+    }
+
+    #[test]
+    fn a_preview_never_stands_in_for_the_raw_ifd() {
+        let with_preview = |raw: &mut Ifd| {
+            raw.remove(tags::STRIP_OFFSETS);
+        };
+        let result = open(build_cr2(&encode_ljpeg(2, 8, &image(32)), with_preview));
+        assert!(matches!(result, Err(RawError::Format(FormatError::Cr2(_)))));
+    }
+
+    #[test]
+    fn sraw_is_unsupported_but_opens() {
+        let jpeg = encode_ljpeg(3, 12, &image(12 * 2));
+        let mut file = open(build_cr2(&jpeg, |_| {})).unwrap();
+        assert_eq!(
+            file.metadata().unwrap().sensor_size,
+            Dimensions::new(4, 2).unwrap()
+        );
+        assert!(file.decode_raw().unwrap_err().is_unsupported());
+    }
+
+    #[test]
+    fn another_compression_is_unsupported_but_opens_if_the_ifd_states_a_size() {
+        let uncompressed = |raw: &mut Ifd| raw.set(tags::COMPRESSION, Value::Short(vec![1]));
+        let result = open(build_cr2(&[0; 64], uncompressed));
+        assert!(result.unwrap_err().is_unsupported());
+
+        let mut file = open(build_cr2(&[0; 64], |raw| {
+            uncompressed(raw);
+            raw.set(tags::IMAGE_WIDTH, Value::Short(vec![8]));
+            raw.set(tags::IMAGE_LENGTH, Value::Short(vec![4]));
+        }))
+        .unwrap();
+        let metadata = file.metadata().unwrap();
+        assert_eq!(metadata.model, "Canon EOS 450D");
+        assert_eq!(metadata.sensor_size, Dimensions::new(8, 4).unwrap());
+        assert!(file.decode_raw().unwrap_err().is_unsupported());
+    }
+
+    #[test]
+    fn slices_that_do_not_fit_the_sensor_are_refused() {
+        let jpeg = encode_ljpeg(2, 8, &image(8 * 4));
+        for value in [[2, 3, 3], [1, 0, 8], [1, 4, 0]] {
+            let result = open(build_cr2(&jpeg, slices(value)));
+            assert!(
+                matches!(result, Err(RawError::Format(FormatError::Cr2(_)))),
+                "{value:?}"
+            );
+        }
+        // The stated size fits the frame, but the slices are narrower.
+        let narrow = |raw: &mut Ifd| {
+            raw.set(tags::IMAGE_WIDTH, Value::Short(vec![8]));
+            raw.set(tags::IMAGE_LENGTH, Value::Short(vec![4]));
+            raw.set(TAG_CR2_SLICE, Value::Short(vec![1, 2, 2]));
+        };
+        let result = open(build_cr2(&jpeg, narrow)).unwrap().decode_raw();
+        assert!(matches!(result, Err(RawError::Format(FormatError::Cr2(_)))));
+    }
+
+    #[test]
+    fn decode_is_held_to_its_limits() {
+        let data = build_cr2(&encode_ljpeg(2, 8, &image(8 * 4)), |_| {});
+        let decode = |limits| {
+            let cr2 = open(data.clone()).unwrap();
+            cr2.with_limits(limits).decode_raw()
+        };
+        let limits = DecodeLimits::new();
+        assert!(decode(limits.with_max_pixels(32).with_max_image_bytes(64)).is_ok());
+        for limits in [
+            limits.with_max_pixels(31),
+            limits.with_max_width(7),
+            limits.with_max_height(3),
+            limits.with_max_image_bytes(63),
+        ] {
+            let error = decode(limits).unwrap_err();
+            assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_file_cut_short_still_opens_when_the_ifd_states_its_size() {
+        let jpeg = encode_ljpeg(2, 8, &image(8 * 4));
+        let mut data = build_cr2(&jpeg, |raw| {
+            raw.set(tags::IMAGE_WIDTH, Value::Short(vec![8]));
+            raw.set(tags::IMAGE_LENGTH, Value::Short(vec![4]));
+        });
+        data.truncate(data.len() - jpeg.len());
+        let mut file = open(data).unwrap();
+        assert_eq!(file.metadata().unwrap().sensor_size.width(), 8);
+        assert!(file.decode_raw().is_err());
     }
 }

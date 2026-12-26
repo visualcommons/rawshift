@@ -11,9 +11,9 @@ description = "Nikon NEF decoding for rawshift"
 [dependencies]
 rawshift-image-core = { workspace = true, features = ["nef-decode"] }
 rawshift-image-ifd = { workspace = true, optional = true }
-rawshift-image-ljpeg = { workspace = true, optional = true }
+gamut-core = { workspace = true, optional = true }
 gamut-ifd = { workspace = true, optional = true, features = ["bigtiff"] }
 
 [features]
 default = ["decode"]
-decode = ["dep:rawshift-image-ifd", "dep:rawshift-image-ljpeg", "dep:gamut-ifd"]
+decode = ["dep:rawshift-image-ifd", "dep:gamut-core", "dep:gamut-ifd"]

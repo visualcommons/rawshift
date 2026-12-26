@@ -7,6 +7,19 @@ use super::{Demosaic, DemosaicError};
 use crate::core::image::{CfaPattern, RawImage};
 use rayon::prelude::*;
 
+/// Reflects `pos` about the first or last site of an axis of `len` sites when it lies
+/// outside the axis.
+///
+/// The site it returns has the colour of the one asked for, because a reflection moves
+/// by an even distance and a Bayer pattern repeats every two sites. `pos` must be less
+/// than `len` sites past either end.
+#[inline(always)]
+fn mirror(pos: isize, len: usize) -> usize {
+    let last = len as isize - 1;
+    let pos = pos.abs();
+    (if pos > last { 2 * last - pos } else { pos }) as usize
+}
+
 // =============================================================================
 // AMaZE — Aliasing Minimization and Zipper Elimination
 // =============================================================================
@@ -28,8 +41,8 @@ pub struct Amaze;
 
 impl Demosaic for Amaze {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -82,8 +95,8 @@ impl Demosaic for Amaze {
 
         // Safe accessor into raw data with mirror-padding at borders
         let get = |x: isize, y: isize| -> f32 {
-            let cx = x.clamp(0, (width as isize) - 1) as usize;
-            let cy = y.clamp(0, (height as isize) - 1) as usize;
+            let cx = mirror(x, width);
+            let cy = mirror(y, height);
             raw.data[(cy + y_off) * raw_w + (cx + x_off)] as f32
         };
 
@@ -479,8 +492,8 @@ pub struct Lmmse;
 
 impl Demosaic for Lmmse {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -533,8 +546,8 @@ impl Demosaic for Lmmse {
 
         // Mirror-padded accessor into the raw data (active area coordinates)
         let get = |x: isize, y: isize| -> f32 {
-            let cx = x.clamp(0, (width as isize) - 1) as usize;
-            let cy = y.clamp(0, (height as isize) - 1) as usize;
+            let cx = mirror(x, width);
+            let cy = mirror(y, height);
             raw.data[(cy + y_off) * raw_w + (cx + x_off)] as f32
         };
 
@@ -592,8 +605,8 @@ impl Demosaic for Lmmse {
 
                 for dy in -(half_win as isize)..=(half_win as isize) {
                     for dx in -(half_win as isize)..=(half_win as isize) {
-                        let nx = (x as isize + dx).clamp(0, (width as isize) - 1) as usize;
-                        let ny = (y as isize + dy).clamp(0, (height as isize) - 1) as usize;
+                        let nx = mirror(x as isize + dx, width);
+                        let ny = mirror(y as isize + dy, height);
                         let nidx = ny * width + nx;
                         let raw_val = get(nx as isize, ny as isize);
                         let dh = raw_val - gh[nidx];
@@ -787,8 +800,8 @@ pub struct Rcd;
 
 impl Demosaic for Rcd {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -841,8 +854,8 @@ impl Demosaic for Rcd {
 
         // Mirror-padded accessor
         let get = |x: isize, y: isize| -> f32 {
-            let cx = x.clamp(0, (width as isize) - 1) as usize;
-            let cy = y.clamp(0, (height as isize) - 1) as usize;
+            let cx = mirror(x, width);
+            let cy = mirror(y, height);
             raw.data[(cy + y_off) * raw_w + (cx + x_off)] as f32
         };
 
@@ -1047,7 +1060,7 @@ mod tests {
     use crate::core::image::{Dimensions, Point, Rect};
 
     fn create_test_raw(width: u32, height: u32, pattern: CfaPattern, value: u16) -> RawImage {
-        let size = Dimensions { width, height };
+        let size = Dimensions::new(width, height).unwrap();
         let active_area = Rect::new(Point::ORIGIN, size);
         RawImage::builder(size, active_area, 14, pattern)
             .white_level(16383)
@@ -1056,7 +1069,7 @@ mod tests {
     }
 
     fn create_gradient_raw(width: u32, height: u32, pattern: CfaPattern) -> RawImage {
-        let size = Dimensions { width, height };
+        let size = Dimensions::new(width, height).unwrap();
         let active_area = Rect::new(Point::ORIGIN, size);
         let mut data = vec![0u16; (width * height) as usize];
         for y in 0..height {
@@ -1071,6 +1084,105 @@ mod tests {
             .white_level(16383)
             .data(data)
             .build()
+    }
+
+    /// The channel (0 red, 1 green, 2 blue) of the sensor site at `(x, y)`.
+    fn channel(pattern: CfaPattern, x: u32, y: u32) -> usize {
+        match (pattern, x % 2, y % 2) {
+            (CfaPattern::Rggb, 0, 0)
+            | (CfaPattern::Grbg, 1, 0)
+            | (CfaPattern::Gbrg, 0, 1)
+            | (CfaPattern::Bggr, 1, 1) => 0,
+            (CfaPattern::Rggb, 1, 1)
+            | (CfaPattern::Grbg, 0, 1)
+            | (CfaPattern::Gbrg, 1, 0)
+            | (CfaPattern::Bggr, 0, 0) => 2,
+            _ => 1,
+        }
+    }
+
+    #[test]
+    fn a_flat_colour_keeps_its_value_up_to_the_border() {
+        let colour = [10000u16, 20000, 30000];
+        let algorithms: [(&str, &dyn Demosaic); 3] =
+            [("AMaZE", &Amaze), ("LMMSE", &Lmmse), ("RCD", &Rcd)];
+        for (name, algorithm) in algorithms {
+            for pattern in [
+                CfaPattern::Rggb,
+                CfaPattern::Grbg,
+                CfaPattern::Gbrg,
+                CfaPattern::Bggr,
+            ] {
+                // Active areas that start and end on even and on odd sites, in a
+                // sensor whose sites outside the area are zero.
+                for (left, top, width, height) in
+                    [(0, 0, 16, 16), (1, 0, 7, 6), (0, 1, 6, 7), (1, 1, 9, 9)]
+                {
+                    let size = Dimensions::new(18, 18).unwrap();
+                    let area = Rect::from_coords(left, top, width, height).unwrap();
+                    let mut data = vec![0u16; 18 * 18];
+                    for y in top..top + height {
+                        for x in left..left + width {
+                            data[(y * 18 + x) as usize] = colour[channel(pattern, x, y)];
+                        }
+                    }
+                    let raw = RawImage::builder(size, area, 16, pattern)
+                        .white_level(65535)
+                        .data(data)
+                        .build();
+
+                    let rgb = algorithm.demosaic(&raw).unwrap();
+                    for (i, pixel) in rgb.data().as_chunks::<3>().0.iter().enumerate() {
+                        let kept = pixel.iter().zip(colour).all(|(v, c)| v.abs_diff(c) <= 1);
+                        let (x, y) = (i as u32 % width, i as u32 / width);
+                        assert!(kept, "{name} {pattern:?} {area:?}: {pixel:?} at ({x},{y})");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_border_is_treated_as_a_mirrored_continuation() {
+        // Demosaicing an image, and demosaicing it with its mirror image written out
+        // around it, give the same pixels. AMaZE is left out, because it skips its
+        // refinement steps near the border.
+        const LEN: usize = 12;
+        const MARGIN: usize = 6;
+        const PADDED: usize = LEN + 2 * MARGIN;
+        let sites: Vec<u16> = (0..(LEN * LEN) as u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 18) as u16 + 1000)
+            .collect();
+        let reflect = |i: usize| {
+            let i = i.abs_diff(MARGIN);
+            if i < LEN { i } else { 2 * (LEN - 1) - i }
+        };
+        let padded = (0..PADDED * PADDED)
+            .map(|i| sites[reflect(i / PADDED) * LEN + reflect(i % PADDED)])
+            .collect();
+        let build = |len: usize, data: Vec<u16>| {
+            let size = Dimensions::new(len as u32, len as u32).unwrap();
+            RawImage::builder(size, Rect::new(Point::ORIGIN, size), 16, CfaPattern::Rggb)
+                .white_level(65535)
+                .data(data)
+                .build()
+        };
+        let padded = build(PADDED, padded);
+        let raw = build(LEN, sites);
+
+        let algorithms: [(&str, &dyn Demosaic); 2] = [("LMMSE", &Lmmse), ("RCD", &Rcd)];
+        for (name, algorithm) in algorithms {
+            let alone = algorithm.demosaic(&raw).unwrap();
+            let within = algorithm.demosaic(&padded).unwrap();
+            for y in 0..LEN {
+                for x in 0..LEN {
+                    let a = &alone.data()[(y * LEN + x) * 3..][..3];
+                    let b = &within.data()[((y + MARGIN) * PADDED + x + MARGIN) * 3..][..3];
+                    let same = a.iter().zip(b).all(|(a, b)| a.abs_diff(*b) <= 1);
+                    assert!(same, "{name} at ({x},{y}): {a:?}, not {b:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1103,7 +1215,7 @@ mod tests {
     #[test]
     fn test_amaze_uniform_produces_uniform() {
         let raw = create_test_raw(20, 20, CfaPattern::Rggb, 5000);
-        let rgb = Amaze.demosaic(&raw);
+        let rgb = Amaze.demosaic(&raw).unwrap();
 
         // Interior pixels should be close to 5000
         for y in 4..16 {
@@ -1133,7 +1245,7 @@ mod tests {
             CfaPattern::Bggr,
         ] {
             let raw = create_test_raw(20, 20, pattern, 3000);
-            let rgb = Amaze.demosaic(&raw);
+            let rgb = Amaze.demosaic(&raw).unwrap();
             assert_eq!(rgb.width(), 20);
             assert_eq!(rgb.height(), 20);
             assert_eq!(rgb.data().len(), 20 * 20 * 3);
@@ -1153,7 +1265,7 @@ mod tests {
     #[test]
     fn test_amaze_gradient_smooth() {
         let raw = create_gradient_raw(40, 40, CfaPattern::Rggb);
-        let rgb = Amaze.demosaic(&raw);
+        let rgb = Amaze.demosaic(&raw).unwrap();
 
         // Check that output is reasonably smooth (no huge jumps between neighbors)
         for y in 5..35 {
@@ -1194,7 +1306,7 @@ mod tests {
         let mut raw = create_test_raw(10, 10, CfaPattern::Rggb, 0);
         // Set known green pixel at (1,0) which is G in RGGB
         raw.data[1] = 7000;
-        let rgb = Amaze.demosaic(&raw);
+        let rgb = Amaze.demosaic(&raw).unwrap();
         // Green channel at (1,0) should be exactly 7000
         // pixel (1, 0): row=0, col=1, so index = 1 * 3 + 1 = 4
         let g = rgb.data()[3 + 1];
@@ -1207,16 +1319,13 @@ mod tests {
 
     #[test]
     fn test_amaze_with_active_area() {
-        let size = Dimensions {
-            width: 30,
-            height: 30,
-        };
-        let active_area = Rect::from_coords(5, 5, 20, 20);
+        let size = Dimensions::new(30, 30).unwrap();
+        let active_area = Rect::from_coords(5, 5, 20, 20).unwrap();
         let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])
             .build();
-        let rgb = Amaze.demosaic(&raw);
+        let rgb = Amaze.demosaic(&raw).unwrap();
         assert_eq!(rgb.width(), 20);
         assert_eq!(rgb.height(), 20);
         assert_eq!(rgb.data().len(), 20 * 20 * 3);
@@ -1272,7 +1381,7 @@ mod tests {
     #[test]
     fn test_lmmse_uniform_produces_uniform() {
         let raw = create_test_raw(20, 20, CfaPattern::Rggb, 5000);
-        let rgb = Lmmse.demosaic(&raw);
+        let rgb = Lmmse.demosaic(&raw).unwrap();
 
         for y in 4..16 {
             for x in 4..16 {
@@ -1301,7 +1410,7 @@ mod tests {
             CfaPattern::Bggr,
         ] {
             let raw = create_test_raw(20, 20, pattern, 3000);
-            let rgb = Lmmse.demosaic(&raw);
+            let rgb = Lmmse.demosaic(&raw).unwrap();
             assert_eq!(rgb.width(), 20);
             assert_eq!(rgb.height(), 20);
             assert_eq!(rgb.data().len(), 20 * 20 * 3);
@@ -1320,7 +1429,7 @@ mod tests {
     #[test]
     fn test_lmmse_gradient_smooth() {
         let raw = create_gradient_raw(40, 40, CfaPattern::Rggb);
-        let rgb = Lmmse.demosaic(&raw);
+        let rgb = Lmmse.demosaic(&raw).unwrap();
 
         for y in 5..35 {
             for x in 5..35 {
@@ -1356,16 +1465,13 @@ mod tests {
 
     #[test]
     fn test_lmmse_with_active_area() {
-        let size = Dimensions {
-            width: 30,
-            height: 30,
-        };
-        let active_area = Rect::from_coords(5, 5, 20, 20);
+        let size = Dimensions::new(30, 30).unwrap();
+        let active_area = Rect::from_coords(5, 5, 20, 20).unwrap();
         let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])
             .build();
-        let rgb = Lmmse.demosaic(&raw);
+        let rgb = Lmmse.demosaic(&raw).unwrap();
         assert_eq!(rgb.width(), 20);
         assert_eq!(rgb.height(), 20);
         assert_eq!(rgb.data().len(), 20 * 20 * 3);
@@ -1403,7 +1509,7 @@ mod tests {
     #[test]
     fn test_rcd_uniform_produces_uniform() {
         let raw = create_test_raw(20, 20, CfaPattern::Rggb, 5000);
-        let rgb = Rcd.demosaic(&raw);
+        let rgb = Rcd.demosaic(&raw).unwrap();
 
         for y in 4..16 {
             for x in 4..16 {
@@ -1432,7 +1538,7 @@ mod tests {
             CfaPattern::Bggr,
         ] {
             let raw = create_test_raw(20, 20, pattern, 3000);
-            let rgb = Rcd.demosaic(&raw);
+            let rgb = Rcd.demosaic(&raw).unwrap();
             assert_eq!(rgb.width(), 20);
             assert_eq!(rgb.height(), 20);
             assert_eq!(rgb.data().len(), 20 * 20 * 3);
@@ -1451,7 +1557,7 @@ mod tests {
     #[test]
     fn test_rcd_gradient_smooth() {
         let raw = create_gradient_raw(40, 40, CfaPattern::Rggb);
-        let rgb = Rcd.demosaic(&raw);
+        let rgb = Rcd.demosaic(&raw).unwrap();
 
         for y in 5..35 {
             for x in 5..35 {
@@ -1487,16 +1593,13 @@ mod tests {
 
     #[test]
     fn test_rcd_with_active_area() {
-        let size = Dimensions {
-            width: 30,
-            height: 30,
-        };
-        let active_area = Rect::from_coords(5, 5, 20, 20);
+        let size = Dimensions::new(30, 30).unwrap();
+        let active_area = Rect::from_coords(5, 5, 20, 20).unwrap();
         let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])
             .build();
-        let rgb = Rcd.demosaic(&raw);
+        let rgb = Rcd.demosaic(&raw).unwrap();
         assert_eq!(rgb.width(), 20);
         assert_eq!(rgb.height(), 20);
         assert_eq!(rgb.data().len(), 20 * 20 * 3);

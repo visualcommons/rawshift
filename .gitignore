@@ -5,9 +5,9 @@
 
 .DS_Store
 
-# Test data
-test_data/
-test_fixtures/
+# Test data. No trailing slash, so that a symlink to a directory matches too.
+test_data
+test_fixtures
 *.png
 *.jpeg
 *.jpg

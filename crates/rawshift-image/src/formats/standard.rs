@@ -149,6 +149,8 @@ impl StandardFormat {
             StandardFormat::Avif => true,
             #[cfg(feature = "jxl-encode")]
             StandardFormat::Jxl => true,
+            #[cfg(feature = "tiff-encode")]
+            StandardFormat::Tiff => true,
             _ => false,
         }
     }
@@ -166,8 +168,14 @@ impl std::fmt::Display for StandardFormat {
 /// bytes and will be detected as `StandardFormat::Tiff`. Use `RawFile::open()`
 /// (available with any RAW format feature) to distinguish RAW formats first.
 ///
+/// AVIF and HEIC share a container. A file whose major brand is the generic `mif1`
+/// is told apart by its compatible brands, so `data` should hold the whole `ftyp`
+/// box. Such a file is AVIF if they name neither codec.
+///
 /// Returns `None` if the format is not recognised or if `data` is too short.
 pub fn detect_standard_format(data: &[u8]) -> Option<StandardFormat> {
+    use rawshift_image_core::FormatSniffer;
+
     if data.len() < 8 {
         return None;
     }
@@ -194,24 +202,9 @@ pub fn detect_standard_format(data: &[u8]) -> Option<StandardFormat> {
         {
             Some(StandardFormat::Tiff)
         }
-        // AVIF / HEIF: ftyp box with avif/avis/mif1 brand
-        d if d.len() >= 12
-            && &d[4..8] == b"ftyp"
-            && (&d[8..12] == b"avif" || &d[8..12] == b"avis" || &d[8..12] == b"mif1") =>
-        {
-            Some(StandardFormat::Avif)
-        }
-        // HEIC/HEIF: ftyp box with heic/heis/hevc/hevx brand
-        #[cfg(feature = "heic-decode")]
-        d if d.len() >= 12
-            && &d[4..8] == b"ftyp"
-            && (&d[8..12] == b"heic"
-                || &d[8..12] == b"heis"
-                || &d[8..12] == b"hevc"
-                || &d[8..12] == b"hevx") =>
-        {
-            Some(StandardFormat::Heic)
-        }
+        // AVIF and HEIC: ftyp box, told apart by its brands
+        d if rawshift_image_avif::Avif::matches(d) => Some(StandardFormat::Avif),
+        d if rawshift_image_heic::Heic::matches(d) => Some(StandardFormat::Heic),
         // APV: ftyp box with apv1/apvx brand
         d if d.len() >= 12
             && &d[4..8] == b"ftyp"
@@ -287,24 +280,24 @@ fn decode_jxl(data: &[u8]) -> RawResult<RgbImage> {
 // ── TIFF ─────────────────────────────────────────────────────────────────────
 
 #[cfg(feature = "tiff-decode")]
-fn decode_tiff(data: &[u8]) -> RawResult<RgbImage> {
+fn decode_tiff(data: &[u8], cfg: &TiffDecodeConfig) -> RawResult<RgbImage> {
     use rawshift_image_core::ImageDecoder;
-    rawshift_image_tiff::Tiff::decode(data, &Default::default())
+    rawshift_image_tiff::Tiff::decode(data, cfg)
 }
 
 // ── AVIF ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /// Decode an AVIF file: gamut-avif parses the container and drives the
 /// decode pipeline; the AV1 codestream is decoded by a rawshift-hwdec
-/// hardware decoder. Without one (no `hw` feature, or no usable backend on
-/// this machine) this returns [`RawError::HwDecoderUnavailable`].
+/// hardware decoder when one takes it, and in software otherwise.
 #[cfg(feature = "avif-decode")]
-fn decode_avif(data: &[u8]) -> RawResult<RgbImage> {
-    crate::formats::avif::AvifFile::open(data.to_vec())?.decode_primary()
+fn decode_avif(data: &[u8], cfg: &AvifDecodeConfig) -> RawResult<RgbImage> {
+    use rawshift_image_core::ImageDecoder;
+    rawshift_image_avif::Avif::decode(data, cfg)
 }
 
 #[cfg(not(feature = "avif-decode"))]
-fn decode_avif(_data: &[u8]) -> RawResult<RgbImage> {
+fn decode_avif(_data: &[u8], _cfg: &AvifDecodeConfig) -> RawResult<RgbImage> {
     Err(RawError::Unsupported(
         "AVIF decoding requires the `avif-decode` feature flag.".to_string(),
     ))
@@ -317,16 +310,16 @@ fn decode_avif(_data: &[u8]) -> RawResult<RgbImage> {
 /// hardware decoder. Without one (no `hw` feature, or no usable backend on
 /// this machine) this returns [`RawError::HwDecoderUnavailable`].
 #[cfg(feature = "heic-decode")]
-fn decode_heic(data: &[u8]) -> RawResult<RgbImage> {
-    crate::formats::heic::HeicFile::open(data.to_vec())?.decode_primary()
+fn decode_heic(data: &[u8], cfg: &HeicDecodeConfig) -> RawResult<RgbImage> {
+    use rawshift_image_core::ImageDecoder;
+    rawshift_image_heic::Heic::decode(data, cfg)
 }
 
 #[cfg(not(feature = "heic-decode"))]
-fn decode_heic(_data: &[u8]) -> RawResult<RgbImage> {
-    Err(RawError::Format(FormatError::ImageDecode {
-        format: "HEIC",
-        message: "HEIC decoding requires the `heic` feature flag.".to_string(),
-    }))
+fn decode_heic(_data: &[u8], _cfg: &HeicDecodeConfig) -> RawResult<RgbImage> {
+    Err(RawError::Unsupported(
+        "HEIC decoding requires the `heic-decode` feature flag.".to_string(),
+    ))
 }
 
 // ── SVG ──────────────────────────────────────────────────────────────────────
@@ -339,10 +332,9 @@ fn decode_svg(data: &[u8], cfg: &ResvgDecodeConfig) -> RawResult<RgbImage> {
 
 #[cfg(not(feature = "svg-decode"))]
 fn decode_svg(_data: &[u8], _cfg: &ResvgDecodeConfig) -> RawResult<RgbImage> {
-    Err(RawError::Format(FormatError::ImageDecode {
-        format: "SVG",
-        message: "SVG support requires the 'svg' feature flag".to_owned(),
-    }))
+    Err(RawError::Unsupported(
+        "SVG decoding requires the `svg-decode` feature flag.".to_string(),
+    ))
 }
 
 // ── APV ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -350,12 +342,11 @@ fn decode_svg(_data: &[u8], _cfg: &ResvgDecodeConfig) -> RawResult<RgbImage> {
 fn decode_apv(_data: &[u8]) -> RawResult<RgbImage> {
     // APV (All-intra Predictive Video codec) is an open format developed by Samsung.
     // No Rust decoder exists yet.
-    Err(RawError::Format(FormatError::ImageDecode {
-        format: "APV",
-        message: "APV codec decoding is not yet implemented. \
-                  The APV codec is an open format but no Rust decoder exists yet."
+    Err(RawError::Unsupported(
+        "APV codec decoding is not yet implemented. \
+         The APV codec is an open format but no Rust decoder exists yet."
             .to_string(),
-    }))
+    ))
 }
 
 // ── PPM ──────────────────────────────────────────────────────────────────────
@@ -372,40 +363,23 @@ pub use rawshift_image_png::PngDecodeConfig;
 
 pub use rawshift_image_svg::ResvgDecodeConfig;
 
-/// Macro to define an implementation config type that currently exposes no
-/// tunable parameters. The type is a stable home for future backend-specific
-/// options — adding fields later is a non-breaking change.
-macro_rules! empty_decode_config {
-    ($(#[$m:meta])* $name:ident, $lib:literal) => {
-        #[doc = concat!("Per-implementation configuration for the `", $lib, "` decoder.")]
-        ///
-        /// This backend currently exposes no tunable parameters that affect the
-        /// decoded output; the type exists so backend-specific options can be
-        /// added without breaking the API.
-        $(#[$m])*
-        #[derive(Debug, Clone, PartialEq, Eq, Default)]
-        #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-        pub struct $name {}
-    };
-}
-
+pub use rawshift_image_avif::AvifDecodeConfig;
 pub use rawshift_image_gif::GifDecodeConfig;
+pub use rawshift_image_heic::HeicDecodeConfig;
 pub use rawshift_image_jpeg::JpegDecodeConfig;
 pub use rawshift_image_jxl::JxlDecodeConfig;
+pub use rawshift_image_ppm::ZunePpmDecodeConfig;
 pub use rawshift_image_tiff::TiffDecodeConfig;
 pub use rawshift_image_webp::WebpDecodeConfig;
-empty_decode_config!(AvifDecodeConfig, "gamut-avif + rawshift-hwdec");
-empty_decode_config!(HeicDecodeConfig, "gamut-heic + rawshift-hwdec");
-pub use rawshift_image_ppm::ZunePpmDecodeConfig;
 
 /// Selects the format a standard image is decoded as, and carries that
 /// format's decoder configuration.
 ///
 /// The enum is *format-keyed*: each variant names one format, and there is no
 /// backend-selection axis — gamut is the decoder for every migrated format.
-/// Where a non-gamut backend remains (the `tiff` crate pending an upstream
-/// migration; `gif`/`resvg`/`zune-ppm` as permanent exceptions), the
-/// configuration struct names it honestly, but the variant stays format-named.
+/// Where a non-gamut backend remains (`gif`/`resvg`/`zune-ppm` as permanent
+/// exceptions), the configuration struct names it honestly, but the variant
+/// stays format-named.
 ///
 /// Use [`DecodeOptions::default_for`] to obtain the default configuration for
 /// a format. RAW formats are intentionally absent — they are decoded through
@@ -431,11 +405,11 @@ pub enum DecodeOptions {
     /// GIF via the `gif` crate.
     #[cfg(feature = "gif-decode")]
     Gif(GifDecodeConfig),
-    /// TIFF via the `tiff` crate.
+    /// TIFF via `gamut-tiff` (1-, 8-, and 16-bit pages, and 4-bit grey; alpha is dropped).
     #[cfg(feature = "tiff-decode")]
     Tiff(TiffDecodeConfig),
-    /// AVIF via `gamut-avif` (container/pipeline) + `rawshift-hwdec`
-    /// (hardware AV1 codestream decode).
+    /// AVIF via `gamut-avif` (container/pipeline and software AV1 decode),
+    /// with `rawshift-hwdec` hardware AV1 decode tried first under `hw`.
     #[cfg(feature = "avif-decode")]
     Avif(AvifDecodeConfig),
     /// HEIC/HEIF via `gamut-heic` (container/pipeline) + `rawshift-hwdec`
@@ -495,7 +469,7 @@ impl DecodeOptions {
             #[cfg(feature = "gif-decode")]
             DecodeOptions::Gif(_) => CodecId::new("gif/gif"),
             #[cfg(feature = "tiff-decode")]
-            DecodeOptions::Tiff(_) => CodecId::new("tiff/tiff"),
+            DecodeOptions::Tiff(_) => CodecId::new("tiff/gamut"),
             #[cfg(feature = "avif-decode")]
             DecodeOptions::Avif(_) => CodecId::new("avif/gamut"),
             #[cfg(feature = "heic-decode")]
@@ -570,9 +544,9 @@ pub fn decode_standard_image(data: &[u8], format: StandardFormat) -> RawResult<R
         #[cfg(feature = "jxl-decode")]
         StandardFormat::Jxl => decode_jxl(data),
         #[cfg(feature = "tiff-decode")]
-        StandardFormat::Tiff => decode_tiff(data),
-        StandardFormat::Avif => decode_avif(data),
-        StandardFormat::Heic => decode_heic(data),
+        StandardFormat::Tiff => decode_tiff(data, &TiffDecodeConfig::default()),
+        StandardFormat::Avif => decode_avif(data, &AvifDecodeConfig::default()),
+        StandardFormat::Heic => decode_heic(data, &HeicDecodeConfig::default()),
         StandardFormat::Svg => decode_svg(data, &ResvgDecodeConfig::default()),
         #[cfg(feature = "ppm-decode")]
         StandardFormat::Ppm => decode_ppm(data, &ZunePpmDecodeConfig::default()),
@@ -609,11 +583,11 @@ pub fn decode_standard_image_with(data: &[u8], options: &DecodeOptions) -> RawRe
         #[cfg(feature = "gif-decode")]
         DecodeOptions::Gif(_cfg) => decode_gif(data),
         #[cfg(feature = "tiff-decode")]
-        DecodeOptions::Tiff(_cfg) => decode_tiff(data),
+        DecodeOptions::Tiff(cfg) => decode_tiff(data, cfg),
         #[cfg(feature = "avif-decode")]
-        DecodeOptions::Avif(_cfg) => decode_avif(data),
+        DecodeOptions::Avif(cfg) => decode_avif(data, cfg),
         #[cfg(feature = "heic-decode")]
-        DecodeOptions::Heic(_cfg) => decode_heic(data),
+        DecodeOptions::Heic(cfg) => decode_heic(data, cfg),
         #[cfg(feature = "svg-decode")]
         DecodeOptions::Svg(cfg) => decode_svg(data, cfg),
         #[cfg(feature = "ppm-decode")]
@@ -626,21 +600,18 @@ pub fn decode_standard_image_with(data: &[u8], options: &DecodeOptions) -> RawRe
     decoded.map(|image| default_to_srgb(options.format(), image))
 }
 
-/// Whether `format`'s decoder resolves the container's colour space itself.
+/// Whether `format`'s decoder tags the image with the container's colour space.
 ///
-/// These decoders already hold the `colr` box / `iCCP` chunk / APP2 segment
-/// they need, so they tag the image with
-/// [`resolve_color`](rawshift_image_core::resolve_color) at no extra parsing
-/// cost, and [`default_to_srgb`] must leave their answer alone.
-///
-/// Everything else — GIF, JXL, TIFF, SVG, PPM, APV — has no colour path in
-/// rawshift today and falls back to the sRGB default.
+/// The others (GIF, SVG, PPM, APV) do not read one, and their images
+/// take the sRGB default.
 const fn decoder_resolves_color(format: StandardFormat) -> bool {
     matches!(
         format,
         StandardFormat::Png
             | StandardFormat::Jpeg
             | StandardFormat::WebP
+            | StandardFormat::Jxl
+            | StandardFormat::Tiff
             | StandardFormat::Avif
             | StandardFormat::Heic
     )
@@ -648,16 +619,12 @@ const fn decoder_resolves_color(format: StandardFormat) -> bool {
 
 /// Apply the sRGB default to a decoder that does not resolve colour itself.
 ///
-/// For the formats in [`decoder_resolves_color`] this is the identity: their
-/// tag is authoritative, including
-/// [`UNSPECIFIED`](crate::core::ColorDescription::UNSPECIFIED), which means
-/// "the source carried an ICC-authoritative profile that has no CICP
-/// expression" — overwriting that with sRGB is precisely the bug this
-/// distinction exists to avoid. Those pixels are *not* converted; the profile
-/// is preserved in
-/// [`ImageMetadata::icc_profile`](crate::core::ImageMetadata) by
-/// [`read_standard_image_metadata`], and a caller wanting true sRGB pixels can
-/// apply [`convert_to_srgb`](crate::transforms::convert_to_srgb).
+/// The tag of a decoder in [`decoder_resolves_color`] is kept, including
+/// [`UNSPECIFIED`](crate::core::ColorDescription::UNSPECIFIED): the source then
+/// has a colour space with no CICP expression, or one that the decoder cannot
+/// report. The authority on it is the profile, if any, that
+/// [`read_standard_image_metadata`] returns in
+/// [`ImageMetadata::icc_profile`](crate::core::ImageMetadata).
 fn default_to_srgb(format: StandardFormat, mut image: RgbImage) -> RgbImage {
     if !decoder_resolves_color(format) {
         image.set_color(crate::core::ColorDescription::SRGB);
@@ -747,51 +714,36 @@ pub fn probe_standard_image(data: &[u8]) -> RawResult<ImageProbe> {
     })
 }
 
-/// The colour space a probe can determine without decoding pixels.
+/// The probed size as [`Dimensions`], which are never empty.
+fn probe_dims(format: &'static str, width: u32, height: u32) -> RawResult<Dimensions> {
+    Dimensions::new(width, height).map_err(|e| probe_err(format, e.to_string()))
+}
+
+/// The colour space a file declares, read without decoding pixels.
 ///
-/// JPEG, WebP, AVIF, and HEIC expose their colour declaration in a marker,
-/// chunk, or box walk, which is what a probe is allowed to cost.
-///
-/// PNG is the gap: its `iCCP` chunk is DEFLATE-compressed, and gamut-png
-/// exposes ancillary chunks only from its full `PngDecoder::decode`, so
-/// reading it here would decode every pixel — exactly what a probe promises
-/// not to do. PNG therefore reports
-/// [`UNSPECIFIED`](crate::core::ColorDescription::UNSPECIFIED), meaning "not
-/// determined by the probe" rather than "no profile"; a PNG cICP chunk is
-/// uncompressed but is rare enough not to be worth a bespoke chunk walk here.
-/// [`decode_standard_image`] resolves PNG's colour authoritatively. A
-/// metadata-only entry point is asked for in
-/// [gamut#379](https://github.com/visualcommons/gamut/issues/379).
-///
-/// Formats with no colour path at all report
-/// [`SRGB`](crate::core::ColorDescription::SRGB), the documented default.
+/// Agrees with the tag [`decode_standard_image`] puts on the decoded image. A
+/// format whose decoder is not compiled in reports
+/// [`UNSPECIFIED`](crate::core::ColorDescription::UNSPECIFIED).
+#[allow(unused_variables)] // `data` without a decoder that resolves colour
 fn probe_color(data: &[u8], format: StandardFormat) -> crate::core::ColorDescription {
     use crate::core::ColorDescription;
 
-    let _ = data;
     match format {
-        #[cfg(any(feature = "jpeg-decode", feature = "jpeg-encode"))]
-        StandardFormat::Jpeg => {
-            let icc = gamut_jpeg::metadata(data).ok().and_then(|meta| meta.icc);
-            rawshift_image_core::resolve_color(rawshift_image_core::ContainerColor {
-                cicp: None,
-                icc: icc.as_deref(),
-            })
-        }
-        #[cfg(any(feature = "webp-decode", feature = "webp-encode"))]
-        StandardFormat::WebP => {
-            let icc = gamut_webp::metadata(data).ok().and_then(|meta| meta.icc);
-            rawshift_image_core::resolve_color(rawshift_image_core::ContainerColor {
-                cicp: None,
-                icc: icc.as_deref(),
-            })
-        }
+        #[cfg(feature = "jpeg-decode")]
+        StandardFormat::Jpeg => rawshift_image_jpeg::probe_color(data),
+        #[cfg(feature = "png-decode")]
+        StandardFormat::Png => rawshift_image_png::probe_color(data),
+        #[cfg(feature = "webp-decode")]
+        StandardFormat::WebP => rawshift_image_webp::probe_color(data),
+        #[cfg(feature = "jxl-decode")]
+        StandardFormat::Jxl => rawshift_image_jxl::probe_color(data),
+        #[cfg(feature = "tiff-decode")]
+        StandardFormat::Tiff => rawshift_image_tiff::probe_color(data),
         #[cfg(feature = "avif-decode")]
-        StandardFormat::Avif => crate::formats::avif::probe_avif_color(data),
+        StandardFormat::Avif => rawshift_image_avif::probe_avif_color(data),
         #[cfg(feature = "heic-decode")]
-        StandardFormat::Heic => crate::formats::heic::probe_heic_color(data),
-        // Not determined by a header-only probe; see the doc comment.
-        StandardFormat::Png => ColorDescription::UNSPECIFIED,
+        StandardFormat::Heic => rawshift_image_heic::probe_heic_color(data),
+        format if decoder_resolves_color(format) => ColorDescription::UNSPECIFIED,
         _ => ColorDescription::SRGB,
     }
 }
@@ -803,19 +755,23 @@ fn probe_png(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
     }
     let width = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
     let height = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-    Ok((Dimensions { width, height }, Some(data[24])))
+    Ok((probe_dims("PNG", width, height)?, Some(data[24])))
 }
 
 /// JPEG: read the frame header (gamut-jpeg's header-only `info` — no entropy
 /// decoding).
 #[cfg(any(feature = "jpeg-decode", feature = "jpeg-encode"))]
 fn probe_jpeg(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
-    let info = gamut_jpeg::info(data).map_err(|e| probe_err("JPEG", e.to_string()))?;
+    let info = gamut_jpeg::JpegDecoder::new()
+        .info(data)
+        .map_err(|e| probe_err("JPEG", e.to_string()))?;
+    // T.81 lets a frame header leave the height to a later DNL marker, which
+    // only a decode of the first scan reaches.
+    let height = info
+        .height
+        .ok_or_else(|| probe_err("JPEG", "the frame header defers the height to a DNL marker"))?;
     Ok((
-        Dimensions {
-            width: info.width,
-            height: info.height,
-        },
+        probe_dims("JPEG", info.width, height)?,
         Some(info.precision),
     ))
 }
@@ -852,7 +808,7 @@ fn probe_jpeg(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
             let precision = data[i + 4];
             let height = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
             let width = u16::from_be_bytes([data[i + 7], data[i + 8]]) as u32;
-            return Ok((Dimensions { width, height }, Some(precision)));
+            return Ok((probe_dims("JPEG", width, height)?, Some(precision)));
         }
         // Any other marker carries a big-endian u16 length (incl. the 2 length
         // bytes) — skip past it.
@@ -872,7 +828,7 @@ fn probe_gif(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
     }
     let width = u16::from_le_bytes([data[6], data[7]]) as u32;
     let height = u16::from_le_bytes([data[8], data[9]]) as u32;
-    Ok((Dimensions { width, height }, Some(8)))
+    Ok((probe_dims("GIF", width, height)?, Some(8)))
 }
 
 /// WebP: dimensions live in the first RIFF chunk (`VP8X`, `VP8 ` or `VP8L`).
@@ -885,20 +841,20 @@ fn probe_webp(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
         b"VP8X" => {
             let width = 1 + u32::from_le_bytes([data[24], data[25], data[26], 0]);
             let height = 1 + u32::from_le_bytes([data[27], data[28], data[29], 0]);
-            Ok((Dimensions { width, height }, Some(8)))
+            Ok((probe_dims("WebP", width, height)?, Some(8)))
         }
         b"VP8 " => {
             // Lossy: 3-byte frame tag, 3-byte start code, then 14-bit w/h.
             let width = u16::from_le_bytes([data[26], data[27]]) as u32 & 0x3FFF;
             let height = u16::from_le_bytes([data[28], data[29]]) as u32 & 0x3FFF;
-            Ok((Dimensions { width, height }, Some(8)))
+            Ok((probe_dims("WebP", width, height)?, Some(8)))
         }
         b"VP8L" => {
             // Lossless: 1 signature byte, then 14-bit (w-1) and 14-bit (h-1).
             let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
             let width = (bits & 0x3FFF) + 1;
             let height = ((bits >> 14) & 0x3FFF) + 1;
-            Ok((Dimensions { width, height }, Some(8)))
+            Ok((probe_dims("WebP", width, height)?, Some(8)))
         }
         _ => Err(probe_err("WebP", "unrecognized WebP chunk")),
     }
@@ -955,13 +911,7 @@ fn probe_tiff(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
         }
     }
     match (width, height) {
-        (Some(w), Some(h)) => Ok((
-            Dimensions {
-                width: w,
-                height: h,
-            },
-            None,
-        )),
+        (Some(w), Some(h)) => Ok((probe_dims("TIFF", w, h)?, None)),
         _ => Err(probe_err("TIFF", "ImageWidth/ImageLength not found")),
     }
 }
@@ -985,13 +935,7 @@ fn probe_isobmff(data: &[u8], format: &'static str) -> RawResult<(Dimensions, Op
         i += 1;
     }
     match best {
-        Some((w, h)) => Ok((
-            Dimensions {
-                width: w,
-                height: h,
-            },
-            None,
-        )),
+        Some((w, h)) => Ok((probe_dims(format, w, h)?, None)),
         None => Err(probe_err(format, "no `ispe` box found")),
     }
 }
@@ -1031,13 +975,7 @@ fn probe_ppm(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
                 .get(2)
                 .and_then(|&t| parse(t))
                 .map(|maxval| if maxval > 255 { 16u8 } else { 8 });
-            Ok((
-                Dimensions {
-                    width: w,
-                    height: h,
-                },
-                bits,
-            ))
+            Ok((probe_dims("PPM", w, h)?, bits))
         }
         _ => Err(probe_err("PPM", "could not read width/height")),
     }
@@ -1070,14 +1008,16 @@ mod probe_tests {
         png.extend_from_slice(&[8, 2, 0, 0, 0]); // bit depth 8, color type 2 (RGB)
         let probe = probe_standard_image(&png).expect("probe PNG");
         assert_eq!(probe.format, StandardFormat::Png);
-        assert_eq!(
-            probe.size,
-            Dimensions {
-                width: 640,
-                height: 480
-            }
-        );
+        assert_eq!(probe.size, Dimensions::new(640, 480).unwrap());
         assert_eq!(probe.bit_depth, Some(8));
+    }
+
+    #[test]
+    fn probe_rejects_an_empty_image() {
+        let mut gif = Vec::from(*b"GIF89a");
+        gif.extend_from_slice(&[0, 0, 200, 0, 0, 0, 0]); // 0x200
+        let err = probe_standard_image(&gif).unwrap_err();
+        assert!(matches!(err, RawError::Format(_)), "got: {err}");
     }
 
     #[test]
@@ -1087,13 +1027,7 @@ mod probe_tests {
         gif.extend_from_slice(&200u16.to_le_bytes());
         gif.extend_from_slice(&[0, 0, 0]);
         let probe = probe_standard_image(&gif).expect("probe GIF");
-        assert_eq!(
-            probe.size,
-            Dimensions {
-                width: 320,
-                height: 200
-            }
-        );
+        assert_eq!(probe.size, Dimensions::new(320, 200).unwrap());
     }
 
     #[test]
@@ -1102,8 +1036,8 @@ mod probe_tests {
     }
 }
 
-/// Extract EXIF, ICC, and XMP metadata from a standard image without decoding
-/// pixel data.
+/// Extract EXIF, ICC, and XMP metadata, and the C2PA manifest store, from a
+/// standard image without decoding pixel data.
 ///
 /// Reads embedded EXIF from image file bytes and maps the tags to the unified
 /// [`ImageMetadata`](crate::core::metadata::ImageMetadata) type.  Returns a
@@ -1115,12 +1049,17 @@ mod probe_tests {
 /// | Format | Metadata source |
 /// |--------|----------------|
 /// | JPEG   | APP1 EXIF + APP1 XMP + APP2 ICC segments (requires `jpeg`) |
-/// | TIFF   | IFD0 EXIF tags |
+/// | TIFF   | IFD0 EXIF tags, plus ICC, XMP, and IPTC (requires `tiff`) |
 /// | WebP   | gamut-webp EXIF + ICC + XMP chunks (requires `webp-decode` or `webp-encode`) |
 /// | AVIF   | gamut-avif Exif + ICC + XMP items (requires `avif-decode`) |
 /// | PNG    | eXIf + iCCP + XMP iTXt chunks (requires `png`) |
 /// | HEIC   | HEIF Exif + ICC + XMP items (requires the `heic` feature) |
-/// | GIF / JXL / SVG / APV | returns empty metadata |
+/// | JXL    | ICC profile only, where it describes the decoded samples (requires `jxl-decode`); EXIF and XMP are not read yet |
+/// | GIF / SVG / APV | returns empty metadata |
+///
+/// [`ImageMetadata::c2pa`](crate::core::metadata::ImageMetadata::c2pa) is read
+/// from TIFF, WebP, AVIF, PNG, and HEIC. A store in a JPEG or JXL is not located.
+///
 /// When the `exif` feature is disabled the crate has no EXIF parser, so this
 /// degrades to returning empty metadata for every format.
 #[cfg(feature = "exif")]
@@ -1151,8 +1090,8 @@ pub fn read_standard_image_metadata(
         return read_jpeg_metadata(data);
     }
 
-    // PNG goes through gamut-png's rich decode so that ICC and XMP are
-    // extracted alongside EXIF.
+    // PNG goes through gamut-png's chunk reader (no pixel decoding) so that
+    // ICC and XMP are extracted alongside EXIF.
     #[cfg(any(feature = "png-decode", feature = "png-encode"))]
     if format == StandardFormat::Png {
         return read_png_metadata(data);
@@ -1165,6 +1104,22 @@ pub fn read_standard_image_metadata(
         return read_webp_metadata(data);
     }
 
+    // gamut-tiff adds the ICC, XMP, and IPTC blocks to the EXIF directories.
+    #[cfg(any(feature = "tiff-decode", feature = "tiff-encode"))]
+    if format == StandardFormat::Tiff {
+        return rawshift_image_tiff::read_metadata(data);
+    }
+
+    // JXL: only the profile is read, because the colour tag of a decoded image
+    // defers to it.
+    #[cfg(feature = "jxl-decode")]
+    if format == StandardFormat::Jxl {
+        return crate::core::metadata::ImageMetadata {
+            icc_profile: rawshift_image_jxl::read_icc_profile(data),
+            ..Default::default()
+        };
+    }
+
     let container = match format {
         StandardFormat::Tiff => ExifContainer::Tiff,
         // Formats without an EXIF extraction path (GIF, SVG, JXL, …), plus
@@ -1175,7 +1130,7 @@ pub fn read_standard_image_metadata(
     ExifParser::parse_from_bytes(data, container)
 }
 
-/// Extract EXIF / ICC / XMP from WebP RIFF chunks via `gamut-webp` and
+/// Extract EXIF / ICC / XMP / C2PA from WebP RIFF chunks via `gamut-webp` and
 /// `gamut-metadata`.
 #[cfg(all(
     feature = "exif",
@@ -1196,7 +1151,7 @@ fn read_webp_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
 fn read_jpeg_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
     use crate::metadata::exif::ExifParser;
 
-    let Ok(meta) = gamut_jpeg::metadata(data) else {
+    let Ok(meta) = gamut_jpeg::JpegDecoder::new().metadata(data) else {
         return crate::core::metadata::ImageMetadata::default();
     };
     let mut md = match &meta.exif {
@@ -1208,29 +1163,27 @@ fn read_jpeg_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
     md
 }
 
-/// Extract EXIF / ICC / XMP from a PNG's ancillary chunks via `gamut-png`.
+/// Extract EXIF / ICC / XMP / C2PA from a PNG's ancillary chunks via `gamut-png`.
 ///
-/// gamut-png exposes ancillary metadata only on its rich decode
-/// (`PngDecoder::decode`), so this decodes the pixels as a side effect — there
-/// is no header/metadata-only entry point upstream yet. The decoder's default
-/// resource guards (64 MiB of samples, 16 MiB of inflated metadata) bound the
-/// cost on hostile input.
+/// No pixels are decoded; the decoder's default 16 MiB budget for inflated
+/// metadata bounds the cost on hostile input.
 ///
 /// Returns default (empty) metadata when the stream is malformed or carries
-/// none of the three payloads.
+/// none of these payloads.
 #[cfg(all(feature = "exif", any(feature = "png-decode", feature = "png-encode")))]
 fn read_png_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
     use crate::metadata::exif::ExifParser;
 
-    let Ok(decoded) = gamut_png::PngDecoder::new().decode(data) else {
+    let Ok(png) = gamut_png::metadata(data) else {
         return crate::core::metadata::ImageMetadata::default();
     };
-    let mut md = match &decoded.exif {
+    let mut md = match &png.exif {
         Some(blob) => ExifParser::parse_exif_blob(blob),
         None => crate::core::metadata::ImageMetadata::default(),
     };
-    md.icc_profile = decoded.icc_profile.map(|icc| icc.profile);
-    md.xmp = decoded.xmp;
+    md.xmp = png.xmp().map(<[u8]>::to_vec);
+    md.icc_profile = png.icc_profile.map(|icc| icc.profile);
+    md.c2pa = png.c2pa;
     md
 }
 
@@ -1625,6 +1578,7 @@ mod tests {
     ///   index 1 → green (0, 255, 0)
     ///   index 2 → blue  (0, 0, 255)
     ///   index 3 → white (255, 255, 255)
+    #[cfg(feature = "gif-decode")]
     fn make_minimal_gif() -> Vec<u8> {
         // We hand-craft the GIF binary so we don't need a separate encoder crate.
         // The LZW-compressed pixel data for indices [0, 1, 2, 3] with min_code_size=2
@@ -1657,6 +1611,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "gif-decode")]
     #[test]
     fn gif_decode_dimensions() {
         let gif_data = make_minimal_gif();
@@ -1671,6 +1626,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "gif-decode")]
     #[test]
     fn gif_decode_detect_then_decode() {
         let gif_data = make_minimal_gif();
@@ -1685,6 +1641,7 @@ mod tests {
         assert_eq!(img.height(), 2);
     }
 
+    #[cfg(feature = "gif-decode")]
     #[test]
     fn gif_decode_first_pixel_is_red() {
         let gif_data = make_minimal_gif();
@@ -1712,24 +1669,35 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Build a minimal valid TIFF file (2×2 RGB, 8-bit) in memory using the tiff crate encoder.
-    fn make_minimal_tiff_rgb8() -> Vec<u8> {
-        use std::io::Cursor;
-        use tiff::encoder::{TiffEncoder, colortype::RGB8};
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut enc = TiffEncoder::new(&mut cursor).unwrap();
-            let pixels: Vec<u8> = vec![
-                255, 0, 0, // red
-                0, 255, 0, // green
-                0, 0, 255, // blue
-                255, 255, 255, // white
-            ];
-            enc.write_image::<RGB8>(2, 2, &pixels).unwrap();
-        }
-        cursor.into_inner()
+    /// Encode one uncompressed TIFF page.
+    #[cfg(feature = "tiff-decode")]
+    fn encode_tiff_page<P: gamut_core::Pixel>(
+        samples: &[P::Sample],
+        width: u32,
+        height: u32,
+    ) -> Vec<u8>
+    where
+        gamut_tiff::TiffEncoder: gamut_core::EncodeImage<P>,
+    {
+        use gamut_core::EncodeImage;
+        let dims = gamut_core::Dimensions::new(width, height).unwrap();
+        let image = gamut_core::ImageRef::<P>::new(samples, dims).unwrap();
+        gamut_tiff::TiffEncoder::new().encode_to_vec(image).unwrap()
     }
 
+    /// Build a minimal valid TIFF file (2×2 RGB, 8-bit) in memory.
+    #[cfg(feature = "tiff-decode")]
+    fn make_minimal_tiff_rgb8() -> Vec<u8> {
+        let pixels: Vec<u8> = vec![
+            255, 0, 0, // red
+            0, 255, 0, // green
+            0, 0, 255, // blue
+            255, 255, 255, // white
+        ];
+        encode_tiff_page::<gamut_core::Rgb8>(&pixels, 2, 2)
+    }
+
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_decode_dimensions() {
         let tiff_data = make_minimal_tiff_rgb8();
@@ -1740,6 +1708,7 @@ mod tests {
         assert_eq!(img.data().len(), 2 * 2 * 3);
     }
 
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_decode_first_pixel_is_red() {
         let tiff_data = make_minimal_tiff_rgb8();
@@ -1749,6 +1718,7 @@ mod tests {
         assert_eq!(img.data()[2], u8_to_u16(0), "B of top-left pixel");
     }
 
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_detect_then_decode() {
         let tiff_data = make_minimal_tiff_rgb8();
@@ -1760,18 +1730,13 @@ mod tests {
     }
 
     /// Build a grayscale TIFF (4×4, 8-bit) in memory.
+    #[cfg(feature = "tiff-decode")]
     fn make_tiff_gray8() -> Vec<u8> {
-        use std::io::Cursor;
-        use tiff::encoder::{TiffEncoder, colortype::Gray8};
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut enc = TiffEncoder::new(&mut cursor).unwrap();
-            let pixels: Vec<u8> = (0..16).map(|i| (i * 17) as u8).collect();
-            enc.write_image::<Gray8>(4, 4, &pixels).unwrap();
-        }
-        cursor.into_inner()
+        let pixels: Vec<u8> = (0..16).map(|i| (i * 17) as u8).collect();
+        encode_tiff_page::<gamut_core::Gray8>(&pixels, 4, 4)
     }
 
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_decode_grayscale_expands_to_rgb() {
         let tiff_data = make_tiff_gray8();
@@ -1780,30 +1745,25 @@ mod tests {
         assert_eq!(img.height(), 4);
         assert_eq!(img.data().len(), 4 * 4 * 3);
         // Grayscale: R == G == B for each pixel
-        for px in img.data().chunks_exact(3) {
+        for px in img.data().as_chunks::<3>().0 {
             assert_eq!(px[0], px[1]);
             assert_eq!(px[1], px[2]);
         }
     }
 
     /// Build an RGBA TIFF (2×2, 8-bit) in memory.
+    #[cfg(feature = "tiff-decode")]
     fn make_tiff_rgba8() -> Vec<u8> {
-        use std::io::Cursor;
-        use tiff::encoder::{TiffEncoder, colortype::RGBA8};
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut enc = TiffEncoder::new(&mut cursor).unwrap();
-            let pixels: Vec<u8> = vec![
-                255, 0, 0, 128, // red, half alpha
-                0, 255, 0, 255, // green, full alpha
-                0, 0, 255, 0, // blue, zero alpha
-                255, 255, 255, 255, // white, full alpha
-            ];
-            enc.write_image::<RGBA8>(2, 2, &pixels).unwrap();
-        }
-        cursor.into_inner()
+        let pixels: Vec<u8> = vec![
+            255, 0, 0, 128, // red, half alpha
+            0, 255, 0, 255, // green, full alpha
+            0, 0, 255, 0, // blue, zero alpha
+            255, 255, 255, 255, // white, full alpha
+        ];
+        encode_tiff_page::<gamut_core::Rgba8>(&pixels, 2, 2)
     }
 
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_decode_rgba_drops_alpha() {
         let tiff_data = make_tiff_rgba8();
@@ -1819,23 +1779,18 @@ mod tests {
     }
 
     /// Build a 16-bit RGB TIFF (2×2) in memory.
+    #[cfg(feature = "tiff-decode")]
     fn make_tiff_rgb16() -> Vec<u8> {
-        use std::io::Cursor;
-        use tiff::encoder::{TiffEncoder, colortype::RGB16};
-        let mut cursor = Cursor::new(Vec::new());
-        {
-            let mut enc = TiffEncoder::new(&mut cursor).unwrap();
-            let pixels: Vec<u16> = vec![
-                65535, 0, 0, // red
-                0, 65535, 0, // green
-                0, 0, 65535, // blue
-                32768, 32768, 32768, // gray
-            ];
-            enc.write_image::<RGB16>(2, 2, &pixels).unwrap();
-        }
-        cursor.into_inner()
+        let pixels: Vec<u16> = vec![
+            65535, 0, 0, // red
+            0, 65535, 0, // green
+            0, 0, 65535, // blue
+            32768, 32768, 32768, // gray
+        ];
+        encode_tiff_page::<gamut_core::Rgb16>(&pixels, 2, 2)
     }
 
+    #[cfg(feature = "tiff-decode")]
     #[test]
     fn tiff_decode_16bit_preserves_values() {
         let tiff_data = make_tiff_rgb16();
@@ -1985,74 +1940,100 @@ mod tests {
 
     #[test]
     fn supports_decode_standard_formats() {
-        assert!(StandardFormat::Gif.supports_decode());
-        assert!(StandardFormat::Jpeg.supports_decode());
-        assert!(StandardFormat::Png.supports_decode());
-        assert!(StandardFormat::WebP.supports_decode());
-        assert!(StandardFormat::Jxl.supports_decode());
-        assert!(StandardFormat::Tiff.supports_decode());
-        // AVIF decode requires the `avif-decode` feature
-        #[cfg(feature = "avif-decode")]
-        assert!(StandardFormat::Avif.supports_decode());
-        #[cfg(not(feature = "avif-decode"))]
-        assert!(!StandardFormat::Avif.supports_decode());
-        // HEIC decode requires the `heic` feature
-        #[cfg(feature = "heic-decode")]
-        assert!(StandardFormat::Heic.supports_decode());
-        #[cfg(not(feature = "heic-decode"))]
-        assert!(!StandardFormat::Heic.supports_decode());
-        // Stubbed formats
-        assert!(!StandardFormat::Apv.supports_decode());
+        let all = [
+            (StandardFormat::Gif, cfg!(feature = "gif-decode")),
+            (StandardFormat::Jpeg, cfg!(feature = "jpeg-decode")),
+            (StandardFormat::Png, cfg!(feature = "png-decode")),
+            (StandardFormat::WebP, cfg!(feature = "webp-decode")),
+            (StandardFormat::Jxl, cfg!(feature = "jxl-decode")),
+            (StandardFormat::Tiff, cfg!(feature = "tiff-decode")),
+            (StandardFormat::Avif, cfg!(feature = "avif-decode")),
+            (StandardFormat::Heic, cfg!(feature = "heic-decode")),
+            (StandardFormat::Svg, cfg!(feature = "svg-decode")),
+            (StandardFormat::Ppm, cfg!(feature = "ppm-decode")),
+            // Stubbed formats
+            (StandardFormat::Apv, false),
+        ];
+        for (format, expected) in all {
+            assert_eq!(format.supports_decode(), expected, "{format}");
+        }
     }
 
     #[test]
     fn supports_encode_standard_formats() {
-        assert!(StandardFormat::Png.supports_encode());
-        assert!(StandardFormat::Jpeg.supports_encode());
-        assert!(StandardFormat::WebP.supports_encode());
-        // Formats without encoding support
-        assert!(!StandardFormat::Gif.supports_encode());
-        assert!(!StandardFormat::Tiff.supports_encode());
-        assert!(!StandardFormat::Heic.supports_encode());
-        assert!(!StandardFormat::Apv.supports_encode());
+        let all = [
+            (StandardFormat::Png, cfg!(feature = "png-encode")),
+            (StandardFormat::Jpeg, cfg!(feature = "jpeg-encode")),
+            (StandardFormat::WebP, cfg!(feature = "webp-encode")),
+            (StandardFormat::Avif, cfg!(feature = "avif-encode")),
+            (StandardFormat::Jxl, cfg!(feature = "jxl-encode")),
+            (StandardFormat::Tiff, cfg!(feature = "tiff-encode")),
+            // Formats without encoding support
+            (StandardFormat::Gif, false),
+            (StandardFormat::Heic, false),
+            (StandardFormat::Svg, false),
+            (StandardFormat::Ppm, false),
+            (StandardFormat::Apv, false),
+        ];
+        for (format, expected) in all {
+            assert_eq!(format.supports_encode(), expected, "{format}");
+        }
     }
 
     // ── HEIC detection and decode ─────────────────────────────────────────
 
-    #[cfg(feature = "heic-decode")]
+    /// The facade and both sniffers agree, wherever the codec brand stands.
     #[test]
-    fn detect_heic_heic_brand() {
-        let mut magic = [0u8; 12];
-        magic[4..8].copy_from_slice(b"ftyp");
-        magic[8..12].copy_from_slice(b"heic");
-        assert_eq!(detect_standard_format(&magic), Some(StandardFormat::Heic));
+    fn detect_heif_by_brands() {
+        use rawshift_image_avif::Avif;
+        use rawshift_image_core::FormatSniffer;
+        use rawshift_image_heic::Heic;
+
+        const HEVC: [&[u8; 4]; 6] = [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx"];
+        const AV1: [&[u8; 4]; 2] = [b"avif", b"avis"];
+        let check = |brands: &[&[u8; 4]], expected| {
+            let mut data = (12 + 4 * brands.len() as u32).to_be_bytes().to_vec();
+            data.extend_from_slice(b"ftyp");
+            data.extend_from_slice(brands[0]);
+            data.extend_from_slice(&[0; 4]);
+            data.extend(brands[1..].iter().copied().flatten());
+            assert_eq!(detect_standard_format(&data), Some(expected), "{brands:?}");
+            assert_eq!(Avif::matches(&data), expected == StandardFormat::Avif);
+            assert_eq!(Heic::matches(&data), expected == StandardFormat::Heic);
+        };
+        for (codec, format) in [
+            (&HEVC[..], StandardFormat::Heic),
+            (&AV1[..], StandardFormat::Avif),
+        ] {
+            for brand in codec {
+                check(&[brand], format);
+                check(&[brand, b"mif1", b"miaf"], format);
+                check(&[b"mif1", brand, b"miaf"], format);
+                check(&[b"mif1", b"miaf", brand], format);
+            }
+        }
+        check(&[b"mif1"], StandardFormat::Avif);
+        check(&[b"mif1", b"miaf"], StandardFormat::Avif);
+        check(&[b"mif1", b"heic", b"avif"], StandardFormat::Avif);
+        check(&[b"mif1", b"avif", b"heic"], StandardFormat::Avif);
     }
 
-    #[cfg(feature = "heic-decode")]
+    #[cfg(not(feature = "heic-decode"))]
     #[test]
-    fn detect_heic_heis_brand() {
-        let mut magic = [0u8; 12];
-        magic[4..8].copy_from_slice(b"ftyp");
-        magic[8..12].copy_from_slice(b"heis");
-        assert_eq!(detect_standard_format(&magic), Some(StandardFormat::Heic));
-    }
-
-    #[cfg(feature = "heic-decode")]
-    #[test]
-    fn detect_heic_hevc_brand() {
-        let mut magic = [0u8; 12];
-        magic[4..8].copy_from_slice(b"ftyp");
-        magic[8..12].copy_from_slice(b"hevc");
-        assert_eq!(detect_standard_format(&magic), Some(StandardFormat::Heic));
-    }
-
-    #[cfg(feature = "heic-decode")]
-    #[test]
-    fn detect_heic_hevx_brand() {
-        let mut magic = [0u8; 12];
-        magic[4..8].copy_from_slice(b"ftyp");
-        magic[8..12].copy_from_slice(b"hevx");
-        assert_eq!(detect_standard_format(&magic), Some(StandardFormat::Heic));
+    fn heic_returns_unsupported_without_feature() {
+        // An `ftyp` box, then an `ispe` box holding 640 x 480.
+        let data = b"\0\0\0\x10ftypheic\0\0\0\0\
+            \0\0\0\x14ispe\0\0\0\0\0\0\x02\x80\0\0\x01\xe0";
+        let format = detect_standard_format(data).unwrap();
+        assert_eq!(format, StandardFormat::Heic);
+        // The probe reads the header only, so it works without the feature.
+        let probe = probe_standard_image(data).unwrap();
+        assert_eq!(probe.format, StandardFormat::Heic);
+        assert_eq!(probe.size, Dimensions::new(640, 480).unwrap());
+        assert!(matches!(
+            decode_standard_image(data, format),
+            Err(RawError::Unsupported(_))
+        ));
     }
 
     #[test]
@@ -2106,13 +2087,7 @@ mod tests {
         magic[8..12].copy_from_slice(b"apv1");
         let result = decode_standard_image(&magic, StandardFormat::Apv);
         assert!(result.is_err());
-        assert!(matches!(
-            result,
-            Err(RawError::Format(FormatError::ImageDecode {
-                format: "APV",
-                ..
-            }))
-        ));
+        assert!(matches!(result, Err(RawError::Unsupported(_))));
     }
 
     // ── SVG detection ─────────────────────────────────────────────────────
@@ -2144,13 +2119,7 @@ mod tests {
             let data = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" height=\"1\"></svg>";
             let result = decode_standard_image(data, StandardFormat::Svg);
             assert!(result.is_err());
-            assert!(matches!(
-                result,
-                Err(RawError::Format(FormatError::ImageDecode {
-                    format: "SVG",
-                    ..
-                }))
-            ));
+            assert!(matches!(result, Err(RawError::Unsupported(_))));
         }
         // With the svg feature enabled, the test is skipped here (covered by feature-gated tests).
         #[cfg(feature = "svg-decode")]

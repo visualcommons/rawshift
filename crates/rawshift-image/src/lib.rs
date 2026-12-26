@@ -15,27 +15,31 @@
 //! ground: image primitives (`ImageBuf`, the sealed pixel vocabulary), colour
 //! (CICP code points, ICC), container/IFD parsing, the metadata stack
 //! (EXIF/ICC/XMP), and the codecs for every migrated format — JPEG, PNG,
-//! WebP, JPEG XL, AVIF, HEIC, and DNG. rawshift adds what gamut deliberately does
+//! WebP, JPEG XL, AVIF, HEIC, TIFF, and DNG. rawshift adds what gamut deliberately does
 //! not model: the camera/sensor domain (CFA containers, demosaicing, the RAW
 //! colour pipeline), vendor tag catalogues, and the high-level API.
 //!
 //! Hardware still-frame decode of HEVC (HEIC) and AV1 (AVIF) is provided by
 //! the `rawshift-hwdec` crate through the `hw`/`hw-*` features.
 //!
-//! The non-gamut backends that remain are either a blocked upstream migration
-//! (the `tiff` crate for TIFF) or permanent exceptions
-//! (`gif`, `resvg`, `zune-ppm`); see the workspace upstream-first policy.
+//! The non-gamut backends that remain are permanent exceptions (`gif`,
+//! `resvg`, `zune-ppm`); see the workspace upstream-first policy.
 //!
 //! [gamut]: https://github.com/visualcommons/gamut
 //! [`rawshift`]: https://docs.rs/rawshift
 //!
 //! ## Supported Formats
 //!
-//! ### RAW Formats (full pipeline)
-//! - Sony ARW (v1–v5)
+//! ### RAW Formats
+//!
+//! ARW and DNG are tested on camera files. CR2, NEF, and RAF decode only the
+//! storage variants listed in `docs/SUPPORT.md`, and are tested on synthetic
+//! files only.
+//! - Sony ARW (lossless, uncompressed, and lossy ARW 2; not ARW 1, ARW 6, M/S
+//!   sizes, or pixel shift)
 //! - Adobe DNG (v1.7, including Apple ProRAW)
 //! - Canon CR2
-//! - Canon CR3 (metadata + format detection; pixel decode pending CRX codec)
+//! - Canon CR3 and CRW (metadata only)
 //! - Nikon NEF
 //! - Fujifilm RAF
 //!
@@ -43,9 +47,8 @@
 //! - GIF, JPEG, PNG, WebP, JPEG XL, TIFF
 //! - SVG (requires `svg` feature)
 //! - AVIF decode + encode (requires `avif` feature; gamut-avif
-//!   container/pipeline — metadata and auxiliary enumeration always work;
-//!   pixel decode needs a hardware AV1 decoder via `hw`, else
-//!   `RawError::HwDecoderUnavailable`)
+//!   container/pipeline and software AV1 decode; `hw` tries a hardware AV1
+//!   decoder first)
 //! - HEIC decode (requires `heic` feature; gamut-heic container/pipeline —
 //!   metadata and auxiliary enumeration always work; pixel decode needs a
 //!   hardware HEVC decoder via `hw`, else `RawError::HwDecoderUnavailable`)
@@ -67,6 +70,20 @@
 //!     metadata.camera.model
 //! );
 //! ```
+//!
+//! ## Untrusted files
+//!
+//! - `RawFile::open_as` refuses a file that is not of the RAW family named.
+//! - `DngContainer::open` reports every image a DNG declares without decoding
+//!   it, and `DngContainer::decode` holds all of them to one budget.
+//! - `ArwFile`, `Cr2File`, `NefFile`, and `RafFile` hold `decode_raw` to a budget,
+//!   set through `with_limits`.
+//! - `AvifDecodeConfig`, `HeicDecodeConfig`, and `TiffDecodeConfig` hold a decode to a budget, checked
+//!   against the size the codestream declares.
+//!
+//! Each budget is a [`formats::DecodeLimits`]. A file past it fails with
+//! `RawError::LimitExceeded`, and one this build has no decoder for with an
+//! error whose `RawError::is_unsupported` is true.
 //!
 //! ## Processing Pipeline
 //!
@@ -91,10 +108,9 @@
 //! 3. **Directions** — `jpeg-decode`, `jpeg-encode`, `arw-decode`, …
 //!    gamut-backed direction features pull their `gamut-*` dependency
 //!    directly — gamut is the backend, there is no implementation choice.
-//! 4. **Implementation aliases** — the four retained flags naming the
+//! 4. **Implementation aliases** — the three retained flags naming the
 //!    non-gamut backends: `gif-decode-gif` / `svg-decode-resvg` /
-//!    `ppm-decode-zune` (permanent exceptions) and `tiff-decode-tiff` (blocked
-//!    upstream migration).
+//!    `ppm-decode-zune` (permanent exceptions).
 //! 5. **Infrastructure** — `ifd-parser`, `exif`, `serde`, and the verified
 //!    hardware decode flags `hw` / `hw-videotoolbox` / `hw-vaapi` /
 //!    `hw-mediacodec` (see `docs/SUPPORT.md`).

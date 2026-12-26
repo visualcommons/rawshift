@@ -7,9 +7,8 @@
 //! and permanent exceptions are named by their configuration struct rather
 //! than by extra enum variants.
 //!
-//! `EncodeOptions` is `#[non_exhaustive]` so formats whose encoders are
-//! pending upstream (e.g. TIFF encode via gamut-tiff) can be added without a
-//! breaking change.
+//! `EncodeOptions` is `#[non_exhaustive]` so that a format can gain an encoder
+//! without a breaking change.
 
 #[cfg(feature = "dng-encode")]
 use crate::formats::dng_export::DngEncodeConfig;
@@ -18,6 +17,9 @@ use super::standard::StandardFormat;
 use crate::core::CodecId;
 
 pub use crate::core::{BitDepth, MetadataEmbedOptions};
+#[cfg(feature = "jxl-encode")]
+pub use rawshift_image_jxl::{JpegRecompressConfig, recompress_jpeg};
+pub use rawshift_image_tiff::TiffCompression;
 
 /// An output container format produced by an [`EncodeOptions`] variant.
 ///
@@ -36,6 +38,8 @@ pub enum OutputFormat {
     Avif,
     /// JPEG XL.
     Jxl,
+    /// TIFF.
+    Tiff,
     /// Adobe Digital Negative.
     Dng,
 }
@@ -49,6 +53,7 @@ impl OutputFormat {
             OutputFormat::WebP => "WebP",
             OutputFormat::Avif => "AVIF",
             OutputFormat::Jxl => "JPEG XL",
+            OutputFormat::Tiff => "TIFF",
             OutputFormat::Dng => "DNG",
         }
     }
@@ -61,6 +66,7 @@ impl OutputFormat {
             OutputFormat::WebP => "webp",
             OutputFormat::Avif => "avif",
             OutputFormat::Jxl => "jxl",
+            OutputFormat::Tiff => "tiff",
             OutputFormat::Dng => "dng",
         }
     }
@@ -69,8 +75,8 @@ impl OutputFormat {
 /// Encoder-agnostic options shared by every backend.
 ///
 /// Embedded as the `common` field of each per-implementation config struct so
-/// that metadata-embedding and output bit-depth are configured uniformly,
-/// independent of the chosen backend.
+/// that metadata embedding, output bit depth, and the C2PA reservation are
+/// configured uniformly, independent of the chosen backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommonEncodeOptions {
@@ -86,15 +92,27 @@ pub struct CommonEncodeOptions {
         serde(with = "rawshift_core::color::bit_depth_serde")
     )]
     pub bit_depth: BitDepth,
+    /// Bytes to reserve for a C2PA manifest store, at least 8. Default: `None`.
+    ///
+    /// The encoder writes that many zero bytes where the format keeps a store, and
+    /// [`encode_rgb_image_with_report`](super::encode_rgb_image_with_report) says
+    /// where they are. Hashing the file, signing, and writing the store there is
+    /// the caller's part, for example with `c2pa-rs`. The bytes are allocated, so
+    /// do not take this number from untrusted input.
+    ///
+    /// PNG, WebP, AVIF, and TIFF honour it (DNG has its own field). JPEG and JPEG
+    /// XL fail with [`RawError::Unsupported`](crate::error::RawError::Unsupported).
+    pub c2pa_reserve: Option<usize>,
 }
 
 impl Default for CommonEncodeOptions {
     /// Defaults to 16-bit output ([`BitDepth::Sixteen`]) with default metadata
-    /// embedding options.
+    /// embedding options and nothing reserved for C2PA.
     fn default() -> Self {
         Self {
             metadata: MetadataEmbedOptions::default(),
             bit_depth: BitDepth::Sixteen,
+            c2pa_reserve: None,
         }
     }
 }
@@ -289,6 +307,25 @@ pub struct WebpEncodeConfig {
     /// Lossy quality, clamped to `0..=100` by gamut-webp; ignored in lossless
     /// mode. Higher is better quality and generally larger. Default: `75`.
     pub quality: u8,
+    /// Search effort, `0` (fastest) ..= `6` (slowest, smallest files); maps onto
+    /// gamut-webp's effort levels, which are libwebp's `method`. Anything else
+    /// is an encode error. Default: `0` in both modes.
+    ///
+    /// **Lossy.** Only `0` encodes every image. The other levels write prediction
+    /// modes into a part of the file that holds at most 512 KiB, and fail with
+    /// [`EncodeError::Encoding`](crate::error::EncodeError::Encoding) when a large,
+    /// detailed image does not fit. A 26-megapixel photograph can fail at every
+    /// level from `1` to `6`, and at `1` to `3` even at quality 75. Photographs of
+    /// up to 14 megapixels encoded at each level tried, `0` to `4`. For those, `4`
+    /// writes files about 40% smaller than `0` at a similar quality, in about four
+    /// times the time.
+    ///
+    /// **Lossless.** The pixels are exact at every level, and no size limit
+    /// applies. On photographs, `4` saves less than 1% over `0` and takes more than
+    /// ten times as long. Images with flat or repeating content can gain more.
+    ///
+    /// `docs/BENCHMARKS.md` in the repository has the measurements.
+    pub effort: u8,
 }
 
 impl WebpEncodeConfig {
@@ -298,6 +335,7 @@ impl WebpEncodeConfig {
             common: CommonEncodeOptions::default(),
             mode: WebPMode::Lossy,
             quality: 75,
+            effort: 0,
         }
     }
 
@@ -320,24 +358,23 @@ impl Default for WebpEncodeConfig {
 /// codestream from gamut-av1 wrapped in a gamut-isobmff container).
 ///
 /// Exposes exactly gamut-avif's encoder options: lossless (the default) or
-/// lossy AV1 intra coding at identity-matrix 4:4:4, with a `0..=100` quality
-/// factor in lossy mode. The encoder takes 8-bit RGB input, so `common.bit_depth`
-/// honours `BitDepth::Eight` and `BitDepth::Sixteen` (16-bit samples are
-/// down-converted to 8-bit, as with every 8-bit-only backend); `Ten` and
-/// `Twelve` return
-/// [`EncodeError::UnsupportedBitDepth`](crate::error::EncodeError::UnsupportedBitDepth)
-/// — high-bit-depth AVIF encode is **temporarily unavailable** pending
-/// 10/12-bit support in gamut-avif
-/// ([visualcommons/gamut#251](https://github.com/visualcommons/gamut/issues/251)).
+/// lossy AV1 intra coding, with a `0..=100` quality factor in lossy mode.
+/// Lossless codes identity-matrix 4:4:4; lossy codes BT.709 YCbCr 4:2:0.
 ///
-/// EXIF / ICC / XMP metadata is spliced into the encoded container as ISOBMFF
-/// items by rawshift (gamut-avif does not emit metadata items yet).
+/// `common.bit_depth` selects the coded depth: `BitDepth::Eight`,
+/// `BitDepth::Ten`, or `BitDepth::Twelve`. AV1 has no 16-bit samples, so
+/// `BitDepth::Sixteen` (the default) codes 8 bits, as with every 8-bit-only
+/// backend; ask for `Twelve` to keep the most precision. Each sample keeps its
+/// top bits, without rounding.
+///
+/// Metadata is written by the encoder itself: the ICC profile beside the CICP
+/// colour box, and EXIF and XMP as items describing the primary image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AvifEncodeConfig {
     /// Encoder-agnostic options (metadata embedding, bit depth).
     pub common: CommonEncodeOptions,
-    /// Lossless encoding (decoded output bit-exact to the 8-bit input). When
+    /// Lossless encoding (decoded output exact at the coded depth). When
     /// set, `quality` is ignored. Default: `true`, matching gamut-avif's
     /// default mode.
     pub lossless: bool,
@@ -365,9 +402,10 @@ impl Default for AvifEncodeConfig {
 /// and an optional coded-bit-depth override. Honours `BitDepth::Eight` and
 /// `BitDepth::Sixteen` output (true 16-bit — including mathematically lossless
 /// 16-bit round-trips). EXIF / XMP metadata is written by the encoder itself
-/// as container boxes, and an sRGB ICC profile (when
+/// as container boxes, and the ICC profile (when
 /// [`MetadataEmbedOptions::embed_icc`] is set) is embedded in the codestream's
-/// colour metadata.
+/// colour metadata. A colour space tagged only by its CICP code points is
+/// declared there whatever that option says.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct JxlEncodeConfig {
@@ -388,9 +426,10 @@ pub struct JxlEncodeConfig {
     /// it. Embedding EXIF or XMP switches to the container automatically;
     /// otherwise the output is a bare codestream. Default: `false`.
     pub use_container: bool,
-    /// Declared coded bit depth N (`1..=16`): 16-bit samples then carry N-bit
-    /// code values (`0..=2^N - 1`) instead of full-range 16-bit. `None` (the
-    /// default) declares the storage width.
+    /// Declared coded bit depth N: 10, 12 or 16 with 16-bit samples, which then
+    /// carry N-bit code values (`0..=2^N - 1`) instead of full-range 16-bit; only
+    /// 8 with [`BitDepth::Eight`] in `common.bit_depth`. Any other pairing is an
+    /// encode error. `None` (the default) declares the storage width.
     pub coded_bit_depth: Option<u8>,
 }
 
@@ -405,6 +444,21 @@ impl Default for JxlEncodeConfig {
             coded_bit_depth: None,
         }
     }
+}
+
+/// Configuration for the `gamut-tiff` TIFF encoder (pure Rust, lossless).
+///
+/// Writes one RGB page. EXIF, XMP, and the ICC profile are written by the
+/// encoder itself into the page's own directory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TiffEncodeConfig {
+    /// Encoder-agnostic options (metadata embedding, bit depth).
+    ///
+    /// TIFF honours `BitDepth::Eight` and `BitDepth::Sixteen`.
+    pub common: CommonEncodeOptions,
+    /// How the image data is compressed. Default: Deflate.
+    pub compression: TiffCompression,
 }
 
 // ── EncodeOptions ─────────────────────────────────────────────────────────────
@@ -434,7 +488,10 @@ pub enum EncodeOptions {
     /// (requires `jxl-encode`).
     #[cfg(feature = "jxl-encode")]
     Jxl(JxlEncodeConfig),
-    /// DNG via the in-repo encoder (requires `dng-encode`).
+    /// TIFF via `gamut-tiff` (requires `tiff-encode`).
+    #[cfg(feature = "tiff-encode")]
+    Tiff(TiffEncodeConfig),
+    /// DNG via `gamut-dng` (requires `dng-encode`).
     #[cfg(feature = "dng-encode")]
     Dng(DngEncodeConfig),
 }
@@ -483,6 +540,12 @@ impl EncodeOptions {
         Self::Jxl(JxlEncodeConfig::default())
     }
 
+    /// TIFF with default configuration (16-bit, Deflate).
+    #[cfg(feature = "tiff-encode")]
+    pub fn tiff() -> Self {
+        Self::Tiff(TiffEncodeConfig::default())
+    }
+
     /// DNG with default configuration.
     #[cfg(feature = "dng-encode")]
     pub fn dng() -> Self {
@@ -502,6 +565,8 @@ impl EncodeOptions {
             EncodeOptions::Avif(_) => OutputFormat::Avif,
             #[cfg(feature = "jxl-encode")]
             EncodeOptions::Jxl(_) => OutputFormat::Jxl,
+            #[cfg(feature = "tiff-encode")]
+            EncodeOptions::Tiff(_) => OutputFormat::Tiff,
             #[cfg(feature = "dng-encode")]
             EncodeOptions::Dng(_) => OutputFormat::Dng,
             // Unreachable: with no encode feature enabled `EncodeOptions` has
@@ -524,6 +589,8 @@ impl EncodeOptions {
             EncodeOptions::Avif(_) => CodecId::new("avif/gamut"),
             #[cfg(feature = "jxl-encode")]
             EncodeOptions::Jxl(_) => CodecId::new("jxl/gamut"),
+            #[cfg(feature = "tiff-encode")]
+            EncodeOptions::Tiff(_) => CodecId::new("tiff/gamut"),
             #[cfg(feature = "dng-encode")]
             EncodeOptions::Dng(_) => CodecId::new("dng/rawshift"),
             #[allow(unreachable_patterns)]
@@ -531,7 +598,8 @@ impl EncodeOptions {
         }
     }
 
-    /// The encoder-agnostic options (metadata embedding, bit depth) in effect.
+    /// The encoder-agnostic options (metadata embedding, bit depth, C2PA
+    /// reservation) in effect.
     ///
     /// For DNG — which has its own configuration shape — a `CommonEncodeOptions`
     /// is synthesised from [`DngEncodeConfig`].
@@ -547,6 +615,8 @@ impl EncodeOptions {
             EncodeOptions::Avif(c) => c.common,
             #[cfg(feature = "jxl-encode")]
             EncodeOptions::Jxl(c) => c.common,
+            #[cfg(feature = "tiff-encode")]
+            EncodeOptions::Tiff(c) => c.common,
             #[cfg(feature = "dng-encode")]
             EncodeOptions::Dng(c) => CommonEncodeOptions {
                 metadata: MetadataEmbedOptions {
@@ -555,6 +625,7 @@ impl EncodeOptions {
                     embed_xmp: false,
                 },
                 bit_depth: BitDepth::Sixteen,
+                c2pa_reserve: c.c2pa_reserve,
             },
             #[allow(unreachable_patterns)]
             _ => unreachable!(),
@@ -578,6 +649,8 @@ impl EncodeOptions {
             StandardFormat::Avif => Some(EncodeOptions::avif()),
             #[cfg(feature = "jxl-encode")]
             StandardFormat::Jxl => Some(EncodeOptions::jxl()),
+            #[cfg(feature = "tiff-encode")]
+            StandardFormat::Tiff => Some(EncodeOptions::tiff()),
             _ => None,
         }
     }
@@ -585,7 +658,6 @@ impl EncodeOptions {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any_standard_encode)]
     use super::*;
 
     #[test]
@@ -611,8 +683,23 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "tiff-encode")]
+    fn tiff_defaults_to_deflate() {
+        let opts = EncodeOptions::default_for(StandardFormat::Tiff).unwrap();
+        assert_eq!(opts.format(), OutputFormat::Tiff);
+        assert_eq!(opts.codec_id().id, "tiff/gamut");
+        assert_eq!(opts.common().bit_depth, BitDepth::Sixteen);
+        let EncodeOptions::Tiff(config) = opts else {
+            panic!("not TIFF options");
+        };
+        assert_eq!(config.compression, TiffCompression::Deflate);
+    }
+
+    #[test]
     fn output_format_names_and_extensions() {
         assert_eq!(OutputFormat::Jxl.name(), "JPEG XL");
         assert_eq!(OutputFormat::Avif.extension(), "avif");
+        assert_eq!(OutputFormat::Tiff.name(), "TIFF");
+        assert_eq!(OutputFormat::Tiff.extension(), "tiff");
     }
 }

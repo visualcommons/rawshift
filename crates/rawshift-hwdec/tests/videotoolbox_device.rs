@@ -5,7 +5,7 @@
 //! pre-A17-Pro machine for AV1 — or when the ffmpeg fixture generator is
 //! unavailable. CI never runs these (see the pre-release hardware
 //! verification section of DEVELOPMENT.md); they are the maintainer's gate,
-//! run locally with `just test-hw`.
+//! run locally with `mise run test:hw`.
 //!
 //! On a machine with a hardware decode block they exercise the whole path:
 //! bitstream generation → hvcC/av1C + payload → `decoder()` →
@@ -18,8 +18,8 @@
 #![cfg(hwdec_backend = "videotoolbox")]
 
 use rawshift_hwdec::{
-    ChromaSubsampling, CodecConfig, DecodedFrame, HwBackend, HwCodec, HwStillDecoder, PixelFormat,
-    StillDecodeRequest, available_codecs, backend, decoder,
+    ChromaSubsampling, CodecConfig, DecodeLimits, DecodedFrame, HwBackend, HwCodec, HwStillDecoder,
+    PixelFormat, StillDecodeRequest, available_codecs, backend, decoder,
 };
 use std::process::Command;
 
@@ -201,6 +201,7 @@ fn decode_generated_hevc(size: &str, pix_fmt: &str, tag: &str) -> Option<Decoded
         height: 0,
         bit_depth: if pix_fmt.contains("10") { 10 } else { 8 },
         chroma: ChromaSubsampling::Cs420,
+        limits: DecodeLimits::new(),
     };
     Some(
         decoder
@@ -412,6 +413,7 @@ fn videotoolbox_decodes_real_av1_profile0_to_nv12() {
         height: 64,
         bit_depth: 8,
         chroma: ChromaSubsampling::Cs420,
+        limits: DecodeLimits::new(),
     };
     let frame = decoder.decode_still(&request).expect("hardware AV1 decode");
     assert_eq!((frame.width(), frame.height()), (64, 64));
@@ -446,6 +448,7 @@ fn videotoolbox_reuses_one_session_across_many_decodes() {
         height: 0,
         bit_depth: 8,
         chroma: ChromaSubsampling::Cs420,
+        limits: DecodeLimits::new(),
     };
     let first = decoder.decode_still(&request).expect("first decode");
     for pass in 1..64 {
@@ -493,6 +496,7 @@ fn videotoolbox_decodes_mixed_geometry_through_one_decoder() {
                 height: 0,
                 bit_depth: 8,
                 chroma: ChromaSubsampling::Cs420,
+                limits: DecodeLimits::new(),
             })
             .expect("hardware HEVC decode")
     };
@@ -535,6 +539,7 @@ fn videotoolbox_reports_a_colour_range() {
                 height: 0,
                 bit_depth: 8,
                 chroma: ChromaSubsampling::Cs420,
+                limits: DecodeLimits::new(),
             })
             .expect("hardware HEVC decode")
             .range()
@@ -567,6 +572,7 @@ fn videotoolbox_rejects_garbage_bitstream() {
         height: 0,
         bit_depth: 8,
         chroma: ChromaSubsampling::Cs420,
+        limits: DecodeLimits::new(),
     };
     let err = decoder.decode_still(&request).unwrap_err();
     assert!(

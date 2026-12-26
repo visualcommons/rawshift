@@ -13,14 +13,13 @@
 
 /// Bits per pixel sample of an encoded image (re-exported from `gamut-color`).
 ///
-/// `#[non_exhaustive]` upstream. `Ten` and `Twelve` are honoured by the
-/// HDR-capable encoder backends; the 8-bit/16-bit backends reject them as
-/// unsupported. Note the sensor-side depth on
+/// `#[non_exhaustive]` upstream. Of the encoders, only AVIF codes `Ten` and
+/// `Twelve`; the others reject them as unsupported. Note the sensor-side depth on
 /// [`RawImage`](crate::image::RawImage) stays a raw `u8` (12/14-bit sensors
 /// have no encode-side equivalent here).
 pub use gamut_color::BitDepth;
 
-pub use gamut_color::cicp::{ColourPrimaries, TransferCharacteristics};
+pub use gamut_color::cicp::{ColorPrimaries, TransferCharacteristics};
 
 /// The color space a set of RGB samples is encoded in, as a CICP pair.
 ///
@@ -34,8 +33,8 @@ pub use gamut_color::cicp::{ColourPrimaries, TransferCharacteristics};
 /// appear without a breaking change here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColorDescription {
-    /// CICP `ColourPrimaries` code point.
-    pub primaries: ColourPrimaries,
+    /// CICP `ColorPrimaries` code point.
+    pub primaries: ColorPrimaries,
     /// CICP `TransferCharacteristics` code point.
     pub transfer: TransferCharacteristics,
 }
@@ -43,7 +42,7 @@ pub struct ColorDescription {
 impl ColorDescription {
     /// sRGB: BT.709 primaries + sRGB transfer — standard display RGB.
     pub const SRGB: Self = Self {
-        primaries: ColourPrimaries::Bt709,
+        primaries: ColorPrimaries::Bt709,
         transfer: TransferCharacteristics::Srgb,
     };
 
@@ -52,19 +51,19 @@ impl ColorDescription {
     /// The working space of the RAW development pipeline and the documented
     /// input of the encode functions.
     pub const LINEAR_SRGB: Self = Self {
-        primaries: ColourPrimaries::Bt709,
+        primaries: ColorPrimaries::Bt709,
         transfer: TransferCharacteristics::Linear,
     };
 
     /// Display P3: DCI-P3 primaries + sRGB transfer.
     pub const DISPLAY_P3: Self = Self {
-        primaries: ColourPrimaries::DisplayP3,
+        primaries: ColorPrimaries::DisplayP3,
         transfer: TransferCharacteristics::Srgb,
     };
 
     /// ITU-R BT.2020 primaries, transfer unspecified.
     pub const REC2020: Self = Self {
-        primaries: ColourPrimaries::Bt2020,
+        primaries: ColorPrimaries::Bt2020,
         transfer: TransferCharacteristics::Unspecified,
     };
 
@@ -75,7 +74,7 @@ impl ColorDescription {
     /// value: their truth lives in the preserved ICC profile, and inventing a
     /// wrong code-point pair for them would misdescribe the samples.
     pub const UNSPECIFIED: Self = Self {
-        primaries: ColourPrimaries::Unspecified,
+        primaries: ColorPrimaries::Unspecified,
         transfer: TransferCharacteristics::Unspecified,
     };
 
@@ -104,7 +103,7 @@ impl ColorDescription {
     /// `Some`).
     pub fn from_code_points(primaries: u16, transfer: u16) -> Option<Self> {
         Some(Self {
-            primaries: ColourPrimaries::from_code_point(primaries)?,
+            primaries: ColorPrimaries::from_code_point(primaries)?,
             transfer: TransferCharacteristics::from_code_point(transfer)?,
         })
     }
@@ -117,9 +116,9 @@ impl Default for ColorDescription {
     }
 }
 
-// Manual serde over the CICP code points: the gamut enums do not (yet) derive
-// serde (visualcommons/gamut#257); the numeric pair is also the stable wire form,
-// so this representation survives that issue landing.
+// Manual serde over the CICP code points: the gamut enums' own serde
+// (behind gamut-color's `serde` feature) writes variant names, whereas the numeric
+// pair is the stable wire form.
 #[cfg(feature = "serde")]
 impl serde::Serialize for ColorDescription {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -150,8 +149,8 @@ impl<'de> serde::Deserialize<'de> for ColorDescription {
     }
 }
 
-/// Serde adapter for the re-exported [`BitDepth`], which carries no serde
-/// derives upstream (visualcommons/gamut#257). Serializes as the bit count.
+/// Serde adapter for the re-exported [`BitDepth`], whose upstream
+/// serde form is the variant name. Serializes as the bit count.
 ///
 /// Use on struct fields:
 /// `#[cfg_attr(feature = "serde", serde(with = "rawshift_core::color::bit_depth_serde"))]`

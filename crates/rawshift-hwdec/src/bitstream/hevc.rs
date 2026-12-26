@@ -12,8 +12,8 @@
 //! - Multiple slice segments (including dependent segments), tiles and
 //!   wavefronts are supported; scaling lists, range/SCC extensions
 //!   (`sps`/`pps_extension_present_flag`) and `separate_colour_plane_flag`
-//!   are **not** — such streams fail with a clear `HwDecodeError::Decode`
-//!   message rather than decoding incorrectly.
+//!   are **not** — such streams fail with a clear
+//!   `HwDecodeError::Unavailable` reason rather than decoding incorrectly.
 //!
 //! Structures parsed: the `hvcC` HEVCDecoderConfigurationRecord (ISO/IEC
 //! 14496-15 §8.3.3.1), SPS/PPS NAL units (ITU-T H.265 §7.3.2), and slice
@@ -22,7 +22,7 @@
 //! buffers, including `slice_data_byte_offset` (RBSP byte offset of
 //! `slice_data()`) and the emulation-prevention-byte count VAAPI wants.
 
-use super::bits::{BitReader, PResult, ParseError, Rbsp, rbsp_from_nal_payload};
+use super::bits::{BitReader, OutOfScope, PResult, ParseError, Rbsp, rbsp_from_nal_payload};
 #[cfg(hwdec_backend = "vaapi")]
 use crate::vaapi::sys;
 
@@ -203,6 +203,22 @@ impl Sps {
                 .saturating_sub(self.crop_top + self.crop_bottom),
         )
     }
+
+    /// Refuses a picture outside Main / Main 10: 4:2:0 or monochrome, at most
+    /// 10 bits.
+    pub fn require_main10(&self) -> PResult<()> {
+        if self.chroma_format_idc > 1 {
+            return Err(OutOfScope(
+                "HEVC 4:2:2/4:4:4 chroma is outside the still-picture scope (Main/Main10)",
+            ));
+        }
+        if self.bit_depth_luma.max(self.bit_depth_chroma) > 10 {
+            return Err(OutOfScope(
+                "HEVC bit depth above 10 is outside the Main/Main10 scope",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Skip `profile_tier_level(1, max_sub_layers_minus1)` (H.265 §7.3.3).
@@ -272,15 +288,29 @@ fn parse_st_ref_pic_set(
     }
 }
 
-/// Parse an SPS NAL unit (full NAL including the two-byte header).
-pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
-    if nal.len() < 2 {
-        return Err(ParseError("SPS NAL too short"));
-    }
-    let rbsp = rbsp_from_nal_payload(&nal[2..]);
-    let r = &mut BitReader::new(&rbsp.data);
-    let mut sps = Sps::default();
+/// The RBSP of an SPS NAL unit (full NAL including the two-byte header).
+fn sps_rbsp(nal: &[u8]) -> PResult<Rbsp> {
+    let payload = nal.get(2..).ok_or(ParseError("SPS NAL too short"))?;
+    Ok(rbsp_from_nal_payload(payload))
+}
 
+/// Parse an SPS NAL unit only as far as its picture format: dimensions,
+/// conformance window, chroma format and bit depths. Every later field keeps
+/// its default.
+///
+/// For a backend whose platform decoder reads the SPS itself: unlike
+/// [`parse_sps`], this does not refuse coding tools that follow, such as
+/// scaling lists.
+pub fn parse_sps_picture_format(nal: &[u8]) -> PResult<Sps> {
+    let rbsp = sps_rbsp(nal)?;
+    let mut sps = Sps::default();
+    read_sps_picture_format(&mut BitReader::new(&rbsp.data), &mut sps)?;
+    Ok(sps)
+}
+
+/// Read an SPS up to and including `bit_depth_chroma_minus8`, returning
+/// `sps_max_sub_layers_minus1`.
+fn read_sps_picture_format(r: &mut BitReader<'_>, sps: &mut Sps) -> PResult<u32> {
     let _vps_id = r.bits(4)?;
     let max_sub_layers_minus1 = r.bits(3)?;
     if max_sub_layers_minus1 > 6 {
@@ -294,13 +324,15 @@ pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
     if sps.chroma_format_idc == 3 {
         let separate = r.flag()?;
         if separate {
-            return Err(ParseError(
+            return Err(OutOfScope(
                 "HEVC separate_colour_plane_flag is outside the still-picture scope",
             ));
         }
     }
-    sps.pic_width_in_luma_samples = r.ue_max(16888, "SPS picture width out of range")?;
-    sps.pic_height_in_luma_samples = r.ue_max(16888, "SPS picture height out of range")?;
+    sps.pic_width_in_luma_samples =
+        r.ue_in_scope(16888, "SPS picture width past HEVC level 6.2")?;
+    sps.pic_height_in_luma_samples =
+        r.ue_in_scope(16888, "SPS picture height past HEVC level 6.2")?;
     if sps.pic_width_in_luma_samples == 0 || sps.pic_height_in_luma_samples == 0 {
         return Err(ParseError("SPS picture dimensions must be non-zero"));
     }
@@ -312,13 +344,25 @@ pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
             2 => (2, 1),
             _ => (1, 1),
         };
-        sps.crop_left = r.ue()? * sub_w;
-        sps.crop_right = r.ue()? * sub_w;
-        sps.crop_top = r.ue()? * sub_h;
-        sps.crop_bottom = r.ue()? * sub_h;
+        // Bounded like the picture itself, so the scaling cannot overflow.
+        let mut offset = || r.ue_max(16888, "SPS conformance window out of range");
+        sps.crop_left = offset()? * sub_w;
+        sps.crop_right = offset()? * sub_w;
+        sps.crop_top = offset()? * sub_h;
+        sps.crop_bottom = offset()? * sub_h;
     }
     sps.bit_depth_luma = 8 + r.ue_max(8, "SPS bit_depth_luma out of range")? as u8;
     sps.bit_depth_chroma = 8 + r.ue_max(8, "SPS bit_depth_chroma out of range")? as u8;
+    Ok(max_sub_layers_minus1)
+}
+
+/// Parse an SPS NAL unit (full NAL including the two-byte header).
+pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
+    let rbsp = sps_rbsp(nal)?;
+    let r = &mut BitReader::new(&rbsp.data);
+    let mut sps = Sps::default();
+    let max_sub_layers_minus1 = read_sps_picture_format(r, &mut sps)?;
+
     sps.log2_max_pic_order_cnt_lsb = 4 + r.ue_max(12, "SPS log2_max_poc_lsb out of range")?;
 
     let ordering_info_present = r.flag()?;
@@ -349,7 +393,7 @@ pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
     if sps.scaling_list_enabled {
         // Sending the IQ-matrix buffer (default or explicit lists) is not
         // implemented; still-picture HEIC streams do not use scaling lists.
-        return Err(ParseError(
+        return Err(OutOfScope(
             "HEVC scaling lists are outside the still-picture scope",
         ));
     }
@@ -500,8 +544,9 @@ pub fn parse_pps(nal: &[u8]) -> PResult<Pps> {
     pps.tiles_enabled = r.flag()?;
     pps.entropy_coding_sync_enabled = r.flag()?;
     if pps.tiles_enabled {
-        pps.num_tile_columns_minus1 = r.ue_max(18, "PPS too many tile columns for VAAPI")? as u8;
-        pps.num_tile_rows_minus1 = r.ue_max(20, "PPS too many tile rows for VAAPI")? as u8;
+        pps.num_tile_columns_minus1 =
+            r.ue_in_scope(18, "PPS too many tile columns for VAAPI")? as u8;
+        pps.num_tile_rows_minus1 = r.ue_in_scope(20, "PPS too many tile rows for VAAPI")? as u8;
         pps.uniform_spacing = r.flag()?;
         if !pps.uniform_spacing {
             for _ in 0..pps.num_tile_columns_minus1 {
@@ -528,7 +573,7 @@ pub fn parse_pps(nal: &[u8]) -> PResult<Pps> {
     }
     if r.flag()? {
         // pps_scaling_list_data_present_flag
-        return Err(ParseError(
+        return Err(OutOfScope(
             "HEVC scaling lists are outside the still-picture scope",
         ));
     }
@@ -538,7 +583,7 @@ pub fn parse_pps(nal: &[u8]) -> PResult<Pps> {
     if r.flag()? {
         // pps_extension_present_flag: range/SCC extensions change the slice
         // header syntax this parser relies on.
-        return Err(ParseError(
+        return Err(OutOfScope(
             "HEVC range/SCC PPS extensions are outside the still-picture scope",
         ));
     }
@@ -588,7 +633,7 @@ pub struct SliceHeader {
 pub fn parse_slice_header(nal: &[u8], sps: &Sps, pps: &Pps) -> PResult<SliceHeader> {
     let nut = nal_type(nal)?;
     if !is_irap(nut) {
-        return Err(ParseError(
+        return Err(OutOfScope(
             "HEVC non-IRAP coded slice is outside the still-picture scope",
         ));
     }
@@ -620,7 +665,7 @@ pub fn parse_slice_header(nal: &[u8], sps: &Sps, pps: &Pps) -> PResult<SliceHead
         r.skip(usize::from(pps.num_extra_slice_header_bits))?;
         sh.slice_type = r.ue_max(2, "slice_type out of range")?;
         if sh.slice_type != 2 {
-            return Err(ParseError(
+            return Err(OutOfScope(
                 "HEVC non-I slice is outside the still-picture scope",
             ));
         }
@@ -1012,6 +1057,106 @@ mod tests {
         assert_eq!(sps.cropped_size(), (64, 64));
         assert_eq!(sps.num_short_term_ref_pic_sets, 0);
         assert!(!sps.scaling_list_enabled);
+    }
+
+    /// A minimal SPS: 64x48, with the given chroma format, bit depths, and
+    /// conformance window offset, cut right after the picture format.
+    fn short_sps(chroma_format_idc: u32, depth_minus8: u32, crop: Option<u32>) -> Vec<u8> {
+        let mut bits = String::new();
+        let push = |bits: &mut String, value: u32, width: usize| {
+            bits.push_str(&format!("{value:0width$b}"));
+        };
+        let ue = |bits: &mut String, value: u32| {
+            let code = format!("{:b}", value + 1);
+            bits.push_str(&"0".repeat(code.len() - 1));
+            bits.push_str(&code);
+        };
+        push(&mut bits, 0, 4); // sps_video_parameter_set_id
+        push(&mut bits, 0, 3); // sps_max_sub_layers_minus1
+        push(&mut bits, 1, 1); // sps_temporal_id_nesting_flag
+        bits.push_str(&"1".repeat(96)); // profile_tier_level, free of emulation
+        ue(&mut bits, 0); // sps_seq_parameter_set_id
+        ue(&mut bits, chroma_format_idc);
+        if chroma_format_idc == 3 {
+            push(&mut bits, 0, 1); // separate_colour_plane_flag
+        }
+        ue(&mut bits, 64);
+        ue(&mut bits, 48);
+        push(&mut bits, u32::from(crop.is_some()), 1);
+        if let Some(offset) = crop {
+            for _ in 0..4 {
+                ue(&mut bits, offset);
+            }
+        }
+        ue(&mut bits, depth_minus8);
+        ue(&mut bits, depth_minus8);
+        let mut nal = vec![NAL_SPS << 1, 0x01];
+        for byte in bits.as_bytes().chunks(8) {
+            let byte = byte.iter().fold(0u8, |acc, b| (acc << 1) | (b - b'0')) << (8 - byte.len());
+            nal.push(byte);
+        }
+        nal
+    }
+
+    #[test]
+    fn picture_format_is_read_without_the_rest_of_the_sps() {
+        let full = parse_sps(SPS_64X64_X265).unwrap();
+        let head = parse_sps_picture_format(SPS_64X64_X265).unwrap();
+        assert_eq!(head.cropped_size(), full.cropped_size());
+        assert_eq!(head.bit_depth_luma, full.bit_depth_luma);
+
+        // Nothing follows the picture format here, which only `parse_sps` minds.
+        let nal = short_sps(1, 2, Some(2));
+        assert!(parse_sps(&nal).is_err());
+        let sps = parse_sps_picture_format(&nal).unwrap();
+        assert_eq!(
+            (
+                sps.pic_width_in_luma_samples,
+                sps.pic_height_in_luma_samples
+            ),
+            (64, 48)
+        );
+        assert_eq!(sps.cropped_size(), (56, 40));
+        assert_eq!((sps.bit_depth_luma, sps.bit_depth_chroma), (10, 10));
+
+        assert!(parse_sps_picture_format(&nal[..10]).is_err());
+        assert!(parse_sps_picture_format(&[0x42]).is_err());
+    }
+
+    #[test]
+    fn huge_conformance_window_is_malformed_not_an_overflow() {
+        let err = parse_sps_picture_format(&short_sps(1, 0, Some(1 << 31))).unwrap_err();
+        assert_eq!(err, ParseError("SPS conformance window out of range"));
+    }
+
+    #[test]
+    fn only_main_and_main10_pictures_are_in_scope() {
+        let scope = |chroma, depth_minus8| {
+            parse_sps_picture_format(&short_sps(chroma, depth_minus8, None))
+                .unwrap()
+                .require_main10()
+        };
+        for (chroma, depth_minus8) in [(1, 0), (0, 0), (1, 2)] {
+            assert_eq!(scope(chroma, depth_minus8), Ok(()));
+        }
+        for (chroma, depth_minus8) in [(2, 0), (3, 0), (1, 4)] {
+            assert!(matches!(scope(chroma, depth_minus8), Err(OutOfScope(_))));
+        }
+    }
+
+    /// A valid stream this backend does not decode is not a malformed one.
+    #[test]
+    fn undecoded_features_are_out_of_scope_not_malformed() {
+        // Setting pps_scaling_list_data_present_flag (bit 44 of this NAL) or
+        // pps_extension_present_flag (bit 48).
+        for bit in [44, 48] {
+            let mut pps = PPS_64X64_X265.to_vec();
+            pps[bit / 8] |= 0x80 >> (bit % 8);
+            let err = parse_pps(&pps).unwrap_err();
+            assert!(matches!(err, OutOfScope(_)), "bit {bit}: {err:?}");
+        }
+        let err = parse_pps(&PPS_64X64_X265[..4]).unwrap_err();
+        assert!(matches!(err, ParseError(_)), "{err:?}");
     }
 
     #[test]

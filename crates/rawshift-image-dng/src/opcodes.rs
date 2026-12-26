@@ -178,6 +178,9 @@ pub enum DngOpcode {
 // OpcodeList
 // ============================================================================
 
+/// Bytes before an opcode's parameters: ID, version, flags, parameter length.
+const OPCODE_HEADER_LEN: usize = 16;
+
 /// A parsed list of DNG opcodes from one of the OpcodeList1/2/3 TIFF tags.
 #[derive(Debug, Clone, Default)]
 pub struct OpcodeList {
@@ -198,10 +201,11 @@ impl OpcodeList {
 
         let count = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
         let mut pos = 4;
-        let mut opcodes = Vec::with_capacity(count);
+        // The count is the file's word: each opcode takes at least its header.
+        let mut opcodes = Vec::with_capacity(count.min(data.len() / OPCODE_HEADER_LEN));
 
         for _ in 0..count {
-            if pos + 16 > data.len() {
+            if data.len() - pos < OPCODE_HEADER_LEN {
                 break;
             }
 
@@ -216,11 +220,11 @@ impl OpcodeList {
                 data[pos + 14],
                 data[pos + 15],
             ]) as usize;
-            pos += 16;
+            pos += OPCODE_HEADER_LEN;
 
             let is_optional = (flags & 1) != 0;
 
-            if pos + param_len > data.len() {
+            if param_len > data.len() - pos {
                 break;
             }
             let param_data = &data[pos..pos + param_len];
@@ -327,10 +331,11 @@ impl OpcodeList {
         let map_origin_h = Self::read_f64_be(data, 80)?;
         let map_planes = Self::read_u32_be(data, 88)?;
 
-        let gain_count = (map_points_v as usize) * (map_points_h as usize) * (map_planes as usize);
         let gain_offset = 92;
-
-        if gain_offset + gain_count * 4 > data.len() {
+        let gain_count = (map_points_v as usize)
+            .checked_mul(map_points_h as usize)?
+            .checked_mul(map_planes as usize)?;
+        if gain_count > (data.len() - gain_offset) / 4 {
             return None;
         }
 
@@ -387,11 +392,17 @@ impl OpcodeList {
         let bad_rect_count = Self::read_u32_be(data, 4)? as usize;
         let mut offset = 8;
 
+        // Both counts are the file's word: refuse them before reserving room for
+        // entries the parameters cannot hold.
+        let listed = bad_point_count
+            .checked_mul(8)?
+            .checked_add(bad_rect_count.checked_mul(16)?)?;
+        if listed > data.len() - offset {
+            return None;
+        }
+
         let mut bad_points = Vec::with_capacity(bad_point_count);
         for _ in 0..bad_point_count {
-            if offset + 8 > data.len() {
-                return None;
-            }
             let row = Self::read_u32_be(data, offset)?;
             let col = Self::read_u32_be(data, offset + 4)?;
             bad_points.push((row, col));
@@ -400,9 +411,6 @@ impl OpcodeList {
 
         let mut bad_rects = Vec::with_capacity(bad_rect_count);
         for _ in 0..bad_rect_count {
-            if offset + 16 > data.len() {
-                return None;
-            }
             let top = Self::read_u32_be(data, offset)?;
             let left = Self::read_u32_be(data, offset + 4)?;
             let bottom = Self::read_u32_be(data, offset + 8)?;
@@ -575,6 +583,79 @@ mod tests {
                 assert!(bad_rects.is_empty());
             }
             _ => panic!("Expected FixBadPixelsList"),
+        }
+    }
+
+    /// One opcode record with `params`, in a list declaring `count` opcodes.
+    fn opcode_list(count: u32, id: u32, params: &[u8]) -> Vec<u8> {
+        let mut data = Vec::new();
+        for word in [count, id, 0, 0, params.len() as u32] {
+            data.extend_from_slice(&word.to_be_bytes());
+        }
+        data.extend_from_slice(params);
+        data
+    }
+
+    /// Counts the data cannot hold must neither reserve memory nor lose the
+    /// opcodes that are there.
+    #[test]
+    fn declared_opcode_count_does_not_size_the_list() {
+        let list = OpcodeList::parse(&opcode_list(u32::MAX, 42, &[]));
+        assert_eq!(list.opcodes.len(), 1);
+        assert!(list.opcodes.capacity() < 16);
+    }
+
+    #[test]
+    fn bad_pixel_counts_past_the_parameters_are_refused() {
+        let words = |words: &[u32]| words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        for params in [
+            [u32::MAX, 0, 1, 1],
+            [0, u32::MAX, 1, 1],
+            [u32::MAX, u32::MAX, 1, 1],
+            [2, 0, 1, 1],
+            [1, 1, 1, 1],
+        ] {
+            let params: Vec<u8> = words(&params);
+            assert!(
+                OpcodeList::parse(&opcode_list(1, 5, &params))
+                    .opcodes
+                    .is_empty()
+            );
+        }
+        // A list that exactly fills its parameters still parses.
+        let params: Vec<u8> = words(&[1, 1, 7, 8, 1, 2, 3, 4]);
+        let list = OpcodeList::parse(&opcode_list(1, 5, &params));
+        let DngOpcode::FixBadPixelsList {
+            bad_points,
+            bad_rects,
+        } = &list.opcodes[0].0
+        else {
+            panic!("expected FixBadPixelsList");
+        };
+        assert_eq!(bad_points, &[(7, 8)]);
+        assert_eq!(bad_rects, &[(1, 2, 3, 4)]);
+    }
+
+    /// The gain count is a product of three file words; it must not wrap into a
+    /// count that fits.
+    #[test]
+    fn gain_map_whose_point_count_overflows_is_refused() {
+        let good = build_gain_map_opcode_list(2.0);
+        let params = &good[20..];
+        for (v, h, planes) in [
+            (u32::MAX, u32::MAX, u32::MAX),
+            (1 << 31, 1 << 31, 4),
+            (3, 2, 1),
+        ] {
+            let mut params = params.to_vec();
+            params[48..52].copy_from_slice(&u32::to_be_bytes(v));
+            params[52..56].copy_from_slice(&u32::to_be_bytes(h));
+            params[88..92].copy_from_slice(&u32::to_be_bytes(planes));
+            assert!(
+                OpcodeList::parse(&opcode_list(1, 9, &params))
+                    .opcodes
+                    .is_empty()
+            );
         }
     }
 
