@@ -62,8 +62,8 @@ pub use image::{
     white_level_from_bit_depth,
 };
 pub use metadata::{
-    ExtractMetadata, ImageMetadata, MetadataEntry, MetadataKey, MetadataNamespace, MetadataValue,
-    SonyCorrectionParams, SonyLensCorrection,
+    C2paSlot, ExtractMetadata, ImageMetadata, MetadataEntry, MetadataKey, MetadataNamespace,
+    MetadataValue, SonyCorrectionParams, SonyLensCorrection,
 };
 
 // Pixel vocabulary, re-exported from gamut-core. `Pixel` and `Sample` are

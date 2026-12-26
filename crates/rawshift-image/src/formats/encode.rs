@@ -3,6 +3,7 @@
 //! [`encode_rgb_image_to_vec`] is the single in-memory entry point and supports
 //! every output format. [`encode_rgb_image_to_writer`] and [`encode_rgb_image`]
 //! are thin wrappers that stream or persist its result.
+//! [`encode_rgb_image_with_report`] also says where a C2PA reservation landed.
 //!
 //! Metadata (EXIF / ICC / XMP) is embedded entirely in-memory, so no format
 //! needs a file path — including AVIF and JXL, which previously did.
@@ -12,7 +13,7 @@ use std::path::Path;
 #[cfg(any_standard_encode)]
 use crate::core::BitDepth;
 use crate::core::RgbImage;
-use crate::core::metadata::ImageMetadata;
+use crate::core::metadata::{C2paSlot, ImageMetadata};
 #[cfg(any_standard_encode)]
 use crate::error::EncodeError;
 use crate::error::{RawError, RawResult};
@@ -27,13 +28,53 @@ use super::export::WebPMode;
 /// AVIF, JXL, TIFF, DNG) is supported, with EXIF/ICC/XMP metadata embedded according
 /// to the encoder's [`CommonEncodeOptions`](super::export::CommonEncodeOptions).
 ///
+/// [`ImageMetadata::c2pa`] is never written: a manifest store is only valid in the
+/// file it was signed for.
+///
 /// `image` must contain 16-bit RGB data normalized to `[0, 65535]`.
-#[cfg_attr(not(any_standard_encode), allow(unused_variables, unreachable_code))]
 pub fn encode_rgb_image_to_vec(
     image: &RgbImage,
     metadata: &ImageMetadata,
     encode_options: &EncodeOptions,
 ) -> RawResult<Vec<u8>> {
+    Ok(encode_rgb_image_with_report(image, metadata, encode_options)?.data)
+}
+
+/// An encoded file, with what its encoder reports about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EncodedImage {
+    /// The whole file.
+    pub data: Vec<u8>,
+    /// The space reserved for a C2PA manifest store, if any was asked for with
+    /// [`CommonEncodeOptions::c2pa_reserve`](super::export::CommonEncodeOptions::c2pa_reserve).
+    pub c2pa: Option<C2paSlot>,
+}
+
+#[cfg(any_standard_encode)]
+impl EncodedImage {
+    #[allow(dead_code)] // unused without a format that has no C2PA support
+    fn without_slot(data: Vec<u8>) -> Self {
+        Self { data, c2pa: None }
+    }
+}
+
+/// Encode a linear RGB image to memory as [`encode_rgb_image_to_vec`] does, and
+/// report where the space reserved for a C2PA manifest store is.
+///
+/// # Errors
+///
+/// [`RawError::Unsupported`] when space is reserved in a JPEG or a JPEG XL, and
+/// [`RawError::Encode`] when fewer than 8 bytes, the size of the smallest store's
+/// header, are reserved. Otherwise as the encoder of the format.
+#[cfg_attr(not(any_standard_encode), allow(unused_variables, unreachable_code))]
+pub fn encode_rgb_image_with_report(
+    image: &RgbImage,
+    metadata: &ImageMetadata,
+    encode_options: &EncodeOptions,
+) -> RawResult<EncodedImage> {
+    #[cfg(any_standard_encode)]
+    check_c2pa_reserve(encode_options)?;
     match encode_options {
         #[cfg(feature = "png-encode")]
         EncodeOptions::Png(cfg) => encode_png(image, metadata, cfg),
@@ -49,9 +90,8 @@ pub fn encode_rgb_image_to_vec(
         EncodeOptions::Tiff(cfg) => encode_tiff(image, metadata, cfg),
         #[cfg(feature = "dng-encode")]
         EncodeOptions::Dng(cfg) => {
-            let mut buf = std::io::Cursor::new(Vec::new());
-            super::dng_export::export_dng_to_writer(&mut buf, image, metadata, cfg)?;
-            Ok(buf.into_inner())
+            let (data, c2pa) = super::dng_export::encode_dng_with_c2pa_slot(image, metadata, cfg)?;
+            Ok(EncodedImage { data, c2pa })
         }
         #[allow(unreachable_patterns)]
         _ => Err(RawError::Unsupported(
@@ -85,6 +125,33 @@ pub fn encode_rgb_image(
 ) -> RawResult<()> {
     let bytes = encode_rgb_image_to_vec(image, metadata, encode_options)?;
     std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+/// Refuse a C2PA reservation that the format cannot hold or no store could fit.
+#[cfg(any_standard_encode)]
+fn check_c2pa_reserve(encode_options: &EncodeOptions) -> RawResult<()> {
+    use super::export::OutputFormat;
+    use gamut_core::c2pa::MIN_STORE_LEN;
+
+    let Some(len) = encode_options.common().c2pa_reserve else {
+        return Ok(());
+    };
+    let format = encode_options.format();
+    if matches!(format, OutputFormat::Jpeg | OutputFormat::Jxl) {
+        return Err(RawError::Unsupported(format!(
+            "reserving space for a C2PA manifest store in {}",
+            format.name()
+        )));
+    }
+    if len < MIN_STORE_LEN {
+        return Err(RawError::Encode(EncodeError::Encoding {
+            format: format.name(),
+            message: format!(
+                "a C2PA manifest store takes at least {MIN_STORE_LEN} bytes, not {len}"
+            ),
+        }));
+    }
     Ok(())
 }
 
@@ -143,10 +210,10 @@ fn encode_png(
     image: &RgbImage,
     metadata: &ImageMetadata,
     cfg: &super::export::PngEncodeConfig,
-) -> RawResult<Vec<u8>> {
+) -> RawResult<EncodedImage> {
     use super::export::{PngCompressionLevel, PngFilterStrategy, PngFilterType};
     use crate::metadata::exif::ExifBuilder;
-    use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8, Rgb16};
+    use gamut_core::{Dimensions, ImageRef, Rgb8, Rgb16};
     use gamut_png::{FilterStrategy, FilterType, Level, PngEncoder};
 
     let encoding_error = |e: gamut_core::Error| {
@@ -206,22 +273,22 @@ fn encode_png(
         }
     }
 
+    if let Some(len) = cfg.common.c2pa_reserve {
+        encoder = encoder.with_c2pa_reserved(len).map_err(encoding_error)?;
+    }
+
     // PNG genuinely supports 8- and 16-bit output; gamut-png encodes Rgb16
     // directly (serialising big-endian itself), so no byte packing is needed.
     let mut output = Vec::new();
-    match cfg.common.bit_depth {
+    let report = match cfg.common.bit_depth {
         BitDepth::Eight => {
             let samples = pack_rgb8(image);
             let img = ImageRef::<Rgb8>::new(&samples, dims).map_err(encoding_error)?;
-            encoder
-                .encode_image(img, &mut output)
-                .map_err(encoding_error)?;
+            encoder.encode_with_report(img, &mut output)
         }
         BitDepth::Sixteen => {
             let img = ImageRef::<Rgb16>::new(image.data(), dims).map_err(encoding_error)?;
-            encoder
-                .encode_image(img, &mut output)
-                .map_err(encoding_error)?;
+            encoder.encode_with_report(img, &mut output)
         }
         other => {
             return Err(RawError::Encode(EncodeError::UnsupportedBitDepth {
@@ -230,8 +297,15 @@ fn encode_png(
             }));
         }
     }
+    .map_err(encoding_error)?;
 
-    Ok(output)
+    Ok(EncodedImage {
+        data: output,
+        c2pa: report.c2pa.map(|span| C2paSlot {
+            store: span.payload,
+            hash_exclusions: vec![span.chunk],
+        }),
+    })
 }
 
 // ── JPEG ──────────────────────────────────────────────────────────────────────
@@ -241,7 +315,7 @@ fn encode_jpeg(
     image: &RgbImage,
     metadata: &ImageMetadata,
     cfg: &super::export::JpegEncodeConfig,
-) -> RawResult<Vec<u8>> {
+) -> RawResult<EncodedImage> {
     use super::export::{JpegDensityUnit, JpegSubsampling};
     use crate::metadata::exif::ExifBuilder;
     use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
@@ -314,7 +388,7 @@ fn encode_jpeg(
     encoder
         .encode_image(img, &mut jpeg_buf)
         .map_err(encoding_error)?;
-    Ok(jpeg_buf)
+    Ok(EncodedImage::without_slot(jpeg_buf))
 }
 
 // ── WebP ──────────────────────────────────────────────────────────────────────
@@ -324,9 +398,9 @@ fn encode_webp(
     image: &RgbImage,
     metadata: &ImageMetadata,
     cfg: &super::export::WebpEncodeConfig,
-) -> RawResult<Vec<u8>> {
+) -> RawResult<EncodedImage> {
     use crate::metadata::exif::ExifBuilder;
-    use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
+    use gamut_core::{Dimensions, ImageRef, Rgb8};
     use gamut_webp::WebpEncoder;
 
     check_8bit_backend(cfg.common.bit_depth, "WebP")?;
@@ -372,9 +446,23 @@ fn encode_webp(
             message: format!("WebP encoding error: {e}"),
         })
     };
+    if let Some(len) = cfg.common.c2pa_reserve {
+        encoder = encoder.with_c2pa_reserved(len).map_err(encoding_error)?;
+    }
     let dims = Dimensions::new(image.width(), image.height()).map_err(encoding_error)?;
     let img = ImageRef::<Rgb8>::new(&data_8bit, dims).map_err(encoding_error)?;
-    encoder.encode_to_vec(img).map_err(encoding_error)
+    let mut data = Vec::new();
+    let report = encoder
+        .encode_with_report(img, &mut data)
+        .map_err(encoding_error)?;
+    Ok(EncodedImage {
+        data,
+        c2pa: report.c2pa.map(|chunk| C2paSlot {
+            // The chunk starts with its identifier and size, four bytes each.
+            store: chunk.start + 8..chunk.end,
+            hash_exclusions: vec![chunk],
+        }),
+    })
 }
 
 // ── AVIF ──────────────────────────────────────────────────────────────────────
@@ -384,11 +472,11 @@ fn encode_avif(
     image: &RgbImage,
     metadata: &ImageMetadata,
     cfg: &super::export::AvifEncodeConfig,
-) -> RawResult<Vec<u8>> {
+) -> RawResult<EncodedImage> {
     use crate::metadata::exif::ExifBuilder;
     use crate::metadata::xmp;
     use gamut_avif::AvifEncoder;
-    use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8, Rgb16};
+    use gamut_core::{Dimensions, ImageRef, Rgb8, Rgb16};
 
     let encoding_error = |e: gamut_core::Error| {
         RawError::Encode(EncodeError::Encoding {
@@ -429,23 +517,27 @@ fn encode_avif(
         }
     }
 
+    if let Some(len) = cfg.common.c2pa_reserve {
+        encoder = encoder.with_c2pa_reserved(len).map_err(encoding_error)?;
+    }
+
     // Encode failures are domain errors, never panics — this runs on a worker
     // pool and a failed target must be reported, not crash the process.
     let mut avif_bytes = Vec::new();
-    match cfg.common.bit_depth {
+    let report = match cfg.common.bit_depth {
         // AV1 codes no 16-bit samples, so `Sixteen` is down-converted to 8 bits,
         // as on every 8-bit-only path.
         BitDepth::Eight | BitDepth::Sixteen => {
             let samples = pack_rgb8(image);
             let img = ImageRef::<Rgb8>::new(&samples, dims).map_err(encoding_error)?;
-            encoder.encode_image(img, &mut avif_bytes)
+            encoder.encode_with_report(img, &mut avif_bytes)
         }
         // gamut-avif takes full-scale 16-bit samples and codes their top bits.
         depth @ (BitDepth::Ten | BitDepth::Twelve) => {
             let img = ImageRef::<Rgb16>::new(image.data(), dims).map_err(encoding_error)?;
             encoder
                 .with_bit_depth(depth)
-                .encode_image(img, &mut avif_bytes)
+                .encode_with_report(img, &mut avif_bytes)
         }
         other => {
             return Err(RawError::Encode(EncodeError::UnsupportedBitDepth {
@@ -456,7 +548,13 @@ fn encode_avif(
     }
     .map_err(encoding_error)?;
 
-    Ok(avif_bytes)
+    Ok(EncodedImage {
+        data: avif_bytes,
+        c2pa: report.c2pa.map(|store| C2paSlot {
+            store,
+            hash_exclusions: Vec::new(),
+        }),
+    })
 }
 
 // ── JPEG XL ───────────────────────────────────────────────────────────────────
@@ -466,7 +564,7 @@ fn encode_jxl(
     image: &RgbImage,
     metadata: &ImageMetadata,
     cfg: &super::export::JxlEncodeConfig,
-) -> RawResult<Vec<u8>> {
+) -> RawResult<EncodedImage> {
     use crate::metadata::exif::ExifBuilder;
     use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8, Rgb16};
     use gamut_jxl::{BitDepth as CodedBitDepth, Container, Distance, Effort, JxlEncoder};
@@ -565,7 +663,7 @@ fn encode_jxl(
         }
     }
 
-    Ok(output)
+    Ok(EncodedImage::without_slot(output))
 }
 
 // ── TIFF ──────────────────────────────────────────────────────────────────────
@@ -575,13 +673,14 @@ fn encode_tiff(
     image: &RgbImage,
     metadata: &ImageMetadata,
     cfg: &super::export::TiffEncodeConfig,
-) -> RawResult<Vec<u8>> {
-    use rawshift_image_core::ImageEncoder;
-    use rawshift_image_tiff::{Tiff, TiffEncodeOptions};
+) -> RawResult<EncodedImage> {
+    use rawshift_image_tiff::TiffEncodeOptions;
     let options = TiffEncodeOptions {
         compression: cfg.compression,
         bit_depth: cfg.common.bit_depth,
         metadata: cfg.common.metadata,
+        c2pa_reserve: cfg.common.c2pa_reserve,
     };
-    Tiff::encode_to_vec(image, metadata, &options)
+    let (data, c2pa) = rawshift_image_tiff::encode_with_c2pa_slot(image, metadata, &options)?;
+    Ok(EncodedImage { data, c2pa })
 }

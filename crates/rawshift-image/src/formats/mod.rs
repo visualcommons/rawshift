@@ -62,7 +62,10 @@ pub use avif::{AvifAuxImage, AvifAuxKind, AvifFile, avif_hw_decode_available};
 pub use dng::{DngChunks, DngContainer, DngFile, DngImageLayout};
 #[cfg(feature = "dng-encode")]
 pub use dng_export::{DngEncodeConfig, export_dng};
-pub use encode::{encode_rgb_image, encode_rgb_image_to_vec, encode_rgb_image_to_writer};
+pub use encode::{
+    EncodedImage, encode_rgb_image, encode_rgb_image_to_vec, encode_rgb_image_to_writer,
+    encode_rgb_image_with_report,
+};
 /// The budget every limit-taking decoder accepts, shared with gamut.
 pub use gamut_core::DecodeLimits;
 #[cfg(feature = "heic-decode")]

@@ -97,6 +97,16 @@ All entries below are **breaking**, grouped by area.
 - An ARW whose storage has no decoder still fails with `RawError::Unsupported`, with
   a message that states the compression, the size of the data, and the dimensions.
 
+#### C2PA
+
+- `ImageMetadata` gains `c2pa`, the C2PA manifest store of a PNG, WebP, TIFF, DNG,
+  AVIF, or HEIC as opaque bytes. It is not validated, and no encoder writes it.
+- `CommonEncodeOptions`, `DngEncodeConfig`, and `TiffEncodeOptions` gain
+  `c2pa_reserve`, which leaves space for the store of an external signer in a PNG,
+  WebP, AVIF, TIFF, or DNG. `encode_rgb_image_with_report` returns its byte range.
+  Reserving space in a JPEG or JPEG XL is `RawError::Unsupported`.
+- Code that lists every field of these structs has to add them.
+
 #### Colour spaces
 
 - A decoded PNG, JPEG, WebP, JXL, TIFF, AVIF, or HEIC is tagged with the colour

@@ -1,5 +1,5 @@
-//! Demonstrates the in-memory encode API, codec enumeration and the header
-//! probe — all without touching the filesystem.
+//! Demonstrates the in-memory encode API, codec enumeration, the header probe,
+//! and reserving space for a C2PA manifest store — all without touching the filesystem.
 //!
 //! Run with: `cargo run -p rawshift-image --example encode_in_memory`
 //! (add `--features avif-encode` for 10- and 12-bit AVIF).
@@ -7,7 +7,8 @@
 #[cfg(feature = "avif-encode")]
 use rawshift_image::prelude::BitDepth;
 use rawshift_image::prelude::{
-    EncodeOptions, ImageMetadata, RgbImage, available_encoders, encode_rgb_image_to_vec,
+    CommonEncodeOptions, EncodeOptions, ImageMetadata, PngEncodeConfig, RgbImage,
+    available_encoders, encode_rgb_image_to_vec, encode_rgb_image_with_report,
     probe_standard_image,
 };
 
@@ -47,7 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // AVIF keeps more than 8 bits when asked. Only present with `avif-encode`.
     #[cfg(feature = "avif-encode")]
     for bit_depth in [BitDepth::Ten, BitDepth::Twelve] {
-        use rawshift_image::prelude::{AvifEncodeConfig, CommonEncodeOptions};
+        use rawshift_image::prelude::AvifEncodeConfig;
         options.push(EncodeOptions::Avif(AvifEncodeConfig {
             common: CommonEncodeOptions {
                 bit_depth,
@@ -71,6 +72,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             opts.common().bit_depth,
         );
     }
+
+    // Leave room for a signer such as c2pa-rs, which hashes the file and then
+    // writes its manifest store into the reserved range.
+    let reserving = EncodeOptions::Png(PngEncodeConfig {
+        common: CommonEncodeOptions {
+            c2pa_reserve: Some(16 * 1024),
+            ..CommonEncodeOptions::default()
+        },
+        ..PngEncodeConfig::default()
+    });
+    let encoded = encode_rgb_image_with_report(&image, &metadata, &reserving)?;
+    let slot = encoded.c2pa.expect("space was reserved");
+    println!(
+        "\nPNG with room for a C2PA store at bytes {:?}, hashed without {:?}",
+        slot.store, slot.hash_exclusions
+    );
 
     Ok(())
 }

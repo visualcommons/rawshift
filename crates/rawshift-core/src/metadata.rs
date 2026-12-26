@@ -412,6 +412,12 @@ pub struct ImageMetadata {
     pub makernote_raw: Option<Vec<u8>>,
     /// Raw IPTC IIM block, if present
     pub iptc_raw: Option<Vec<u8>>,
+    /// The C2PA manifest store exactly as embedded, if present.
+    ///
+    /// rawshift neither parses nor validates it: its presence says nothing about
+    /// whether the image is authentic. A store is signed over the bytes of the
+    /// file that holds it, so no encoder writes this field.
+    pub c2pa: Option<Vec<u8>>,
     /// Typed generic tag table.
     ///
     /// Holds metadata tags as a complete typed mirror of the source — including
@@ -446,6 +452,31 @@ impl ImageMetadata {
             self.extra.push(MetadataEntry { key, value });
         }
     }
+}
+
+/// Where an encoder reserved space for a C2PA manifest store.
+///
+/// All ranges are byte offsets from the start of the encoded file. The reserved
+/// bytes are zero: an external signer hashes the file, then writes a store over
+/// them. rawshift does neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct C2paSlot {
+    /// The reserved bytes, as many as were asked for.
+    ///
+    /// In a PNG, the four bytes after this range are the CRC of the chunk. Update
+    /// it with the store, or readers ignore the chunk.
+    pub store: std::ops::Range<u64>,
+    /// The ranges a `c2pa.hash.data` assertion leaves out of its hash, in file
+    /// order, as gamut reports them:
+    ///
+    /// - PNG: the whole chunk, from its length field to its CRC.
+    /// - WebP: the whole chunk, with its eight-byte header. C2PA 2.4 §18.5.1
+    ///   asks for exclusions that do not overlap a header, which [`store`](Self::store)
+    ///   alone satisfies.
+    /// - TIFF and DNG: the count field of the directory entry, and the store.
+    /// - AVIF: empty, because its hash excludes boxes by path, not by offset.
+    pub hash_exclusions: Vec<std::ops::Range<u64>>,
 }
 
 /// Trait for extracting unified metadata from format-specific structures.
