@@ -160,7 +160,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> PResult<SequenceHeader> {
     s.seq_profile = r.bits(3)? as u8;
     if s.seq_profile != 0 {
         return Err(OutOfScope(
-            "AV1 profile 1/2 is outside the VAAPI backend scope (Profile 0 only)",
+            "AV1 profile 1/2 is outside the still-picture scope (Profile 0 only)",
         ));
     }
     s.still_picture = r.flag()?;
@@ -1483,6 +1483,17 @@ mod tests {
         assert_eq!(av1c.config_obus, &[0x0a, 0x06]);
         assert!(parse_av1c(&[0x01, 0, 0, 0]).is_err(), "bad marker");
         assert!(parse_av1c(&[0x81, 0]).is_err(), "short");
+    }
+
+    /// Every backend shares this parser, so its message must not name one.
+    #[test]
+    fn other_profiles_are_out_of_scope_for_every_backend() {
+        // seq_profile = 1 in the top three bits.
+        let err = parse_sequence_header(&[0x20]).unwrap_err();
+        assert!(
+            matches!(err, OutOfScope(m) if m.contains("profile") && !m.contains("VAAPI")),
+            "{err:?}"
+        );
     }
 
     #[test]
