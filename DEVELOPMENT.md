@@ -89,9 +89,20 @@ the new version.
 2. The `release-plz-pr` job opens or updates the **Release PR** ("chore: release vX.Y.Z"),
    which bumps `[workspace.package] version` and updates `CHANGELOG.md`. It then starts CI
    on that branch, because GitHub starts none for a branch pushed with the default token.
-3. Check that CI passed on the Release PR's head commit, especially **Package (all
-   publishable crates)**, then merge it.
-4. The `release-plz-release` job publishes the crates in dependency order, pushes the
+3. Update the gallery's lockfile on the Release PR's branch. `examples/gallery` is outside
+   the workspace, so release-plz leaves its `Cargo.lock` on the old crate versions, and the
+   **Gallery** jobs fail until it is updated:
+
+   ```sh
+   cargo update --workspace --manifest-path examples/gallery/Cargo.toml
+   git commit -m "chore(gallery): update the lockfile for the release" examples/gallery/Cargo.lock
+   git push
+   ```
+
+   Do this last, because the next push to `master` makes release-plz rebuild the Release PR.
+4. Check that CI passed on the Release PR's head commit, especially **Package (all
+   publishable crates)** and **Gallery**, then merge it.
+5. The `release-plz-release` job publishes the crates in dependency order, pushes the
    `vX.Y.Z` tag, and creates the GitHub release.
 
 The Package job runs `cargo publish --workspace --dry-run`: it packages every crate and

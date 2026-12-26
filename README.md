@@ -29,6 +29,25 @@ The key priorities in order are:
 
 <!-- TODO: Add docs on the specific features, etc. on the docs.rs page -->
 
+### Seeing it work
+
+`crates/rawshift-image/examples/` holds small CLI examples (decode, encode,
+develop a RAW, dump metadata, inspect an AVIF/HEIC container).
+
+For an end-to-end view there is a GUI, [`examples/gallery`](examples/gallery):
+pick images and each is decoded, re-encoded through every selected output
+format with adjustable settings, written to the temp directory, decoded
+back, and shown side by side against the source with PSNR / max-delta /
+bit-exact verdicts. It also reports which hardware decode backend is active.
+
+```sh
+mise run gallery                          # the window
+mise run gallery:headless path/to/*.jpg   # the same matrix, no window
+```
+
+It is a standalone package outside the workspace and is never published. Its
+README explains why.
+
 ## Format Support
 
 Rawshift targets both still image and video formats. Image decoding is the
@@ -140,7 +159,7 @@ The minimum supported Rust version (MSRV) tracks the minimum required by our ups
 rawshift consumes the published [gamut](https://github.com/visualcommons/gamut) crates for image primitives, color, metadata, container parsing, and codecs. Their versions are managed centrally in the workspace `Cargo.toml`; git dependencies are not permitted because they prevent publishing rawshift. See [AGENTS.md](AGENTS.md) for the upstream-first policy that governs when rawshift may change in response to a gamut gap.
 
 > [!NOTE]
-> **Temporarily, gamut comes from git.** The `[patch.crates-io]` block in `Cargo.toml` replaces the published crates with one pinned gamut commit, so that rawshift can use gamut changes before they are published. rawshift cannot be released while it is there. To undo it, wait until gamut has published what rawshift uses, raise the version requirements to those releases, delete the block, and run `cargo update`. In `mise.toml`, `check:publish` then builds each package again on its own.
+> **Temporarily, gamut comes from git.** The `[patch.crates-io]` block in `Cargo.toml` replaces the published crates with one pinned gamut commit, so that rawshift can use gamut changes before they are published. rawshift cannot be released while it is there. To undo it, wait until gamut has published what rawshift uses, raise the version requirements to those releases, delete the block here and in `examples/gallery/Cargo.toml`, and run `cargo update` in both. In `mise.toml`, `check:publish` then builds each package again on its own.
 
 ### Updating gamut dependencies
 

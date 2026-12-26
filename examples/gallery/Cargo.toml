@@ -1,0 +1,97 @@
+# Standalone package — deliberately outside the rawshift workspace.
+#
+# This keeps iced, wgpu, and winit out of the workspace's lockfile and out of every
+# `--workspace` build.
+[workspace]
+
+[package]
+name = "rawshift-gallery"
+description = "Colour-managed decode/encode round-trip gallery — a demonstration GUI for rawshift."
+version = "0.1.1"
+edition = "2024"
+# Not MSRV-bound: this crate is never published and is excluded from the MSRV
+# job. CI builds it on the toolchain in rust-toolchain.toml.
+rust-version = "1.92.0"
+license = "MPL-2.0"
+repository = "https://github.com/visualcommons/rawshift"
+homepage = "https://github.com/visualcommons/rawshift"
+publish = false
+
+[dependencies]
+rawshift-image = { path = "../../crates/rawshift-image", features = [
+    "full",
+    "experimental",
+] }
+rawshift-core = { path = "../../crates/rawshift-core" }
+rawshift-hwdec = { path = "../../crates/rawshift-hwdec", features = ["hw"] }
+
+# gamut-cmm is the ICC colour-management module, and the only way to apply an ICC
+# transform to pixels: gamut-icc parses and serialises profiles but does not
+# transform. It shares gamut-icc's types with rawshift's own tree.
+gamut-cmm = "0.2.0"
+gamut-icc = "3.0.0"
+
+# `image-without-codecs` gives the image widget without the `image` crate's
+# decoders — the gallery feeds it rawshift's own buffers, so pulling a second
+# set of codecs in would be both wasteful and dishonest about what decoded the
+# picture. `tokio` selects iced's futures executor.
+# `x11` and `wayland` are not optional extras on Linux — they are the only
+# windowing backends there, and `default-features = false` drops both. They
+# also select `winit/wayland-dlopen`, which loads libwayland at runtime instead
+# of linking it, so neither a Linux build nor a Linux user needs
+# libwayland-dev. Without them the build reaches `wayland-sys`, whose build
+# script demands `wayland-client` through pkg-config, and fails.
+iced = { version = "0.14", default-features = false, features = [
+    "wgpu",
+    "tiny-skia",
+    "image-without-codecs",
+    "advanced",
+    "tokio",
+    "x11",
+    "wayland",
+] }
+# default-features = false to drop rfd's default `async-std`: it would pull a
+# second async runtime alongside iced's tokio for no benefit. `xdg-portal` is
+# rfd's own default Linux backend and, unlike its `gtk3` alternative, needs no
+# system development packages — so the Linux CI job installs nothing for it.
+rfd = { version = "0.15", default-features = false, features = [
+    "xdg-portal",
+    "tokio",
+] }
+tokio = { version = "1.50", features = ["rt-multi-thread"] }
+
+rayon = "1.11.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4.5", features = ["derive"] }
+
+# TEMPORARY: the same block as in the workspace `Cargo.toml`, which does not reach a
+# package outside the workspace, plus gamut-cmm. Change both together, and remove both
+# together. See "Upstream dependency: gamut" in the repository's README.md.
+[patch.crates-io]
+gamut-av1       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-avif      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-bitstream = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-cmm       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-codec-abi = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-color     = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-core      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-deflate   = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-dng       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-dsp       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-exif      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-heic      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-heif      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-icc       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-ifd       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-iptc      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-isobmff   = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-jpeg      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-jxl       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-jxl-sys   = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-metadata  = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-png       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-riff      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-tiff      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-webp      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-xmp       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
