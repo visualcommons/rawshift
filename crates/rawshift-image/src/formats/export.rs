@@ -307,6 +307,25 @@ pub struct WebpEncodeConfig {
     /// Lossy quality, clamped to `0..=100` by gamut-webp; ignored in lossless
     /// mode. Higher is better quality and generally larger. Default: `75`.
     pub quality: u8,
+    /// Search effort, `0` (fastest) ..= `6` (slowest, smallest files); maps onto
+    /// gamut-webp's effort levels, which are libwebp's `method`. Anything else
+    /// is an encode error. Default: `0` in both modes.
+    ///
+    /// **Lossy.** Only `0` encodes every image. The other levels write prediction
+    /// modes into a part of the file that holds at most 512 KiB, and fail with
+    /// [`EncodeError::Encoding`](crate::error::EncodeError::Encoding) when a large,
+    /// detailed image does not fit. A 26-megapixel photograph can fail at every
+    /// level from `1` to `6`, and at `1` to `3` even at quality 75. Photographs of
+    /// up to 14 megapixels encoded at each level tried, `0` to `4`. For those, `4`
+    /// writes files about 40% smaller than `0` at a similar quality, in about four
+    /// times the time.
+    ///
+    /// **Lossless.** The pixels are exact at every level, and no size limit
+    /// applies. On photographs, `4` saves less than 1% over `0` and takes more than
+    /// ten times as long. Images with flat or repeating content can gain more.
+    ///
+    /// `docs/BENCHMARKS.md` in the repository has the measurements.
+    pub effort: u8,
 }
 
 impl WebpEncodeConfig {
@@ -316,6 +335,7 @@ impl WebpEncodeConfig {
             common: CommonEncodeOptions::default(),
             mode: WebPMode::Lossy,
             quality: 75,
+            effort: 0,
         }
     }
 

@@ -402,9 +402,15 @@ fn encode_webp(
 ) -> RawResult<EncodedImage> {
     use crate::metadata::exif::ExifBuilder;
     use gamut_core::{Dimensions, ImageRef, Rgb8};
-    use gamut_webp::WebpEncoder;
+    use gamut_webp::{Effort, WebpEncoder};
 
     check_8bit_backend(cfg.common.bit_depth, "WebP")?;
+    let effort = Effort::from_level(cfg.effort).ok_or_else(|| {
+        RawError::Encode(EncodeError::Encoding {
+            format: "WebP",
+            message: format!("invalid WebP effort level {} (expected 0..=6)", cfg.effort),
+        })
+    })?;
 
     let data_8bit = pack_rgb8(image);
     let m = &cfg.common.metadata;
@@ -428,7 +434,8 @@ fn encode_webp(
     let mut encoder = match cfg.mode {
         WebPMode::Lossless => WebpEncoder::lossless(),
         WebPMode::Lossy => WebpEncoder::lossy(cfg.quality),
-    };
+    }
+    .with_effort(effort);
     if let Some(exif) = blocks.exif.as_deref() {
         encoder = encoder.with_exif(exif);
     }

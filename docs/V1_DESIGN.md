@@ -103,7 +103,7 @@ rawshift-owned mirrors of committed gamut knobs; see the tables below.
 | --- | --- |
 | `Png` | `common`, `compression` (Default), `filter` (MinSumAbs), `auto_reduce` (false) |
 | `Jpeg` | `common`, `quality: u8` (90), `subsampling` (4:2:0), `progressive` (false), `restart_interval: u16` (0), `density` (1:1 aspect ratio) |
-| `WebP` | `common`, `mode` (Lossy), `quality: u8` (75, lossy only) |
+| `WebP` | `common`, `mode` (Lossy), `quality: u8` (75, lossy only), `effort: u8` (0) |
 | `Avif` | `common`, `lossless: bool` (true), `quality: u8` (80, lossy only); `common.bit_depth` of `Ten` or `Twelve` codes that depth, `Eight` and `Sixteen` code 8 bits |
 | `Jxl` | `common`, `lossless: bool` (true), `distance: f32` (1.0), `effort: u8` (7), `use_container` (false), `coded_bit_depth` (None) |
 | `Tiff` | `common`, `compression` (Deflate; or `Lzw`, `PackBits`, `None`) |

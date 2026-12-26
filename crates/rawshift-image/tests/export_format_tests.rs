@@ -486,6 +486,62 @@ mod webp_tests {
             low.len()
         );
     }
+
+    #[test]
+    fn test_webp_effort_reaches_the_encoder() {
+        let data: Vec<u16> = (0..128u32 * 128 * 3)
+            .map(|i| ((i / 3 % 128 * 300) + (i * 997 % 4096)) as u16)
+            .collect();
+        let img = RgbImage::new(128, 128, data).expect("valid RGB buffer");
+        let encode = |mode, effort| {
+            let opts = EncodeOptions::WebP(WebpEncodeConfig {
+                mode,
+                effort,
+                ..webp(false, false, false)
+            });
+            encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &opts)
+        };
+
+        for mode in [WebPMode::Lossy, WebPMode::Lossless] {
+            let fastest = encode(mode, 0).expect("effort 0");
+            let slowest = encode(mode, 6).expect("effort 6");
+            assert!(
+                slowest.len() < fastest.len(),
+                "{mode:?}: effort 6 ({}) should be smaller than effort 0 ({})",
+                slowest.len(),
+                fastest.len()
+            );
+
+            let error = encode(mode, 7).expect_err("effort 7 is out of range");
+            assert!(error.to_string().contains("effort level 7"), "{error}");
+        }
+    }
+
+    /// At every effort but 0, this frame overflows the 19-bit size field of VP8's
+    /// control partition.
+    #[test]
+    fn test_webp_large_detailed_frame_at_high_quality() {
+        let (width, height) = (6000, 4000);
+        let mut state = 1u32;
+        let data: Vec<u16> = (0..width * height * 3)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 16) as u16
+            })
+            .collect();
+        let img = RgbImage::new(width, height, data).expect("valid RGB buffer");
+        let opts = EncodeOptions::WebP(WebpEncodeConfig {
+            quality: 95,
+            ..webp(false, false, false)
+        });
+        let encoded = encode_rgb_image_to_vec(&img, &ImageMetadata::default(), &opts)
+            .expect("the default effort encodes a frame of any size and detail");
+
+        let info = rawshift_image::formats::probe_standard_image(&encoded).expect("probe WebP");
+        assert_eq!((info.size.width(), info.size.height()), (width, height));
+    }
 }
 
 // ============================================================================
@@ -1251,6 +1307,8 @@ mod encode_options_tests {
     fn test_webp_config_defaults() {
         let cfg = WebpEncodeConfig::default();
         assert_eq!(cfg.mode, WebPMode::Lossy, "WebP default mode is Lossy");
+        assert_eq!(cfg.effort, 0);
+        assert_eq!(WebpEncodeConfig::lossless().effort, 0);
         assert_eq!(cfg.quality, 75);
     }
 
