@@ -1414,6 +1414,22 @@ mod in_memory_tests {
                     ..Default::default()
                 }),
             ),
+            #[cfg(all(feature = "tiff-encode", feature = "tiff-decode"))]
+            (
+                StandardFormat::Tiff,
+                EncodeOptions::Tiff(rawshift_image::formats::export::TiffEncodeConfig {
+                    common: common(false, embed_icc, false),
+                    ..Default::default()
+                }),
+            ),
+            #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
+            (
+                StandardFormat::Jxl,
+                EncodeOptions::Jxl(rawshift_image::formats::export::JxlEncodeConfig {
+                    common: common(false, embed_icc, false),
+                    ..Default::default()
+                }),
+            ),
         ]
     }
 
@@ -1440,29 +1456,40 @@ mod in_memory_tests {
         (decoded, embedded)
     }
 
-    /// Adobe RGB (1998): D50-adapted colorants and a gamma of 2.2. It has no
-    /// CICP expression.
-    fn adobe_rgb_profile() -> Vec<u8> {
+    /// A matrix profile: D50-adapted colorants, and one gamma per channel as
+    /// `u8Fixed8`.
+    fn matrix_profile([red, green, blue]: [[f64; 3]; 3], gammas: [u16; 3]) -> Vec<u8> {
         use gamut_icc::{
             ColorSpace, Curve, DeviceClass, IccProfile, ProfileHeader, Signature, Tag, TagData,
             U8Fixed8, XyzNumber,
         };
         let xyz = |v: [f64; 3]| TagData::Xyz(vec![XyzNumber::from_f64(v)]);
-        let trc = TagData::Curve(Curve::Gamma(U8Fixed8(0x0233)));
+        let [red_trc, green_trc, blue_trc] =
+            gammas.map(|gamma| TagData::Curve(Curve::Gamma(U8Fixed8(gamma))));
         IccProfile {
             header: ProfileHeader::new(DeviceClass::Display, ColorSpace::Rgb),
             tags: vec![
                 Tag::new(Signature(*b"wtpt"), xyz([0.964_2, 1.0, 0.824_9])),
-                Tag::new(Signature(*b"rXYZ"), xyz([0.609_74, 0.311_11, 0.019_47])),
-                Tag::new(Signature(*b"gXYZ"), xyz([0.205_28, 0.625_67, 0.060_87])),
-                Tag::new(Signature(*b"bXYZ"), xyz([0.149_19, 0.063_22, 0.744_57])),
-                Tag::new(Signature(*b"rTRC"), trc.clone()),
-                Tag::new(Signature(*b"gTRC"), trc.clone()),
-                Tag::new(Signature(*b"bTRC"), trc),
+                Tag::new(Signature(*b"rXYZ"), xyz(red)),
+                Tag::new(Signature(*b"gXYZ"), xyz(green)),
+                Tag::new(Signature(*b"bXYZ"), xyz(blue)),
+                Tag::new(Signature(*b"rTRC"), red_trc),
+                Tag::new(Signature(*b"gTRC"), green_trc),
+                Tag::new(Signature(*b"bTRC"), blue_trc),
             ],
         }
         .to_bytes()
-        .expect("Adobe RGB fixture serialises")
+        .expect("matrix profile serialises")
+    }
+
+    /// Adobe RGB (1998), with a gamma of 2.2. It has no CICP expression.
+    fn adobe_rgb_profile() -> Vec<u8> {
+        let colorants = [
+            [0.609_74, 0.311_11, 0.019_47],
+            [0.205_28, 0.625_67, 0.060_87],
+            [0.149_19, 0.063_22, 0.744_57],
+        ];
+        matrix_profile(colorants, [0x0233; 3])
     }
 
     fn display_p3_profile() -> Vec<u8> {
@@ -1519,7 +1546,8 @@ mod in_memory_tests {
     }
 
     /// Code points are the container's own field, not an embedded profile, and
-    /// stand in for a source profile that is not embedded.
+    /// stand in for a source profile that is not embedded. JPEG XL has no field for
+    /// Display P3 that gamut-jxl writes, so there they become a profile.
     #[test]
     fn code_points_are_written_without_icc_embedding() {
         let p3 = display_p3_profile();
@@ -1527,16 +1555,20 @@ mod in_memory_tests {
             for format in colour_formats(false) {
                 let (tag, embedded) = round_trip_colour(ColorDescription::DISPLAY_P3, icc, &format);
                 let expected = match format.0 {
-                    StandardFormat::Png | StandardFormat::Avif => ColorDescription::DISPLAY_P3,
+                    StandardFormat::Png | StandardFormat::Avif | StandardFormat::Jxl => {
+                        ColorDescription::DISPLAY_P3
+                    }
                     _ => ColorDescription::SRGB,
                 };
                 assert_eq!(tag, expected, "{}", format.0);
-                assert_eq!(embedded, None, "{}", format.0);
+                let is_jxl = format.0 == StandardFormat::Jxl;
+                assert_eq!(embedded.is_some(), is_jxl, "{}", format.0);
             }
         }
     }
 
-    /// No ICC profile expresses HLG, so JPEG and WebP cannot declare it.
+    /// No ICC profile expresses HLG, so JPEG, WebP, and TIFF cannot declare it.
+    /// JPEG XL does, in a structured encoding that gamut-jxl does not read back.
     #[test]
     fn hlg_is_declared_only_where_code_points_are() {
         let hlg = ColorDescription::from_code_points(9, 18).unwrap();
@@ -1544,6 +1576,7 @@ mod in_memory_tests {
             let (tag, embedded) = round_trip_colour(hlg, None, &format);
             let expected = match format.0 {
                 StandardFormat::Png | StandardFormat::Avif => hlg,
+                StandardFormat::Jxl => ColorDescription::UNSPECIFIED,
                 _ => ColorDescription::SRGB,
             };
             assert_eq!(tag, expected, "{}", format.0);
@@ -1555,7 +1588,7 @@ mod in_memory_tests {
     #[test]
     fn leaf_encoders_declare_the_colour_space() {
         use rawshift_image_core::{ImageDecoder, ImageEncoder};
-        fn check<F>(name: &str)
+        fn check<F>(format: StandardFormat)
         where
             F: ImageEncoder<Options = (), Input = RgbImage> + ImageDecoder<Output = RgbImage>,
         {
@@ -1565,11 +1598,92 @@ mod in_memory_tests {
                 |metadata: &ImageMetadata| F::encode_to_vec(&image, metadata, &()).unwrap();
             let bytes = encode(&ImageMetadata::default());
             let decoded = <F as ImageDecoder>::decode(&bytes, &Default::default()).unwrap();
-            assert_eq!(decoded.color(), ColorDescription::DISPLAY_P3, "{name}");
+            assert_eq!(decoded.color(), ColorDescription::DISPLAY_P3, "{format}");
+
+            image.set_color(ColorDescription::UNSPECIFIED);
+            let source = ImageMetadata {
+                icc_profile: Some(adobe_rgb_profile()),
+                ..ImageMetadata::default()
+            };
+            let bytes = F::encode_to_vec(&image, &source, &()).unwrap();
+            let decoded = <F as ImageDecoder>::decode(&bytes, &Default::default()).unwrap();
+            assert_eq!(decoded.color(), ColorDescription::UNSPECIFIED, "{format}");
+            let embedded = read_standard_image_metadata(&bytes, format).icc_profile;
+            assert!(embedded == source.icc_profile, "{format}: profile");
         }
-        check::<rawshift_image_png::Png>("PNG");
-        check::<rawshift_image_jpeg::Jpeg>("JPEG");
-        check::<rawshift_image_webp::WebP>("WebP");
+        check::<rawshift_image_png::Png>(StandardFormat::Png);
+        check::<rawshift_image_jpeg::Jpeg>(StandardFormat::Jpeg);
+        check::<rawshift_image_webp::WebP>(StandardFormat::WebP);
+        #[cfg(all(feature = "avif-encode", feature = "avif-decode"))]
+        check::<rawshift_image_avif::Avif>(StandardFormat::Avif);
+        #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
+        check::<rawshift_image_jxl::Jxl>(StandardFormat::Jxl);
+    }
+
+    /// Encodes one colour as a lossy JPEG XL whose source has the profile `icc`.
+    /// Returns the file, checked to be tagged `color`, and its centre pixel.
+    #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
+    fn lossy_jxl(pixel: [u16; 3], icc: Vec<u8>, color: ColorDescription) -> (Vec<u8>, [u16; 3]) {
+        let mut image = RgbImage::new(64, 64, pixel.repeat(64 * 64)).unwrap();
+        image.set_color(ColorDescription::UNSPECIFIED);
+        let metadata = ImageMetadata {
+            icc_profile: Some(icc),
+            ..ImageMetadata::default()
+        };
+        let options = EncodeOptions::Jxl(rawshift_image::formats::export::JxlEncodeConfig {
+            common: common(false, true, false),
+            lossless: false,
+            ..Default::default()
+        });
+        let bytes = encode_rgb_image_to_vec(&image, &metadata, &options).unwrap();
+        let decoded = decode_standard_image(&bytes, StandardFormat::Jxl).unwrap();
+        assert_eq!(decoded.color(), color);
+        assert_eq!(probe_standard_image(&bytes).unwrap().color_space, color);
+        let read = read_standard_image_metadata(&bytes, StandardFormat::Jxl);
+        assert_eq!(read.icc_profile, None);
+        let centre = (32 * 64 + 32) * 3;
+        (
+            bytes,
+            decoded.data()[centre..centre + 3].try_into().unwrap(),
+        )
+    }
+
+    /// A lossy JPEG XL that holds a profile decodes to sRGB samples, not to samples
+    /// in the profile's space, so neither the tag nor the metadata may claim it.
+    #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
+    #[test]
+    fn a_lossy_jxl_with_a_profile_decodes_to_srgb() {
+        let pixel = [40_000, 25_000, 20_000];
+        // Display P3 colorants. libjxl keeps the profile because no structured
+        // encoding has a different curve for each channel.
+        let colorants = [
+            [0.515_12, 0.241_20, -0.001_05],
+            [0.291_98, 0.692_25, 0.041_89],
+            [0.157_10, 0.066_57, 0.784_07],
+        ];
+        let icc = matrix_profile(colorants, [0x0180, 0x0200, 0x0280]);
+        let (bytes, got) = lossy_jxl(pixel, icc, ColorDescription::SRGB);
+        assert!(jxl_has_icc(&bytes));
+
+        let linear = [(pixel[0], 1.5), (pixel[1], 2.0), (pixel[2], 2.5)]
+            .map(|(v, gamma)| ((f64::from(v) / 65535.0).powf(gamma) * 65535.0).round() as u16);
+        let mut expected = RgbImage::new(1, 1, linear.to_vec()).unwrap();
+        expected.set_color(ColorDescription::from_code_points(12, 8).unwrap());
+        rawshift_image::transforms::color::convert_to_srgb(&mut expected).unwrap();
+        let expected = expected.data();
+        assert!(max_difference(expected, &pixel) > 2000, "{expected:?}");
+        assert!(max_difference(expected, &got) < 700, "{expected:?} {got:?}");
+    }
+
+    /// In a lossy file, libjxl replaces a profile that a structured encoding
+    /// expresses. The samples decode to that space, which gamut-jxl does not name.
+    #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
+    #[test]
+    fn a_lossy_jxl_with_a_structured_encoding_is_unspecified() {
+        let pixel = [40_000, 25_000, 20_000];
+        let (bytes, got) = lossy_jxl(pixel, display_p3_profile(), ColorDescription::UNSPECIFIED);
+        assert!(!jxl_has_icc(&bytes));
+        assert!(max_difference(&got, &pixel) < 700, "{got:?}");
     }
 
     #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
