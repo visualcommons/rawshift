@@ -10,11 +10,12 @@
 //! Per `PRINCIPLES.md`, **all** platform FFI for hardware decode lives in this
 //! crate and nowhere else: `#![deny(unsafe_op_in_unsafe_fn)]`, every public
 //! item is safe, and every `unsafe` block documents its invariants inside the
-//! platform backend module that owns it. The **VAAPI backend** (linux-gnu,
-//! dlopen'd libva — see the `vaapi` module) is implemented; VideoToolbox and
-//! MediaCodec land as separate issues. On targets/builds with no backend
-//! every entry point reports "no decoder" — [`decoder`] returns `None`,
-//! [`backend`] returns `None`, and [`available_codecs`] is empty.
+//! platform backend module that owns it. The **VideoToolbox backend**
+//! (macOS/iOS, linked system frameworks, hardware first) and the **VAAPI
+//! backend** (linux-gnu, dlopen'd libva) are implemented; MediaCodec lands as
+//! a separate issue. On targets/builds with no backend every entry point
+//! reports "no decoder" — [`decoder`] returns `None`, [`backend`] returns
+//! `None`, and [`available_codecs`] is empty.
 //!
 //! On NVIDIA GPUs the VAAPI backend works through the maintained
 //! [`nvidia-vaapi-driver`](https://github.com/elFarto/nvidia-vaapi-driver)
@@ -47,6 +48,19 @@
 //! [`docs/SUPPORT.md`]: https://github.com/visualcommons/rawshift/blob/master/docs/SUPPORT.md
 
 #![deny(unsafe_op_in_unsafe_fn)]
+
+#[cfg(any(
+    hwdec_backend = "vaapi",
+    hwdec_backend = "videotoolbox",
+    hwdec_backend = "mediacodec",
+    test
+))]
+mod bitstream;
+
+// The VideoToolbox platform backend: compiled only when build.rs selected it
+// (`videotoolbox` explicit flag, or `hw` on a macOS/iOS target).
+#[cfg(hwdec_backend = "videotoolbox")]
+mod videotoolbox;
 
 // The VAAPI platform backend: compiled only when build.rs selected it
 // (`vaapi` explicit flag, or `hw` on a linux-gnu target).
@@ -693,19 +707,29 @@ pub trait HwVideoDecoder: Send {
 /// Returns a decoder for `codec`, or `None` when no compiled-in backend can
 /// decode it at runtime.
 ///
+/// With the VideoToolbox backend compiled in (`videotoolbox`, or `hw` on
+/// macOS/iOS), this answers from `VTIsHardwareDecodeSupported` — so AV1 is
+/// reported only on hardware that actually has an AV1 decode block (M3 /
+/// A17 Pro and later), while HEVC keeps working on older machines.
+///
 /// With the VAAPI backend compiled in (`vaapi`, or `hw` on linux-gnu), this
 /// dlopens libva on first use and answers from the driver's actual
 /// profile/entrypoint list; missing libraries, render nodes, or driver
 /// support all degrade to `None` (never a link or startup failure).
-/// VideoToolbox and MediaCodec land as separate issues; without a backend
-/// this returns `None` everywhere.
+///
+/// MediaCodec lands as a separate issue; without a backend this returns
+/// `None` everywhere.
 #[must_use]
 pub fn decoder(codec: HwCodec) -> Option<Box<dyn HwStillDecoder>> {
+    #[cfg(hwdec_backend = "videotoolbox")]
+    {
+        videotoolbox::decoder(codec)
+    }
     #[cfg(hwdec_backend = "vaapi")]
     {
         vaapi::decoder(codec)
     }
-    #[cfg(not(hwdec_backend = "vaapi"))]
+    #[cfg(not(any(hwdec_backend = "videotoolbox", hwdec_backend = "vaapi")))]
     {
         let _ = codec;
         None
@@ -725,8 +749,9 @@ pub fn decoder(codec: HwCodec) -> Option<Box<dyn HwStillDecoder>> {
 ///
 /// # Errors
 ///
-/// [`HwDecodeError::Unavailable`] when no backend is compiled in or the driver
-/// cannot decode the stream's profile, and [`HwDecodeError::Decode`] when the
+/// [`HwDecodeError::Unavailable`] when no backend with a sequence path is
+/// compiled in (only VAAPI has one so far) or the driver cannot decode the
+/// stream's profile, and [`HwDecodeError::Decode`] when the
 /// configuration record is malformed or out of scope.
 pub fn video_decoder(config: VideoConfig<'_>) -> Result<Box<dyn HwVideoDecoder>, HwDecodeError> {
     #[cfg(hwdec_backend = "vaapi")]
@@ -737,15 +762,15 @@ pub fn video_decoder(config: VideoConfig<'_>) -> Result<Box<dyn HwVideoDecoder>,
     {
         Err(HwDecodeError::Unavailable {
             codec: config.codec(),
-            reason: "no hardware decode backend is compiled in for this target".to_string(),
+            reason: "this build has no hardware backend that decodes video sequences".to_string(),
         })
     }
 }
 
 /// The codecs [`video_decoder`] can open a session for on this machine.
 ///
-/// Empty when no backend is compiled in, or when the runtime probe finds no
-/// usable driver — never a link or startup failure.
+/// Empty when no backend with a sequence path is compiled in (only VAAPI has
+/// one so far), or when the runtime probe finds no usable driver — never a link or startup failure.
 #[must_use]
 pub fn available_video_codecs() -> &'static [HwCodec] {
     #[cfg(hwdec_backend = "vaapi")]
@@ -761,32 +786,42 @@ pub fn available_video_codecs() -> &'static [HwCodec] {
 /// The platform backend compiled into this build and usable at runtime, or
 /// `None`.
 ///
-/// Reports `Some` only when the runtime probe succeeds (e.g. VAAPI's dlopen
+/// Reports `Some` only when the runtime probe succeeds (e.g. VideoToolbox
+/// reporting hardware decode for at least one codec, or VAAPI's dlopen
 /// finding a driver with at least one supported codec at the VLD entry
 /// point).
 #[must_use]
 pub fn backend() -> Option<HwBackend> {
+    #[cfg(hwdec_backend = "videotoolbox")]
+    {
+        videotoolbox::backend()
+    }
     #[cfg(hwdec_backend = "vaapi")]
     {
         vaapi::backend()
     }
-    #[cfg(not(hwdec_backend = "vaapi"))]
+    #[cfg(not(any(hwdec_backend = "videotoolbox", hwdec_backend = "vaapi")))]
     {
         None
     }
 }
 
 /// The codecs [`decoder`] can currently return a decoder for, per the
-/// runtime probe (e.g. `vaQueryConfigProfiles` for VAAPI).
+/// runtime probe (`VTIsHardwareDecodeSupported` for VideoToolbox,
+/// `vaQueryConfigProfiles` for VAAPI).
 ///
 /// Empty when no backend is compiled in or usable.
 #[must_use]
 pub fn available_codecs() -> &'static [HwCodec] {
+    #[cfg(hwdec_backend = "videotoolbox")]
+    {
+        videotoolbox::available_codecs()
+    }
     #[cfg(hwdec_backend = "vaapi")]
     {
         vaapi::available_codecs()
     }
-    #[cfg(not(hwdec_backend = "vaapi"))]
+    #[cfg(not(any(hwdec_backend = "videotoolbox", hwdec_backend = "vaapi")))]
     {
         &[]
     }
@@ -798,14 +833,14 @@ mod tests {
 
     // ── stub behaviour (builds with no selected backend) ────────────────────
 
-    #[cfg(not(hwdec_backend = "vaapi"))]
+    #[cfg(not(any(hwdec_backend = "videotoolbox", hwdec_backend = "vaapi")))]
     #[test]
     fn stub_has_no_decoder_for_any_codec() {
         assert!(decoder(HwCodec::Hevc).is_none());
         assert!(decoder(HwCodec::Av1).is_none());
     }
 
-    #[cfg(not(hwdec_backend = "vaapi"))]
+    #[cfg(not(any(hwdec_backend = "videotoolbox", hwdec_backend = "vaapi")))]
     #[test]
     fn stub_reports_no_backend_and_no_codecs() {
         assert_eq!(backend(), None);
@@ -820,12 +855,26 @@ mod tests {
     fn discovery_entry_points_are_consistent() {
         let codecs = available_codecs();
         assert_eq!(backend().is_some(), !codecs.is_empty());
-        for codec in [HwCodec::Hevc, HwCodec::Av1] {
+        for codec in [HwCodec::Hevc, HwCodec::Av1, HwCodec::H264] {
             assert_eq!(
                 decoder(codec).is_some(),
                 codecs.contains(&codec),
                 "decoder({codec}) must match available_codecs()"
             );
+        }
+    }
+
+    /// VideoToolbox decodes stills but has no sequence path yet, so the
+    /// sequence seam must refuse on it exactly as on a build with no backend.
+    #[cfg(not(hwdec_backend = "vaapi"))]
+    #[test]
+    fn sequence_seam_is_unavailable_without_a_sequence_backend() {
+        assert!(available_video_codecs().is_empty());
+        for config in [VideoConfig::Hvcc(&[]), VideoConfig::Avcc(&[])] {
+            assert!(matches!(
+                video_decoder(config),
+                Err(HwDecodeError::Unavailable { codec, .. }) if codec == config.codec()
+            ));
         }
     }
 

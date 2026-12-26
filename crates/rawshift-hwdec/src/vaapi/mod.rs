@@ -38,10 +38,7 @@
 //! invariant. The bitstream parsers ([`bits`], [`hevc`], [`av1`]) are safe
 //! Rust.
 
-mod av1;
-mod bits;
-mod hevc;
-mod sys;
+pub(crate) mod sys;
 mod video;
 
 use std::ffi::c_int;
@@ -49,9 +46,10 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::sync::OnceLock;
 
+use crate::bitstream::{av1, bits, check_limits, decode_err, header_err, hevc, unavailable};
 use crate::{
-    CodecConfig, ColorRange, DecodeLimits, DecodedFrame, HwBackend, HwCodec, HwDecodeError,
-    HwStillDecoder, PixelFormat, Plane, StillDecodeRequest,
+    CodecConfig, ColorRange, DecodedFrame, HwBackend, HwCodec, HwDecodeError, HwStillDecoder,
+    PixelFormat, Plane, StillDecodeRequest,
 };
 
 // ── Public backend surface (called from lib.rs) ─────────────────────────────
@@ -356,69 +354,20 @@ impl HwStillDecoder for VaapiStillDecoder {
     }
 }
 
-/// Shorthand for a decode-stage failure.
-fn decode_err(codec: HwCodec, message: impl Into<String>) -> HwDecodeError {
-    HwDecodeError::Decode {
-        codec,
-        message: message.into(),
-    }
-}
-
-/// Shorthand for a stream this backend or its driver does not decode.
-fn unavailable(codec: HwCodec, reason: impl Into<String>) -> HwDecodeError {
-    HwDecodeError::Unavailable {
-        codec,
-        reason: reason.into(),
-    }
-}
-
-/// Lifts a header parser's error, keeping a stream outside the backend's scope
-/// apart from a malformed one.
-fn header_err(codec: HwCodec, error: bits::HeaderError) -> HwDecodeError {
-    match error {
-        bits::ParseError(message) => decode_err(codec, message),
-        bits::OutOfScope(reason) => unavailable(codec, reason),
-    }
-}
-
 /// The VA profile, surface format, and fourcc that decode `sps`.
 fn hevc_surface(sps: &hevc::Sps) -> bits::PResult<(sys::VAProfile, u32, u32)> {
-    if sps.chroma_format_idc > 1 {
-        return Err(bits::OutOfScope(
-            "HEVC 4:2:2/4:4:4 chroma is outside the still-picture scope (Main/Main10)",
-        ));
-    }
-    match sps.bit_depth_luma.max(sps.bit_depth_chroma) {
-        8 => Ok((
+    sps.require_main10()?;
+    Ok(match sps.bit_depth_luma.max(sps.bit_depth_chroma) {
+        8 => (
             sys::VA_PROFILE_HEVC_MAIN,
             sys::VA_RT_FORMAT_YUV420,
             sys::VA_FOURCC_NV12,
-        )),
-        9 | 10 => Ok((
+        ),
+        _ => (
             sys::VA_PROFILE_HEVC_MAIN10,
             sys::VA_RT_FORMAT_YUV420_10,
             sys::VA_FOURCC_P010,
-        )),
-        _ => Err(bits::OutOfScope(
-            "HEVC bit depth above 10 is outside the Main/Main10 scope",
-        )),
-    }
-}
-
-/// Refuses a picture whose bitstream states a size past the caller's `limits`,
-/// before any surface is allocated for it.
-fn check_limits(
-    codec: HwCodec,
-    limits: &DecodeLimits,
-    width: u32,
-    height: u32,
-) -> Result<(), HwDecodeError> {
-    if limits.admits_dimensions(width, height) {
-        return Ok(());
-    }
-    Err(HwDecodeError::LimitExceeded {
-        codec,
-        reason: format!("the {width}x{height} picture exceeds the configured decode limits"),
+        ),
     })
 }
 
@@ -1072,19 +1021,6 @@ mod tests {
         assert_eq!(plane.data, vec![0x11, 0x12, 0x21, 0x22]);
         assert_eq!(plane.stride, 2);
         assert!(copy_plane(&data, 1, 6, 1, 1, 2, 2).is_none(), "row overrun");
-    }
-
-    #[test]
-    fn oversized_pictures_are_refused_before_allocation() {
-        let limits = DecodeLimits::new().with_max_width(64).with_max_pixels(2048);
-        assert!(check_limits(HwCodec::Av1, &limits, 64, 32).is_ok());
-        for (width, height) in [(65, 1), (64, 33)] {
-            let err = check_limits(HwCodec::Hevc, &limits, width, height).unwrap_err();
-            assert!(
-                matches!(err, HwDecodeError::LimitExceeded { .. }),
-                "got: {err}"
-            );
-        }
     }
 
     /// A valid HEVC stream outside Main/Main10 has no decoder here; that must

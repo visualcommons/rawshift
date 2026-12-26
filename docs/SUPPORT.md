@@ -174,7 +174,8 @@ only.
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
 | Video containers | Unit tests. The tests against MP4, MOV, MKV, and WebM files generate them with `ffmpeg`, and skip where it is not installed. No camera file |
 | Video decode | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU |
-| VideoToolbox, MediaCodec | Not implemented yet ([#28](https://github.com/visualcommons/rawshift/issues/28), [#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |
+| VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits, error kinds, and session handling changed since were **not run on a device** |
+| MediaCodec | Not implemented yet ([#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |
 | C2PA | Placeholder stores. No store from a real signer |
 
 [#88](https://github.com/visualcommons/rawshift/issues/88) tracks camera files for the
