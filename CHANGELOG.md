@@ -506,6 +506,11 @@ hung off them:
 - Serialising empty/degenerate EXIF metadata no longer panics: gamut-exif
   emits a valid empty-IFD TIFF stream where little_exif panicked on this
   input.
+- HEIC files with the major brand `heix` (10-bit or 4:2:2, such as Sony's `.HIF`) or
+  `heim` are detected. A file with the major brand `mif1` is HEIC or AVIF according to
+  its compatible brands, where it was always taken for AVIF. HEIC is detected in a
+  build without `heic-decode` too: it can be probed, and decoding it is
+  `RawError::Unsupported`.
 - `CFAPattern` is now also accepted from UNDEFINED-typed IFD fields
   (previously BYTE only, silently defaulting to RGGB).
 

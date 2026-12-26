@@ -29,11 +29,46 @@ pub struct Avif;
 
 impl rawshift_image_core::FormatSniffer for Avif {
     const FORMAT: rawshift_image_core::FormatId = rawshift_image_core::FormatId::Avif;
+    /// `mif1` says only that a file is HEIF. Its compatible brands name the codec,
+    /// and a `mif1` file is taken for AVIF unless they name HEVC and not AV1.
     fn matches(data: &[u8]) -> bool {
-        data.len() >= 12
-            && &data[4..8] == b"ftyp"
-            && matches!(&data[8..12], b"avif" | b"avis" | b"mif1")
+        if data.len() < 12 || &data[4..8] != b"ftyp" {
+            return false;
+        }
+        match &data[8..12] {
+            b"mif1" => {
+                compatible_brands(data).any(is_avif_brand)
+                    || !compatible_brands(data).any(is_heic_brand)
+            }
+            major => is_avif_brand(major),
+        }
     }
+}
+
+fn is_avif_brand(brand: &[u8]) -> bool {
+    matches!(brand, b"avif" | b"avis")
+}
+
+/// The brands `rawshift-image-heic` accepts. The two lists must stay equal.
+fn is_heic_brand(brand: &[u8]) -> bool {
+    matches!(
+        brand,
+        b"heic" | b"heix" | b"heim" | b"heis" | b"hevc" | b"hevx"
+    )
+}
+
+/// The compatible brands of the `ftyp` box that `data` starts with, as far as
+/// `data` reaches.
+fn compatible_brands(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let size = data
+        .first_chunk()
+        .map_or(0, |size| u32::from_be_bytes(*size) as usize);
+    data.get(16..size.min(data.len()))
+        .unwrap_or_default()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(<[u8; 4]>::as_slice)
 }
 
 #[cfg(feature = "decode")]
@@ -156,5 +191,52 @@ mod tests {
         assert!(metadata.icc_profile.is_some());
         assert_eq!(metadata.camera.make, "RawshiftTest");
         assert_eq!(metadata.xmp, written.xmp);
+    }
+}
+
+#[cfg(test)]
+mod sniff_tests {
+    use super::*;
+    use rawshift_image_core::FormatSniffer;
+
+    fn ftyp(major: &[u8; 4], compatible: &[&[u8; 4]]) -> Vec<u8> {
+        let size = 16 + 4 * compatible.len() as u32;
+        let mut data = size.to_be_bytes().to_vec();
+        data.extend_from_slice(b"ftyp");
+        data.extend_from_slice(major);
+        data.extend_from_slice(&[0; 4]);
+        for brand in compatible {
+            data.extend_from_slice(*brand);
+        }
+        data
+    }
+
+    #[test]
+    fn matches_avif_major_brands() {
+        assert!(Avif::matches(&ftyp(b"avif", &[b"mif1", b"heic"])));
+        assert!(Avif::matches(&ftyp(b"avis", &[])));
+        assert!(!Avif::matches(&ftyp(b"heix", &[b"mif1", b"avif"])));
+    }
+
+    #[test]
+    fn mif1_is_avif_unless_only_hevc_is_named() {
+        assert!(Avif::matches(&ftyp(b"mif1", &[b"miaf", b"avif"])));
+        assert!(Avif::matches(&ftyp(b"mif1", &[b"heic", b"avif"])));
+        assert!(Avif::matches(&ftyp(b"mif1", &[b"miaf"])));
+        assert!(!Avif::matches(&ftyp(b"mif1", &[b"miaf", b"heic"])));
+        assert!(!Avif::matches(&ftyp(b"mif1", &[b"heix", b"mif1"])));
+    }
+
+    #[test]
+    fn brands_past_the_ftyp_box_or_the_data_are_not_read() {
+        let mut data = ftyp(b"mif1", &[b"miaf"]);
+        data.extend_from_slice(b"heic");
+        assert!(Avif::matches(&data));
+
+        let data = ftyp(b"mif1", &[b"miaf", b"heic"]);
+        for len in 12..data.len() {
+            assert!(Avif::matches(&data[..len]), "{len}");
+        }
+        assert!(!Avif::matches(&data[..11]));
     }
 }
