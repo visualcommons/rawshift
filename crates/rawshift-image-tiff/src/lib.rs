@@ -70,8 +70,9 @@ impl rawshift_image_core::FormatSniffer for Tiff {
     }
 }
 
-/// Decodes the first page. Colour is not managed: grey and palette pages expand
-/// to RGB, alpha is dropped, and CMYK is converted without an ink profile.
+/// Decodes the first page and tags it with the colour space its ICC profile
+/// describes (see [`probe_color`]). Colour is not managed: grey and palette pages
+/// expand to RGB, alpha is dropped, and CMYK is converted without an ink profile.
 ///
 /// The colour of an RGB page is divided by its fourth sample before that sample
 /// is dropped, unless `ExtraSamples` declares it unassociated alpha. As libtiff
@@ -109,7 +110,38 @@ impl rawshift_image_core::ImageDecoder for Tiff {
             let image: ImageBuf<Rgb16> = decoder.decode_image(data).map_err(decode_error)?;
             image.into_samples()
         };
-        RgbImage::new(info.width, info.height, samples)
+        RgbImage::with_color(info.width, info.height, samples, probe_color(data))
+    }
+}
+
+/// The colour space the first page's ICC profile describes, sRGB without one.
+///
+/// A CMYK page is sRGB whatever its profile says: the profile describes the inks,
+/// not the RGB that decoding makes from them.
+///
+/// Reads the directories; no pixels are decoded. Returns
+/// [`UNSPECIFIED`](rawshift_image_core::ColorDescription::UNSPECIFIED) for a file
+/// whose metadata cannot be read, which may still decode: gamut-tiff then reports
+/// no profile, not even one that is intact.
+#[cfg(feature = "decode")]
+#[must_use]
+pub fn probe_color(data: &[u8]) -> rawshift_image_core::ColorDescription {
+    use gamut_tiff::PhotometricInterpretation::Cmyk;
+    use rawshift_image_core::{ColorDescription, ContainerColor, resolve_color};
+
+    let decoder = gamut_tiff::TiffDecoder::new();
+    if decoder
+        .info(data)
+        .is_ok_and(|info| info.photometric == Cmyk)
+    {
+        return ColorDescription::SRGB;
+    }
+    match decoder.metadata(data) {
+        Ok(blocks) => resolve_color(ContainerColor {
+            cicp: None,
+            icc: blocks.icc.as_deref(),
+        }),
+        Err(_) => ColorDescription::UNSPECIFIED,
     }
 }
 
@@ -206,7 +238,16 @@ fn encode(
         blocks = blocks.with_exif(ExifBuilder::new(metadata).build());
     }
     if options.metadata.embed_icc {
-        blocks = blocks.with_icc(IccProfile::srgb().as_bytes().to_vec());
+        let srgb = IccProfile::srgb();
+        let color =
+            rawshift_image_core::declare_color(image.color(), metadata.icc_profile.as_deref());
+        match color.to_icc_profile(srgb.as_bytes()) {
+            Some(icc) => blocks = blocks.with_icc(icc.into_owned()),
+            None => tracing::warn!(
+                "No ICC profile expresses CICP {:?}; the TIFF declares no colour space",
+                image.color().code_points()
+            ),
+        }
     }
     if options.metadata.embed_xmp
         && let Some(packet) = &metadata.xmp
@@ -247,7 +288,7 @@ mod tests {
         Rgba8,
     };
     use gamut_tiff::{Compression, TiffEncoder};
-    use rawshift_image_core::ImageDecoder;
+    use rawshift_image_core::{ColorDescription, ImageDecoder};
 
     fn page<P: Pixel>(encoder: TiffEncoder, samples: &[P::Sample], width: u32) -> Vec<u8>
     where
@@ -380,6 +421,9 @@ mod tests {
                 (None, None, None),
                 "{tag}"
             );
+            // The page still decodes. Its profile is unknown, so sRGB is not claimed.
+            let image = Tiff::decode(&dangling, &TiffDecodeConfig::default()).unwrap();
+            assert_eq!(image.color(), ColorDescription::UNSPECIFIED, "{tag}");
         }
     }
 
@@ -396,6 +440,12 @@ mod tests {
             decode(&data),
             [[65535; 3], [0, 65535, 65535], [0; 3], [0; 3]].concat()
         );
+        // A profile on a CMYK page describes the inks, not the decoded RGB.
+        let encoder = TiffEncoder::new().with_icc_profile(&[7; 132]);
+        let data = page::<Cmyk8>(encoder, &inks.concat(), 4);
+        let image = Tiff::decode(&data, &TiffDecodeConfig::default()).unwrap();
+        assert_eq!(image.color(), ColorDescription::SRGB);
+
         // Both inks scale the light that paper reflects.
         assert_eq!(cmyk_to_rgb([51, 0, 0, 51]), [41942, 52428, 52428]);
     }

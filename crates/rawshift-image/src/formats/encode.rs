@@ -113,17 +113,6 @@ fn check_8bit_backend(bit_depth: BitDepth, format: &'static str) -> Result<(), E
     }
 }
 
-/// How to declare the colour space of `image`'s samples: with the source's ICC
-/// profile where it describes them, else with sRGB's profile or code points.
-#[cfg(any_standard_encode)]
-#[allow(dead_code)] // used by JPEG, WebP and AVIF only
-fn declared_color<'a>(
-    image: &RgbImage,
-    metadata: &'a ImageMetadata,
-) -> rawshift_image_core::DeclaredColor<'a> {
-    rawshift_image_core::declare_color(image.color(), metadata.icc_profile.as_deref())
-}
-
 /// The ICC profile to embed in a container that has no field for code points.
 ///
 /// `None`, with a warning, for code points that no profile expresses: the file
@@ -135,7 +124,9 @@ fn profile_to_embed(
     format: &'static str,
 ) -> Option<Vec<u8>> {
     let srgb = crate::metadata::icc::IccProfile::srgb();
-    let profile = declared_color(image, metadata).to_icc_profile(srgb.as_bytes());
+    let icc = metadata.icc_profile.as_deref();
+    let profile =
+        rawshift_image_core::declare_color(image.color(), icc).to_icc_profile(srgb.as_bytes());
     if profile.is_none() {
         tracing::warn!(
             "No ICC profile expresses CICP {:?}; the {format} declares no colour space",
@@ -394,13 +385,10 @@ fn encode_avif(
     metadata: &ImageMetadata,
     cfg: &super::export::AvifEncodeConfig,
 ) -> RawResult<Vec<u8>> {
-    use crate::core::ColorDescription;
     use crate::metadata::exif::ExifBuilder;
-    use crate::metadata::icc::IccProfile;
     use crate::metadata::xmp;
     use gamut_avif::AvifEncoder;
     use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8, Rgb16};
-    use rawshift_image_core::DeclaredColor;
 
     let encoding_error = |e: gamut_core::Error| {
         RawError::Encode(EncodeError::Encoding {
@@ -417,25 +405,15 @@ fn encode_avif(
     } else {
         AvifEncoder::lossy(cfg.quality)
     };
-    // Metadata is written by the encoder itself: the profile beside the `nclx`
-    // colour box, which decoders need to pick the YCbCr matrix, and EXIF and XMP
-    // as items describing the primary image. The `nclx` box is always there, so
-    // it must not contradict the profile: beside one with no CICP expression it
-    // says "unspecified".
-    let srgb = IccProfile::srgb();
-    let (code_points, profile) = match declared_color(image, metadata) {
-        DeclaredColor::Srgb => (ColorDescription::SRGB, Some(srgb.as_bytes())),
-        DeclaredColor::Profile(profile) => (image.color(), Some(profile)),
-        DeclaredColor::CodePoints(color) => (color, None),
-    };
-    encoder = encoder
-        .with_primaries(code_points.primaries)
-        .with_transfer(code_points.transfer);
-    if m.embed_icc
-        && let Some(profile) = profile
-    {
-        encoder = encoder.with_icc_profile(profile);
-    }
+    // Metadata is written by the encoder itself: the colour space as an `nclx` box
+    // with a profile beside it, and EXIF and XMP as items describing the primary
+    // image.
+    encoder = rawshift_image_avif::with_color(
+        encoder,
+        image.color(),
+        metadata.icc_profile.as_deref(),
+        m.embed_icc,
+    );
     if m.embed_exif {
         match ExifBuilder::new(metadata).build_bytes() {
             Ok(bytes) => encoder = encoder.with_exif(&bytes),
@@ -490,12 +468,8 @@ fn encode_jxl(
     cfg: &super::export::JxlEncodeConfig,
 ) -> RawResult<Vec<u8>> {
     use crate::metadata::exif::ExifBuilder;
-    use crate::metadata::icc::IccProfile;
     use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8, Rgb16};
-    use gamut_jxl::{
-        BitDepth as CodedBitDepth, ColorSpec, Container, Distance, Effort, JxlEncoder,
-    };
-    use rawshift_image_core::DeclaredColor;
+    use gamut_jxl::{BitDepth as CodedBitDepth, Container, Distance, Effort, JxlEncoder};
 
     let encoding_error = |e: gamut_core::Error| {
         RawError::Encode(EncodeError::Encoding {
@@ -530,36 +504,16 @@ fn encode_jxl(
 
     // Metadata is written by the encoder itself: EXIF and XMP become container
     // boxes (which forces ISO BMFF framing — gamut-jxl refuses metadata on a
-    // bare codestream), and the ICC profile is carried in the codestream's
-    // colour metadata rather than a sidecar box.
-    //
-    // That profile *is* the stream's colour encoding, and a stream without one
-    // says sRGB. Code points are therefore written whatever `embed_icc` says:
-    // as gamut-jxl's own constant where it has one, else as a profile. With it
-    // off, they also stand in for a source profile that describes them.
+    // bare codestream), and the colour space, whether profile or code points, is
+    // carried in the codestream's colour metadata rather than a sidecar box.
     let m = &cfg.common.metadata;
-    let srgb = IccProfile::srgb();
-    let source = metadata.icc_profile.as_deref().filter(|_| m.embed_icc);
-    let color = rawshift_image_core::declare_color(image.color(), source);
-    let constant = match color {
-        DeclaredColor::CodePoints(color) => match color.code_points() {
-            (1, 8) => Some(ColorSpec::LinearSrgb),
-            (9, 16) => Some(ColorSpec::Pq),
-            (9, 18) => Some(ColorSpec::Hlg),
-            _ => None,
-        },
-        _ => None,
-    };
-    if let Some(constant) = constant {
-        encoder = encoder.with_color(constant);
-    } else if m.embed_icc || matches!(color, DeclaredColor::CodePoints(_)) {
-        match color.to_icc_profile(srgb.as_bytes()) {
-            Some(icc) => encoder = encoder.with_icc_profile(&icc),
-            None => tracing::warn!(
-                "No ICC profile expresses CICP {:?}; the JXL declares sRGB",
-                image.color().code_points()
-            ),
-        }
+    let icc = metadata.icc_profile.as_deref();
+    match rawshift_image_jxl::with_color(&encoder, image.color(), icc, m.embed_icc) {
+        Some(declared) => encoder = declared,
+        None => tracing::warn!(
+            "No ICC profile expresses CICP {:?}; the JXL declares sRGB",
+            image.color().code_points()
+        ),
     }
     let mut needs_container = cfg.use_container;
     if m.embed_exif {
