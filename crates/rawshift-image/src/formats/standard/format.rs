@@ -102,7 +102,7 @@ impl StandardFormat {
         }
     }
 
-    /// Whether this format can be decoded to an [`RgbImage`].
+    /// Whether this format can be decoded to an [`RgbImage`](crate::core::RgbImage).
     pub fn supports_decode(self) -> bool {
         match self {
             #[cfg(feature = "gif-decode")]
@@ -129,7 +129,7 @@ impl StandardFormat {
         }
     }
 
-    /// Whether this format can be encoded from an [`RgbImage`].
+    /// Whether this format can be encoded from an [`RgbImage`](crate::core::RgbImage).
     pub fn supports_encode(self) -> bool {
         match self {
             #[cfg(feature = "png-encode")]
