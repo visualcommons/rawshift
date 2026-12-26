@@ -55,8 +55,8 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 - Slower: LZW TIFF decode (about 6 times), 8-bit Deflate and uncompressed TIFF
   decode (about 2 times), lossless WebP encode (about 1.6 times), lossless AVIF
   encode (about 1.5 times), and lossless WebP decode (about 1.3 times).
-- Conversion from linear sRGB to sRGB now uses every core. It takes half the time
-  with 12 threads and 2.8 times as long on one.
+- Conversion from linear sRGB to sRGB now uses every core, and is about 10 times faster
+  on one. The first one in a process takes about 0.8 ms more, to build a lookup table.
 
 **Not verified**
 

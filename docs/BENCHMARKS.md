@@ -103,8 +103,9 @@ What is slower, and why:
   default. It has since moved to effort 0, so the WebP encoding rows here no longer
   describe it: see [WebP effort](#webp-effort).
 - **Linear sRGB to sRGB** ([#133](https://github.com/visualcommons/rawshift/issues/133)).
-  The conversion now runs a matrix in double precision for every pixel, on every
-  core.
+  At `5dd94e0` the conversion ran a matrix in double precision for every pixel, on
+  every core. It has since moved to a lookup table, so this row no longer describes it:
+  see [Linear sRGB to sRGB](#linear-srgb-to-srgb).
 - **Lossless AVIF encoding and lossless WebP decoding.** Neither was investigated. The
   AVIF files are 13% smaller.
 
@@ -195,6 +196,33 @@ over effort 0 and effort 6 saved 0.9 to 3.2%. Whole, `_JIC7790` took 7.4 s at ef
 and 22.7 s at effort 1, for the same size. The synthetic image of the tables above gains
 more: 605758 bytes in 348 ms at effort 0, against 566362 in 6805 ms at 4. Before the
 upgrade it took 211 ms.
+
+### Linear sRGB to sRGB
+
+`convert_to_srgb` now looks up each sample of a linear sRGB image in a table of all
+65536 results. The output is the same as at `5dd94e0`.
+
+Measured on 2026-12-26 on the same machine, with other light work on it. A temporary
+program, not in the repository, converted a gradient with noise and took the median of
+101 conversions, or 11 at 4000×3000. Five rounds ran on one core and four with 12
+threads. **Before** is `cf33081`, **general path** is `eac8ce0`, which converts as
+`5dd94e0` does, and **table** is `eac8ce0` with the change for
+[#133](https://github.com/visualcommons/rawshift/issues/133). The ratio is table over
+before.
+
+| Image | Threads | Before | General path | Table | Ratio |
+|---|---:|---:|---:|---:|---:|
+| 16×16 | 1 | 0.0034 | 0.115 | 0.0004 | 0.12 (0.05–0.14) |
+| 160×120 | 1 | 0.271 | 0.941 | 0.032 | 0.12 (0.10–0.22) |
+| 320×240 | 1 | 1.09 | 3.21 | 0.110 | 0.10 (0.07–0.19) |
+| 1000×1000 | 1 | 14.4 | 40.8 | 1.40 | 0.09 (0.07–0.14) |
+| 4000×3000 | 1 | 188 | 573 | 17.9 | 0.10 (0.07–0.11) |
+| 1000×1000 | 12 | 15.1 | 6.87 | 0.548 | 0.04 (0.03–0.10) |
+| 4000×3000 | 12 | 184 | 71.8 | 4.09 | 0.02 (0.02–0.02) |
+
+The first conversion in a process also builds the table, which takes about 0.8 ms on
+one core. The medians leave that out. It makes a single conversion of an image below
+about 0.06 megapixels slower than before.
 
 ### Demosaicing: the border colour fixes
 

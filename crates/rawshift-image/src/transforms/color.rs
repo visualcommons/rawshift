@@ -7,6 +7,8 @@
 //! It re-exports the optimized primitives from [`crate::processing::color`] and
 //! provides the [`ColorSpaceTransform`] struct for bundled pipeline steps.
 
+use std::sync::LazyLock;
+
 use crate::core::RgbImage;
 use crate::error::{RawError, RawResult};
 
@@ -186,6 +188,19 @@ pub fn estimate_cct_from_as_shot_neutral(as_shot_neutral: [f64; 3]) -> ColorTemp
     (3000.0 + 9000.0 * rb).clamp(2000.0, 10000.0) as f32
 }
 
+/// The sRGB encoding of every 16-bit linear sample.
+///
+/// Built once per process, on first use: building it takes longer than converting
+/// a thumbnail with it.
+static LINEAR_TO_SRGB: LazyLock<Vec<u16>> = LazyLock::new(|| {
+    (0..=u16::MAX)
+        .map(|v| {
+            let linear = f64::from(v) / 65535.0;
+            (gamut_color::transfer::srgb_oetf(linear) * 65535.0).round() as u16
+        })
+        .collect()
+});
+
 /// Convert an [`RgbImage`] into sRGB-encoded color space, in place.
 ///
 /// Behaviour depends on the image's current [`ColorDescription`](crate::core::ColorDescription):
@@ -214,7 +229,16 @@ pub fn convert_to_srgb(image: &mut RgbImage) -> RawResult<()> {
     const TASK: usize = 3 * 4096;
 
     let color = image.color();
-    if color != ColorDescription::SRGB && color != ColorDescription::UNSPECIFIED {
+    if color == ColorDescription::LINEAR_SRGB {
+        // The primaries are already sRGB's, so there is no matrix to apply and each
+        // output sample depends on one input sample.
+        let encoded: &[u16] = &LINEAR_TO_SRGB;
+        image.data_mut().par_chunks_mut(TASK).for_each(|task| {
+            for sample in task {
+                *sample = encoded[usize::from(*sample)];
+            }
+        });
+    } else if color != ColorDescription::SRGB && color != ColorDescription::UNSPECIFIED {
         let transfer = rawshift_image_core::color_resolve::effective_transfer(color);
         let is_hdr = matches!(
             transfer,
@@ -278,6 +302,34 @@ mod convert_srgb_tests {
         convert_to_srgb(&mut img).expect("LinearSrgb conversion");
         assert_eq!(img.color(), ColorDescription::SRGB);
         assert!(img.data().iter().all(|&v| v > 32768));
+    }
+
+    /// The table must give what the general path, a matrix and then the curve in
+    /// double precision, gives for linear sRGB.
+    #[test]
+    fn linear_srgb_table_matches_the_general_path_for_every_input() {
+        use gamut_color::{linalg::matvec3, transfer::srgb_oetf};
+
+        // Each channel takes every value, and the channels of a pixel differ.
+        let source: Vec<u16> = (0..=u16::MAX)
+            .flat_map(|v| [v, u16::MAX - v, v ^ 0x5555])
+            .collect();
+        let color = ColorDescription::LINEAR_SRGB;
+        let matrix = linear_to_srgb_matrix(color.primaries).unwrap();
+        let expected: Vec<u16> = source
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|pixel| {
+                matvec3(&matrix, pixel.map(|v| f64::from(v) / 65535.0))
+                    .map(|v| (srgb_oetf(v.clamp(0.0, 1.0)) * 65535.0).round() as u16)
+            })
+            .collect();
+
+        let mut img = RgbImage::with_color(256, 256, source, color).unwrap();
+        convert_to_srgb(&mut img).unwrap();
+        assert_eq!(img.color(), ColorDescription::SRGB);
+        assert!(img.data() == expected);
     }
 
     #[test]
