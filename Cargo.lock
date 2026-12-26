@@ -1270,6 +1270,7 @@ dependencies = [
 name = "rawshift-image-arw"
 version = "0.1.1"
 dependencies = [
+ "gamut-core",
  "gamut-ifd",
  "rawshift-image-core",
  "rawshift-image-ifd",
@@ -1309,6 +1310,7 @@ dependencies = [
 name = "rawshift-image-cr2"
 version = "0.1.1"
 dependencies = [
+ "gamut-core",
  "gamut-ifd",
  "rawshift-image-core",
  "rawshift-image-ifd",
@@ -1373,6 +1375,7 @@ dependencies = [
 name = "rawshift-image-ifd"
 version = "0.1.1"
 dependencies = [
+ "gamut-core",
  "gamut-ifd",
  "rawshift-core",
  "rawshift-image-core",
@@ -1425,6 +1428,7 @@ dependencies = [
 name = "rawshift-image-nef"
 version = "0.1.1"
 dependencies = [
+ "gamut-core",
  "gamut-ifd",
  "rawshift-image-core",
  "rawshift-image-ifd",

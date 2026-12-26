@@ -9,6 +9,7 @@
 use std::io::{Read, Seek};
 use std::marker::PhantomData;
 
+use gamut_core::DecodeLimits;
 use gamut_ifd::{ByteOrder, Ifd, IfdReader, Value, Variant};
 
 use rawshift_image_core::image::{
@@ -126,7 +127,7 @@ fn lens_correction(raw_ifd: &Ifd) -> SonyLensCorrection {
 }
 
 /// Decodes the lossless JPEG tiles of an image of `size`.
-fn decode_tiles(data: &[u8], metadata: &ArwMetadata) -> RawResult<Vec<u16>> {
+fn decode_tiles(data: &[u8], metadata: &ArwMetadata, limits: DecodeLimits) -> RawResult<Vec<u16>> {
     let width = metadata.sensor_size.width() as usize;
     let height = metadata.sensor_size.height() as usize;
     let tile_w = metadata.tile_width as usize;
@@ -142,6 +143,14 @@ fn decode_tiles(data: &[u8], metadata: &ArwMetadata) -> RawResult<Vec<u16>> {
             sizes.len()
         ))));
     }
+
+    // A tile can be larger than the image, and is decoded whole.
+    ifd::check_budget(
+        "ARW tile decode",
+        metadata.tile_width,
+        metadata.tile_height,
+        limits,
+    )?;
 
     let mut output = vec![0u16; width * height];
     for (index, (&offset, &size)) in offsets.iter().zip(sizes).enumerate() {
@@ -180,6 +189,7 @@ pub struct ArwFile<R> {
     raw_ifd_index: Option<(usize, usize)>,
     /// Extracted metadata
     metadata: Option<ArwMetadata>,
+    limits: DecodeLimits,
     /// The reader type this file was parsed from.
     _reader: PhantomData<R>,
 }
@@ -200,6 +210,7 @@ impl<R: Read + Seek> ArwFile<R> {
             ifds: tree.ifds,
             raw_ifd_index,
             metadata: None,
+            limits: DecodeLimits::new(),
             _reader: PhantomData,
         };
 
@@ -249,6 +260,15 @@ impl<R: Read + Seek> ArwFile<R> {
     /// Get the main IFD (IFD0).
     fn ifd0(&self) -> Option<&Ifd> {
         self.ifds.first()
+    }
+
+    /// Holds a later [`decode_raw`](Self::decode_raw) to `limits`.
+    ///
+    /// The default is 32768 pixels per side and 2^28 pixels, with no byte budget.
+    #[must_use]
+    pub fn with_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Get the extracted metadata.
@@ -711,7 +731,8 @@ impl<R: Read + Seek> ArwFile<R> {
     ///
     /// # Errors
     /// [`RawError::Unsupported`] for a storage type with no decoder, such as ARW 1,
-    /// ARW 6, and pixel-shift files.
+    /// ARW 6, and pixel-shift files, and [`RawError::LimitExceeded`] for an image,
+    /// or a tile of one, past the [limits](Self::with_limits).
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
         let metadata = self
             .metadata
@@ -726,27 +747,39 @@ impl<R: Read + Seek> ArwFile<R> {
             )
         };
 
-        let output = match Storage::detect(metadata.compression, size, metadata.raw_data_size) {
-            Some(Storage::LosslessJpeg)
+        let storage = Storage::detect(metadata.compression, size, metadata.raw_data_size)
+            .ok_or_else(|| {
+                RawError::Unsupported(format!(
+                    "ARW compression {} with {} bytes for {}x{} pixels",
+                    metadata.compression,
+                    metadata.raw_data_size,
+                    size.width(),
+                    size.height()
+                ))
+            })?;
+        ifd::check_budget("ARW decode", size.width(), size.height(), self.limits)?;
+
+        let output = match storage {
+            Storage::LosslessJpeg
                 if !metadata.tile_offsets.is_empty()
                     && metadata.tile_width > 0
                     && metadata.tile_height > 0 =>
             {
-                decode_tiles(&self.data, metadata)?
+                decode_tiles(&self.data, metadata, self.limits)?
             }
-            Some(Storage::LosslessJpeg) => {
+            Storage::LosslessJpeg => {
                 let mut decoder = LjpegDecoder::new();
                 decoder.set_dimensions(size.width(), size.height());
                 decoder.decode(strip()?)?
             }
-            Some(Storage::Uncompressed) => {
+            Storage::Uncompressed => {
                 let read = match self.order {
                     ByteOrder::LittleEndian => u16::from_le_bytes,
                     ByteOrder::BigEndian => u16::from_be_bytes,
                 };
                 strip()?.as_chunks().0.iter().map(|&b| read(b)).collect()
             }
-            Some(Storage::Lossy) => {
+            Storage::Lossy => {
                 if !(size.width() as usize).is_multiple_of(lossy::COLUMNS_PER_PAIR) {
                     return Err(RawError::Format(FormatError::Decompression(format!(
                         "Lossy ARW rows are whole 32-pixel blocks, but the width is {}",
@@ -757,15 +790,6 @@ impl<R: Read + Seek> ArwFile<R> {
                     .tone_curve
                     .ok_or(ParseError::MissingTag(tags::SONY_TONE_CURVE))?;
                 lossy::decode(strip()?, &lossy::ToneCurve::new(points))
-            }
-            None => {
-                return Err(RawError::Unsupported(format!(
-                    "ARW compression {} with {} bytes for {}x{} pixels",
-                    metadata.compression,
-                    metadata.raw_data_size,
-                    size.width(),
-                    size.height()
-                )));
             }
         };
 
@@ -1001,6 +1025,30 @@ mod tests {
                 tiled(offsets),
                 Err(RawError::Format(FormatError::Decompression(_)))
             ));
+        }
+    }
+
+    #[test]
+    fn decode_is_held_to_its_limits() {
+        let order = ByteOrder::LittleEndian;
+        let curve = (tags::SONY_TONE_CURVE, Value::Short(vec![0; 4]));
+        // 32 x 2 pixels, which is 128 bytes of samples.
+        let limits = DecodeLimits::new();
+        for data in [
+            build_arw(order, 1, 32, &[0; 128], &[]),
+            build_arw(order, 32767, 32, &[0; 64], &[curve]),
+        ] {
+            let decode = |limits| open(data.clone()).with_limits(limits).decode_raw();
+            assert!(decode(limits.with_max_pixels(64).with_max_image_bytes(128)).is_ok());
+            for limits in [
+                limits.with_max_pixels(63),
+                limits.with_max_width(31),
+                limits.with_max_height(1),
+                limits.with_max_image_bytes(127),
+            ] {
+                let error = decode(limits).unwrap_err();
+                assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+            }
         }
     }
 

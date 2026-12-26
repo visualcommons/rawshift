@@ -68,6 +68,13 @@ All entries below are **breaking**, grouped by area.
 - `AvifDecodeConfig` and `HeicDecodeConfig` carry `DecodeLimits`, and
   `AvifFile`/`HeicFile` take them through `with_limits`. The `ImageDecoder`
   options of `Avif`, `Heic`, and `Dng` are now these types instead of `()`.
+- `ArwFile`, `Cr2File`, and `NefFile` hold a decode to `DecodeLimits`, set through
+  `with_limits`, which are now the `ImageDecoder` options of `Arw`, `Cr2`, and `Nef`
+  instead of `()`. Without one, `decode_raw` refuses more than 32768 pixels on a side
+  or 2^28 in all. An ARW's tiles are held to the same limits as the image.
+- `LjpegDecoder::decode` refuses a stream with less than one bit per sample of the
+  size it is given, before memory is reserved, and every lossless JPEG with a second
+  frame header is refused.
 - `RawError::LimitExceeded` reports a refused budget. `RawError::Unsupported`
   now covers what was reported as a malformed file: a DNG compression, or an
   AVIF or HEIC feature, with no decoder, and HEIC, SVG, or APV without a decoder

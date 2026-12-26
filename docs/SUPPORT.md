@@ -109,7 +109,10 @@ size, which fails to open with the same error:
 | RAF | Unpacked, one sample per 16 bits, Bayer and X-Trans; not Super CCD |
 
 These follow the layouts under `references/` and are tested on synthetic files
-only. `RafFile` holds its image to `DecodeLimits`.
+only.
+
+`ArwFile`, `Cr2File`, `NefFile`, and `RafFile` hold `decode_raw` to a
+`DecodeLimits` budget, set through `with_limits`.
 
 ## C2PA manifest stores
 

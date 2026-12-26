@@ -5,7 +5,13 @@
 //! that follows from the file or the caller's budget. A counting allocator
 //! measures that, so a check that moves after its allocation fails here.
 
-#![cfg(any(feature = "dng-decode", feature = "avif-decode"))]
+#![cfg(any(
+    feature = "dng-decode",
+    feature = "avif-decode",
+    feature = "arw-decode",
+    feature = "cr2-decode",
+    feature = "nef-decode"
+))]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -595,6 +601,299 @@ mod dng {
         // Not a RAW family at all.
         data[..4].copy_from_slice(b"\x89PNG");
         assert!(open_as(&data, RawFormat::Dng).unwrap_err().is_unsupported());
+    }
+}
+
+// ── TIFF-based RAW files that state their own size (#100) ───────────────────
+
+#[cfg(any(feature = "arw-decode", feature = "cr2-decode", feature = "nef-decode"))]
+mod tiff_raw {
+    use gamut_ifd::{ByteOrder, Ifd, TiffFile, Value, Variant};
+    use rawshift_image::core::image::RawImage;
+    use rawshift_image_core::ImageDecoder;
+    use rawshift_image_ifd::tags;
+
+    use super::*;
+
+    fn long(value: usize) -> Value {
+        Value::Long(vec![value as u32])
+    }
+
+    /// Writes the directories that `ifds` returns for the offset of `strip`,
+    /// which follows them.
+    fn write(strip: &[u8], ifds: impl Fn(usize) -> Vec<Ifd>) -> Vec<u8> {
+        let build = |offset| {
+            let file = TiffFile::new(ByteOrder::LittleEndian, Variant::Classic, ifds(offset));
+            gamut_ifd::write(&file).unwrap()
+        };
+        let mut data = build(build(1).len());
+        data.extend(strip);
+        data
+    }
+
+    /// A file by `make` whose raw sub-IFD states `width` x `height`. `edit` gets
+    /// that directory and the offset of `strip`.
+    #[cfg(any(feature = "arw-decode", feature = "nef-decode"))]
+    fn sub_ifd_raw(
+        make: &str,
+        (width, height): (usize, usize),
+        strip: &[u8],
+        edit: impl Fn(&mut Ifd, usize),
+    ) -> Vec<u8> {
+        write(strip, |offset| {
+            let mut raw = Ifd::new();
+            raw.set(tags::IMAGE_WIDTH, long(width));
+            raw.set(tags::IMAGE_LENGTH, long(height));
+            raw.set(tags::BITS_PER_SAMPLE, Value::Short(vec![14]));
+            raw.set(tags::PHOTOMETRIC_INTERPRETATION, Value::Short(vec![32803]));
+            edit(&mut raw, offset);
+            let mut ifd0 = Ifd::new();
+            ifd0.set(tags::MAKE, Value::Ascii(make.to_owned()));
+            ifd0.set_sub_ifd(tags::SUB_IFDS, vec![raw]);
+            vec![ifd0]
+        })
+    }
+
+    /// A lossless JPEG with one component and a frame header for each of
+    /// `frames`. Each bit of its `scan` bytes is a sample equal to the last.
+    #[cfg(any(feature = "arw-decode", feature = "cr2-decode"))]
+    fn flat_jpeg(frames: &[(u16, u16)], scan: usize) -> Vec<u8> {
+        let mut jpeg = vec![0xFF, 0xD8];
+        for (width, height) in frames {
+            jpeg.extend([0xFF, 0xC3, 0, 11, 14]);
+            jpeg.extend(height.to_be_bytes());
+            jpeg.extend(width.to_be_bytes());
+            jpeg.extend([1, 1, 0x11, 0]);
+        }
+        // One Huffman table with a single one-bit code, for a zero difference.
+        jpeg.extend([0xFF, 0xC4, 0, 20, 0, 1]);
+        jpeg.extend([0; 16]);
+        jpeg.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 1, 0, 0]);
+        jpeg.resize(jpeg.len() + scan, 0);
+        jpeg.extend([0xFF, 0xD9]);
+        jpeg
+    }
+
+    /// Decodes `data`, holding at most `bound` bytes.
+    #[track_caller]
+    fn decode<D>(bound: usize, data: &[u8], limits: DecodeLimits) -> Result<RawImage, RawError>
+    where
+        D: ImageDecoder<Options = DecodeLimits, Output = RawImage>,
+    {
+        within(bound, || D::decode(data, &limits))
+    }
+
+    #[track_caller]
+    fn assert_past_the_budget(result: Result<RawImage, RawError>) {
+        let error = result.expect_err("the image is past the budget");
+        assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+    }
+
+    #[cfg(feature = "arw-decode")]
+    mod arw {
+        use rawshift_image_arw::Arw;
+
+        use super::*;
+
+        /// A lossless ARW of `size` with `tiles` tiles of `tile`, each of them the
+        /// same `jpeg`.
+        fn tiled(size: (usize, usize), tile: (usize, usize), tiles: usize, jpeg: &[u8]) -> Vec<u8> {
+            sub_ifd_raw("SONY", size, jpeg, |raw, offset| {
+                raw.set(tags::COMPRESSION, Value::Short(vec![7]));
+                raw.set(tags::TILE_WIDTH, long(tile.0));
+                raw.set(tags::TILE_LENGTH, long(tile.1));
+                raw.set(tags::TILE_OFFSETS, Value::Long(vec![offset as u32; tiles]));
+                let sizes = vec![jpeg.len() as u32; tiles];
+                raw.set(tags::TILE_BYTE_COUNTS, Value::Long(sizes));
+            })
+        }
+
+        #[test]
+        fn the_image_size_does_not_size_the_output() {
+            let limits = DecodeLimits::new().with_max_pixels(1_000_000);
+            let jpeg = flat_jpeg(&[(16, 16)], 32);
+            // One tile that covers the image, and a grid of tiles within the budget.
+            let covering = tiled((4000, 2000), (4000, 2000), 1, &jpeg);
+            assert_past_the_budget(decode::<Arw>(MIB, &covering, limits));
+            let grid = tiled((4096, 4096), (512, 512), 64, &jpeg);
+            assert_past_the_budget(decode::<Arw>(MIB, &grid, limits));
+
+            // The product of these sides overflows once it is doubled.
+            let side = u32::MAX as usize;
+            let huge = tiled((side, side), (side, side), 1, &jpeg);
+            assert_past_the_budget(decode::<Arw>(MIB, &huge, DecodeLimits::new()));
+        }
+
+        #[test]
+        fn the_tile_size_does_not_size_the_tile() {
+            let jpeg = flat_jpeg(&[(16, 16)], 32);
+            let small = tiled((16, 16), (16, 16), 1, &jpeg);
+            let image = decode::<Arw>(MIB, &small, DecodeLimits::new()).unwrap();
+            assert_eq!(image.data, [1 << 13; 16 * 16]);
+
+            for side in [100_000, u32::MAX as usize] {
+                let data = tiled((16, 16), (side, side), 1, &jpeg);
+                assert_past_the_budget(decode::<Arw>(MIB, &data, DecodeLimits::new()));
+            }
+            // Within the budget, the tile still needs the data to fill it.
+            let data = tiled((16, 16), (16_384, 16_384), 1, &jpeg);
+            assert!(matches!(
+                decode::<Arw>(MIB, &data, DecodeLimits::new()),
+                Err(RawError::Format(_))
+            ));
+        }
+
+        /// A tile past the grid would leave a negative width to copy.
+        #[test]
+        fn tiles_past_the_grid_are_refused() {
+            let jpeg = flat_jpeg(&[(16, 16)], 32);
+            for tiles in [1, 3, 5, 1000] {
+                let data = tiled((20, 20), (16, 16), tiles, &jpeg);
+                assert!(
+                    matches!(
+                        decode::<Arw>(MIB, &data, DecodeLimits::new()),
+                        Err(RawError::Format(_))
+                    ),
+                    "{tiles} tiles"
+                );
+            }
+            let data = tiled((20, 20), (16, 16), 4, &jpeg);
+            let image = decode::<Arw>(MIB, &data, DecodeLimits::new()).unwrap();
+            assert_eq!(image.data, [1 << 13; 20 * 20]);
+        }
+
+        #[test]
+        fn a_lossless_strip_is_held_to_the_budget_and_to_its_data() {
+            let jpeg = flat_jpeg(&[(16, 16)], 32);
+            let strip = |size| {
+                sub_ifd_raw("SONY", size, &jpeg, |raw, offset| {
+                    raw.set(tags::COMPRESSION, Value::Short(vec![7]));
+                    raw.set(tags::STRIP_OFFSETS, long(offset));
+                    raw.set(tags::STRIP_BYTE_COUNTS, long(jpeg.len()));
+                })
+            };
+            let limits = DecodeLimits::new().with_max_image_bytes(1 << 20);
+            assert_past_the_budget(decode::<Arw>(MIB, &strip((4000, 2000)), limits));
+            assert!(matches!(
+                decode::<Arw>(MIB, &strip((16_384, 16_384)), DecodeLimits::new()),
+                Err(RawError::Format(_))
+            ));
+        }
+
+        /// Uncompressed and lossy data hold every sample they stand for, so the
+        /// file pays for them. The caller's budget still applies.
+        #[test]
+        fn stored_samples_are_held_to_the_budget() {
+            for (compression, bytes) in [(1, 4 * MIB), (32767, 2 * MIB)] {
+                let samples = vec![0; bytes];
+                let data = sub_ifd_raw("SONY", (2048, 1024), &samples, |raw, offset| {
+                    raw.set(tags::COMPRESSION, Value::Short(vec![compression]));
+                    raw.set(tags::STRIP_OFFSETS, long(offset));
+                    raw.set(tags::STRIP_BYTE_COUNTS, long(bytes));
+                    raw.set(tags::SONY_TONE_CURVE, Value::Short(vec![0; 4]));
+                });
+                let parsed = peak_of(|| {
+                    rawshift_image_arw::ArwFile::parse(std::io::Cursor::new(&data)).map(drop)
+                });
+                parsed.0.unwrap();
+                let limits = DecodeLimits::new().with_max_pixels(1_000_000);
+                assert_past_the_budget(decode::<Arw>(parsed.1 + MIB, &data, limits));
+                assert!(Arw::decode(&data, &DecodeLimits::new()).is_ok());
+            }
+        }
+    }
+
+    #[cfg(feature = "nef-decode")]
+    mod nef {
+        use rawshift_image_nef::{Nef, NefFile};
+
+        use super::*;
+
+        fn unpacked(size: (usize, usize), stated: usize, samples: &[u8]) -> Vec<u8> {
+            sub_ifd_raw("NIKON CORPORATION", size, samples, |raw, offset| {
+                raw.set(tags::COMPRESSION, Value::Short(vec![1]));
+                raw.set(tags::STRIP_OFFSETS, long(offset));
+                raw.set(tags::STRIP_BYTE_COUNTS, long(stated));
+            })
+        }
+
+        #[test]
+        fn the_image_size_does_not_size_the_output() {
+            // The strip has the size of the image, but only in its byte count.
+            let stated = 20_000 * 20_000 * 2;
+            let data = unpacked((20_000, 20_000), stated, &[0; 16]);
+            assert_past_the_budget(decode::<Nef>(MIB, &data, DecodeLimits::new()));
+            // With the budget for it, the missing data is what fails.
+            let limits = DecodeLimits::new().with_max_pixels(1 << 30);
+            assert!(matches!(
+                decode::<Nef>(MIB, &data, limits),
+                Err(RawError::Parse(_))
+            ));
+        }
+
+        #[test]
+        fn stored_samples_are_held_to_the_budget() {
+            let data = unpacked((2048, 1024), 4 * MIB, &vec![0; 4 * MIB]);
+            let parsed = peak_of(|| NefFile::parse(std::io::Cursor::new(&data)).map(drop));
+            parsed.0.unwrap();
+            let limits = DecodeLimits::new().with_max_pixels(1_000_000);
+            assert_past_the_budget(decode::<Nef>(parsed.1 + MIB, &data, limits));
+            assert!(Nef::decode(&data, &DecodeLimits::new()).is_ok());
+        }
+    }
+
+    #[cfg(feature = "cr2-decode")]
+    mod cr2 {
+        use rawshift_image_cr2::Cr2;
+
+        use super::*;
+
+        fn cr2(jpeg: &[u8]) -> Vec<u8> {
+            write(jpeg, |offset| {
+                let mut ifd0 = Ifd::new();
+                ifd0.set(tags::MAKE, Value::Ascii("Canon".to_owned()));
+                let mut raw = Ifd::new();
+                raw.set(tags::COMPRESSION, Value::Short(vec![6]));
+                raw.set(tags::STRIP_OFFSETS, long(offset));
+                raw.set(tags::STRIP_BYTE_COUNTS, long(jpeg.len()));
+                let mut other = Ifd::new();
+                other.set(tags::COMPRESSION, Value::Short(vec![6]));
+                vec![ifd0, other.clone(), other, raw]
+            })
+        }
+
+        #[test]
+        fn the_frame_size_does_not_size_the_output() {
+            let data = cr2(&flat_jpeg(&[(u16::MAX, u16::MAX)], 32));
+            assert_past_the_budget(decode::<Cr2>(MIB, &data, DecodeLimits::new()));
+            // Within the budget, the frame still needs the data to fill it.
+            let data = cr2(&flat_jpeg(&[(16_384, 16_384)], 32));
+            assert!(matches!(
+                decode::<Cr2>(MIB, &data, DecodeLimits::new()),
+                Err(RawError::Format(_))
+            ));
+        }
+
+        /// 256 KiB that do hold 2048 x 1024 samples, which take 4 MiB.
+        #[test]
+        fn a_stream_that_expands_is_held_to_the_budget() {
+            let data = cr2(&flat_jpeg(&[(2048, 1024)], MIB / 4));
+            let limits = DecodeLimits::new().with_max_pixels(1_000_000);
+            assert_past_the_budget(decode::<Cr2>(MIB, &data, limits));
+            let image = Cr2::decode(&data, &DecodeLimits::new()).unwrap();
+            assert_eq!((image.width(), image.height()), (2048, 1024));
+        }
+
+        /// The budget is checked against the first frame header.
+        #[test]
+        fn a_second_frame_does_not_replace_the_checked_one() {
+            let data = cr2(&flat_jpeg(&[(16, 16), (2048, 1024)], MIB / 4));
+            let limits = DecodeLimits::new().with_max_pixels(1_000_000);
+            assert!(matches!(
+                decode::<Cr2>(MIB, &data, limits),
+                Err(RawError::Format(_))
+            ));
+        }
     }
 }
 

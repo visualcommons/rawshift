@@ -49,6 +49,15 @@ fn segment(data: &[u8]) -> RawResult<&[u8]> {
         .ok_or_else(|| malformed("truncated marker segment"))
 }
 
+/// Refuses a `scan` too short for `width` x `height` samples. Every sample takes
+/// at least one bit, so this bounds the output by the length of the stream.
+fn check_scan_length(scan: &[u8], width: u64, height: u64) -> RawResult<()> {
+    if u128::from(width) * u128::from(height) > scan.len() as u128 * 8 {
+        return Err(malformed("scan is too short for its frame"));
+    }
+    Ok(())
+}
+
 /// Component information from SOF marker
 #[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
@@ -275,6 +284,11 @@ impl LjpegDecoder {
     /// or the size of the JPEG frame without one. For a stream whose components
     /// are neighbouring pixels of a row, use
     /// [`decode_samples`](Self::decode_samples).
+    ///
+    /// # Errors
+    /// [`RawError::Unsupported`] for a component count other than one and four,
+    /// and [`RawError::Format`] for malformed headers. A stream too short for the
+    /// output size is refused before memory is reserved for it.
     pub fn decode(&mut self, data: &[u8]) -> RawResult<Vec<u16>> {
         let scan = self.parse_headers(data)?;
         self.decode_scan(scan)
@@ -318,12 +332,7 @@ impl LjpegDecoder {
         if line == 0 || height == 0 {
             return Err(malformed("empty frame"));
         }
-        // Every sample takes at least one bit, so this bounds the output by the
-        // length of the stream.
-        let bits = scan.len() as u64 * 8;
-        if line as u64 * height as u64 > bits {
-            return Err(malformed("scan is too short for its frame"));
-        }
+        check_scan_length(scan, line as u64, height as u64)?;
 
         let tables = frame
             .components
@@ -407,6 +416,7 @@ impl LjpegDecoder {
             return Err(malformed("Missing JPEG SOI marker"));
         }
         let mut pos = 2;
+        let mut has_frame = false;
         while let Some(&[first, second]) = data.get(pos..pos + 2) {
             if first != 0xFF || second == 0xFF {
                 pos += 1;
@@ -421,6 +431,11 @@ impl LjpegDecoder {
             pos += segment.len();
             match marker {
                 markers::SOF3 => {
+                    // `read_frame` stops at the first header, so a second one
+                    // would decode to another size than callers checked.
+                    if std::mem::replace(&mut has_frame, true) {
+                        return Err(malformed("more than one frame header"));
+                    }
                     self.parse_sof3(segment)?;
                     if frame_only {
                         return Ok(pos);
@@ -667,6 +682,12 @@ impl LjpegDecoder {
         let out_width = self.real_width.unwrap_or(self.frame.width as u32) as usize;
         let out_height = self.real_height.unwrap_or(self.frame.height as u32) as usize;
         let num_components = self.frame.components.len();
+        if !matches!(num_components, 1 | 4) {
+            return Err(RawError::Unsupported(format!(
+                "lossless JPEG with {num_components} components in a Sony layout"
+            )));
+        }
+        check_scan_length(scan_data, out_width as u64, out_height as u64)?;
 
         let total_pixels = out_width * out_height;
         let mut output: Vec<u16> = vec![0; total_pixels];
@@ -750,7 +771,7 @@ impl LjpegDecoder {
                     }
                 }
             }
-        } else if num_components == 1 {
+        } else {
             // Single component mode
             let table = &self.huffman_dc[usize::from(self.frame.components[0].dc_table).min(3)];
 
@@ -796,10 +817,6 @@ impl LjpegDecoder {
                     output[y * out_width + x] = value;
                 }
             }
-        } else {
-            return Err(RawError::Unsupported(format!(
-                "lossless JPEG with {num_components} components in a Sony layout"
-            )));
         }
 
         // Apply point transform
@@ -981,6 +998,16 @@ mod tests {
     }
 
     #[test]
+    fn a_sony_layout_has_one_or_four_components() {
+        for components in [2, 3] {
+            let line: Vec<u16> = (0..4 * components as u16).collect();
+            let jpeg = encode(components, 14, 1, &[&line]);
+            let error = LjpegDecoder::new().decode(&jpeg).unwrap_err();
+            assert!(matches!(error, RawError::Unsupported(_)), "got: {error}");
+        }
+    }
+
+    #[test]
     fn truncated_streams_are_malformed() {
         let line: Vec<u16> = (0..64).map(|i| i * 200).collect();
         let jpeg = encode(2, 14, 1, &[&line, &line]);
@@ -1003,5 +1030,42 @@ mod tests {
         jpeg[sof + 5..sof + 9].fill(0xFF);
         let result = LjpegDecoder::new().decode_samples(&jpeg);
         assert!(matches!(result, Err(RawError::Format(_))));
+    }
+
+    #[test]
+    fn a_stated_size_larger_than_the_stream_is_refused() {
+        for (components, line) in [(1, &[1u16, 2, 3, 4][..]), (4, &[1, 2, 3, 4])] {
+            let jpeg = encode(components, 14, 1, &[line]);
+            // One sample per bit is the most a scan can hold.
+            let scan = jpeg.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+            let bits = (jpeg.len() - 2 - (scan + 8 + 2 * components)) as u32 * 8;
+            let decode = |width, height| {
+                let decoder = LjpegDecoder::builder().dimensions(width, height);
+                decoder.decode(&jpeg)
+            };
+            assert_eq!(decode(bits / 2, 2).unwrap().len(), bits as usize);
+            for (width, height) in [(bits + 1, 1), (1, bits + 1), (u32::MAX, u32::MAX)] {
+                let result = decode(width, height);
+                assert!(
+                    matches!(result, Err(RawError::Format(_))),
+                    "{components} components, {width}x{height}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_second_frame_header_is_refused() {
+        let jpeg = encode(1, 14, 1, &[&[1, 2, 3, 4]]);
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC3]).unwrap();
+        let mut twice = jpeg.clone();
+        twice.splice(sof..sof, jpeg[sof..sof + 13].to_vec());
+        assert!(LjpegDecoder::read_frame(&twice).is_ok());
+        for result in [
+            LjpegDecoder::new().decode(&twice),
+            LjpegDecoder::new().decode_samples(&twice),
+        ] {
+            assert!(matches!(result, Err(RawError::Format(_))));
+        }
     }
 }

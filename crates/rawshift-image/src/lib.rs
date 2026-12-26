@@ -72,6 +72,8 @@
 //! - `RawFile::open_as` refuses a file that is not of the RAW family named.
 //! - `DngContainer::open` reports every image a DNG declares without decoding
 //!   it, and `DngContainer::decode` holds all of them to one budget.
+//! - `ArwFile`, `Cr2File`, `NefFile`, and `RafFile` hold `decode_raw` to a budget,
+//!   set through `with_limits`.
 //! - `AvifDecodeConfig`, `HeicDecodeConfig`, and `TiffDecodeConfig` hold a decode to a budget, checked
 //!   against the size the codestream declares.
 //!
