@@ -45,30 +45,61 @@ impl rawshift_image_core::ImageDecoder for Jxl {
 
 /// The colour space of the samples a JPEG XL stream decodes to.
 ///
-/// - A stream coded in its original colour space, as every lossless one is, has
-///   the space its ICC profile describes.
+/// - A stream with a structured colour encoding, such as sRGB, Display P3, or PQ,
+///   decodes to that space, whether it is lossless or lossy. Most lossy files are
+///   of this kind, because libjxl replaces a profile that a structured encoding
+///   expresses, such as an sRGB one.
+/// - A lossless stream with an ICC profile has the space the profile describes.
 /// - An XYB (lossy) stream with a profile is sRGB: the decoder renders it to sRGB,
 ///   and the profile describes the image before it was encoded.
-/// - A stream without a profile names its colour space in a structured encoding,
-///   which `gamut-jxl` 1.0 does not report. It may be sRGB, Display P3, or PQ, so
-///   it is [`UNSPECIFIED`](rawshift_image_core::ColorDescription::UNSPECIFIED).
-///   That includes most lossy files, because libjxl replaces a profile that a
-///   structured encoding expresses, such as an sRGB one.
+///
+/// A space that CICP code points cannot express, such as one with custom primaries,
+/// is [`UNSPECIFIED`](rawshift_image_core::ColorDescription::UNSPECIFIED).
 ///
 /// Reads the image headers; no pixels are decoded. Headers that cannot be read
 /// give `UNSPECIFIED` too.
 #[cfg(feature = "decode")]
 #[must_use]
 pub fn probe_color(data: &[u8]) -> rawshift_image_core::ColorDescription {
+    use gamut_jxl::JxlColorEncoding;
     use rawshift_image_core::{ColorDescription, ContainerColor, resolve_color};
 
-    match embedded_profile(data) {
-        Some((icc, true)) => resolve_color(ContainerColor {
-            cicp: None,
-            icc: Some(&icc),
+    let decoder = gamut_jxl::JxlDecoder::new();
+    let Ok(info) = decoder.info(data) else {
+        return ColorDescription::UNSPECIFIED;
+    };
+    match info.color_encoding {
+        JxlColorEncoding::Cicp(cicp) => resolve_color(ContainerColor {
+            cicp: Some(rgb_code_points(
+                cicp.color_primaries,
+                cicp.transfer_characteristics,
+            )),
+            icc: None,
         }),
-        Some((_, false)) => ColorDescription::SRGB,
-        None => ColorDescription::UNSPECIFIED,
+        JxlColorEncoding::Icc if !info.uses_original_profile => ColorDescription::SRGB,
+        JxlColorEncoding::Icc => match decoder.embedded_icc_profile(data) {
+            Ok(Some(icc)) => resolve_color(ContainerColor {
+                cicp: None,
+                icc: Some(&icc),
+            }),
+            _ => ColorDescription::UNSPECIFIED,
+        },
+        _ => ColorDescription::UNSPECIFIED,
+    }
+}
+
+/// The code points of the RGB samples that a structured encoding decodes to.
+///
+/// A grayscale encoding names no primaries, only a D65 white. Its samples are
+/// expanded to equal red, green, and blue, which are the same colour on any
+/// primaries with that white. They get those the transfer is defined with:
+/// BT.2020 for PQ and HLG, and BT.709, which are sRGB's, for the others.
+#[cfg(feature = "decode")]
+fn rgb_code_points(primaries: u16, transfer: u16) -> (u16, u16) {
+    match (primaries, transfer) {
+        (2, 16 | 18) => (9, transfer),
+        (2, _) => (1, transfer),
+        named => named,
     }
 }
 
@@ -79,16 +110,10 @@ pub fn probe_color(data: &[u8]) -> rawshift_image_core::ColorDescription {
 #[cfg(feature = "decode")]
 #[must_use]
 pub fn read_icc_profile(data: &[u8]) -> Option<Vec<u8>> {
-    embedded_profile(data).and_then(|(icc, describes_samples)| describes_samples.then_some(icc))
-}
-
-/// The embedded ICC profile, and whether it describes the decoded samples.
-#[cfg(feature = "decode")]
-fn embedded_profile(data: &[u8]) -> Option<(Vec<u8>, bool)> {
     let decoder = gamut_jxl::JxlDecoder::new();
     let icc = decoder.embedded_icc_profile(data).ok()??;
     let info = decoder.info(data).ok()?;
-    Some((icc, info.uses_original_profile))
+    info.uses_original_profile.then_some(icc)
 }
 
 /// Declare on `encoder` the colour space of samples tagged `color`, given the ICC
@@ -294,5 +319,22 @@ mod tests {
         let decoded = Jxl::decode(&RGBA_JXL, &JxlDecodeConfig::default()).expect("decode JXL");
         assert_eq!((decoded.width(), decoded.height()), (2, 1));
         assert_eq!(decoded.data(), [65535, 0, 4096, 0, 65535, 257]);
+    }
+
+    #[test]
+    fn a_structured_srgb_encoding_is_srgb_and_unreadable_headers_are_unspecified() {
+        use rawshift_image_core::ColorDescription;
+
+        assert_eq!(probe_color(&RGBA_JXL), ColorDescription::SRGB);
+        assert_eq!(probe_color(&RGBA_JXL[..53]), ColorDescription::UNSPECIFIED);
+        assert_eq!(probe_color(b""), ColorDescription::UNSPECIFIED);
+    }
+
+    #[test]
+    fn grayscale_encodings_get_the_primaries_of_their_transfer() {
+        for (transfer, primaries) in [(1, 1), (8, 1), (13, 1), (16, 9), (18, 9)] {
+            assert_eq!(rgb_code_points(2, transfer), (primaries, transfer));
+        }
+        assert_eq!(rgb_code_points(12, 16), (12, 16));
     }
 }

@@ -1651,15 +1651,14 @@ mod in_memory_tests {
     }
 
     /// No ICC profile expresses HLG, so JPEG, WebP, and TIFF cannot declare it.
-    /// JPEG XL does, in a structured encoding that gamut-jxl does not read back.
+    /// JPEG XL does, in a structured encoding.
     #[test]
     fn hlg_is_declared_only_where_code_points_are() {
         let hlg = ColorDescription::from_code_points(9, 18).unwrap();
         for format in colour_formats(true) {
             let (tag, embedded) = round_trip_colour(hlg, None, &format);
             let expected = match format.0 {
-                StandardFormat::Png | StandardFormat::Avif => hlg,
-                StandardFormat::Jxl => ColorDescription::UNSPECIFIED,
+                StandardFormat::Png | StandardFormat::Avif | StandardFormat::Jxl => hlg,
                 _ => ColorDescription::SRGB,
             };
             assert_eq!(tag, expected, "{}", format.0);
@@ -1762,14 +1761,107 @@ mod in_memory_tests {
     }
 
     /// In a lossy file, libjxl replaces a profile that a structured encoding
-    /// expresses. The samples decode to that space, which gamut-jxl does not name.
+    /// expresses. The samples decode to that space.
     #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
     #[test]
-    fn a_lossy_jxl_with_a_structured_encoding_is_unspecified() {
+    fn a_lossy_jxl_with_a_structured_encoding_keeps_its_space() {
         let pixel = [40_000, 25_000, 20_000];
-        let (bytes, got) = lossy_jxl(pixel, display_p3_profile(), ColorDescription::UNSPECIFIED);
+        let (bytes, got) = lossy_jxl(pixel, display_p3_profile(), ColorDescription::DISPLAY_P3);
         assert!(!jxl_has_icc(&bytes));
         assert!(max_difference(&got, &pixel) < 700, "{got:?}");
+    }
+
+    /// The colour space that the decode and the probe of a JPEG XL without a profile
+    /// agree on, and its samples.
+    #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
+    fn decode_jxl_colour(bytes: &[u8]) -> (ColorDescription, Vec<u16>) {
+        assert!(!jxl_has_icc(bytes));
+        let decoded = decode_standard_image(bytes, StandardFormat::Jxl).unwrap();
+        let probed = probe_standard_image(bytes).unwrap().color_space;
+        assert_eq!(probed, decoded.color(), "probe and decode must agree");
+        (decoded.color(), decoded.data().to_vec())
+    }
+
+    #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
+    #[test]
+    fn a_jxl_is_tagged_with_its_structured_encoding() {
+        use gamut_core::{Dimensions, EncodeImage, Gray16, ImageRef, Rgb16};
+        use gamut_jxl::{ColorSpec, Distance, JxlEncoder};
+
+        let size = Dimensions::new(64, 64).unwrap();
+        let pixel = [40_000, 25_000, 20_000];
+        let rgb = pixel.repeat(64 * 64);
+        let gray = vec![30_000; 64 * 64];
+        for (spec, code_points) in [
+            (ColorSpec::Srgb, (1, 13)),
+            (ColorSpec::LinearSrgb, (1, 8)),
+            (ColorSpec::Pq, (9, 16)),
+            (ColorSpec::Hlg, (9, 18)),
+        ] {
+            let color = ColorDescription::from_code_points(code_points.0, code_points.1).unwrap();
+            let lossy = JxlEncoder::lossy(Distance::new(1.0).unwrap());
+            for (encoder, tolerance) in [(JxlEncoder::lossless(), 0), (lossy, 700)] {
+                let encoder = encoder.with_color(spec);
+                let mut bytes = Vec::new();
+                let image = ImageRef::<Rgb16>::new(&rgb, size).unwrap();
+                encoder.encode_image(image, &mut bytes).unwrap();
+                let (tag, samples) = decode_jxl_colour(&bytes);
+                assert_eq!(tag, color, "{spec:?}");
+                let worst = max_difference(&samples, &rgb);
+                assert!(worst <= tolerance, "{spec:?}: {worst}");
+
+                let mut bytes = Vec::new();
+                let image = ImageRef::<Gray16>::new(&gray, size).unwrap();
+                encoder.encode_image(image, &mut bytes).unwrap();
+                let (tag, samples) = decode_jxl_colour(&bytes);
+                assert_eq!(tag, color, "gray {spec:?}");
+                let worst = max_difference(&samples, &gray.repeat(3));
+                assert!(worst <= tolerance, "gray {spec:?}: {worst}");
+            }
+        }
+    }
+
+    /// libjxl keeps a Display P3 profile in a lossless file, and gamut-jxl has no
+    /// constant for the structured encoding other encoders write. So the header of a
+    /// PQ file is rewritten to name Display P3.
+    #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
+    #[test]
+    fn a_lossless_jxl_with_a_structured_display_p3_encoding_is_display_p3() {
+        let pq = ColorDescription::from_code_points(9, 16).unwrap();
+        let image = RgbImage::with_color(4, 4, [40_000, 25_000, 20_000].repeat(16), pq).unwrap();
+        let options = EncodeOptions::Jxl(rawshift_image::formats::export::JxlEncodeConfig {
+            common: common(false, false, false),
+            ..Default::default()
+        });
+        let mut bytes =
+            encode_rgb_image_to_vec(&image, &ImageMetadata::default(), &options).unwrap();
+
+        // The colour encoding bundle, least significant bit first: not the default, no
+        // ICC profile, RGB, D65, the primaries, no gamma, the transfer. An enumerated
+        // value from 2 to 17 is the selector 2, then the value less 2 in four bits.
+        let bundle = |primaries: u32, transfer: u32| {
+            let value = |v: u32| 2 | (v - 2) << 2;
+            1 << 4 | value(primaries) << 6 | value(transfer) << 13
+        };
+        const BITS: usize = 19;
+        let bit = |bytes: &[u8], at: usize| u32::from(bytes[at / 8] >> (at % 8) & 1);
+        let is_pq =
+            |&start: &usize| (0..BITS).all(|i| bit(&bytes, start + i) == bundle(9, 16) >> i & 1);
+        // The bundle is in the image header, which starts the codestream. 16-bit
+        // samples put that in the container's `jxlc` box.
+        let codestream = 8 * (4 + bytes.windows(4).position(|w| w == b"jxlc").unwrap());
+        let mut candidates = (codestream + 16..codestream + 128).filter(is_pq);
+        let start = candidates.next().expect("a PQ colour encoding");
+        assert_eq!(candidates.next(), None, "ambiguous colour encoding");
+        for i in 0..BITS {
+            let at = start + i;
+            bytes[at / 8] &= !(1 << (at % 8));
+            bytes[at / 8] |= ((bundle(11, 13) >> i & 1) as u8) << (at % 8);
+        }
+
+        let (tag, samples) = decode_jxl_colour(&bytes);
+        assert_eq!(tag, ColorDescription::DISPLAY_P3);
+        assert_eq!(samples, image.data());
     }
 
     #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
@@ -1807,8 +1899,7 @@ mod in_memory_tests {
         assert!(embedded(ColorDescription::DISPLAY_P3, p3, false) == from_code_points);
     }
 
-    /// gamut-jxl reads no structured colour encoding back, so the stream is
-    /// compared with the one its encoder writes for the expected constant.
+    /// The stream is the one that gamut-jxl writes for the expected constant.
     #[cfg(feature = "jxl-encode")]
     #[test]
     fn jxl_codestream_uses_the_structured_colour_encodings() {

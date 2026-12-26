@@ -75,8 +75,6 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 - Lossy WebP encode can fail on a large, detailed image when
   `WebpEncodeConfig::effort` is raised above its default of 0. Two 26-megapixel
   photographs failed this way; three of 12 to 14 megapixels did not.
-- A JPEG XL without an ICC profile is tagged `UNSPECIFIED`
-  ([#111](https://github.com/visualcommons/rawshift/issues/111)).
 
 ### Added
 
@@ -246,9 +244,11 @@ All entries below are **breaking**, grouped by area.
   `ImageProbe::color_space` reports the same. GIF, SVG, and PPM are still tagged
   `SRGB`.
 - A lossy (XYB) JXL with an ICC profile decodes to sRGB and is tagged so. A JXL
-  without a profile is tagged `UNSPECIFIED`: it names its colour space in a
-  structured encoding, which gamut-jxl does not report. Most lossy files are of
-  that kind, because libjxl replaces a profile such as sRGB's with one.
+  without a profile is tagged with the structured encoding that names its colour
+  space, such as Display P3 or PQ, or `UNSPECIFIED` where code points cannot
+  express it. Most lossy files are of that kind, because libjxl replaces a profile
+  such as sRGB's with one. `convert_to_srgb` therefore refuses a PQ or HLG JXL,
+  where it used to pass the samples through as sRGB.
 - `read_standard_image_metadata` returns the ICC profile of a JXL, where that
   profile describes the decoded samples. It used to return nothing for JXL.
 - PNG, JPEG, WebP, AVIF, JXL, and TIFF encode declares the image's own colour
