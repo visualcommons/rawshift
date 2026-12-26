@@ -24,7 +24,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      # Packages do not carry `[patch.crates-io]`, so crates written against a git gamut
+      # would be published against the older one on crates.io.
+      - name: Look for a git gamut
+        id: gamut
+        run: |
+          if grep -qE '^gamut[a-z0-9-]* *= *\{ *git *=' Cargo.toml; then
+            echo "git=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::gamut comes from git, so nothing is published"
+          fi
       - name: Run release-plz
+        if: steps.gamut.outputs.git != 'true'
         uses: release-plz/action@v0.5.129
         with:
           command: release

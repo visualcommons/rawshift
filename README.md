@@ -139,6 +139,9 @@ The minimum supported Rust version (MSRV) tracks the minimum required by our ups
 
 rawshift consumes the published [gamut](https://github.com/visualcommons/gamut) crates for image primitives, color, metadata, container parsing, and codecs. Their versions are managed centrally in the workspace `Cargo.toml`; git dependencies are not permitted because they prevent publishing rawshift. See [AGENTS.md](AGENTS.md) for the upstream-first policy that governs when rawshift may change in response to a gamut gap.
 
+> [!NOTE]
+> **Temporarily, gamut comes from git.** The `[patch.crates-io]` block in `Cargo.toml` replaces the published crates with one pinned gamut commit, so that rawshift can use gamut changes before they are published. rawshift cannot be released while it is there. To undo it, wait until gamut has published what rawshift uses, raise the version requirements to those releases, delete the block, and run `cargo update`. In `mise.toml`, `check:publish` then builds each package again on its own.
+
 ### Updating gamut dependencies
 
 The workspace dependency table is the single point where upstream behaviour enters rawshift. Updating it is a deliberate, reviewed change, not a drive-by edit.

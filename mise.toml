@@ -269,6 +269,26 @@ run = "cargo bench -p rawshift-image --benches"
 # Packages every publishable crate together and builds each one from its package,
 # resolving the workspace's own crates from those packages instead of crates.io.
 # release-plz.toml sets `publish_no_verify` on the strength of this check.
+#
+# A package does not carry `[patch.crates-io]`, so its build uses the published gamut.
+# While Cargo.toml takes gamut from git, that build says nothing about this code and may
+# fail, so it is skipped. A Release PR fails instead, and release-plz.yml publishes nothing
+# in that state. The full check returns by itself once the patch is removed.
 [tasks."check:publish"]
 description = "Rehearse the release: package and build every publishable crate (needs a clean tree)"
-run = "cargo publish --workspace --dry-run --locked"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+if grep -qE '^gamut[a-z0-9-]* *= *\\{ *git *=' Cargo.toml; then
+  case "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-}}" in
+    release-plz-*)
+      echo "::error::gamut comes from git: remove [patch.crates-io] from Cargo.toml before a release"
+      exit 1
+      ;;
+  esac
+  echo "::warning::gamut comes from git: packaging only, the packages are not built"
+  cargo publish --workspace --dry-run --locked --no-verify
+else
+  cargo publish --workspace --dry-run --locked
+fi
+"""
