@@ -11,8 +11,14 @@ This is the **only** crate in the workspace where platform FFI may live
 on every unsafe block). The **VAAPI backend is implemented**; VideoToolbox
 and MediaCodec land as separate issues. On builds/targets with no backend the
 crate compiles a no-backend stub: `decoder()` returns `None`, `backend()`
-returns `None`, `available_codecs()` is empty, and dependants surface
-`HwDecoderUnavailable`.
+returns `None`, and `available_codecs()` is empty; HEIC decode then surfaces
+`HwDecoderUnavailable`, while AVIF decodes in software.
+
+A `StillDecodeRequest` carries the caller's `gamut_core::DecodeLimits`, and a
+backend refuses a picture over them with `HwDecodeError::LimitExceeded` before
+allocating a surface. A backend that cannot take a stream at all answers
+`HwDecodeError::Unavailable`, which tells a caller with a software decoder to
+use it.
 
 ## VAAPI backend (linux-gnu)
 
@@ -26,8 +32,8 @@ Still-picture scope:
 
 | Codec | Profiles | Output |
 | --- | --- | --- |
-| HEVC (HEIC) | Main, Main 10 — IRAP intra, 4:2:0/monochrome, tiles/WPP OK; scaling lists and range/SCC extensions are rejected with a clear error | NV12 (8-bit), P010 (10-bit) |
-| AV1 (AVIF) | Profile 0 (Main) — one intra frame, any tiling, film grain OK; profiles 1/2 and large-scale tile rejected | NV12 (8-bit), P010 (10-bit) |
+| HEVC (HEIC) | Main, Main 10 — IRAP intra, 4:2:0/monochrome, tiles/WPP OK; scaling lists and range/SCC extensions are `Unavailable` | NV12 (8-bit), P010 (10-bit) |
+| AV1 (AVIF) | Profile 0 (Main) — one intra frame, any tiling, film grain OK; profiles 1/2 and large-scale tile are `Unavailable` | NV12 (8-bit), P010 (10-bit) |
 
 ### GPU vendors — including NVIDIA
 

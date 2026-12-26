@@ -12,7 +12,8 @@
 //!   `get_camera_calibration`, `all_cameras`).
 //! - **`error`** — `RawError`, `ParseError`, `FormatError`, `ProcessingError`,
 //!   `EncodeError`, and `RawResult`.
-//! - **`formats`** — `RawFile`, `RawFormat`, `StandardFormat`,
+//! - **`formats`** — `RawFile`, `RawFormat`, `DngContainer`, `DecodeLimits`,
+//!   `StandardFormat`,
 //!   `decode_standard_image`, `detect_standard_format`,
 //!   `read_standard_image_metadata`, `DngEncodeConfig`, `EncodeOptions`,
 //!   `CommonEncodeOptions`, `OutputFormat`, and the per-format decode/encode
@@ -25,9 +26,9 @@
 // core
 pub use crate::core::image::{CfaPattern, RawImage, Rect, XTransPattern};
 pub use crate::core::metadata::{
-    CameraInfo, DateTimeInfo, DngCalibrationInfo, DngColorInfo, DngProfileInfo, ExifInfo,
+    C2paSlot, CameraInfo, DateTimeInfo, DngCalibrationInfo, DngColorInfo, DngProfileInfo, ExifInfo,
     ExtractMetadata, GpsInfo, ImageInfo, ImageMetadata, MetadataEntry, MetadataKey,
-    MetadataNamespace, MetadataValue,
+    MetadataNamespace, MetadataValue, SonyCorrectionParams, SonyLensCorrection,
 };
 pub use crate::core::{
     CodecDirection, CodecId, CodecInfo, ColorDescription, Dimensions, IccProfile, RgbImage,
@@ -48,17 +49,17 @@ pub use crate::error::{
 pub use crate::formats::export::{
     AvifEncodeConfig, BitDepth, CommonEncodeOptions, EncodeOptions, JpegDensity, JpegDensityUnit,
     JpegEncodeConfig, JpegSubsampling, JxlEncodeConfig, MetadataEmbedOptions, OutputFormat,
-    PngCompressionLevel, PngEncodeConfig, PngFilterStrategy, PngFilterType, WebPMode,
-    WebpEncodeConfig,
+    PngCompressionLevel, PngEncodeConfig, PngFilterStrategy, PngFilterType, TiffCompression,
+    TiffEncodeConfig, WebPMode, WebpEncodeConfig,
 };
 // formats — decoders, format detection, encode/decode entry points
 pub use crate::formats::{
-    AvifDecodeConfig, DecodeOptions, GifDecodeConfig, HeicDecodeConfig, ImageProbe,
-    JpegDecodeConfig, JxlDecodeConfig, PngDecodeConfig, ResvgDecodeConfig, StandardFormat,
-    TiffDecodeConfig, WebpDecodeConfig, ZunePpmDecodeConfig, available_decoders,
+    AvifDecodeConfig, DecodeLimits, DecodeOptions, EncodedImage, GifDecodeConfig, HeicDecodeConfig,
+    ImageProbe, JpegDecodeConfig, JxlDecodeConfig, PngDecodeConfig, ResvgDecodeConfig,
+    StandardFormat, TiffDecodeConfig, WebpDecodeConfig, ZunePpmDecodeConfig, available_decoders,
     available_encoders, decode_standard_image, decode_standard_image_with, detect_standard_format,
-    encode_rgb_image, encode_rgb_image_to_vec, encode_rgb_image_to_writer, probe_standard_image,
-    read_standard_image_metadata,
+    encode_rgb_image, encode_rgb_image_to_vec, encode_rgb_image_to_writer,
+    encode_rgb_image_with_report, probe_standard_image, read_standard_image_metadata,
 };
 
 #[cfg(any_raw)]
@@ -69,6 +70,9 @@ pub use crate::formats::{AvifAuxImage, AvifAuxKind, AvifFile, avif_hw_decode_ava
 
 #[cfg(feature = "heic-decode")]
 pub use crate::formats::{HeicAuxImage, HeicAuxKind, HeicFile, heic_hw_decode_available};
+
+#[cfg(feature = "dng-decode")]
+pub use crate::formats::{DngChunks, DngContainer, DngFile, DngImageLayout};
 
 #[cfg(feature = "dng-encode")]
 pub use crate::formats::{DngEncodeConfig, export_dng};

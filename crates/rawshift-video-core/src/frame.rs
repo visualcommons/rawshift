@@ -184,8 +184,8 @@ impl VideoFrame {
         }
 
         let bps = format.bytes_per_sample();
-        let width = dimensions.width as usize;
-        let height = dimensions.height as usize;
+        let width = dimensions.width() as usize;
+        let height = dimensions.height() as usize;
         // 4:2:0: chroma is half resolution on both axes, rounded up so odd
         // dimensions keep their final half-populated row and column.
         let chroma_width = width.div_ceil(2);
@@ -237,13 +237,13 @@ impl VideoFrame {
     /// Picture width in pixels.
     #[must_use]
     pub const fn width(&self) -> u32 {
-        self.dimensions.width
+        self.dimensions.width()
     }
 
     /// Picture height in pixels.
     #[must_use]
     pub const fn height(&self) -> u32 {
-        self.dimensions.height
+        self.dimensions.height()
     }
 
     /// Picture dimensions.
@@ -308,7 +308,7 @@ impl VideoFrame {
     /// callers need not branch on depth.
     #[must_use]
     pub fn luma(&self, x: u32, y: u32) -> Option<u16> {
-        if x >= self.dimensions.width || y >= self.dimensions.height {
+        if x >= self.dimensions.width() || y >= self.dimensions.height() {
             return None;
         }
         let plane = self.planes.first()?;
@@ -356,10 +356,7 @@ mod tests {
     use super::*;
 
     fn dims(w: u32, h: u32) -> Dimensions {
-        Dimensions {
-            width: w,
-            height: h,
-        }
+        Dimensions::new(w, h).expect("nonzero")
     }
 
     fn nv12(width: usize, height: usize) -> Vec<Plane> {

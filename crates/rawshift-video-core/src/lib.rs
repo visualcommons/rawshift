@@ -62,5 +62,5 @@ pub use track::{AudioTrack, CicpColor, CodecConfig, OtherTrack, Rotation, Track,
 // gamut directly — the same arrangement `rawshift-core` already uses for the
 // pixel and CICP types.
 pub use gamut_color::{
-    ChromaSubsampling, ColorRange, ColourPrimaries, MatrixCoefficients, TransferCharacteristics,
+    ChromaSubsampling, ColorPrimaries, ColorRange, MatrixCoefficients, TransferCharacteristics,
 };

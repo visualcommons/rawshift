@@ -8,7 +8,7 @@ use std::fmt;
 use std::time::Duration;
 
 use gamut_color::{
-    ChromaSubsampling, ColorRange, ColourPrimaries, MatrixCoefficients, TransferCharacteristics,
+    ChromaSubsampling, ColorPrimaries, ColorRange, MatrixCoefficients, TransferCharacteristics,
 };
 use rawshift_core::metadata::URational;
 use rawshift_core::{BitDepth, ColorDescription, Dimensions};
@@ -167,7 +167,9 @@ pub struct VideoTrack {
     /// The codec the samples are coded with.
     pub codec: VideoCodecId,
     /// Coded picture size, before [`rotation`](Self::rotation) is applied.
-    pub dimensions: Dimensions,
+    ///
+    /// `None` when the container states no size, or a zero one.
+    pub dimensions: Option<Dimensions>,
     /// The track's colour signalling.
     pub color: CicpColor,
     /// Bits per sample.
@@ -206,7 +208,7 @@ impl VideoTrack {
     pub fn new(
         id: TrackId,
         codec: VideoCodecId,
-        dimensions: Dimensions,
+        dimensions: Option<Dimensions>,
         time_base: URational,
     ) -> Self {
         Self {
@@ -260,8 +262,8 @@ impl CicpColor {
 
     /// The typed colour primaries, when the code point is one gamut names.
     #[must_use]
-    pub fn primaries(self) -> Option<ColourPrimaries> {
-        ColourPrimaries::from_code_point(self.primaries)
+    pub fn primaries(self) -> Option<ColorPrimaries> {
+        ColorPrimaries::from_code_point(self.primaries)
     }
 
     /// The typed transfer characteristics, when the code point is one gamut
@@ -621,14 +623,14 @@ mod tests {
     #[test]
     fn typed_accessors_round_trip_named_code_points() {
         let rec709 = CicpColor {
-            primaries: ColourPrimaries::Bt709.code_point(),
+            primaries: ColorPrimaries::Bt709.code_point(),
             transfer: TransferCharacteristics::Bt709.code_point(),
             matrix: MatrixCoefficients::Bt709.code_point(),
             full_range: false,
         };
-        assert_eq!(rec709.primaries(), Some(ColourPrimaries::Bt709));
+        assert_eq!(rec709.primaries(), Some(ColorPrimaries::Bt709));
         assert_eq!(rec709.matrix(), Some(MatrixCoefficients::Bt709));
-        assert_eq!(rec709.description().primaries, ColourPrimaries::Bt709);
+        assert_eq!(rec709.description().primaries, ColorPrimaries::Bt709);
     }
 
     #[test]

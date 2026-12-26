@@ -19,10 +19,13 @@
 // analysis is allowed to miss per-combination.
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 
-use gamut_ifd::{ByteOrder, Ifd, Value, Variant, read_ifd_at};
+use gamut_core::DecodeLimits;
+use gamut_ifd::{ByteOrder, Ifd, IfdReader, Value, Variant};
 
+use rawshift_core::Dimensions;
 use rawshift_core::metadata::{DateTimeInfo, ExifInfo, GpsInfo, SRational, URational};
 use rawshift_image_core::{ParseError, RawError, RawResult};
 
@@ -98,11 +101,13 @@ pub mod tags {
     pub const WHITE_LEVEL: u16 = 0xC61D;
     pub const DEFAULT_CROP_ORIGIN: u16 = 0xC61F;
     pub const DEFAULT_CROP_SIZE: u16 = 0xC620;
+    /// DNG `UniqueCameraModel` (read directly when a file has no colour profile).
+    pub const UNIQUE_CAMERA_MODEL: u16 = 0xC614;
     /// DNG 1.2 `ProfileName` (read from gamut-dng's RawTag extras).
     pub const PROFILE_NAME: u16 = 0xC6F8;
-    /// DNG 1.2 `ProfileToneCurve` (read from gamut-dng's RawTag extras).
+    /// DNG `ProfileToneCurve`.
     pub const PROFILE_TONE_CURVE: u16 = 0xC6FC;
-    /// DNG 1.3 `NoiseProfile` (read from gamut-dng's RawTag extras).
+    /// DNG `NoiseProfile`.
     pub const NOISE_PROFILE: u16 = 0xC761;
 
     // ── Sony SR2 private tags (community-documented) ─────────────────────────
@@ -112,10 +117,19 @@ pub mod tags {
     /// White-balance RGGB levels, found in the raw sub-IFD, the maker note, or
     /// the SR2 sub-IFD.
     pub const SONY_WB_RGGB_LEVELS: u16 = 0x7313;
-    // The remaining SR2-set tags are catalogued for the SR2 sub-IFD work that
-    // follows (decryption + tone curve); the decoders do not read them yet.
-    pub const SONY_RAW_FILE_TYPE: u16 = 0x7200;
+    /// Tone curve points of lossy data, in the raw sub-IFD.
     pub const SONY_TONE_CURVE: u16 = 0x7010;
+    /// Lens correction modes and arrays, in the raw sub-IFD. The MakerNote has
+    /// copies under other tags, whose arrays lack the leading count.
+    pub const SONY_VIGNETTING_CORRECTION: u16 = 0x7031;
+    pub const SONY_VIGNETTING_CORR_PARAMS: u16 = 0x7032;
+    pub const SONY_CHROMATIC_ABERRATION_CORRECTION: u16 = 0x7034;
+    pub const SONY_CHROMATIC_ABERRATION_CORR_PARAMS: u16 = 0x7035;
+    pub const SONY_DISTORTION_CORRECTION: u16 = 0x7036;
+    pub const SONY_DISTORTION_CORR_PARAMS: u16 = 0x7037;
+    // The remaining SR2-set tags are catalogued for the SR2 sub-IFD work that
+    // follows (decryption); the decoders do not read them yet.
+    pub const SONY_RAW_FILE_TYPE: u16 = 0x7200;
     pub const SONY_CROP_TOP_LEFT: u16 = 0x74C7;
     pub const SONY_CROP_SIZE: u16 = 0x74C8;
     pub const SR2_SUB_IFD_LENGTH: u16 = 0x7201;
@@ -159,12 +173,19 @@ pub fn read_all<R: Read + Seek>(mut reader: R) -> RawResult<Vec<u8>> {
 /// A malformed *child* directory is skipped with a warning (matching the
 /// legacy parser); a malformed header or top-level chain is an error, wrapped
 /// as [`RawError::Gamut`] under `context`.
+///
+/// One [`IfdReader`] reads the whole tree, so its copy budget holds every
+/// directory and value together to the length of the file. A child past it,
+/// which only entries sharing bytes can reach, is skipped as a malformed one is.
 pub fn parse_tree(data: &[u8], context: &'static str) -> RawResult<TiffTree> {
-    let file = gamut_ifd::read(data).map_err(|e| RawError::gamut(context, e))?;
+    let mut reader = IfdReader::open(data).map_err(|e| RawError::gamut(context, e))?;
+    let file = reader
+        .read_file()
+        .map_err(|e| RawError::gamut(context, e))?;
     let mut ifds = file.ifds;
-    let mut visited: Vec<u64> = Vec::new();
+    let mut visited = BTreeSet::new();
     for ifd in &mut ifds {
-        resolve_pointers(data, ifd, file.order, file.variant, &mut visited, 0);
+        resolve_pointers(&mut reader, ifd, &mut visited, 0);
     }
     Ok(TiffTree {
         order: file.order,
@@ -178,11 +199,9 @@ pub fn parse_tree(data: &[u8], context: &'static str) -> RawResult<TiffTree> {
 /// fails to parse is logged and skipped; repeated offsets and over-deep
 /// nesting are ignored rather than followed.
 fn resolve_pointers(
-    data: &[u8],
+    reader: &mut IfdReader<&[u8]>,
     ifd: &mut Ifd,
-    order: ByteOrder,
-    variant: Variant,
-    visited: &mut Vec<u64>,
+    visited: &mut BTreeSet<u64>,
     depth: usize,
 ) {
     if depth > MAX_SUB_IFD_DEPTH {
@@ -194,15 +213,17 @@ fn resolve_pointers(
             Some(Value::Long8(v)) | Some(Value::Ifd8(v)) => v.clone(),
             _ => continue,
         };
-        let mut children = Vec::with_capacity(offsets.len());
+        let mut children = Vec::new();
         for offset in offsets {
-            if offset == 0 || visited.contains(&offset) {
+            if offset == 0 || !visited.insert(offset) {
                 continue;
             }
-            visited.push(offset);
-            match read_ifd_at(data, offset, order, variant) {
+            let child = reader
+                .read_ifd(offset)
+                .and_then(|raw| reader.decode_ifd(&raw));
+            match child {
                 Ok(mut child) => {
-                    resolve_pointers(data, &mut child, order, variant, visited, depth + 1);
+                    resolve_pointers(reader, &mut child, visited, depth + 1);
                     children.push(child);
                 }
                 Err(e) => {
@@ -261,6 +282,41 @@ pub fn first_u32(ifd: &Ifd, tag: u16) -> Option<u32> {
         Value::Long(v) | Value::Ifd(v) => v.first().copied(),
         _ => None,
     }
+}
+
+/// Reads the pixel dimensions `ifd` declares in `ImageWidth`/`ImageLength`.
+///
+/// # Errors
+/// [`ParseError::MissingTag`] when either tag is absent, and
+/// [`ParseError::InvalidDimensions`] when either is zero.
+pub fn dimensions(ifd: &Ifd) -> RawResult<Dimensions> {
+    let side = |tag| first_u32(ifd, tag).ok_or(RawError::Parse(ParseError::MissingTag(tag)));
+    let (width, height) = (side(tags::IMAGE_WIDTH)?, side(tags::IMAGE_LENGTH)?);
+    Dimensions::new(width, height)
+        .map_err(|_| RawError::Parse(ParseError::InvalidDimensions { width, height }))
+}
+
+/// Refuses `width` x `height` 16-bit samples past `limits`. `context` names what
+/// was being decoded.
+///
+/// # Errors
+/// [`RawError::LimitExceeded`] past any of the limits.
+pub fn check_budget(
+    context: &'static str,
+    width: u32,
+    height: u32,
+    limits: DecodeLimits,
+) -> RawResult<()> {
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(2);
+    if limits.admits_dimensions(width, height) && limits.admits_bytes(bytes) {
+        return Ok(());
+    }
+    Err(RawError::LimitExceeded {
+        context,
+        reason: format!("{width}x{height} is past the budget"),
+    })
 }
 
 /// Borrows `len` bytes at `offset` of `data`, or reports the out-of-bounds
@@ -452,12 +508,35 @@ mod tests {
         ifd0.set_sub_ifd(tags::SUB_IFDS, vec![raw]);
         ifd0.set_sub_ifd(tags::EXIF_IFD_POINTER, vec![exif]);
 
-        write(&TiffFile {
-            order: ByteOrder::LittleEndian,
-            variant: Variant::Classic,
-            ifds: vec![ifd0],
-        })
+        write(&TiffFile::new(
+            ByteOrder::LittleEndian,
+            Variant::Classic,
+            vec![ifd0],
+        ))
         .expect("write")
+    }
+
+    #[test]
+    fn dimensions_rejects_missing_and_zero_sides() {
+        let mut ifd = Ifd::new();
+        ifd.set(tags::IMAGE_WIDTH, Value::Short(vec![6656]));
+        assert!(matches!(
+            dimensions(&ifd),
+            Err(RawError::Parse(ParseError::MissingTag(tags::IMAGE_LENGTH)))
+        ));
+        ifd.set(tags::IMAGE_LENGTH, Value::Short(vec![0]));
+        assert!(matches!(
+            dimensions(&ifd),
+            Err(RawError::Parse(ParseError::InvalidDimensions {
+                width: 6656,
+                height: 0
+            }))
+        ));
+        ifd.set(tags::IMAGE_LENGTH, Value::Short(vec![4608]));
+        assert_eq!(
+            dimensions(&ifd).unwrap(),
+            Dimensions::new(6656, 4608).unwrap()
+        );
     }
 
     #[test]
@@ -491,15 +570,51 @@ mod tests {
         let mut ifd0 = Ifd::new();
         ifd0.set(tags::MAKE, Value::Ascii("SONY".to_owned()));
         ifd0.set(tags::SUB_IFDS, Value::Long(vec![0xFFFF_0000]));
-        let data = write(&TiffFile {
-            order: ByteOrder::LittleEndian,
-            variant: Variant::Classic,
-            ifds: vec![ifd0],
-        })
+        let data = write(&TiffFile::new(
+            ByteOrder::LittleEndian,
+            Variant::Classic,
+            vec![ifd0],
+        ))
         .expect("write");
 
         let tree = parse_tree(&data, "test").expect("parse survives bad child");
         assert!(sub_ifd_group(&tree.ifds[0], tags::SUB_IFDS).is_empty());
+    }
+
+    /// Distinct offsets that all reach one large value must not copy it once
+    /// per child: the tree as a whole is held to the length of the file.
+    #[test]
+    fn parse_tree_holds_children_sharing_a_value_to_the_file_length() {
+        const CHILDREN: u32 = 200;
+        const BLOB: u32 = 64 * 1024;
+        // Header, IFD0 (one SubIFDs entry), the offset array, the children (one
+        // UNDEFINED entry each, all naming one blob), then the blob.
+        let array = 8 + 18;
+        let first_child = array + CHILDREN * 4;
+        let blob = first_child + CHILDREN * 18;
+        let mut data = b"II\x2a\0\x08\0\0\0".to_vec();
+        let directory = |data: &mut Vec<u8>, tag: u16, ty: u16, count: u32, value: u32| {
+            data.extend(1u16.to_le_bytes());
+            data.extend(tag.to_le_bytes());
+            data.extend(ty.to_le_bytes());
+            data.extend(count.to_le_bytes());
+            data.extend(value.to_le_bytes());
+            data.extend(0u32.to_le_bytes());
+        };
+        directory(&mut data, tags::SUB_IFDS, 4, CHILDREN, array);
+        data.extend((0..CHILDREN).flat_map(|i| (first_child + i * 18).to_le_bytes()));
+        for _ in 0..CHILDREN {
+            directory(&mut data, tags::MAKER_NOTE, 7, BLOB, blob);
+        }
+        data.resize((blob + BLOB) as usize, 0);
+
+        let tree = parse_tree(&data, "test").expect("parse");
+        let copied: usize = sub_ifd_group(&tree.ifds[0], tags::SUB_IFDS)
+            .iter()
+            .filter_map(|child| child.get(tags::MAKER_NOTE)?.byte_len())
+            .sum::<u64>() as usize;
+        assert!(copied >= BLOB as usize, "the first child is still read");
+        assert!(copied <= data.len(), "{copied} bytes from {}", data.len());
     }
 
     #[test]
@@ -530,6 +645,27 @@ mod tests {
         assert_eq!(clean_ascii("SONY\0\0"), "SONY");
         assert_eq!(clean_ascii("  ILCE-6700 \0"), "ILCE-6700");
         assert_eq!(clean_ascii("plain"), "plain");
+    }
+
+    #[test]
+    fn budget_counts_two_bytes_a_sample() {
+        let limits = DecodeLimits::new()
+            .with_max_width(u32::MAX)
+            .with_max_height(u32::MAX)
+            .with_max_pixels(u64::MAX);
+        let check = |width, height, bytes| {
+            check_budget("test", width, height, limits.with_max_image_bytes(bytes))
+        };
+        assert!(check(4, 2, 16).is_ok());
+        for result in [check(4, 2, 15), check(u32::MAX, u32::MAX, usize::MAX - 1)] {
+            assert!(matches!(
+                result,
+                Err(RawError::LimitExceeded {
+                    context: "test",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]

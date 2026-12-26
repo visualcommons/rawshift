@@ -13,6 +13,16 @@ primitives, color, metadata, container parsing, and codecs. gamut is consumed
 as versioned crates.io dependencies in the workspace `Cargo.toml`; git
 dependencies are not permitted because they prevent publishing rawshift.
 
+**Temporary exception.** While both projects are in active development,
+`[patch.crates-io]` in the workspace `Cargo.toml` replaces every gamut crate with
+one pinned gamut `master` commit. Until that block is removed:
+
+- Step (3) below is waived: a change may depend on gamut work as soon as it is on
+  gamut `master`. Update the pinned commit instead of the version requirements, on
+  every line at once. Every other rule still holds.
+- Add a line for each gamut crate that newly enters `Cargo.lock`.
+- rawshift cannot be released, so leave the release pull request unmerged.
+
 - If a rawshift change needs any change in gamut (new API, bug fix, missing
   format capability), you MUST: (1) open an issue on `visualcommons/gamut`
   first, (2) wait for it to land on gamut `master`, (3) wait for the affected
@@ -62,11 +72,12 @@ Consequently, for `rawshift-video` and the `rawshift-video-*` crates:
 - Third-party dependencies are permitted where a mature library exists —
   judged by the `PRINCIPLES.md` rule ("reinvent the wheel only when
   necessary"), not by the upstream-first rule. Current choices:
-  `symphonia-format-isomp4` and `symphonia-format-mkv` for demuxing (MPL-2.0,
-  matching rawshift's own license; pure Rust with no build script).
+  `mp4-atom` (MIT) and `symphonia-format-mkv` (MPL-2.0) for demuxing, both pure
+  Rust with no build script.
 - Video **decode** stays in `rawshift-hwdec`. `docs/SUPPORT.md` fixes the
-  reasons: software HEVC is ruled out by the patent posture, and FFmpeg/libav
-  is ruled out on license and portability grounds (see "Excluded" there).
+  reasons: software HEVC is ruled out by the patent posture, and linking or
+  bundling FFmpeg/libav is ruled out on license and portability grounds (see
+  "Excluded" there).
 - Everything else in this file still applies to video: no git dependencies,
   the fixed target list, the MSRV rule, and a CHANGELOG note for behavioral
   change.
@@ -74,6 +85,19 @@ Consequently, for `rawshift-video` and the `rawshift-video-*` crates:
 Image work is unaffected — gamut remains the upstream home for image
 primitives, color, metadata, still-image container parsing, and codecs, and the
 upstream-first sequence above is still mandatory there.
+
+## Proprietary Format References
+
+Findings about undocumented RAW formats live in `references/<family>/README.md`;
+the rules are in `references/README.md`. In short:
+
+- Read the family's README before changing its decoder, and update it in the same
+  change when you learn something or change what rawshift supports.
+- Cite every finding with its author and a pinned link. Describe it in your own
+  words; never copy code, tables, or prose.
+- Keep unknowns in the open questions table until resolved, or marked out of scope
+  with a brief reason.
+- Leave out standard codecs and containers; those belong to gamut.
 
 ## Testing Methodology
 

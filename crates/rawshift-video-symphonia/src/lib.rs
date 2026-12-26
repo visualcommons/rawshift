@@ -115,10 +115,11 @@ pub fn map_track(track: &SymTrack, rotation: rawshift_video_core::Rotation) -> T
 
 fn map_video_track(id: TrackId, params: &VideoCodecParameters, time_base: URational) -> VideoTrack {
     let codec = map_video_codec(params.codec);
-    let dimensions = Dimensions {
-        width: u32::from(params.width.unwrap_or(0)),
-        height: u32::from(params.height.unwrap_or(0)),
-    };
+    let dimensions = Dimensions::new(
+        u32::from(params.width.unwrap_or(0)),
+        u32::from(params.height.unwrap_or(0)),
+    )
+    .ok();
 
     let mut track = VideoTrack::new(id, codec, dimensions, time_base);
     track.codec_config = CodecConfig::new(config_record(codec, &params.extra_data));
@@ -321,6 +322,24 @@ mod tests {
         // Asking for HEVC when only an avcC is present must not return it.
         assert!(config_record(VideoCodecId::Hevc, &extra).is_empty());
         assert!(config_record(VideoCodecId::ProRes, &extra).is_empty());
+    }
+
+    #[test]
+    fn a_missing_or_zero_size_is_none_and_the_track_survives() {
+        let size = |width, height| {
+            let params = VideoCodecParameters {
+                codec: vwk::CODEC_ID_HEVC,
+                width,
+                height,
+                ..Default::default()
+            };
+            let track = map_video_track(TrackId::new(1), &params, DEFAULT_TIME_BASE);
+            assert_eq!(track.codec, VideoCodecId::Hevc);
+            track.dimensions.map(|d| (d.width(), d.height()))
+        };
+        assert_eq!(size(Some(1920), Some(1080)), Some((1920, 1080)));
+        assert_eq!(size(Some(1920), None), None);
+        assert_eq!(size(Some(0), Some(1080)), None);
     }
 
     #[test]

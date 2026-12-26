@@ -12,6 +12,7 @@ description = "AVIF decoding for rawshift"
 rawshift-image-core = { workspace = true }
 rawshift-image-metadata = { workspace = true, features = ["exif"], optional = true }
 gamut-avif = { workspace = true }
+gamut-codec-abi = { workspace = true }
 gamut-core = { workspace = true }
 gamut-isobmff = { workspace = true }
 rawshift-hwdec = { workspace = true, optional = true }
@@ -20,13 +21,12 @@ serde = { workspace = true, optional = true }
 [features]
 default = ["decode"]
 decode = ["dep:rawshift-image-metadata"]
-encode = ["dep:rawshift-image-metadata", "rawshift-image-metadata/avif-encode"]
-serde = ["dep:serde", "rawshift-image-core/serde"]
+encode = ["dep:rawshift-image-metadata"]
+serde = ["dep:serde", "gamut-core/serde", "rawshift-image-core/serde"]
 hw = ["dep:rawshift-hwdec", "rawshift-hwdec/hw", "rawshift-image-core/hw-planes"]
 hw-videotoolbox = ["hw", "rawshift-hwdec/videotoolbox"]
 hw-vaapi = ["hw", "rawshift-hwdec/vaapi"]
 hw-mediacodec = ["hw", "rawshift-hwdec/mediacodec"]
 
 [dev-dependencies]
-gamut-isobmff = { workspace = true }
 gamut-color = { workspace = true }

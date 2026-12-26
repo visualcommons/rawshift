@@ -11,7 +11,9 @@
 //!
 //! println!("{}, {:?}", file.container(), file.metadata().container.duration);
 //! for track in file.video_tracks() {
-//!     println!("{} {}x{}", track.codec, track.dimensions.width, track.dimensions.height);
+//!     if let Some(size) = track.dimensions {
+//!         println!("{} {}x{}", track.codec, size.width(), size.height());
+//!     }
 //! }
 //!
 //! // Decoding needs a hardware backend; everything above does not.
@@ -127,10 +129,7 @@ fn probe_track(codec: VideoCodecId) -> VideoTrack {
     let mut track = VideoTrack::new(
         TrackId::new(0),
         codec,
-        rawshift_core::Dimensions {
-            width: 1920,
-            height: 1080,
-        },
+        rawshift_core::Dimensions::new(1920, 1080).ok(),
         rawshift_core::metadata::URational::new(1, 1000),
     );
     // Factories refuse a track with no configuration record, since no session

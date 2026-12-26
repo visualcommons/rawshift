@@ -13,8 +13,10 @@ let mut video = VideoFile::open(std::fs::File::open("clip.mp4")?)?;
 println!("{} {:?}", video.container(), video.metadata().container.duration);
 
 for track in video.video_tracks() {
-    println!("{} {}x{} rotation {}", track.codec, track.dimensions.width,
-             track.dimensions.height, track.rotation);
+    if let Some(size) = track.dimensions {
+        println!("{} {}x{} rotation {}", track.codec, size.width(),
+                 size.height(), track.rotation);
+    }
 }
 
 if let Some(frame) = video.thumbnail()? {

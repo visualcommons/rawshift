@@ -34,7 +34,9 @@
 //!
 //! let file = VideoFile::open(std::fs::File::open("clip.mp4").expect("open")).expect("read");
 //! for track in file.video_tracks() {
-//!     println!("{} {}x{}", track.codec, track.dimensions.width, track.dimensions.height);
+//!     if let Some(size) = track.dimensions {
+//!         println!("{} {}x{}", track.codec, size.width(), size.height());
+//!     }
 //! }
 //! # }
 //! ```

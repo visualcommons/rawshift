@@ -58,9 +58,16 @@ pub(crate) mod standard;
 
 #[cfg(feature = "avif-decode")]
 pub use avif::{AvifAuxImage, AvifAuxKind, AvifFile, avif_hw_decode_available};
+#[cfg(feature = "dng-decode")]
+pub use dng::{DngChunks, DngContainer, DngFile, DngImageLayout};
 #[cfg(feature = "dng-encode")]
 pub use dng_export::{DngEncodeConfig, export_dng};
-pub use encode::{encode_rgb_image, encode_rgb_image_to_vec, encode_rgb_image_to_writer};
+pub use encode::{
+    EncodedImage, encode_rgb_image, encode_rgb_image_to_vec, encode_rgb_image_to_writer,
+    encode_rgb_image_with_report,
+};
+/// The budget every limit-taking decoder accepts, shared with gamut.
+pub use gamut_core::DecodeLimits;
 #[cfg(feature = "heic-decode")]
 pub use heic::{HeicAuxImage, HeicAuxKind, HeicFile, heic_hw_decode_available};
 pub use registry::{available_decoders, available_encoders};
@@ -84,6 +91,7 @@ use {
         compute_camera_to_srgb,
     },
     export::EncodeOptions,
+    rawshift_image_core::FormatId,
     std::io::{Read, Seek, SeekFrom},
     std::path::Path,
     tracing::instrument,
@@ -135,6 +143,28 @@ impl std::fmt::Display for RawFormat {
             RawFormat::Nef => write!(f, "NEF"),
             #[cfg(feature = "raf-decode")]
             RawFormat::Raf => write!(f, "RAF"),
+        }
+    }
+}
+
+#[cfg(any_raw)]
+impl From<RawFormat> for FormatId {
+    fn from(format: RawFormat) -> Self {
+        match format {
+            #[cfg(feature = "arw-decode")]
+            RawFormat::Arw => FormatId::Arw,
+            #[cfg(feature = "cr2-decode")]
+            RawFormat::Cr2 => FormatId::Cr2,
+            #[cfg(feature = "cr3-decode")]
+            RawFormat::Cr3 => FormatId::Cr3,
+            #[cfg(feature = "crw-decode")]
+            RawFormat::Crw => FormatId::Crw,
+            #[cfg(feature = "dng-decode")]
+            RawFormat::Dng => FormatId::Dng,
+            #[cfg(feature = "nef-decode")]
+            RawFormat::Nef => FormatId::Nef,
+            #[cfg(feature = "raf-decode")]
+            RawFormat::Raf => FormatId::Raf,
         }
     }
 }
@@ -200,9 +230,41 @@ impl<R: Read + Seek> RawFile<R> {
     /// Open and parse a RAW file, automatically detecting the format.
     ///
     /// This is the primary entry point for using valid file formats.
+    ///
+    /// A DNG's images are decoded here, within the default [`DecodeLimits`]. To
+    /// inspect one first or to set another budget, use `DngContainer` (with the
+    /// `dng-decode` feature).
+    ///
+    /// The images of the other families are decoded later, within the same
+    /// default. To set another budget for an ARW, CR2, NEF, or RAF, call
+    /// `with_limits` on the file inside its variant.
     pub fn open(mut reader: R) -> RawResult<Self> {
         let format = Self::detect_format(&mut reader)?;
+        Self::parse_as(reader, format)
+    }
 
+    /// Open and parse a RAW file that must be of the family `format`.
+    ///
+    /// [`open`](Self::open) follows whatever the file says it is, so a file that
+    /// another component already judged to be, say, an ARW could still reach
+    /// the DNG reader. This refuses such a file before any reader parses it.
+    ///
+    /// # Errors
+    /// [`RawError::FormatMismatch`] when the file's own header or IFD 0 names
+    /// another family, and otherwise as [`open`](Self::open).
+    pub fn open_as(mut reader: R, format: RawFormat) -> RawResult<Self> {
+        let found = Self::detect_format(&mut reader)?;
+        if found != format {
+            return Err(RawError::FormatMismatch {
+                expected: format.into(),
+                found: found.into(),
+            });
+        }
+        Self::parse_as(reader, format)
+    }
+
+    /// Parse a file already known to be of the family `format`.
+    fn parse_as(reader: R, format: RawFormat) -> RawResult<Self> {
         match format {
             #[cfg(feature = "arw-decode")]
             RawFormat::Arw => {
@@ -382,23 +444,15 @@ impl<R: Read + Seek> RawFile<R> {
                 apply_bad_pixel_correction(&mut raw_image, mode, 0.5);
             }
 
-            let effective_white = raw_image
-                .white_level()
-                .saturating_sub(raw_image.black_levels()[0]);
             if let Some(coeffs) = cfa_wb {
                 apply_white_balance_raw(&mut raw_image, coeffs);
                 wb_applied_to_cfa = true;
             }
 
-            if effective_white > 0 && effective_white < 65535 {
-                let scale = 65535.0 / effective_white as f32;
-                for pixel in &mut raw_image.data {
-                    *pixel = (*pixel as f32 * scale).min(65535.0) as u16;
-                }
-            }
+            scale_to_16_bit(&mut raw_image);
 
             let demosaic_impl = processing_options.demosaic.to_demosaic();
-            let mut rgb = demosaic_impl.demosaic(&raw_image);
+            let mut rgb = demosaic_impl.demosaic(&raw_image)?;
 
             rgb.set_baseline_exposure(raw_image.baseline_exposure());
             rgb.set_default_crop(raw_image.default_crop());
@@ -421,8 +475,8 @@ impl<R: Read + Seek> RawFile<R> {
         if let Some(crop) = rgb_image.default_crop() {
             tracing::trace!(
                 "Cropping to default crop: {}x{} at {},{}",
-                crop.size.width,
-                crop.size.height,
+                crop.size.width(),
+                crop.size.height(),
                 crop.origin.x,
                 crop.origin.y
             );
@@ -617,8 +671,8 @@ impl<R: Read + Seek> RawFile<R> {
             return Ok(RawFormat::Cr3);
         }
 
-        // CRW detection must come BEFORE the TIFF check. CRW uses II/MM + 0x0001
-        // (not 0x002A) and has "HEAPCCDR" at bytes 6..14. A standard TIFF parser
+        // CRW detection must come BEFORE the TIFF check. CRW has its header length
+        // where TIFF has 0x002A, and has "HEAPCCDR" at bytes 6..14. A standard TIFF parser
         // would reject it because the magic number is wrong.
         #[cfg(feature = "crw-decode")]
         if crw::is_crw(&header) {
@@ -635,17 +689,34 @@ impl<R: Read + Seek> RawFile<R> {
             ));
         }
 
+        // A DNGVersion in IFD 0 makes the file a DNG whatever else it carries: a
+        // converted file keeps its camera's Make, and nothing stops one from
+        // carrying the CR2 marker. An unreadable IFD 0 is reported further down.
+        #[cfg(feature = "ifd-parser")]
+        let states_dng = Self::ifd0_states_dng(reader);
+        #[cfg(feature = "ifd-parser")]
+        if matches!(states_dng, Ok(true)) {
+            #[cfg(feature = "dng-decode")]
+            return Ok(RawFormat::Dng);
+            #[cfg(not(feature = "dng-decode"))]
+            return Err(RawError::Unsupported(
+                "DNG decoding requires the `dng-decode` feature flag.".to_string(),
+            ));
+        }
+
         // CR2 detection via magic bytes at offset 8: "CR" + 0x02
-        // This is faster than parsing IFDs and more reliable.
         #[cfg(feature = "cr2-decode")]
         if cr2::is_cr2(&header) {
             return Ok(RawFormat::Cr2);
         }
 
+        #[cfg(feature = "ifd-parser")]
+        states_dng?;
+
         // Parse IFD0 (lazily, via the streaming gamut-ifd reader) to inspect
-        // the Make tag / DNGVersion presence for format detection. Each of the
-        // gating format features implies `ifd-parser`.
-        #[cfg(any(feature = "arw-decode", feature = "nef-decode", feature = "dng-decode"))]
+        // the Make tag. Each of the gating format features implies
+        // `ifd-parser`.
+        #[cfg(any(feature = "arw-decode", feature = "nef-decode"))]
         {
             use gamut_ifd::{IfdReader, StreamSource};
 
@@ -656,14 +727,7 @@ impl<R: Read + Seek> RawFile<R> {
                 .read_ifd(first)
                 .map_err(|e| RawError::gamut("detect_format: IFD0", e))?;
 
-            // Check for DNG version first - if present, it's a DNG regardless of Make
-            #[cfg(feature = "dng-decode")]
-            if ifd0.entry(ifd::tags::DNG_VERSION).is_some() {
-                return Ok(RawFormat::Dng);
-            }
-
             // Check Make tag to determine specific format
-            #[cfg(any(feature = "arw-decode", feature = "nef-decode"))]
             if let Some(make_entry) = ifd0.entry(ifd::tags::MAKE)
                 && let Ok(value) = ifd_reader.value(make_entry)
                 && let Some(make) = value.as_str()
@@ -681,12 +745,43 @@ impl<R: Read + Seek> RawFile<R> {
             }
         }
 
-        // Default to DNG for unrecognized TIFF-based formats (or return unsupported)
         Err(RawError::Unsupported(
             "Unrecognized camera manufacturer".to_string(),
         ))
     }
+
+    /// Whether IFD 0 of a TIFF-based file carries a `DNGVersion`.
+    #[cfg(feature = "ifd-parser")]
+    fn ifd0_states_dng(reader: &mut R) -> RawResult<bool> {
+        use gamut_ifd::{IfdReader, StreamSource};
+
+        let mut ifd_reader = IfdReader::open(StreamSource::new(reader))
+            .map_err(|e| RawError::gamut("detect_format: TIFF header", e))?;
+        let first = ifd_reader.first_ifd_offset();
+        let ifd0 = ifd_reader
+            .read_ifd(first)
+            .map_err(|e| RawError::gamut("detect_format: IFD0", e))?;
+        Ok(ifd0.entry(ifd::tags::DNG_VERSION).is_some())
+    }
 }
+
+/// Scale samples whose black level is already subtracted to the 16-bit range, and
+/// set the white level to match.
+///
+/// Demosaicing clamps to the white level, so one that still describes the sensor's
+/// range would clip the highlights.
+#[cfg(any_raw)]
+fn scale_to_16_bit(raw: &mut RawImage) {
+    let white = raw.white_level().saturating_sub(raw.black_levels()[0]);
+    if white > 0 && white < u16::MAX {
+        let scale = 65535.0 / white as f32;
+        for pixel in &mut raw.data {
+            *pixel = (*pixel as f32 * scale).min(65535.0) as u16;
+        }
+    }
+    raw.set_white_level(u16::MAX);
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(any_raw)]
@@ -989,6 +1084,170 @@ mod tests {
         assert_eq!(img.width(), original_w);
         assert_eq!(img.height(), original_h);
         assert_eq!(img.data(), original_data);
+    }
+
+    /// A 14-bit RAF of `side` x `side` whose red, green, and blue sites hold `rgb`
+    /// in the X-Trans arrangement, with that layout in the file if `state_layout`.
+    #[cfg(feature = "raf-decode")]
+    fn xtrans_raf(side: u16, state_layout: bool, rgb: [u16; 3]) -> RawFile<Cursor<Vec<u8>>> {
+        let layout = crate::core::image::XTransPattern::standard();
+        let mut directory = vec![0, 0, 0, 1 + u8::from(state_layout)];
+        directory.extend([0x01, 0x00, 0, 4]);
+        directory.extend([side.to_be_bytes(), side.to_be_bytes()].concat());
+        if state_layout {
+            // Stored from the last cell to the first.
+            directory.extend([0x01, 0x31, 0, 36]);
+            directory.extend(layout.cells.as_flattened().iter().rev());
+        }
+
+        let mut data = vec![0u8; 160];
+        data[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        data[0x1C..0x20].copy_from_slice(b"X-T3");
+        let sensor = (data.len() + directory.len()) as u32;
+        let sensor_size = u32::from(side) * u32::from(side) * 2;
+        data[0x5C..0x60].copy_from_slice(&160u32.to_be_bytes());
+        data[0x60..0x64].copy_from_slice(&(directory.len() as u32).to_be_bytes());
+        data[0x64..0x68].copy_from_slice(&sensor.to_be_bytes());
+        data[0x68..0x6C].copy_from_slice(&sensor_size.to_be_bytes());
+        data.extend(directory);
+        let side = usize::from(side);
+        for i in 0..side * side {
+            let color = layout.color_at(i % side, i / side);
+            data.extend(rgb[usize::from(color)].to_le_bytes());
+        }
+        RawFile::open(Cursor::new(data)).unwrap()
+    }
+
+    #[cfg(feature = "raf-decode")]
+    #[test]
+    fn process_demosaics_an_xtrans_raf_by_its_layout() {
+        use crate::processing::{DemosaicMethod, ProcessingOptions, XTransAlgorithm};
+
+        let process = |method| {
+            let options = ProcessingOptions::new().demosaic(method);
+            let rgb = xtrans_raf(12, true, [500, 1000, 2000])
+                .process(&options)
+                .unwrap();
+            rgb.data().to_vec()
+        };
+        let auto = process(DemosaicMethod::Auto);
+        let xtrans = process(DemosaicMethod::XTrans(XTransAlgorithm::default()));
+        assert_eq!(auto, xtrans);
+
+        // Away from the edge, the flat colour comes back flat.
+        let pixel = |x: usize, y: usize| &auto[(y * 12 + x) * 3..][..3];
+        for y in 3..9 {
+            for x in 3..9 {
+                let close = pixel(x, y)
+                    .iter()
+                    .zip(pixel(3, 3))
+                    .all(|(a, &b)| a.abs_diff(b) <= 100);
+                assert!(close, "{:?} at ({x},{y})", pixel(x, y));
+            }
+        }
+    }
+
+    #[cfg(any_raw)]
+    #[test]
+    fn a_flat_grey_scaled_to_16_bits_survives_every_demosaic() {
+        use crate::core::image::{CfaPattern, Dimensions, Point, RawImage, Rect, XTransPattern};
+        use crate::processing::{BayerAlgorithm, DemosaicMethod, XTransAlgorithm};
+
+        let size = Dimensions::new(12, 12).unwrap();
+        let area = Rect::new(Point::ORIGIN, size);
+        // Black level, white level, a sample with the black level subtracted, and that
+        // sample in 16 bits.
+        for (black, white, sample, expected) in [
+            (0, 16383, 8000, 32001),
+            (512, 16383, 8000, 33033),
+            (0, 65535, 32000, 32000),
+            // A white level not above the black level leaves the samples as they are.
+            (512, 512, 8000, 8000),
+            (1024, 512, 8000, 8000),
+        ] {
+            let mut raw = RawImage::builder(size, area, 14, CfaPattern::Rggb)
+                .black_levels([black; 4])
+                .white_level(white)
+                .xtrans_pattern(XTransPattern::standard())
+                .data(vec![sample; 144])
+                .build();
+            super::scale_to_16_bit(&mut raw);
+            assert_eq!(raw.white_level(), u16::MAX);
+
+            for method in [
+                DemosaicMethod::Auto,
+                DemosaicMethod::None,
+                DemosaicMethod::Bayer(BayerAlgorithm::Amaze),
+                DemosaicMethod::Bayer(BayerAlgorithm::Lmmse),
+                DemosaicMethod::Bayer(BayerAlgorithm::Rcd),
+                DemosaicMethod::Bayer(BayerAlgorithm::Bilinear),
+                DemosaicMethod::XTrans(XTransAlgorithm::Markesteijn),
+                DemosaicMethod::XTrans(XTransAlgorithm::Markesteijn3Pass),
+                DemosaicMethod::XTrans(XTransAlgorithm::Fast),
+            ] {
+                let rgb = method.to_demosaic().demosaic(&raw).unwrap();
+                // Interpolation in f32 may land one below the exact value.
+                for row in rgb.data().as_chunks::<36>().0 {
+                    let kept = row.iter().all(|v| v.abs_diff(expected) <= 1);
+                    assert!(kept, "{method} on {sample} of {white}: {row:?}");
+                }
+            }
+        }
+    }
+
+    /// The sites hold a grey of half the sensor's range, before the gains that
+    /// make it neutral.
+    #[cfg(feature = "raf-decode")]
+    #[test]
+    fn process_balances_an_xtrans_raf_and_keeps_its_highlights() {
+        use crate::processing::{DemosaicMethod, ProcessingOptions, XTransAlgorithm};
+
+        let process = |rgb, method| {
+            let options = ProcessingOptions::new()
+                .demosaic(method)
+                .white_balance(2.0, 1.0, 4.0)
+                .color_matrix([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+            let image = xtrans_raf(12, true, rgb).process(&options).unwrap();
+            image.data().to_vec()
+        };
+        // Without a demosaic there is nothing to clip: each site is its balanced value.
+        let expected = process([4000, 8000, 2000], DemosaicMethod::None);
+        assert!(expected.iter().all(|&v| v == expected[0]), "{expected:?}");
+
+        for method in [
+            DemosaicMethod::Auto,
+            DemosaicMethod::XTrans(XTransAlgorithm::Markesteijn3Pass),
+            DemosaicMethod::XTrans(XTransAlgorithm::Fast),
+        ] {
+            let output = process([4000, 8000, 2000], method);
+            let kept = output.iter().all(|v| v.abs_diff(expected[0]) <= 2);
+            assert!(kept, "{method}: {output:?} is not {}", expected[0]);
+        }
+    }
+
+    #[cfg(feature = "raf-decode")]
+    #[test]
+    fn process_returns_a_demosaic_failure() {
+        use crate::error::ProcessingError;
+        use crate::processing::{DemosaicMethod, ProcessingOptions, XTransAlgorithm};
+
+        let xtrans = DemosaicMethod::XTrans(XTransAlgorithm::default());
+        for (side, state_layout, method) in [
+            (12, false, xtrans),
+            (5, true, xtrans),
+            (5, true, DemosaicMethod::Auto),
+            (5, false, DemosaicMethod::Auto),
+        ] {
+            let options = ProcessingOptions::new().demosaic(method);
+            let result = xtrans_raf(side, state_layout, [500, 1000, 2000]).process(&options);
+            assert!(
+                matches!(
+                    result,
+                    Err(RawError::Processing(ProcessingError::Demosaic(_)))
+                ),
+                "{method} on {side}x{side}: {result:?}"
+            );
+        }
     }
 
     #[cfg(any_raw)]

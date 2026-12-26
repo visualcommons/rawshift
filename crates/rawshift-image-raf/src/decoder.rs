@@ -6,16 +6,26 @@
 //!
 //! ## Format Structure
 //!
-//! RAF files start with a 160-byte header followed by:
-//! - An embedded JPEG preview (at `jpeg_offset`) containing EXIF metadata
-//! - Raw sensor data (at `raw_data_offset`)
+//! RAF files start with a 160-byte header that points to:
+//! - An embedded JPEG preview containing EXIF metadata
+//! - The RAF directory, with the sensor size and layout
+//! - The sensor data block. On newer models it starts with a TIFF structure that
+//!   describes the samples; on older ones the samples start directly.
 //!
-//! All multi-byte values in the RAF header are **big-endian**.
+//! The header and the RAF directory are **big-endian**. Only samples stored one
+//! per 16-bit word are decoded. See `references/fujifilm-raf/README.md` for the
+//! sources.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek};
+use std::marker::PhantomData;
 
-use rawshift_image_core::image::{CfaPattern, Dimensions, RawImage, Rect, XTransPattern};
+use gamut_core::DecodeLimits;
+use gamut_ifd::{ByteOrder, IfdReader, Value};
+use rawshift_image_core::image::{
+    CfaPattern, Dimensions, Point, RawImage, Rect, XTransPattern, white_level_from_bit_depth,
+};
 use rawshift_image_core::{FormatError, RawError, RawResult};
+use rawshift_image_ifd as ifd;
 use tracing::instrument;
 
 /// RAF magic bytes at the beginning of every Fujifilm RAF file.
@@ -24,26 +34,217 @@ const RAF_MAGIC: &[u8; 16] = b"FUJIFILMCCD-RAW ";
 /// Size of the RAF file header in bytes.
 pub const RAF_HEADER_SIZE: usize = 160;
 
-/// Offset of the JPEG image offset field in the RAF header.
-const JPEG_OFFSET_FIELD: usize = 84;
-/// Offset of the JPEG image size field in the RAF header.
-const JPEG_SIZE_FIELD: usize = 88;
-/// Offset of the raw data offset field in the RAF header.
-const RAW_DATA_OFFSET_FIELD: usize = 92;
-/// Offset of the raw header size field in the RAF header (unused for data offset).
-#[allow(dead_code)]
-const RAW_HEADER_SIZE_FIELD: usize = 96;
-/// Offset of the raw data size field in the RAF header.
-const RAW_DATA_SIZE_FIELD: usize = 100;
-
 /// Offset of the camera model string in the RAF header.
-const MODEL_OFFSET: usize = 28;
+const MODEL_OFFSET: usize = 0x1C;
 /// Length of the camera model string field.
 const MODEL_LEN: usize = 32;
+/// Header field: offset of the JPEG preview.
+const JPEG_OFFSET_FIELD: usize = 0x54;
+/// Header field: size of the JPEG preview.
+const JPEG_SIZE_FIELD: usize = 0x58;
+/// Header field: offset of the RAF directory.
+const DIRECTORY_OFFSET_FIELD: usize = 0x5C;
+/// Header field: offset of the sensor data block.
+const SENSOR_OFFSET_FIELD: usize = 0x64;
+/// Header field: size of the sensor data block.
+const SENSOR_SIZE_FIELD: usize = 0x68;
+/// Header field: compression, 2 for lossless and 3 for lossy. Not on old versions.
+const COMPRESSION_FIELD: usize = 0x6C;
 
-/// Default sensor dimensions for Fujifilm cameras (26MP X-T5 etc.).
-const DEFAULT_WIDTH: u32 = 6240;
-const DEFAULT_HEIGHT: u32 = 4168;
+/// The most entries a RAF directory can have. Other readers stop here too.
+const MAX_DIRECTORY_ENTRIES: u32 = 255;
+
+/// Signature of compressed sensor data.
+const COMPRESSED_SIGNATURE: [u8; 2] = [0x49, 0x53];
+
+/// Tags of the TIFF structure in the sensor data block.
+mod sensor_tags {
+    /// Pointer to the IFD that holds the others.
+    pub const RAW_IFD: u16 = 0xF000;
+    pub const WIDTH: u16 = 0xF001;
+    pub const HEIGHT: u16 = 0xF002;
+    pub const BITS_PER_SAMPLE: u16 = 0xF003;
+    pub const DATA_OFFSET: u16 = 0xF007;
+    pub const DATA_SIZE: u16 = 0xF008;
+    pub const BLACK_LEVEL: u16 = 0xF00A;
+}
+
+fn raf_error(message: impl Into<String>) -> RawError {
+    RawError::Format(FormatError::Raf(message.into()))
+}
+
+/// What the RAF directory says about the sensor.
+#[derive(Debug, Default)]
+struct RafDirectory {
+    size: Option<Dimensions>,
+    /// The colour layout, which only X-Trans sensors have.
+    xtrans: Option<XTransPattern>,
+    /// Whether this is a Super CCD, whose rows run diagonally.
+    diagonal: bool,
+    /// Levels in the order green of the red rows, red, green of the blue rows, blue.
+    black_levels: Option<[u16; 4]>,
+}
+
+impl RafDirectory {
+    /// Reads the directory at the start of `data`, up to the first entry that is
+    /// out of bounds.
+    fn read(data: &[u8]) -> Self {
+        let mut directory = Self::default();
+        let Some((count, mut rest)) = data.split_first_chunk() else {
+            return directory;
+        };
+        let count = u32::from_be_bytes(*count);
+        if count > MAX_DIRECTORY_ENTRIES {
+            return directory;
+        }
+        for _ in 0..count {
+            let Some((&[t0, t1, l0, l1], after)) = rest.split_first_chunk() else {
+                break;
+            };
+            let length = usize::from(u16::from_be_bytes([l0, l1]));
+            let Some((value, after)) = after.split_at_checked(length) else {
+                break;
+            };
+            directory.set(u16::from_be_bytes([t0, t1]), value);
+            rest = after;
+        }
+        directory
+    }
+
+    fn set(&mut self, tag: u16, value: &[u8]) {
+        match (tag, value) {
+            // Full sensor size, height first.
+            (0x0100, &[h0, h1, w0, w1, ..]) => {
+                let height = u16::from_be_bytes([h0, h1]);
+                let width = u16::from_be_bytes([w0, w1]);
+                self.size = Dimensions::new(width.into(), height.into()).ok();
+            }
+            (0x0130, &[_, flags, ..]) => self.diagonal = flags & 8 == 0,
+            // The layout from the last cell to the first.
+            (0x0131, value) if value.len() == 36 => {
+                let mut colors = value.iter().rev().map(|&color| color.min(2));
+                self.xtrans = Some(XTransPattern {
+                    cells: std::array::from_fn(|_| {
+                        std::array::from_fn(|_| colors.next().unwrap_or_default())
+                    }),
+                });
+            }
+            // One set of levels, or two to average.
+            (0x4000, value) if matches!(value.len(), 8 | 16) => {
+                let sets = value.as_chunks::<2>().0.as_chunks::<4>().0;
+                self.black_levels = Some(std::array::from_fn(|color| {
+                    let level = |set: &[[u8; 2]; 4]| u32::from(u16::from_be_bytes(set[color]));
+                    (sets.iter().map(level).sum::<u32>() / sets.len() as u32) as u16
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    /// The black level for each position of a 2x2 block of a sensor with `bayer`.
+    ///
+    /// The colours of an X-Trans sensor have no fixed place in such a block, so
+    /// every position gets their average.
+    fn black_levels(&self, bayer: CfaPattern) -> Option<[u16; 4]> {
+        let [green_r, red, green_b, blue] = self.black_levels?;
+        if self.xtrans.is_some() {
+            let sum: u32 = [green_r, red, green_b, blue].map(u32::from).iter().sum();
+            return Some([(sum / 4) as u16; 4]);
+        }
+        Some(match bayer {
+            CfaPattern::Rggb => [red, green_r, green_b, blue],
+            CfaPattern::Bggr => [blue, green_b, green_r, red],
+            CfaPattern::Grbg => [green_r, red, blue, green_b],
+            CfaPattern::Gbrg => [green_b, blue, red, green_r],
+        })
+    }
+}
+
+/// The samples as the TIFF structure of the sensor data block describes them.
+struct SensorIfd {
+    order: ByteOrder,
+    size: Option<Dimensions>,
+    bit_depth: Option<u8>,
+    /// Offset and size of the samples, from the start of the block.
+    data: (u64, u64),
+    /// Level for each position of a 2x2 block.
+    black_levels: Option<[u16; 4]>,
+}
+
+impl SensorIfd {
+    /// Reads the TIFF structure of `block`, or returns `None` if it has none.
+    ///
+    /// A structure that does not locate the samples is an error: without their
+    /// offset, the structure itself would be taken for the first of them.
+    fn read(block: &[u8]) -> RawResult<Option<Self>> {
+        if !matches!(
+            block,
+            [b'I', b'I', 42 | 43, 0, ..] | [b'M', b'M', 0, 42 | 43, ..]
+        ) {
+            return Ok(None);
+        }
+        Self::read_tiff(block)
+            .map(Some)
+            .ok_or_else(|| raf_error("RAF sensor data block does not locate its samples"))
+    }
+
+    fn read_tiff(block: &[u8]) -> Option<Self> {
+        use sensor_tags as tags;
+
+        let mut reader = IfdReader::open(block).ok()?;
+        let first = reader.read_ifd(reader.first_ifd_offset()).ok()?;
+        let pointer = reader.value(first.entry(tags::RAW_IFD)?).ok()?;
+        let offset = *pointer.as_u32_vec()?.first()?;
+        let raw = reader.read_ifd(offset.into()).ok()?;
+        let raw = reader.decode_ifd(&raw).ok()?;
+
+        let get = |tag| ifd::first_u32(&raw, tag);
+        Some(Self {
+            order: reader.order(),
+            size: get(tags::WIDTH)
+                .zip(get(tags::HEIGHT))
+                .and_then(|(width, height)| Dimensions::new(width, height).ok()),
+            bit_depth: get(tags::BITS_PER_SAMPLE)
+                .filter(|depth| (1..=16).contains(depth))
+                .map(|depth| depth as u8),
+            data: get(tags::DATA_OFFSET)
+                .filter(|&offset| offset != 0)
+                .map(u64::from)
+                .zip(get(tags::DATA_SIZE).map(u64::from))?,
+            black_levels: raw
+                .get(tags::BLACK_LEVEL)
+                .and_then(Value::as_u32_vec)
+                .and_then(|levels| black_levels(&levels)),
+        })
+    }
+}
+
+/// Reduces the levels of a 2x2 or a 6x6 block to those of a 2x2 block.
+fn black_levels(levels: &[u32]) -> Option<[u16; 4]> {
+    let side = match levels.len() {
+        4 => 2,
+        36 => 6,
+        _ => return None,
+    };
+    let mut sums = [0u64; 4];
+    for (i, &level) in levels.iter().enumerate() {
+        sums[i / side % 2 * 2 + i % side % 2] += u64::from(level);
+    }
+    let count = levels.len() as u64 / 4;
+    Some(sums.map(|sum| u16::try_from(sum / count).unwrap_or(u16::MAX)))
+}
+
+/// The Bayer pattern of `model`, which no known field states.
+///
+/// The models are those that rawspeed lists with blue first.
+fn bayer_pattern(model: &str) -> CfaPattern {
+    match model {
+        "FinePix F900EXR" | "FinePix HS10 HS11" | "FinePix HS50EXR" | "X10" | "X-S1" | "XF1" => {
+            CfaPattern::Bggr
+        }
+        _ => CfaPattern::Rggb,
+    }
+}
 
 /// Metadata extracted from a Fujifilm RAF file.
 #[derive(Debug, Clone)]
@@ -54,15 +255,15 @@ pub struct RafMetadata {
     pub model: String,
     /// Full sensor dimensions
     pub sensor_size: Dimensions,
-    /// Active/crop area (full sensor size as RAF does not provide a sub-area)
+    /// Active/crop area (the full sensor size, as the crop is not read)
     pub active_area: Rect,
-    /// Bits per sample (12 or 14)
+    /// Bits per sample (12, 14, or 16)
     pub bit_depth: u8,
-    /// CFA pattern (Bayer arrangement – used for non-X-Trans models)
+    /// CFA pattern (Bayer arrangement, unused if `xtrans_pattern` is set)
     pub cfa_pattern: CfaPattern,
-    /// X-Trans 6×6 CFA pattern, set for X-Trans sensor models.
+    /// X-Trans 6×6 CFA pattern, set if the file has one.
     pub xtrans_pattern: Option<XTransPattern>,
-    /// Black level values per CFA channel
+    /// Black level values per position of a 2x2 block
     pub black_levels: [u16; 4],
     /// White/saturation level
     pub white_level: u16,
@@ -78,9 +279,17 @@ pub struct RafMetadata {
 
 /// Parsed Fujifilm RAF file.
 pub struct RafFile<R> {
-    reader: R,
+    /// The whole file, so that no size it states can ask for more memory.
+    data: Vec<u8>,
     /// Extracted metadata (set after `parse()` succeeds)
     metadata: Option<RafMetadata>,
+    /// The byte order of the samples.
+    order: ByteOrder,
+    /// Whether the rows of the sensor run diagonally.
+    diagonal: bool,
+    limits: DecodeLimits,
+    /// The reader type this file was parsed from.
+    _reader: PhantomData<R>,
 }
 
 impl<R> std::fmt::Debug for RafFile<R> {
@@ -94,85 +303,90 @@ impl<R> std::fmt::Debug for RafFile<R> {
 impl<R: Read + Seek> RafFile<R> {
     /// Parse a Fujifilm RAF file.
     ///
-    /// Validates the RAF magic, reads the header to locate the embedded JPEG
-    /// and raw data, then attempts to extract sensor dimensions from the JPEG
-    /// EXIF data. Falls back to reasonable defaults when EXIF parsing fails.
+    /// Validates the RAF magic, then reads the header, the RAF directory, and the
+    /// TIFF structure of the sensor data block, if it has one.
+    ///
+    /// # Errors
+    /// [`RawError::Format`] when the header is malformed, the sensor data block
+    /// has a TIFF structure that does not locate the samples, or no structure
+    /// states the sensor size.
     #[instrument(skip(reader))]
-    pub fn parse(mut reader: R) -> RawResult<Self> {
-        // Read the full header (160 bytes)
-        let mut header = [0u8; RAF_HEADER_SIZE];
-        reader.read_exact(&mut header).map_err(|e| {
-            RawError::Format(FormatError::Raf(format!("Failed to read RAF header: {e}")))
-        })?;
-
-        // Validate magic
-        if &header[..16] != RAF_MAGIC {
-            return Err(RawError::Format(FormatError::Raf(
-                "Invalid RAF magic: not a Fujifilm RAF file".to_string(),
-            )));
+    pub fn parse(reader: R) -> RawResult<Self> {
+        let data = ifd::read_all(reader)?;
+        if !is_raf(&data) {
+            return Err(raf_error("Invalid RAF magic: not a Fujifilm RAF file"));
         }
+        let header: &[u8; RAF_HEADER_SIZE] = data
+            .first_chunk()
+            .ok_or_else(|| raf_error("RAF header is truncated"))?;
 
         // Extract camera model string (null-terminated, padded to 32 bytes)
-        let model_raw = &header[MODEL_OFFSET..MODEL_OFFSET + MODEL_LEN];
-        let model = extract_cstring(model_raw);
+        let model = extract_cstring(&header[MODEL_OFFSET..MODEL_OFFSET + MODEL_LEN]);
 
-        // Read offsets/sizes (all big-endian u32)
-        let jpeg_offset = read_be_u32(&header, JPEG_OFFSET_FIELD) as u64;
-        let jpeg_size = read_be_u32(&header, JPEG_SIZE_FIELD) as u64;
-        let raw_data_offset = read_be_u32(&header, RAW_DATA_OFFSET_FIELD) as u64;
-        let raw_data_size = read_be_u32(&header, RAW_DATA_SIZE_FIELD) as u64;
-
-        if raw_data_offset == 0 {
-            return Err(RawError::Format(FormatError::Raf(
-                "RAF header has zero raw data offset".to_string(),
-            )));
+        let block_offset = read_be_u32(header, SENSOR_OFFSET_FIELD);
+        if block_offset == 0 {
+            return Err(raf_error("RAF header has zero raw data offset"));
         }
+        let from = |offset: u32| data.get(offset as usize..).unwrap_or_default();
+        let directory = RafDirectory::read(from(read_be_u32(header, DIRECTORY_OFFSET_FIELD)));
+        let sensor = SensorIfd::read(from(block_offset))?;
 
-        // Determine if this is an X-Trans model
-        let xtrans = is_xtrans_model(&model);
-
-        // Attempt to get dimensions from the embedded JPEG EXIF
-        let (width, height) = if jpeg_size > 0 {
-            extract_dimensions_from_jpeg(&mut reader, jpeg_offset, jpeg_size)
-                .unwrap_or((DEFAULT_WIDTH, DEFAULT_HEIGHT))
-        } else {
-            (DEFAULT_WIDTH, DEFAULT_HEIGHT)
-        };
-
-        let sensor_size = Dimensions { width, height };
-        let active_area = Rect::from_coords(0, 0, width, height);
-
-        // Fujifilm default calibration values
-        let bit_depth: u8 = 14;
-        let white_level: u16 = 16383; // (1 << 14) - 1
-        let black_levels: [u16; 4] = [512; 4]; // Fujifilm default
-
-        let xtrans_pattern = if xtrans {
-            Some(XTransPattern::standard())
-        } else {
-            None
+        let sensor_size = sensor
+            .as_ref()
+            .and_then(|sensor| sensor.size)
+            .or(directory.size)
+            .ok_or_else(|| raf_error("RAF file states no sensor size"))?;
+        let bit_depth = sensor
+            .as_ref()
+            .and_then(|sensor| sensor.bit_depth)
+            .unwrap_or(14);
+        let cfa_pattern = bayer_pattern(&model);
+        let black_levels = sensor
+            .as_ref()
+            .and_then(|sensor| sensor.black_levels)
+            .or_else(|| directory.black_levels(cfa_pattern))
+            .unwrap_or_default();
+        let (raw_data_offset, raw_data_size) = match sensor.as_ref().map(|s| s.data) {
+            Some((offset, size)) => (u64::from(block_offset) + offset, size),
+            None => (
+                block_offset.into(),
+                read_be_u32(header, SENSOR_SIZE_FIELD).into(),
+            ),
         };
 
         let metadata = RafMetadata {
             make: "FUJIFILM".to_string(),
-            model,
             sensor_size,
-            active_area,
+            active_area: Rect::new(Point::ORIGIN, sensor_size),
             bit_depth,
-            cfa_pattern: CfaPattern::Rggb,
-            xtrans_pattern,
+            cfa_pattern,
+            model,
+            xtrans_pattern: directory.xtrans,
             black_levels,
-            white_level,
-            jpeg_offset,
-            jpeg_size,
+            white_level: white_level_from_bit_depth(bit_depth),
+            jpeg_offset: read_be_u32(header, JPEG_OFFSET_FIELD).into(),
+            jpeg_size: read_be_u32(header, JPEG_SIZE_FIELD).into(),
             raw_data_offset,
             raw_data_size,
         };
 
         Ok(RafFile {
-            reader,
             metadata: Some(metadata),
+            order: sensor.map_or(ByteOrder::LittleEndian, |sensor| sensor.order),
+            diagonal: directory.diagonal,
+            limits: DecodeLimits::new(),
+            data,
+            _reader: PhantomData,
         })
+    }
+
+    /// Holds a later [`decode_raw`](Self::decode_raw) to `limits`.
+    ///
+    /// The default is 32768 pixels per side and 2^28 pixels, with no byte budget.
+    #[must_use]
+    pub fn with_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Return a reference to the extracted metadata, if available.
@@ -186,87 +400,92 @@ impl<R: Read + Seek> RafFile<R> {
             Some(m) => m,
             None => return Ok(None),
         };
-        let offset = metadata.jpeg_offset;
-        let size = metadata.jpeg_size as usize;
-        if size == 0 {
+        if metadata.jpeg_size == 0 {
             return Ok(None);
         }
-        self.reader.seek(std::io::SeekFrom::Start(offset))?;
-        let mut data = vec![0u8; size];
-        self.reader.read_exact(&mut data)?;
-        Ok(Some(data))
+        let jpeg = ifd::read_range(
+            &self.data,
+            metadata.jpeg_offset,
+            metadata.jpeg_size as usize,
+        )?;
+        Ok(Some(jpeg.to_vec()))
     }
 
     /// Decode the raw image data into a [`RawImage`].
     ///
-    /// Seeks to `raw_data_offset`, skips the small raw sub-header (32 bytes),
-    /// reads the remaining bytes, and unpacks them as big-endian 16-bit values.
+    /// # Errors
+    /// [`RawError::Unsupported`] for compressed and packed samples, sensor data of
+    /// two frames, and Super CCD sensors, and [`RawError::LimitExceeded`] for an
+    /// image past the [limits](Self::with_limits).
     #[instrument(skip(self))]
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
-        let metadata = self.metadata.as_ref().cloned().ok_or_else(|| {
-            RawError::Format(FormatError::Raf("Metadata not extracted".to_string()))
-        })?;
+        let metadata = self
+            .metadata
+            .as_ref()
+            .ok_or_else(|| raf_error("Metadata not extracted"))?;
+        let bytes = ifd::read_range(
+            &self.data,
+            metadata.raw_data_offset,
+            metadata.raw_data_size as usize,
+        )?;
+        let samples = self.unpacked_samples(metadata.sensor_size, bytes)?;
 
-        let raw_data_size = metadata.raw_data_size as usize;
-        if raw_data_size < 32 {
-            return Err(RawError::Format(FormatError::Raf(format!(
-                "RAF raw data size too small: {raw_data_size} bytes"
-            ))));
-        }
+        let size = metadata.sensor_size;
+        ifd::check_budget("RAF decode", size.width(), size.height(), self.limits)?;
 
-        // Seek to the raw data section
-        self.reader
-            .seek(SeekFrom::Start(metadata.raw_data_offset))
-            .map_err(|e| {
-                RawError::Format(FormatError::Raf(format!("Failed to seek to raw data: {e}")))
-            })?;
-
-        // Read the raw data (includes the sub-header)
-        let mut raw_bytes = vec![0u8; raw_data_size];
-        self.reader.read_exact(&mut raw_bytes).map_err(|e| {
-            RawError::Format(FormatError::Raf(format!("Failed to read raw data: {e}")))
-        })?;
-
-        // Skip the 32-byte raw sub-header present in newer RAF files
-        const RAW_SUB_HEADER: usize = 32;
-        let pixel_bytes = if raw_bytes.len() > RAW_SUB_HEADER {
-            &raw_bytes[RAW_SUB_HEADER..]
-        } else {
-            &raw_bytes[..]
+        let sample = match self.order {
+            ByteOrder::LittleEndian => u16::from_le_bytes,
+            ByteOrder::BigEndian => u16::from_be_bytes,
         };
+        let pixels = samples.as_chunks().0.iter().map(|&b| sample(b)).collect();
 
-        // Unpack big-endian 16-bit pixel values
-        let pixels = unpack_raw_16bit(pixel_bytes);
-
-        let expected = metadata
-            .sensor_size
-            .num_pixels()
-            .expect("sensor pixel count overflows usize");
-        if pixels.len() != expected {
-            return Err(RawError::Format(FormatError::Raf(format!(
-                "Pixel count mismatch: got {} pixels, expected {} ({}×{})",
-                pixels.len(),
-                expected,
-                metadata.sensor_size.width,
-                metadata.sensor_size.height,
-            ))));
+        let mut builder = RawImage::builder(
+            metadata.sensor_size,
+            metadata.active_area,
+            metadata.bit_depth,
+            metadata.cfa_pattern,
+        )
+        .black_levels(metadata.black_levels)
+        .white_level(metadata.white_level)
+        .data(pixels);
+        if let Some(xtrans) = metadata.xtrans_pattern {
+            builder = builder.xtrans_pattern(xtrans);
         }
+        Ok(builder.build())
+    }
 
-        {
-            let mut builder = RawImage::builder(
-                metadata.sensor_size,
-                metadata.active_area,
-                metadata.bit_depth,
-                metadata.cfa_pattern,
-            )
-            .black_levels(metadata.black_levels)
-            .white_level(metadata.white_level)
-            .data(pixels);
-            if let Some(xtrans) = metadata.xtrans_pattern {
-                builder = builder.xtrans_pattern(xtrans);
-            }
-            Ok(builder.build())
+    /// Returns the bytes of the samples if `data` holds one per 16-bit word, and
+    /// names the storage variant otherwise.
+    fn unpacked_samples<'a>(&self, size: Dimensions, data: &'a [u8]) -> RawResult<&'a [u8]> {
+        let unsupported = |variant| Err(RawError::Unsupported(format!("RAF {variant}")));
+        if self.diagonal {
+            return unsupported("from a Super CCD sensor");
         }
+        let samples = u64::from(size.width()) * u64::from(size.height());
+        let length = data.len() as u64;
+        // Nothing states the packing, so it follows from the size. Compressed data
+        // is smaller than the unpacked samples it stands for.
+        let unpacked = samples.saturating_mul(2);
+        if length >= unpacked {
+            // Allow for padding, by less than a row.
+            return if length - unpacked < u64::from(size.width()) * 2 {
+                Ok(&data[..unpacked as usize])
+            } else {
+                unsupported("sensor data of more than one frame")
+            };
+        }
+        let compression = read_be_u32(&self.data, COMPRESSION_FIELD);
+        if matches!(compression, 2 | 3) || data.starts_with(&COMPRESSED_SIGNATURE) {
+            return unsupported("compressed sensor data");
+        }
+        if u128::from(length) * 8 >= u128::from(samples) * 12 {
+            return unsupported("packed samples");
+        }
+        Err(raf_error(format!(
+            "{length} bytes of sensor data do not fill {}x{}",
+            size.width(),
+            size.height()
+        )))
     }
 }
 
@@ -292,6 +511,7 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for RafFile<R> {
             dng_color: DngColorInfo::default(),
             dng_calibration: DngCalibrationInfo::default(),
             dng_profile: DngProfileInfo::default(),
+            sony_lens_correction: SonyLensCorrection::default(),
             image: ImageInfo {
                 orientation: None,
                 bit_depth: m.map(|x| x.bit_depth).unwrap_or(14),
@@ -307,6 +527,7 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for RafFile<R> {
             exif_raw: None,
             makernote_raw: None,
             iptc_raw: None,
+            c2pa: None,
             extra: Vec::new(),
         }
     }
@@ -319,30 +540,6 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for RafFile<R> {
 /// Returns `true` if the first 16 bytes match the RAF magic string.
 pub fn is_raf(data: &[u8]) -> bool {
     data.len() >= 16 && &data[..16] == RAF_MAGIC
-}
-
-/// Determine whether a Fujifilm model name uses the X-Trans sensor.
-///
-/// X-Trans sensors are used in X-series mirrorless cameras. Older
-/// S-series cameras use standard Bayer RGGB.
-pub fn is_xtrans_model(model: &str) -> bool {
-    let model_upper = model.to_uppercase();
-    // X-Trans cameras: X-T, X-Pro, X-E, X-H, X-S, X100 series
-    model_upper.contains("X-T")
-        || model_upper.contains("X-PRO")
-        || model_upper.contains("X-E")
-        || model_upper.contains("X-H")
-        || model_upper.contains("X-S")
-        || model_upper.contains("X100")
-        || model_upper.contains("X-A") // Some X-A models also use X-Trans
-}
-
-/// Unpack big-endian 16-bit pixel values from a byte slice.
-pub fn unpack_raw_16bit(raw_bytes: &[u8]) -> Vec<u16> {
-    raw_bytes
-        .chunks_exact(2)
-        .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
-        .collect()
 }
 
 /// Read a big-endian u32 from a byte slice at the given offset.
@@ -361,160 +558,15 @@ fn extract_cstring(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).trim().to_string()
 }
 
-/// Attempt to extract sensor dimensions from the embedded JPEG EXIF data.
-///
-/// The embedded JPEG preview at `jpeg_offset` contains standard EXIF tags.
-/// We look for the EXIF APP1 marker (0xFF 0xE1), locate the TIFF header
-/// within it, and read ImageWidth (tag 256) and ImageLength (tag 257).
-///
-/// Returns `None` if parsing fails for any reason (e.g., missing EXIF,
-/// truncated data, unrecognised byte order).
-fn extract_dimensions_from_jpeg<R: Read + Seek>(
-    reader: &mut R,
-    jpeg_offset: u64,
-    jpeg_size: u64,
-) -> Option<(u32, u32)> {
-    // Read the JPEG data (cap at 64 KiB to avoid excessive I/O for large previews)
-    let read_size = jpeg_size.min(65536) as usize;
-    reader.seek(SeekFrom::Start(jpeg_offset)).ok()?;
-    let mut jpeg_bytes = vec![0u8; read_size];
-    reader.read_exact(&mut jpeg_bytes).ok()?;
-
-    // Find the EXIF APP1 marker (FF E1) after the SOI marker (FF D8)
-    if jpeg_bytes.len() < 4 {
-        return None;
-    }
-    // SOI = FF D8
-    if jpeg_bytes[0] != 0xFF || jpeg_bytes[1] != 0xD8 {
-        return None;
-    }
-
-    // Scan for APP1 marker (FF E1)
-    let mut pos = 2usize;
-    while pos + 3 < jpeg_bytes.len() {
-        if jpeg_bytes[pos] != 0xFF {
-            return None;
-        }
-        let marker = jpeg_bytes[pos + 1];
-        let seg_len = u16::from_be_bytes([jpeg_bytes[pos + 2], jpeg_bytes[pos + 3]]) as usize;
-
-        if marker == 0xE1 {
-            // APP1 found – check for "Exif\0\0" header
-            let app1_data = &jpeg_bytes[pos + 2..];
-            if app1_data.len() < 8 {
-                return None;
-            }
-            if &app1_data[2..8] != b"Exif\0\0" {
-                return None;
-            }
-            // TIFF header starts at offset 8 within APP1 data (after the 2-byte length)
-            let tiff_start = pos + 4; // skip marker (2) + length (2)
-            let tiff_offset = tiff_start + 6; // skip "Exif\0\0" (6 bytes)
-            if tiff_offset >= jpeg_bytes.len() {
-                return None;
-            }
-            let tiff_data = &jpeg_bytes[tiff_offset..];
-            return parse_tiff_dimensions(tiff_data);
-        }
-
-        // Skip this segment
-        pos += 2 + seg_len;
-    }
-
-    None
-}
-
-/// Parse ImageWidth and ImageLength from a TIFF header embedded in EXIF data.
-///
-/// Supports both little-endian ("II") and big-endian ("MM") TIFF byte orders.
-fn parse_tiff_dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    if data.len() < 8 {
-        return None;
-    }
-
-    // Determine byte order
-    let little_endian = match &data[0..2] {
-        b"II" => true,
-        b"MM" => false,
-        _ => return None,
-    };
-
-    let read_u16 = |offset: usize| -> Option<u16> {
-        if offset + 2 > data.len() {
-            return None;
-        }
-        let bytes = [data[offset], data[offset + 1]];
-        if little_endian {
-            Some(u16::from_le_bytes(bytes))
-        } else {
-            Some(u16::from_be_bytes(bytes))
-        }
-    };
-
-    let read_u32 = |offset: usize| -> Option<u32> {
-        if offset + 4 > data.len() {
-            return None;
-        }
-        let bytes = [
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ];
-        if little_endian {
-            Some(u32::from_le_bytes(bytes))
-        } else {
-            Some(u32::from_be_bytes(bytes))
-        }
-    };
-
-    // TIFF magic should be 42
-    let magic = read_u16(2)?;
-    if magic != 42 {
-        return None;
-    }
-
-    // IFD0 offset
-    let ifd_offset = read_u32(4)? as usize;
-    if ifd_offset + 2 > data.len() {
-        return None;
-    }
-
-    let entry_count = read_u16(ifd_offset)? as usize;
-    let mut width: Option<u32> = None;
-    let mut height: Option<u32> = None;
-
-    for i in 0..entry_count {
-        let entry_offset = ifd_offset + 2 + i * 12;
-        if entry_offset + 12 > data.len() {
-            break;
-        }
-        let tag = read_u16(entry_offset)?;
-        // type (2 bytes) + count (4 bytes) – skip, we only need offset/value
-        let value_raw = read_u32(entry_offset + 8)?;
-
-        match tag {
-            256 => width = Some(value_raw),  // ImageWidth
-            257 => height = Some(value_raw), // ImageLength
-            _ => {}
-        }
-
-        if width.is_some() && height.is_some() {
-            break;
-        }
-    }
-
-    match (width, height) {
-        (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
-        _ => None,
-    }
-}
-
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+
+    use gamut_ifd::{Ifd, TiffFile, Variant};
+
+    use rawshift_image_core::ParseError;
 
     use super::*;
 
@@ -550,47 +602,6 @@ mod tests {
         assert!(!is_raf(&data), "Near-match magic should not be detected");
     }
 
-    // ── is_xtrans_model ───────────────────────────────────────────────────────
-
-    #[test]
-    fn test_xtrans_detection_xt5() {
-        assert!(is_xtrans_model("X-T5"), "X-T5 should be X-Trans");
-    }
-
-    #[test]
-    fn test_xtrans_detection_xpro3() {
-        assert!(is_xtrans_model("X-Pro3"), "X-Pro3 should be X-Trans");
-    }
-
-    #[test]
-    fn test_xtrans_detection_x100v() {
-        assert!(is_xtrans_model("X100V"), "X100V should be X-Trans");
-    }
-
-    #[test]
-    fn test_xtrans_detection_xh2() {
-        assert!(is_xtrans_model("X-H2"), "X-H2 should be X-Trans");
-    }
-
-    #[test]
-    fn test_xtrans_detection_xe4() {
-        assert!(is_xtrans_model("X-E4"), "X-E4 should be X-Trans");
-    }
-
-    #[test]
-    fn test_bayer_detection_s_series() {
-        // S-series uses Bayer RGGB
-        assert!(
-            !is_xtrans_model("S5 Pro"),
-            "S5 Pro should not be detected as X-Trans"
-        );
-    }
-
-    #[test]
-    fn test_bayer_detection_empty_model() {
-        assert!(!is_xtrans_model(""), "Empty model should default to Bayer");
-    }
-
     // ── RafMetadata struct ────────────────────────────────────────────────────
 
     #[test]
@@ -598,11 +609,8 @@ mod tests {
         let meta = RafMetadata {
             make: "FUJIFILM".to_string(),
             model: "X-T5".to_string(),
-            sensor_size: Dimensions {
-                width: 6240,
-                height: 4168,
-            },
-            active_area: Rect::from_coords(0, 0, 6240, 4168),
+            sensor_size: Dimensions::new(6240, 4168).unwrap(),
+            active_area: Rect::from_coords(0, 0, 6240, 4168).unwrap(),
             bit_depth: 14,
             cfa_pattern: CfaPattern::Rggb,
             xtrans_pattern: Some(XTransPattern::standard()),
@@ -616,8 +624,8 @@ mod tests {
 
         assert_eq!(meta.make, "FUJIFILM");
         assert_eq!(meta.model, "X-T5");
-        assert_eq!(meta.sensor_size.width, 6240);
-        assert_eq!(meta.sensor_size.height, 4168);
+        assert_eq!(meta.sensor_size.width(), 6240);
+        assert_eq!(meta.sensor_size.height(), 4168);
         assert_eq!(meta.bit_depth, 14);
         assert_eq!(meta.cfa_pattern, CfaPattern::Rggb);
         assert!(meta.xtrans_pattern.is_some());
@@ -633,41 +641,6 @@ mod tests {
     #[test]
     fn test_header_size_constant() {
         assert_eq!(RAF_HEADER_SIZE, 160, "RAF header must be exactly 160 bytes");
-    }
-
-    // ── unpack_raw_16bit ──────────────────────────────────────────────────────
-
-    #[test]
-    fn test_unpack_raw_16bit_basic() {
-        let bytes = [0x12u8, 0x34, 0xAB, 0xCD];
-        let pixels = unpack_raw_16bit(&bytes);
-        assert_eq!(pixels.len(), 2);
-        assert_eq!(pixels[0], 0x1234);
-        assert_eq!(pixels[1], 0xABCD);
-    }
-
-    #[test]
-    fn test_unpack_raw_16bit_zeros() {
-        let bytes = [0u8; 8];
-        let pixels = unpack_raw_16bit(&bytes);
-        assert_eq!(pixels, vec![0, 0, 0, 0]);
-    }
-
-    #[test]
-    fn test_unpack_raw_16bit_max() {
-        let bytes = [0xFF, 0xFF, 0xFF, 0xFF];
-        let pixels = unpack_raw_16bit(&bytes);
-        assert_eq!(pixels, vec![65535, 65535]);
-    }
-
-    #[test]
-    fn test_unpack_raw_16bit_odd_bytes_ignored() {
-        // 5 bytes → 2 complete pairs → 2 pixels, last byte ignored
-        let bytes = [0x00, 0x01, 0x00, 0x02, 0xFF];
-        let pixels = unpack_raw_16bit(&bytes);
-        assert_eq!(pixels.len(), 2);
-        assert_eq!(pixels[0], 1);
-        assert_eq!(pixels[1], 2);
     }
 
     // ── parse error on bad magic ──────────────────────────────────────────────
@@ -695,131 +668,343 @@ mod tests {
         );
     }
 
-    // ── parse extracts model and sets X-Trans pattern ─────────────────────────
+    // ── Synthetic files ───────────────────────────────────────────────────────
 
-    fn make_minimal_raf_header(model: &str, raw_data_offset: u32, raw_data_size: u32) -> Vec<u8> {
-        let mut header = vec![0u8; RAF_HEADER_SIZE];
-        // Magic
-        header[..16].copy_from_slice(RAF_MAGIC);
-        // Format version
-        header[16..20].copy_from_slice(b"0200");
-        // Camera model (null-padded)
-        let model_bytes = model.as_bytes();
-        let copy_len = model_bytes.len().min(MODEL_LEN);
-        header[MODEL_OFFSET..MODEL_OFFSET + copy_len].copy_from_slice(&model_bytes[..copy_len]);
-        // JPEG offset = 0, JPEG size = 0 (no embedded JPEG in test)
-        // RAW data offset
-        header[RAW_DATA_OFFSET_FIELD..RAW_DATA_OFFSET_FIELD + 4]
-            .copy_from_slice(&raw_data_offset.to_be_bytes());
-        // RAW data size
-        header[RAW_DATA_SIZE_FIELD..RAW_DATA_SIZE_FIELD + 4]
-            .copy_from_slice(&raw_data_size.to_be_bytes());
-        header
+    /// The layout rawspeed records for the X-T3 and later.
+    const XTRANS: [[u8; 6]; 6] = [
+        [1, 1, 0, 1, 1, 2],
+        [1, 1, 2, 1, 1, 0],
+        [2, 0, 1, 0, 2, 1],
+        [1, 1, 2, 1, 1, 0],
+        [1, 1, 0, 1, 1, 2],
+        [0, 2, 1, 2, 0, 1],
+    ];
+
+    fn be(values: &[u16]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_be_bytes()).collect()
     }
 
-    #[test]
-    fn test_parse_xtrans_model_sets_xtrans_pattern() {
-        // Build a header for an X-T5 with raw data starting right after the header
-        let raw_offset = RAF_HEADER_SIZE as u32;
-        let pixel_count = DEFAULT_WIDTH * DEFAULT_HEIGHT;
-        // pixel data: 32 bytes sub-header + pixel_count * 2 bytes
-        let raw_size = 32 + pixel_count * 2;
-
-        let mut data = make_minimal_raf_header("X-T5", raw_offset, raw_size);
-        // Append dummy raw data (all zeros)
-        data.resize(data.len() + raw_size as usize, 0);
-
-        let cursor = Cursor::new(data);
-        let raf = RafFile::parse(cursor).expect("Should parse minimal RAF header");
-        let meta = raf.metadata().expect("Metadata should be present");
-
-        assert_eq!(meta.make, "FUJIFILM");
-        assert_eq!(meta.model, "X-T5");
-        assert!(
-            meta.xtrans_pattern.is_some(),
-            "X-T5 should have an X-Trans pattern"
-        );
-        assert_eq!(meta.bit_depth, 14);
-        assert_eq!(meta.white_level, 16383);
-        assert_eq!(meta.black_levels, [512; 4]);
+    fn le(values: &[u16]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
 
-    #[test]
-    fn test_parse_bayer_model_no_xtrans_pattern() {
-        let raw_offset = RAF_HEADER_SIZE as u32;
-        let pixel_count = DEFAULT_WIDTH * DEFAULT_HEIGHT;
-        let raw_size = 32 + pixel_count * 2;
-
-        let mut data = make_minimal_raf_header("S5 Pro", raw_offset, raw_size);
-        data.resize(data.len() + raw_size as usize, 0);
-
-        let cursor = Cursor::new(data);
-        let raf = RafFile::parse(cursor).expect("Should parse minimal RAF header");
-        let meta = raf.metadata().expect("Metadata should be present");
-
-        assert!(
-            meta.xtrans_pattern.is_none(),
-            "S5 Pro should use Bayer (no X-Trans pattern)"
-        );
+    /// The directory entry that states a sensor of `width` x `height`.
+    fn full_size(width: u16, height: u16) -> (u16, Vec<u8>) {
+        (0x0100, be(&[height, width]))
     }
 
-    // ── parse_tiff_dimensions ─────────────────────────────────────────────────
+    /// The directory entry of an X-Trans layout, stored last cell first.
+    fn xtrans_layout() -> (u16, Vec<u8>) {
+        (
+            0x0131,
+            XTRANS.as_flattened().iter().rev().copied().collect(),
+        )
+    }
 
-    fn make_tiff_ifd(little_endian: bool, width: u32, height: u32) -> Vec<u8> {
-        let mut data = Vec::new();
+    /// A RAF with a four-byte JPEG, a directory of `entries`, and `block`.
+    fn build_raf(model: &str, entries: &[(u16, Vec<u8>)], block: &[u8]) -> Vec<u8> {
+        let mut data = vec![0u8; RAF_HEADER_SIZE];
+        data[..16].copy_from_slice(RAF_MAGIC);
+        data[MODEL_OFFSET..MODEL_OFFSET + model.len()].copy_from_slice(model.as_bytes());
 
-        let write_u16 =
-            |v: u16, le: bool| -> [u8; 2] { if le { v.to_le_bytes() } else { v.to_be_bytes() } };
-        let write_u32 =
-            |v: u32, le: bool| -> [u8; 4] { if le { v.to_le_bytes() } else { v.to_be_bytes() } };
-
-        // TIFF header: byte order (2) + magic 42 (2) + IFD offset (4) = 8 bytes
-        if little_endian {
-            data.extend_from_slice(b"II");
-        } else {
-            data.extend_from_slice(b"MM");
+        let jpeg = data.len();
+        data.extend([0xFF, 0xD8, 0xFF, 0xD9]);
+        let directory = data.len();
+        data.extend((entries.len() as u32).to_be_bytes());
+        for (tag, value) in entries {
+            data.extend(be(&[*tag, value.len() as u16]));
+            data.extend(value);
         }
-        data.extend_from_slice(&write_u16(42, little_endian));
-        // IFD starts right after the 8-byte TIFF header
-        data.extend_from_slice(&write_u32(8, little_endian));
-
-        // IFD: 2 entries (width + height)
-        data.extend_from_slice(&write_u16(2, little_endian));
-
-        // Entry: ImageWidth (256), type SHORT (3), count 1, value
-        data.extend_from_slice(&write_u16(256, little_endian));
-        data.extend_from_slice(&write_u16(3, little_endian)); // SHORT
-        data.extend_from_slice(&write_u32(1, little_endian));
-        data.extend_from_slice(&write_u32(width, little_endian));
-
-        // Entry: ImageLength (257), type SHORT (3), count 1, value
-        data.extend_from_slice(&write_u16(257, little_endian));
-        data.extend_from_slice(&write_u16(3, little_endian)); // SHORT
-        data.extend_from_slice(&write_u32(1, little_endian));
-        data.extend_from_slice(&write_u32(height, little_endian));
-
-        // Next IFD = 0
-        data.extend_from_slice(&write_u32(0, little_endian));
+        let sensor = data.len();
+        data.extend(block);
+        for (field, value) in [
+            (JPEG_OFFSET_FIELD, jpeg),
+            (JPEG_SIZE_FIELD, 4),
+            (DIRECTORY_OFFSET_FIELD, directory),
+            (DIRECTORY_OFFSET_FIELD + 4, sensor - directory),
+            (SENSOR_OFFSET_FIELD, sensor),
+            (SENSOR_SIZE_FIELD, block.len()),
+        ] {
+            data[field..field + 4].copy_from_slice(&(value as u32).to_be_bytes());
+        }
         data
     }
 
-    #[test]
-    fn test_parse_tiff_dimensions_le() {
-        let tiff = make_tiff_ifd(true, 6240, 4168);
-        let result = parse_tiff_dimensions(&tiff);
-        assert_eq!(result, Some((6240, 4168)));
+    /// A sensor data block that starts with a TIFF structure.
+    fn tiff_block(order: ByteOrder, size: (u32, u32), samples: &[u8]) -> Vec<u8> {
+        edited_tiff_block(order, size, samples, |_| {})
+    }
+
+    /// A [`tiff_block`] whose second IFD `edit` changes.
+    fn edited_tiff_block(
+        order: ByteOrder,
+        (width, height): (u32, u32),
+        samples: &[u8],
+        edit: impl Fn(&mut Ifd),
+    ) -> Vec<u8> {
+        use sensor_tags as tags;
+
+        let build = |offset: u32| {
+            let mut raw = Ifd::new();
+            raw.set(tags::WIDTH, Value::Long(vec![width]));
+            raw.set(tags::HEIGHT, Value::Long(vec![height]));
+            raw.set(tags::BITS_PER_SAMPLE, Value::Long(vec![12]));
+            raw.set(tags::DATA_OFFSET, Value::Long(vec![offset]));
+            raw.set(tags::DATA_SIZE, Value::Long(vec![samples.len() as u32]));
+            raw.set(tags::BLACK_LEVEL, Value::Long(vec![1, 2, 3, 4]));
+            edit(&mut raw);
+            let mut first = Ifd::new();
+            first.set_sub_ifd(tags::RAW_IFD, vec![raw]);
+            gamut_ifd::write(&TiffFile::new(order, Variant::Classic, vec![first])).unwrap()
+        };
+        let mut block = build(0);
+        block = build(block.len() as u32);
+        block.extend(samples);
+        block
+    }
+
+    fn parse(data: Vec<u8>) -> RawResult<RafFile<Cursor<Vec<u8>>>> {
+        RafFile::parse(Cursor::new(data))
     }
 
     #[test]
-    fn test_parse_tiff_dimensions_be() {
-        let tiff = make_tiff_ifd(false, 5640, 3760);
-        let result = parse_tiff_dimensions(&tiff);
-        assert_eq!(result, Some((5640, 3760)));
+    fn test_samples_that_start_the_block() {
+        let samples: Vec<u16> = (0..24).map(|i| i * 300).collect();
+        let entries = [
+            full_size(6, 4),
+            (0x4000, be(&[100, 102, 104, 106])),
+            (0x0130, vec![0x0C, 0x0C]),
+        ];
+        let mut raf = parse(build_raf("X100", &entries, &le(&samples))).unwrap();
+        assert_eq!(raf.thumbnail().unwrap().unwrap(), [0xFF, 0xD8, 0xFF, 0xD9]);
+        let raw = raf.decode_raw().unwrap();
+        assert_eq!((raw.width(), raw.height()), (6, 4));
+        assert_eq!(raw.data, samples);
+        assert_eq!(raw.black_levels(), &[102, 100, 104, 106]);
+        assert_eq!(raw.bit_depth(), 14);
+        assert!(raw.xtrans_pattern().is_none());
     }
 
     #[test]
-    fn test_parse_tiff_dimensions_invalid() {
-        let data = vec![0u8; 16];
-        assert_eq!(parse_tiff_dimensions(&data), None);
+    fn test_samples_after_a_tiff_structure() {
+        let samples: Vec<u16> = (0..36).map(|i| i * 100).collect();
+        for (order, bytes) in [
+            (ByteOrder::LittleEndian, le(&samples)),
+            (ByteOrder::BigEndian, be(&samples)),
+        ] {
+            let block = tiff_block(order, (6, 6), &bytes);
+            // The TIFF structure outranks the directory.
+            let entries = [full_size(9, 9), xtrans_layout()];
+            let mut raf = parse(build_raf("X-T5", &entries, &block)).unwrap();
+            let raw = raf.decode_raw().unwrap();
+            assert_eq!((raw.width(), raw.height()), (6, 6));
+            assert_eq!(raw.data, samples, "{order:?}");
+            assert_eq!(raw.black_levels(), &[1, 2, 3, 4]);
+            assert_eq!((raw.bit_depth(), raw.white_level()), (12, 4095));
+            assert_eq!(raw.xtrans_pattern().unwrap().cells, XTRANS);
+        }
+    }
+
+    /// Names say nothing about the sensor: the X-T100 and the GFX100S are Bayer,
+    /// and the X-M1 is X-Trans.
+    #[test]
+    fn test_xtrans_follows_the_layout_tag_not_the_model() {
+        let xtrans = |model, entries: &[_]| {
+            let raf = parse(build_raf(model, entries, &[0; 72])).unwrap();
+            raf.metadata().unwrap().xtrans_pattern.is_some()
+        };
+        for model in ["X-T100", "X-A5", "GFX100S", "X100"] {
+            assert!(!xtrans(model, &[full_size(6, 6)]), "{model}");
+        }
+        assert!(xtrans("X-M1", &[full_size(6, 6), xtrans_layout()]));
+    }
+
+    /// A sensor of 600x4 has rows longer than the TIFF structure, so taking the
+    /// block for samples would pass the size check.
+    #[test]
+    fn test_a_tiff_structure_that_does_not_locate_the_samples_is_an_error() {
+        use sensor_tags as tags;
+
+        let order = ByteOrder::LittleEndian;
+        let block =
+            |edit: &dyn Fn(&mut Ifd)| edited_tiff_block(order, (600, 4), &[0; 600 * 4 * 2], edit);
+        let whole = block(&|_| {});
+        assert!(whole.len() - 600 * 4 * 2 < 600 * 2);
+        let open = |block: &[u8]| parse(build_raf("X-T5", &[full_size(600, 4)], block));
+        assert!(open(&whole).unwrap().decode_raw().is_ok());
+
+        // The value of 0xf00a does not fit its entry. Point it past the file.
+        let mut bad_value = whole.clone();
+        let entry = whole
+            .windows(4)
+            .position(|bytes| bytes == [0x0A, 0xF0, 4, 0])
+            .unwrap();
+        bad_value[entry + 8..entry + 12].fill(0xFF);
+        // Rename the pointer to the second IFD.
+        let mut no_pointer = whole.clone();
+        let entry = whole
+            .windows(2)
+            .position(|bytes| bytes == [0x00, 0xF0])
+            .unwrap();
+        no_pointer[entry] = 0x01;
+        let mut bad_first_ifd = whole.clone();
+        bad_first_ifd[4..8].fill(0xFF);
+
+        for (name, block) in [
+            ("bad value", bad_value),
+            ("no 0xf000", no_pointer),
+            ("bad first IFD", bad_first_ifd),
+            (
+                "no 0xf007",
+                block(&|raw| drop(raw.remove(tags::DATA_OFFSET))),
+            ),
+            ("no 0xf008", block(&|raw| drop(raw.remove(tags::DATA_SIZE)))),
+            (
+                "zero 0xf007",
+                block(&|raw| raw.set(tags::DATA_OFFSET, Value::Long(vec![0]))),
+            ),
+        ] {
+            let result = open(&block);
+            assert!(
+                matches!(result, Err(RawError::Format(FormatError::Raf(_)))),
+                "{name}"
+            );
+        }
+    }
+
+    /// Blue comes first on some models, which also moves the levels of `0x4000`.
+    #[test]
+    fn test_bayer_pattern_and_black_levels_follow_the_model() {
+        // The second set of levels is 2 higher, so the averages are 1 higher.
+        let levels = (0x4000, be(&[10, 20, 30, 40, 12, 22, 32, 42]));
+        for (model, pattern, black) in [
+            ("X-S1", CfaPattern::Bggr, [41, 31, 11, 21]),
+            ("X10", CfaPattern::Bggr, [41, 31, 11, 21]),
+            ("X-S10", CfaPattern::Rggb, [21, 11, 31, 41]),
+            ("GFX 50S", CfaPattern::Rggb, [21, 11, 31, 41]),
+        ] {
+            let entries = [full_size(6, 4), levels.clone()];
+            let mut raf = parse(build_raf(model, &entries, &[0; 48])).unwrap();
+            assert_eq!(raf.metadata().unwrap().cfa_pattern, pattern, "{model}");
+            let raw = raf.decode_raw().unwrap();
+            assert_eq!(raw.cfa_pattern(), pattern, "{model}");
+            assert_eq!(raw.black_levels(), &black, "{model}");
+        }
+    }
+
+    #[test]
+    fn test_black_levels_of_an_xtrans_sensor_are_averaged() {
+        let entries = [
+            full_size(6, 6),
+            xtrans_layout(),
+            (0x4000, be(&[10, 20, 30, 40])),
+        ];
+        let raf = parse(build_raf("X-T1", &entries, &[0; 72])).unwrap();
+        assert_eq!(raf.metadata().unwrap().black_levels, [25; 4]);
+    }
+
+    #[test]
+    fn test_black_levels_of_a_6x6_block_are_averaged_by_position() {
+        let levels: Vec<u32> = (0..36).map(|i| 1000 + (i / 6 % 2) * 20 + i % 2).collect();
+        assert_eq!(black_levels(&levels), Some([1000, 1001, 1020, 1021]));
+        assert_eq!(black_levels(&[u32::MAX; 4]), Some([u16::MAX; 4]));
+        assert_eq!(black_levels(&[1, 2]), None);
+    }
+
+    #[test]
+    fn test_other_storage_variants_are_unsupported() {
+        const SAMPLES: usize = 20 * 6;
+        let mut signed = vec![0; 64];
+        signed[..2].copy_from_slice(&COMPRESSED_SIGNATURE);
+        for (name, field, block) in [
+            ("lossless", 2, vec![0; 64]),
+            ("lossy", 3, vec![0; 64]),
+            ("signature", 0, signed),
+            ("packed 12 bits", 0, vec![0; SAMPLES * 12 / 8]),
+            ("packed 14 bits", 0, vec![0; SAMPLES * 14 / 8]),
+            ("two frames", 0, vec![0; SAMPLES * 4]),
+        ] {
+            let mut data = build_raf("X-T3", &[full_size(20, 6)], &block);
+            data[COMPRESSION_FIELD + 3] = field;
+            let error = parse(data).unwrap().decode_raw().unwrap_err();
+            assert!(error.is_unsupported(), "{name}: {error}");
+        }
+        let entries = [full_size(20, 6), (0x0130, vec![0x80, 0x00])];
+        let data = build_raf("FinePix S5Pro", &entries, &[0; SAMPLES * 2]);
+        assert!(
+            parse(data)
+                .unwrap()
+                .decode_raw()
+                .unwrap_err()
+                .is_unsupported()
+        );
+    }
+
+    #[test]
+    fn test_no_stated_size_is_an_error() {
+        let result = parse(build_raf("X-T5", &[], &[0; 64]));
+        assert!(matches!(result, Err(RawError::Format(FormatError::Raf(_)))));
+    }
+
+    /// Each size a header can state is held to the file before memory is taken.
+    #[test]
+    fn test_stated_sizes_past_the_file_are_refused() {
+        let mut data = build_raf("X-T5", &[full_size(u16::MAX, u16::MAX)], &[0; 64]);
+        let error = parse(data.clone()).unwrap().decode_raw().unwrap_err();
+        assert!(matches!(error, RawError::Format(FormatError::Raf(_))));
+
+        data[SENSOR_SIZE_FIELD..SENSOR_SIZE_FIELD + 4].fill(0xFF);
+        data[JPEG_SIZE_FIELD..JPEG_SIZE_FIELD + 4].fill(0xFF);
+        let mut raf = parse(data).unwrap();
+        for error in [
+            raf.decode_raw().map(drop).unwrap_err(),
+            raf.thumbnail().map(drop).unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, RawError::Parse(ParseError::OffsetOutOfBounds { .. })),
+                "got: {error}"
+            );
+        }
+
+        let huge = tiff_block(ByteOrder::LittleEndian, (u32::MAX, u32::MAX), &[0; 64]);
+        assert!(
+            parse(build_raf("X-T5", &[], &huge))
+                .unwrap()
+                .decode_raw()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_decode_is_held_to_its_limits() {
+        let data = build_raf("X-T5", &[full_size(6, 4)], &[0; 48]);
+        let decode = |limits| {
+            parse(data.clone())
+                .unwrap()
+                .with_limits(limits)
+                .decode_raw()
+        };
+        let limits = DecodeLimits::new();
+        assert!(decode(limits.with_max_pixels(24).with_max_image_bytes(48)).is_ok());
+        for limits in [
+            limits.with_max_pixels(23),
+            limits.with_max_width(5),
+            limits.with_max_height(3),
+            limits.with_max_image_bytes(47),
+        ] {
+            let error = decode(limits).unwrap_err();
+            assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_truncated_files_never_panic() {
+        let block = tiff_block(ByteOrder::LittleEndian, (6, 6), &[0; 72]);
+        let data = build_raf("X-T5", &[full_size(6, 6), xtrans_layout()], &block);
+        for length in 0..data.len() {
+            if let Ok(mut raf) = parse(data[..length].to_vec()) {
+                assert!(raf.decode_raw().is_err(), "{length} bytes");
+            }
+        }
     }
 }

@@ -21,11 +21,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for track in demuxer.tracks() {
         match track {
             Track::Video(v) => println!(
-                "video  #{} {} {}x{} rot={} tb={}/{} frames={:?} dur={:?} cfg={}B",
+                "video  #{} {} {} rot={} tb={}/{} frames={:?} dur={:?} cfg={}B",
                 v.id,
                 v.codec,
-                v.dimensions.width,
-                v.dimensions.height,
+                v.dimensions.map_or("unsized".to_owned(), |d| format!(
+                    "{}x{}",
+                    d.width(),
+                    d.height()
+                )),
                 v.rotation,
                 v.time_base.numerator,
                 v.time_base.denominator,

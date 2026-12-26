@@ -45,8 +45,10 @@ fn h264_in_mp4_reads_its_track_and_every_sample() {
 
     let video = only_video_track(&demuxer);
     assert_eq!(video.codec, VideoCodecId::H264);
-    assert_eq!(video.dimensions.width, 128);
-    assert_eq!(video.dimensions.height, 96);
+    assert_eq!(
+        video.dimensions.map(|d| (d.width(), d.height())),
+        Some((128, 96))
+    );
     // An avcC must be present, or no decoder could be opened for the track.
     assert!(
         !video.codec_config.is_empty(),

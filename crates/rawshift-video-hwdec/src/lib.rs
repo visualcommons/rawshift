@@ -109,21 +109,28 @@ impl VideoDecoderFactory for HwDecoderFactory {
         let config = hw_config(self.codec, record)
             .ok_or(VideoError::UnsupportedCodec { codec: self.codec })?;
 
-        let inner = hw::video_decoder(config).map_err(|e| match e {
-            hw::HwDecodeError::Unavailable { reason, .. } => {
-                VideoError::hw_unavailable(self.codec, reason)
-            }
-            other => VideoError::decode(self.codec, other),
-        })?;
+        let inner = hw::video_decoder(config).map_err(|e| video_error(self.codec, e))?;
 
         Ok(Box::new(HwVideoDecoder {
             codec: self.codec,
             inner,
             // Resolved once: the matrix a frame is decoded with cannot depend
             // on which frame it is.
-            matrix: track.color.resolved_matrix(track.dimensions.height),
+            matrix: track
+                .color
+                .resolved_matrix(track.dimensions.map_or(0, |d| d.height())),
             range: track.color.range(),
         }))
+    }
+}
+
+/// Translate a hardware error. The backend reports a stream it does not decode
+/// as `Unavailable`, at open or on any packet, and that stays a capability gap:
+/// it says nothing against the file.
+fn video_error(codec: VideoCodecId, error: hw::HwDecodeError) -> VideoError {
+    match error {
+        hw::HwDecodeError::Unavailable { reason, .. } => VideoError::hw_unavailable(codec, reason),
+        other => VideoError::decode(codec, other),
     }
 }
 
@@ -148,14 +155,14 @@ impl VideoDecoder for HwVideoDecoder {
                 dts: packet.dts,
                 is_sync: packet.is_keyframe,
             })
-            .map_err(|e| VideoError::decode(self.codec, e))
+            .map_err(|e| video_error(self.codec, e))
     }
 
     fn receive_frame(&mut self) -> VideoResult<Option<VideoFrame>> {
         let Some(frame) = self
             .inner
             .receive_frame()
-            .map_err(|e| VideoError::decode(self.codec, e))?
+            .map_err(|e| video_error(self.codec, e))?
         else {
             return Ok(None);
         };
@@ -163,9 +170,7 @@ impl VideoDecoder for HwVideoDecoder {
     }
 
     fn flush(&mut self) -> VideoResult<()> {
-        self.inner
-            .flush()
-            .map_err(|e| VideoError::decode(self.codec, e))
+        self.inner.flush().map_err(|e| video_error(self.codec, e))
     }
 
     fn reset(&mut self) {
@@ -187,10 +192,8 @@ impl HwVideoDecoder {
             hw::PixelFormat::I010 => FramePixelFormat::I010,
         };
 
-        let dimensions = rawshift_core::Dimensions {
-            width: decoded.width(),
-            height: decoded.height(),
-        };
+        let dimensions = rawshift_core::Dimensions::new(decoded.width(), decoded.height())
+            .map_err(|e| VideoError::decode(self.codec, e))?;
         // The decoded frame's own range wins over the container's: the
         // bitstream's VUI is what the samples were actually coded against,
         // and a container that disagrees is mistagged.
@@ -224,10 +227,7 @@ mod tests {
         let mut t = VideoTrack::new(
             TrackId::new(1),
             codec,
-            rawshift_core::Dimensions {
-                width: 1920,
-                height: 1080,
-            },
+            rawshift_core::Dimensions::new(1920, 1080).ok(),
             rawshift_core::metadata::URational::new(1, 1000),
         );
         t.codec_config = CodecConfig::new(config);
@@ -278,6 +278,21 @@ mod tests {
 
         let expected = usize::from(cfg!(feature = "hevc")) + usize::from(cfg!(feature = "h264"));
         assert_eq!(registry.factories().len(), expected);
+    }
+
+    #[test]
+    fn only_an_unavailable_decoder_is_a_capability_gap() {
+        let codec = hw::HwCodec::Hevc;
+        let unavailable = hw::HwDecodeError::Unavailable {
+            codec,
+            reason: "4:2:2".to_owned(),
+        };
+        let malformed = hw::HwDecodeError::Decode {
+            codec,
+            message: "truncated".to_owned(),
+        };
+        assert!(video_error(VideoCodecId::Hevc, unavailable).is_capability_gap());
+        assert!(!video_error(VideoCodecId::Hevc, malformed).is_capability_gap());
     }
 
     #[test]

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Test coverage report for rawshift decoders.
 
-Scans test_data/, test_fixtures/, and tests/*.rs to produce a table showing
-which decoders have test images and what test aspects are covered.
+Scans test_data/, test_fixtures/, and the image crates to produce a table
+showing which decoders have test images and what test aspects are covered.
+Exits non-zero when a source directory it scans is missing. Missing test data
+is not an error: fixtures are downloaded separately.
 
 Usage:
     python3 scripts/test_coverage_report.py          # terminal table
@@ -19,8 +21,9 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 TEST_DATA_DIR = PROJECT_ROOT / "test_data"
 TEST_FIXTURES_DIR = PROJECT_ROOT / "test_fixtures"
-TESTS_DIR = PROJECT_ROOT / "tests"
-SRC_FORMATS_DIR = PROJECT_ROOT / "src" / "formats"
+CRATES_DIR = PROJECT_ROOT / "crates"
+TESTS_DIR = CRATES_DIR / "rawshift-image" / "tests"
+SRC_FORMATS_DIR = CRATES_DIR / "rawshift-image" / "src" / "formats"
 
 # ---------------------------------------------------------------------------
 # Decoder inventory (static — update when new decoders are added)
@@ -40,7 +43,7 @@ STANDARD_DECODERS = [
     {"format": "jpeg", "label": "JPEG", "impl": "full",        "ext": ["jpg", "jpeg"]},
     {"format": "png",  "label": "PNG",  "impl": "full",        "ext": ["png"]},
     {"format": "gif",  "label": "GIF",  "impl": "decode-only", "ext": ["gif"]},
-    {"format": "tiff", "label": "TIFF", "impl": "decode-only", "ext": ["tiff", "tif"]},
+    {"format": "tiff", "label": "TIFF", "impl": "full",        "ext": ["tiff", "tif"]},
     {"format": "webp", "label": "WebP", "impl": "full",        "ext": ["webp"]},
     {"format": "svg",  "label": "SVG",  "impl": "gated",       "ext": ["svg"]},
     {"format": "jxl",  "label": "JXL",  "impl": "full",        "ext": ["jxl"]},
@@ -49,8 +52,27 @@ STANDARD_DECODERS = [
     {"format": "apv",  "label": "APV",  "impl": "detect-only", "ext": ["apv"]},
 ]
 
+# Formats with no rawshift-image-<format> crate of their own.
+FORMATS_WITHOUT_CRATE = {"apv"}
+
 SIDECAR_FILES = ["expected.json", "exiftool.json", "file_identify.txt",
                  "libraw_identify.txt", "dcraw_identify.txt"]
+
+# ---------------------------------------------------------------------------
+# Source layout
+# ---------------------------------------------------------------------------
+
+
+def missing_source_dirs() -> list[Path]:
+    """Return the source directories this report scans that do not exist."""
+    required = [TESTS_DIR, SRC_FORMATS_DIR]
+    required += [
+        CRATES_DIR / f"rawshift-image-{dec['format']}" / "src"
+        for dec in RAW_DECODERS + STANDARD_DECODERS
+        if dec["format"] not in FORMATS_WITHOUT_CRATE
+    ]
+    return [d for d in required if not d.is_dir()]
+
 
 # ---------------------------------------------------------------------------
 # Test data scanning
@@ -64,7 +86,7 @@ def count_raw_images(decoder: dict) -> int:
     count = 0
     exts_upper = {e.upper() for e in decoder["ext"]}
     # RAW images live under test_data/<Make>/<Model>/ (not under standard/)
-    for root, dirs, files in os.walk(TEST_DATA_DIR):
+    for root, dirs, files in os.walk(TEST_DATA_DIR, followlinks=True):
         # Skip the standard/ subtree for RAW decoders
         dirs[:] = [d for d in dirs if d != "standard"]
         for f in files:
@@ -92,7 +114,7 @@ def check_raw_fixtures(decoder: dict) -> tuple[int, int]:
     exts_upper = {e.upper() for e in decoder["ext"]}
     total = 0
     with_expected = 0
-    for root, dirs, files in os.walk(TEST_DATA_DIR):
+    for root, dirs, files in os.walk(TEST_DATA_DIR, followlinks=True):
         dirs[:] = [d for d in dirs if d != "standard"]
         for f in files:
             if Path(f).suffix.lstrip(".").upper() in exts_upper:
@@ -128,13 +150,10 @@ def check_standard_fixtures(decoder: dict) -> tuple[int, int]:
 
 
 def scan_test_functions() -> dict[str, set[str]]:
-    """Scan tests/*.rs and return {format_key: {aspect, ...}}.
+    """Scan TESTS_DIR and return {format_key: {aspect, ...}}.
 
     Aspect keys: detect, meta, decode, pipeline, pixels
     """
-    if not TESTS_DIR.exists():
-        return {}
-
     # Pattern → (format, aspect)
     patterns = [
         # RAW aspects
@@ -145,6 +164,8 @@ def scan_test_functions() -> dict[str, set[str]]:
         # Standard aspects — detect
         (r"\bfn\s+detect_(\w+)_from_file\b",          "detect"),
         (r"\bfn\s+detect_then_decode_(\w+)_from_file\b", "detect"),
+        # Standard aspects — meta
+        (r"\bfn\s+read_metadata_(\w+)_from_file\b", "meta"),
         # Standard aspects — decode / pipeline
         (r"\bfn\s+decode_(\w+)_dimensions_from_file\b", "decode"),
         (r"\bfn\s+detect_then_decode_(\w+)_from_file\b", "pipeline"),
@@ -178,28 +199,31 @@ def scan_test_functions() -> dict[str, set[str]]:
 
 
 def count_unit_tests() -> dict[str, int]:
-    """Count #[test] functions per src/formats/<format>.rs file."""
+    """Count #[test] functions per format source file.
+
+    Covers SRC_FORMATS_DIR and every rawshift-image-* crate. Keys are paths
+    relative to crates/, because most format crates name their file decoder.rs.
+    """
     counts: dict[str, int] = {}
-    if not SRC_FORMATS_DIR.exists():
-        return counts
-    for rs_file in SRC_FORMATS_DIR.glob("*.rs"):
+    rs_files = [
+        *SRC_FORMATS_DIR.rglob("*.rs"),
+        *CRATES_DIR.glob("rawshift-image-*/src/**/*.rs"),
+    ]
+    for rs_file in sorted(rs_files):
         try:
             src = rs_file.read_text(errors="replace")
         except OSError:
             continue
         n = len(re.findall(r"#\[test\]", src))
         if n > 0:
-            counts[rs_file.name] = n
+            counts[rs_file.relative_to(CRATES_DIR).as_posix()] = n
     return counts
 
 
 def count_all_unit_tests() -> int:
-    """Count all #[test] functions across src/."""
-    src_dir = PROJECT_ROOT / "src"
+    """Count all #[test] functions across every crate's src/."""
     total = 0
-    if not src_dir.exists():
-        return 0
-    for rs_file in src_dir.rglob("*.rs"):
+    for rs_file in CRATES_DIR.glob("*/src/**/*.rs"):
         try:
             src = rs_file.read_text(errors="replace")
         except OSError:
@@ -214,7 +238,7 @@ def count_all_unit_tests() -> int:
 
 
 ASPECT_COLS_RAW = ["detect", "meta", "decode", "pipeline"]
-ASPECT_COLS_STD = ["detect", "decode", "pipeline", "pixels"]
+ASPECT_COLS_STD = ["detect", "meta", "decode", "pipeline", "pixels"]
 
 
 def aspect_cell(fmt: str, aspect: str, test_fns: dict, image_count: int) -> str:
@@ -282,9 +306,9 @@ def render_terminal(test_fns: dict, unit_counts: dict, total_unit: int) -> str:
     lines.append("")
 
     # Unit tests breakdown
-    lines.append("UNIT TESTS (src/formats/*.rs)")
+    lines.append("UNIT TESTS (format code under crates/)")
     for fname, count in sorted(unit_counts.items(), key=lambda x: -x[1]):
-        lines.append(f"  {fname:<35} {count:>4} tests")
+        lines.append(f"  {fname:<42} {count:>4} tests")
     lines.append("")
 
     # Summary
@@ -294,7 +318,7 @@ def render_terminal(test_fns: dict, unit_counts: dict, total_unit: int) -> str:
         f"SUMMARY: {raw_with_data}/{len(RAW_DECODERS)} RAW decoders have test data  |  "
         f"{std_with_data}/{len(STANDARD_DECODERS)} standard decoders have test data"
     )
-    lines.append(f"         Unit tests: {total_unit} across all src/ files")
+    lines.append(f"         Unit tests: {total_unit} across all crates/*/src files")
 
     return "\n".join(lines)
 
@@ -347,6 +371,11 @@ def main():
     )
     parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
     args = parser.parse_args()
+
+    missing = missing_source_dirs()
+    if missing:
+        paths = "\n".join(f"  {d.relative_to(PROJECT_ROOT)}" for d in missing)
+        sys.exit(f"error: missing source directories:\n{paths}")
 
     test_fns = scan_test_functions()
     unit_counts = count_unit_tests()

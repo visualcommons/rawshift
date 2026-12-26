@@ -234,10 +234,7 @@ mod tests {
         VideoTrack {
             id: crate::id::TrackId::new(1),
             codec,
-            dimensions: Dimensions {
-                width: 1920,
-                height: 1080,
-            },
+            dimensions: Dimensions::new(1920, 1080).ok(),
             color: CicpColor::UNSPECIFIED,
             bit_depth: BitDepth::Eight,
             chroma: ChromaSubsampling::Cs420,

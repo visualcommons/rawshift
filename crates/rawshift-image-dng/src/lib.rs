@@ -44,10 +44,12 @@ impl rawshift_image_core::FormatSniffer for Dng {
 
 #[cfg(feature = "decode")]
 impl rawshift_image_core::ImageDecoder for Dng {
-    type Options = ();
+    type Options = DecodeLimits;
     type Output = rawshift_image_core::RawImage;
-    fn decode(data: &[u8], _: &()) -> rawshift_image_core::RawResult<Self::Output> {
-        DngFile::parse(std::io::Cursor::new(data))?.decode_raw()
+    fn decode(data: &[u8], limits: &DecodeLimits) -> rawshift_image_core::RawResult<Self::Output> {
+        DngContainer::open(std::io::Cursor::new(data))?
+            .decode(*limits)?
+            .decode_raw()
     }
 }
 

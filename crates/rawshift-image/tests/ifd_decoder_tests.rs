@@ -8,35 +8,23 @@
 
 mod common;
 
-use common::{load_ground_truth, test_data_path, test_fixture_path};
+use common::{load_ground_truth, open_fixture, test_fixture_path};
 use rawshift_image::formats::RawFile;
 use std::fs::File;
 use std::io::BufReader;
 
-/// Helper to check if test data exists (skip test gracefully if not).
-fn skip_if_no_test_data(filename: &str) -> bool {
-    let path = test_data_path(filename);
-    if !path.exists() {
-        eprintln!("Skipping test: test data file not found: {:?}", path);
-        return true;
-    }
-    false
-}
-
-fn open_arw(filename: &str) -> RawFile<BufReader<File>> {
-    let file = File::open(test_data_path(filename)).unwrap();
-    RawFile::open(BufReader::new(file)).unwrap()
+fn open_arw(filename: &str) -> Option<RawFile<BufReader<File>>> {
+    open_fixture(filename).map(|reader| RawFile::open(reader).unwrap())
 }
 
 #[test]
 fn test_arw_raw_frame_dimensions_jic7790() {
-    if skip_if_no_test_data("SONY/ILCE-6700/_JIC7790.ARW") {
+    let Some(raw) = open_arw("SONY/ILCE-6700/_JIC7790.ARW") else {
         return;
-    }
+    };
 
     let gt =
         load_ground_truth(&test_fixture_path("SONY/ILCE-6700/_JIC7790/expected.json")).unwrap();
-    let raw = open_arw("SONY/ILCE-6700/_JIC7790.ARW");
     let RawFile::Arw(arw) = &raw else {
         panic!("expected ARW");
     };
@@ -44,38 +32,36 @@ fn test_arw_raw_frame_dimensions_jic7790() {
 
     // The decoder must find the raw SubIFD (CFA photometric interpretation)
     // and read its dimensions and bit depth.
-    assert_eq!(metadata.sensor_size.width, gt.primary_raw_frame.width);
-    assert_eq!(metadata.sensor_size.height, gt.primary_raw_frame.height);
+    assert_eq!(metadata.sensor_size.width(), gt.primary_raw_frame.width);
+    assert_eq!(metadata.sensor_size.height(), gt.primary_raw_frame.height);
     assert_eq!(metadata.bit_depth, gt.primary_raw_frame.bit_depth);
 }
 
 #[test]
 fn test_arw_raw_frame_dimensions_jic7792() {
-    if skip_if_no_test_data("SONY/ILCE-6700/_JIC7792.ARW") {
+    let Some(raw) = open_arw("SONY/ILCE-6700/_JIC7792.ARW") else {
         return;
-    }
+    };
 
     let gt =
         load_ground_truth(&test_fixture_path("SONY/ILCE-6700/_JIC7792/expected.json")).unwrap();
-    let raw = open_arw("SONY/ILCE-6700/_JIC7792.ARW");
     let RawFile::Arw(arw) = &raw else {
         panic!("expected ARW");
     };
     let metadata = arw.metadata().expect("metadata extracted");
 
-    assert_eq!(metadata.sensor_size.width, gt.primary_raw_frame.width);
-    assert_eq!(metadata.sensor_size.height, gt.primary_raw_frame.height);
+    assert_eq!(metadata.sensor_size.width(), gt.primary_raw_frame.width);
+    assert_eq!(metadata.sensor_size.height(), gt.primary_raw_frame.height);
 }
 
 #[test]
 fn test_arw_make_model_extraction() {
-    if skip_if_no_test_data("SONY/ILCE-6700/_JIC7790.ARW") {
+    let Some(raw) = open_arw("SONY/ILCE-6700/_JIC7790.ARW") else {
         return;
-    }
+    };
 
     let gt =
         load_ground_truth(&test_fixture_path("SONY/ILCE-6700/_JIC7790/expected.json")).unwrap();
-    let raw = open_arw("SONY/ILCE-6700/_JIC7790.ARW");
     let RawFile::Arw(arw) = &raw else {
         panic!("expected ARW");
     };
@@ -100,13 +86,12 @@ fn test_arw_make_model_extraction() {
 
 #[test]
 fn test_arw_strip_data_within_bounds_jic7790() {
-    if skip_if_no_test_data("SONY/ILCE-6700/_JIC7790.ARW") {
+    let Some(mut raw) = open_arw("SONY/ILCE-6700/_JIC7790.ARW") else {
         return;
-    }
+    };
 
     let gt =
         load_ground_truth(&test_fixture_path("SONY/ILCE-6700/_JIC7790/expected.json")).unwrap();
-    let mut raw = open_arw("SONY/ILCE-6700/_JIC7790.ARW");
     let RawFile::Arw(ref mut arw) = raw else {
         panic!("expected ARW");
     };

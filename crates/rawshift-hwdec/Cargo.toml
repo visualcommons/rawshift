@@ -22,6 +22,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 # ColorRange / ChromaSubsampling — the shared colour-signal vocabulary; the
 # decoded-frame contract reuses gamut's types instead of redefining them.
 gamut-color = { workspace = true }
+# DecodeLimits — the hostile-input size bounds a request carries.
+gamut-core  = { workspace = true }
 thiserror   = { workspace = true }
 
 # VAAPI is dlopen'd at runtime (never linked): libloading is the mature safe

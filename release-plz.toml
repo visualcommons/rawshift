@@ -18,6 +18,17 @@
 #     -> rawshift
 
 [workspace]
+# Publish only when the pushed commit came from a merged release PR. The default
+# (`true`) publishes whenever a version is ahead of crates.io, so every ordinary
+# push to master tried to release. release-plz recognises its own PRs by branch
+# prefix, so the prefix is spelled out here.
+release_always = false
+pr_branch_prefix = "release-plz-"
+# Don't build each crate again while publishing it. CI's `package` job
+# (`mise run check:publish`) builds every crate from its package, on master and on
+# the release PR, and all 31 publishes share one trusted-publishing token that
+# crates.io expires after 30 minutes.
+publish_no_verify = true
 # The lockstep defaults, applied to *every* member so a newly added crate is
 # covered the moment it joins the workspace rather than silently cutting its
 # own CHANGELOG.md, git tag, and GitHub release. The `rawshift` facade opts
@@ -55,11 +66,16 @@ changelog_include = [
     "rawshift-image-svg",
     "rawshift-image-tiff",
     "rawshift-image-webp",
+    "rawshift-video",
+    "rawshift-video-core",
+    "rawshift-video-hwdec",
+    "rawshift-video-isobmff",
+    "rawshift-video-matroska",
+    "rawshift-video-symphonia",
 ]
 changelog_update = true
 git_tag_enable = true
 git_release_enable = true
 git_tag_name = "v{{ version }}"      # e.g. v0.1.0 (not rawshift-v0.1.0)
 git_release_name = "v{{ version }}"
-
 

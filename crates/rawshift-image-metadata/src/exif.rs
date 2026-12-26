@@ -1,17 +1,13 @@
-//! EXIF metadata parsing, generation, and embedding.
+//! EXIF metadata parsing and generation.
 //!
 //! Builds and parses EXIF blobs with `gamut-exif` (the upstream home for the
 //! EXIF model — see the Upstream-First Policy) and converts them to and from
-//! [`ImageMetadata`]. Container-level concerns stay on this side only for the
-//! formats whose codec has not yet migrated to gamut: AVIF embedding goes
-//! through the crate's ISOBMFF box splicing ([`crate::isobmff`]),
-//! and the decode-side blob *location* (`eXIf` chunk, `EXIF` chunk, `Exif`
-//! item) is scanned here. JPEG APP segments are read and written by
-//! `gamut-jpeg` itself (`gamut_jpeg::metadata` / `JpegEncoder::with_exif`);
-//! the remaining container surgery migrates behind the gamut codec boundaries
-//! with the per-format codec issues.
+//! [`ImageMetadata`]. Locating a blob in a file, and embedding one, belong to
+//! each format's gamut codec.
 
-use gamut_exif::{ByteOrder, Exif, ExifTag, ExifWriter, Ifd, Value};
+use gamut_exif::{
+    AltitudeRef, ByteOrder, Exif, ExifTag, ExifWriter, Ifd, LatitudeRef, LongitudeRef, Value,
+};
 use rawshift_core::metadata::ImageMetadata;
 
 /// Error type for EXIF operations.
@@ -19,30 +15,21 @@ use rawshift_core::metadata::ImageMetadata;
 pub enum ExifError {
     /// Failed to serialize EXIF data
     Serialization(String),
-    /// Failed to manipulate image container
-    Container(String),
 }
 
 impl std::fmt::Display for ExifError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExifError::Serialization(msg) => write!(f, "EXIF serialization error: {}", msg),
-            ExifError::Container(msg) => write!(f, "Container manipulation error: {}", msg),
         }
     }
 }
 
 impl std::error::Error for ExifError {}
 
-impl From<std::io::Error> for ExifError {
-    fn from(e: std::io::Error) -> Self {
-        ExifError::Container(e.to_string())
-    }
-}
-
 /// Builder for EXIF metadata from `ImageMetadata`.
 ///
-/// Creates EXIF data that can be embedded in JPEG, WebP, and other formats.
+/// Creates EXIF data for a format's encoder to embed.
 pub struct ExifBuilder<'a> {
     metadata: &'a ImageMetadata,
 }
@@ -220,32 +207,14 @@ impl<'a> ExifBuilder<'a> {
     /// Build raw TIFF-level EXIF bytes (no APP1 wrapper or `Exif\0\0` prefix).
     ///
     /// These bytes are the form the gamut encoders take (`with_exif` on the
-    /// JPEG/PNG/JXL encoders wraps them format-specifically). For WebP,
+    /// JPEG/PNG/JXL/AVIF encoders wraps them format-specifically). For WebP,
     /// prepend `b"Exif\0\0"` before passing to the muxer.
     pub fn build_bytes(&self) -> Result<Vec<u8>, ExifError> {
         let exif = self.build();
         ExifWriter::new()
-            .marker(false)
+            .with_marker(false)
             .write(&exif)
             .map_err(|e| ExifError::Serialization(e.to_string()))
-    }
-
-    /// Append EXIF metadata to an in-memory AVIF byte stream.
-    ///
-    /// AVIF uses the HEIF/ISOBMFF container; the EXIF payload is stored as an
-    /// `Exif` item (an `ExifDataBlock`: a 4-byte TIFF-header offset followed by
-    /// the TIFF stream) and wired into `iinf`/`iloc`/`iref` by the private
-    /// `isobmff::insert_item` helper.
-    #[cfg_attr(not(feature = "avif-encode"), allow(dead_code))]
-    pub fn append_to_avif(&self, avif_data: Vec<u8>) -> Result<Vec<u8>, ExifError> {
-        let tiff_bytes = self.build_bytes()?;
-        // ExifDataBlock (ISO 23008-12): exif_tiff_header_offset then the payload.
-        // The offset is 0 because the payload is a bare TIFF stream.
-        let mut payload = Vec::with_capacity(4 + tiff_bytes.len());
-        payload.extend_from_slice(&0u32.to_be_bytes());
-        payload.extend_from_slice(&tiff_bytes);
-        crate::isobmff::insert_item(avif_data, *b"Exif", &payload)
-            .map_err(|e| ExifError::Container(format!("AVIF EXIF embedding failed: {e}")))
     }
 }
 
@@ -351,16 +320,25 @@ impl ExifParser {
             if let Some(lat) = gps.latitude {
                 md.gps.latitude =
                     Some([to_ur(lat.degrees), to_ur(lat.minutes), to_ur(lat.seconds)]);
-                md.gps.latitude_ref = Some(gps_reference_char(lat.reference));
+                md.gps.latitude_ref = Some(match lat.reference {
+                    LatitudeRef::North => 'N',
+                    LatitudeRef::South => 'S',
+                });
             }
             if let Some(lon) = gps.longitude {
                 md.gps.longitude =
                     Some([to_ur(lon.degrees), to_ur(lon.minutes), to_ur(lon.seconds)]);
-                md.gps.longitude_ref = Some(gps_reference_char(lon.reference));
+                md.gps.longitude_ref = Some(match lon.reference {
+                    LongitudeRef::East => 'E',
+                    LongitudeRef::West => 'W',
+                });
             }
             if let Some(alt) = gps.altitude {
                 md.gps.altitude = Some(to_ur(alt.meters));
-                md.gps.altitude_ref = Some(u8::from(alt.below_sea_level));
+                md.gps.altitude_ref = Some(match alt.reference {
+                    AltitudeRef::AboveEllipsoid | AltitudeRef::AboveSeaLevel => 0,
+                    AltitudeRef::BelowEllipsoid | AltitudeRef::BelowSeaLevel => 1,
+                });
             }
         }
         if let Some(gps_ifd) = exif.gps_ifd() {
@@ -414,16 +392,6 @@ impl ExifParser {
                 md.insert(key, exif_value_to_metadata(&field.value));
             }
         }
-    }
-}
-
-/// `N`/`S`/`E`/`W` for a typed GPS hemisphere reference.
-fn gps_reference_char(reference: gamut_exif::GpsReference) -> char {
-    match reference {
-        gamut_exif::GpsReference::North => 'N',
-        gamut_exif::GpsReference::South => 'S',
-        gamut_exif::GpsReference::East => 'E',
-        gamut_exif::GpsReference::West => 'W',
     }
 }
 
@@ -564,11 +532,6 @@ fn exif_value_to_metadata(value: &Value) -> rawshift_core::metadata::MetadataVal
         },
     }
 }
-
-// (The AVIF `Exif`-item read path lives in `formats::avif` on gamut-avif's
-// item surface — the box-scanning reader that used to live here was replaced
-// in #33. The write path — `insert_item` splicing — remains in
-// `metadata::isobmff` until gamut-avif encode attaches metadata upstream.)
 
 #[cfg(test)]
 mod tests {

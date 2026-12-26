@@ -51,9 +51,14 @@ fn cfa_color(x: u32, y: u32, pattern: CfaPattern) -> u8 {
 
 /// Collect all same-CFA-color neighbors of (cx, cy) within a 5×5 window.
 ///
-/// The center pixel itself is excluded.
+/// The center pixel itself is excluded. The colors come from the X-Trans pattern
+/// where the image has one, and from the Bayer pattern otherwise.
 fn collect_same_color_neighbors(raw: &RawImage, cx: u32, cy: u32) -> Vec<u16> {
-    let center_color = cfa_color(cx, cy, raw.cfa_pattern());
+    let color_at = |x: u32, y: u32| match raw.xtrans_pattern() {
+        Some(pattern) => pattern.color_at(x as usize, y as usize),
+        None => cfa_color(x, y, raw.cfa_pattern()),
+    };
+    let center_color = color_at(cx, cy);
     let width = raw.width();
     let height = raw.height();
 
@@ -68,7 +73,7 @@ fn collect_same_color_neighbors(raw: &RawImage, cx: u32, cy: u32) -> Vec<u16> {
             if nx == cx && ny == cy {
                 continue;
             }
-            if cfa_color(nx, ny, raw.cfa_pattern()) == center_color {
+            if color_at(nx, ny) == center_color {
                 let idx = (ny as usize) * (width as usize) + (nx as usize);
                 neighbors.push(raw.data[idx]);
             }
@@ -193,12 +198,12 @@ pub fn apply_bad_pixel_correction(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::image::{Dimensions, Rect};
+    use crate::core::image::{Dimensions, Rect, XTransPattern};
 
     /// Build a minimal RawImage filled with a uniform value.
     fn make_raw(width: u32, height: u32, fill: u16) -> RawImage {
-        let size = Dimensions { width, height };
-        let active = Rect::from_coords(0, 0, width, height);
+        let size = Dimensions::new(width, height).unwrap();
+        let active = Rect::from_coords(0, 0, width, height).unwrap();
         let mut img = RawImage::new(size, active, 14, CfaPattern::Rggb);
         for v in img.data.iter_mut() {
             *v = fill;
@@ -274,6 +279,45 @@ mod tests {
             corrected < 2000,
             "average-corrected value {corrected} should be near 1000"
         );
+    }
+
+    #[test]
+    fn xtrans_sites_are_compared_with_their_own_color() {
+        let pattern = XTransPattern::standard();
+        let mut clean = make_raw(18, 18, 0);
+        clean.set_xtrans_pattern(Some(pattern));
+        for y in 0..18u32 {
+            for x in 0..18u32 {
+                let color = pattern.color_at(x as usize, y as usize);
+                clean.set_pixel(x, y, [500, 1000, 4000][usize::from(color)]);
+            }
+        }
+        // Each color is flat, so nothing deviates from its own neighbors.
+        assert_eq!(detect_bad_pixels(&clean, 0.5), []);
+
+        // A hot red, green, and blue site, too far apart to see each other.
+        let hot = [(8, 6), (12, 10), (5, 12)];
+        assert_eq!(
+            hot.map(|(x, y)| pattern.color_at(x as usize, y as usize)),
+            [0, 1, 2]
+        );
+        let mut damaged = clean.clone();
+        for (x, y) in hot {
+            damaged.set_pixel(x, y, 16000);
+        }
+
+        let mut corrected = damaged.clone();
+        correct_bad_pixels(&mut corrected, &hot);
+        assert_eq!(corrected.data, clean.data);
+
+        for mode in [
+            BadPixelCorrectionMode::Median,
+            BadPixelCorrectionMode::Average,
+        ] {
+            let mut corrected = damaged.clone();
+            apply_bad_pixel_correction(&mut corrected, mode, 0.5);
+            assert_eq!(corrected.data, clean.data, "{mode:?}");
+        }
     }
 
     #[test]

@@ -1,39 +1,8 @@
 //! ICC profile handling for image export.
 //!
 //! The profile bytes themselves are built and validated with `gamut-icc` (the
-//! upstream home for ICC parsing/serialization); the AVIF box-splicing
-//! embedding path stays on this side until the per-format codec migrations
-//! move it behind the gamut codec boundaries (JPEG, PNG, and JXL already
-//! embed through their gamut encoders).
-
-use crate::isobmff::{find_box, patch_iloc_extents, read_u32_be, write_u32_be};
-
-/// Error type for ICC operations.
-#[derive(Debug)]
-#[allow(dead_code)]
-pub enum IccError {
-    /// Invalid ICC profile data
-    InvalidProfile(String),
-    /// Failed to manipulate image container
-    Container(String),
-}
-
-impl std::fmt::Display for IccError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            IccError::InvalidProfile(msg) => write!(f, "Invalid ICC profile: {}", msg),
-            IccError::Container(msg) => write!(f, "Container manipulation error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for IccError {}
-
-impl From<std::io::Error> for IccError {
-    fn from(e: std::io::Error) -> Self {
-        IccError::Container(e.to_string())
-    }
-}
+//! upstream home for ICC parsing/serialization); every format embeds them
+//! through its gamut encoder.
 
 /// Embedded ICC profile data.
 #[derive(Debug, Clone)]
@@ -72,71 +41,6 @@ impl IccProfile {
     pub fn is_valid(&self) -> bool {
         gamut_icc::IccProfile::parse(&self.data).is_ok()
     }
-
-    /// Embed ICC profile into AVIF (ISOBMFF) data.
-    ///
-    /// Replaces or inserts a `colr rICC` box in `meta/iprp/ipco` and patches
-    /// `iloc` extent offsets to account for the file-size change.
-    pub fn append_to_avif(&self, avif_data: Vec<u8>) -> Result<Vec<u8>, IccError> {
-        let mut data = avif_data;
-
-        // Find top-level meta box
-        let data_len = data.len();
-        let meta_start = find_box(&data, 0, data_len, b"meta")
-            .ok_or_else(|| IccError::Container("no meta box in AVIF".into()))?;
-        let meta_size = read_u32_be(&data, meta_start) as usize;
-        let meta_end = meta_start + meta_size;
-        // meta is FullBox: size(4)+type(4)+version+flags(4) = 12-byte header
-        let meta_content_start = meta_start + 12;
-
-        // Find iprp inside meta
-        let iprp_start = find_box(&data, meta_content_start, meta_end, b"iprp")
-            .ok_or_else(|| IccError::Container("no iprp box in AVIF".into()))?;
-        let iprp_size = read_u32_be(&data, iprp_start) as usize;
-        let iprp_end = iprp_start + iprp_size;
-        let iprp_content_start = iprp_start + 8;
-
-        // Find ipco inside iprp
-        let ipco_start = find_box(&data, iprp_content_start, iprp_end, b"ipco")
-            .ok_or_else(|| IccError::Container("no ipco box in AVIF".into()))?;
-        let ipco_size = read_u32_be(&data, ipco_start) as usize;
-        let ipco_end = ipco_start + ipco_size;
-        let ipco_content_start = ipco_start + 8;
-
-        // Build new colr rICC box: size(4) + "colr"(4) + "rICC"(4) + icc_bytes
-        let icc_bytes = self.as_bytes();
-        let new_colr_size = 12 + icc_bytes.len();
-        let mut new_colr_box = Vec::with_capacity(new_colr_size);
-        new_colr_box.extend_from_slice(&(new_colr_size as u32).to_be_bytes());
-        new_colr_box.extend_from_slice(b"colr");
-        new_colr_box.extend_from_slice(b"rICC");
-        new_colr_box.extend_from_slice(icc_bytes);
-
-        // Replace existing colr box or insert at start of ipco content
-        let (splice_start, splice_end) =
-            if let Some(colr_start) = find_box(&data, ipco_content_start, ipco_end, b"colr") {
-                let old_size = read_u32_be(&data, colr_start) as usize;
-                (colr_start, colr_start + old_size)
-            } else {
-                (ipco_content_start, ipco_content_start)
-            };
-
-        let delta = new_colr_size as isize - (splice_end - splice_start) as isize;
-        data.splice(splice_start..splice_end, new_colr_box);
-
-        // Patch parent box sizes (all starts are before splice point, still valid)
-        write_u32_be(&mut data, ipco_start, (ipco_size as isize + delta) as u32);
-        write_u32_be(&mut data, iprp_start, (iprp_size as isize + delta) as u32);
-        write_u32_be(&mut data, meta_start, (meta_size as isize + delta) as u32);
-
-        // Patch iloc extent offsets: mdat shifted by delta bytes
-        let new_meta_end = meta_start + (meta_size as isize + delta) as usize;
-        if let Some(iloc_start) = find_box(&data, meta_content_start, new_meta_end, b"iloc") {
-            patch_iloc_extents(&mut data, iloc_start, delta).map_err(IccError::Container)?;
-        }
-
-        Ok(data)
-    }
 }
 
 /// Build the minimal sRGB profile bytes from gamut-icc typed parts.
@@ -148,7 +52,7 @@ impl IccProfile {
 fn build_srgb_profile() -> Vec<u8> {
     use gamut_icc::{
         ColorSpace, Curve, DeviceClass, IccProfile as GamutIccProfile, ProfileHeader,
-        ProfileVersion, S15Fixed16, Signature, TagData, TextDescription, U8Fixed8, XyzNumber,
+        ProfileVersion, S15Fixed16, Signature, Tag, TagData, TextDescription, U8Fixed8, XyzNumber,
     };
 
     let xyz = |x: i32, y: i32, z: i32| {
@@ -175,7 +79,7 @@ fn build_srgb_profile() -> Vec<u8> {
     let profile = GamutIccProfile {
         header,
         tags: vec![
-            (
+            Tag::new(
                 Signature(*b"desc"),
                 TagData::TextDescription(TextDescription {
                     ascii: "sRGB".into(),
@@ -185,28 +89,28 @@ fn build_srgb_profile() -> Vec<u8> {
                     macintosh: Vec::new(),
                 }),
             ),
-            (Signature(*b"cprt"), TagData::Text("Public Domain".into())),
+            Tag::new(Signature(*b"cprt"), TagData::Text("Public Domain".into())),
             // Media white point: D50 (ICC PCS standard).
-            (
+            Tag::new(
                 Signature(*b"wtpt"),
                 xyz(0x0000_F6D6, 0x0001_0000, 0x0000_D32D),
             ),
             // sRGB colorants, D50-adapted.
-            (
+            Tag::new(
                 Signature(*b"rXYZ"),
                 xyz(0x0000_6FA2, 0x0000_38F5, 0x0000_0390),
             ),
-            (
+            Tag::new(
                 Signature(*b"gXYZ"),
                 xyz(0x0000_6299, 0x0000_B786, 0x0000_1852),
             ),
-            (
+            Tag::new(
                 Signature(*b"bXYZ"),
                 xyz(0x0000_24A0, 0x0000_0F84, 0x0000_B6CF),
             ),
-            (Signature(*b"rTRC"), trc.clone()),
-            (Signature(*b"gTRC"), trc.clone()),
-            (Signature(*b"bTRC"), trc),
+            Tag::new(Signature(*b"rTRC"), trc.clone()),
+            Tag::new(Signature(*b"gTRC"), trc.clone()),
+            Tag::new(Signature(*b"bTRC"), trc),
         ],
     };
 

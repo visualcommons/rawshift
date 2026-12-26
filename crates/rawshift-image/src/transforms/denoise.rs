@@ -195,7 +195,9 @@ mod tests {
     fn channel_variance(image: &RgbImage, channel: usize) -> f64 {
         let vals: Vec<f64> = image
             .data()
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|px| px[channel] as f64)
             .collect();
         let mean = vals.iter().sum::<f64>() / vals.len() as f64;

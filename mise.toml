@@ -1,0 +1,314 @@
+# Developer tooling for rawshift, managed by mise (https://mise.jdx.dev).
+#
+# Bootstrap after cloning:
+#   mise trust && mise install && mise run setup
+#
+# These tasks are the only definition of each gate: the git hooks (hk.pkl) and CI
+# (.github/workflows/ci.yml) both call them, so local and CI runs cannot drift.
+# List them with `mise tasks`. See DEVELOPMENT.md for the gate tiers.
+#
+# Not managed here: Rust (rustup, via rust-toolchain.toml), and the system
+# packages `rawshift-image/full` needs to build libjxl (cmake, clang, libclang).
+
+[tools]
+hk = "2.18.0"    # git hook runner; config in hk.pkl, which names the same version
+ninja = "1.13.2" # builds libjxl, see `CMAKE_GENERATOR` below
+
+[env]
+# Caps every cargo build at four jobs, because uncapped jobs building libjxl
+# exhaust a machine with about 7 GB of memory. Override it from the environment:
+# `CARGO_BUILD_JOBS=12 mise run verify`.
+#
+# The cap reaches libjxl only through Ninja, which is why the tasks that build it
+# set `CMAKE_GENERATOR = "Ninja"`: libjxl's build script exports a
+# CMAKE_BUILD_PARALLEL_LEVEL of every core, which overrides cargo's jobserver under
+# the default Makefile generator, whereas for Ninja the `cmake` crate passes
+# `--parallel <cargo jobs>`, which takes precedence over that variable.
+CARGO_BUILD_JOBS = "{{ get_env(name='CARGO_BUILD_JOBS', default='4') }}"
+
+# ── Setup ────────────────────────────────────────────────────────────────────
+
+[tasks.setup]
+description = "Register the git hooks"
+run = "hk install --mise"
+
+# ── Gate tiers ───────────────────────────────────────────────────────────────
+# pre-commit and pre-push live in hk.pkl. The steps below run one after another:
+# they share one target directory, so running them together only contends for it.
+
+[tasks.verify]
+description = "Pre-PR gate: Clippy and tests with rawshift-image/full"
+run = [{ task = "lint" }, { task = "test" }]
+
+[tasks."verify:heavy"]
+description = "Pre-release gate: MSRV, compile boundaries, docs, Miri, benchmarks, publish rehearsal"
+run = [
+  { task = "check:msrv" },
+  { task = "check:boundaries" },
+  { task = "build:image" },
+  { task = "build:video" },
+  { task = "doc" },
+  { task = "miri" },
+  { task = "bench" },
+  { task = "check:publish" },
+]
+
+# ── Format and lint ──────────────────────────────────────────────────────────
+
+[tasks.fmt]
+description = "Format all code"
+run = "cargo fmt --all"
+
+[tasks."fmt:check"]
+description = "Check formatting without modifying"
+run = "cargo fmt --all -- --check"
+
+[tasks."lint:quick"]
+description = "Clippy on default features (the pre-push hook)"
+run = "cargo clippy --workspace --all-targets -- -D warnings"
+
+# `rawshift-image/full`, here and below, and never `--all-features`: the explicit
+# hw backend pins (hw-videotoolbox / hw-vaapi / hw-mediacodec) are mutually
+# exclusive, so enabling them together is a compile_error! on every target.
+#
+# GAMUT_JXL_SYS_SKIP_NATIVE=1 skips the libjxl C++ build. Clippy links nothing, so
+# the declarations are enough; `test` and `check:full` build the real library.
+[tasks.lint]
+description = "Clippy with rawshift-image/full"
+env = { GAMUT_JXL_SYS_SKIP_NATIVE = "1" }
+run = "cargo clippy --workspace --all-targets --features rawshift-image/full -- -D warnings"
+
+[tasks."lint:fix"]
+description = "Auto-fix Clippy lints"
+env = { GAMUT_JXL_SYS_SKIP_NATIVE = "1" }
+run = "cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features rawshift-image/full -- -D warnings"
+
+# ── Tests and fixtures ───────────────────────────────────────────────────────
+# RAWSHIFT_REQUIRE_FIXTURES makes a test fail, not skip, when a camera file that
+# fixtures.json pins is missing. A plain `cargo test` still skips.
+
+[tasks."fixtures:fetch"]
+description = "Link the pinned RAW fixtures, downloading what is not cached, e.g. `mise run fixtures:fetch sony-ilce-6700`"
+run = "bash scripts/fetch_test_fixtures.sh"
+
+# `--profile test` in the generators shares the dependency builds of the test run
+# that follows; `cargo run`'s default dev profile would build them a second time.
+[tasks."fixtures:generate"]
+description = "Generate the synthetic standard-format fixtures, including AVIF and JXL"
+env = { CMAKE_GENERATOR = "Ninja" }
+run = "cargo run --profile test -p rawshift-image --features full --example generate_test_fixtures"
+
+[tasks."fixtures:generate-default"]
+description = "Generate the synthetic fixtures that default features can encode"
+run = "cargo run --profile test -p rawshift-image --example generate_test_fixtures"
+
+[tasks.fixtures]
+description = "Fetch and generate every test fixture"
+run = [{ task = "fixtures:fetch" }, { task = "fixtures:generate" }]
+
+[tasks.test]
+description = "Test the workspace with rawshift-image/full"
+env = { CMAKE_GENERATOR = "Ninja", RAWSHIFT_REQUIRE_FIXTURES = "1" }
+run = [
+  { task = "fixtures" },
+  "cargo test --workspace --features rawshift-image/full",
+]
+
+[tasks."test:default"]
+description = "Test the workspace on default features"
+env = { RAWSHIFT_REQUIRE_FIXTURES = "1" }
+run = [
+  { task = "fixtures:fetch" },
+  { task = "fixtures:generate-default" },
+  "cargo test --workspace",
+]
+
+[tasks."coverage-report"]
+description = "Show which decoders have fixtures and tests"
+run = "python3 scripts/test_coverage_report.py"
+
+# ── Builds and compile boundaries ────────────────────────────────────────────
+
+# The facade with only the `image` feature, and the image crate standalone.
+[tasks."build:image"]
+description = "Build the image-only facade and rawshift-image standalone"
+run = [
+  "cargo build -p rawshift --no-default-features --features image",
+  "cargo build -p rawshift-image",
+]
+
+# `full`, never `--all-features`, for the reason given at `lint`. Four contracts:
+# - Video shares only rawshift-core and rawshift-hwdec with image, and pulls in none
+#   of the image codec stack, which is what the image/video split guarantees.
+# - No backend type appears in a public signature, so swapping a backend is not a
+#   breaking change.
+# - The facade exposes video, and still builds without it.
+# - Containers and metadata build with no decoder, as on every backend-less target.
+[tasks."build:video"]
+description = "Build the video crates and assert the image/video split"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+cargo build -p rawshift-video --features full
+cargo build -p rawshift-video --no-default-features --features mp4,mkv
+
+tree=$(cargo tree -p rawshift-video --features full --prefix none --no-dedupe)
+echo "$tree"
+if grep -qiE 'rawshift-image|zune-|libheif|libwebp|img-parts|little_exif|resvg|ravif|jxl-oxide|^image ' <<<"$tree"; then
+  echo "::error::video build pulled in image crates"
+  exit 1
+fi
+echo "OK: video build is free of image crates"
+
+if grep -rnE --include='*.rs' \
+  '^[[:space:]]*pub (fn|struct|enum|trait|type|const)[^;{]*(symphonia_[a-z_]*|mp4_atom|rawshift_hwdec)::' \
+  crates/rawshift-video/src crates/rawshift-video-core/src \
+  crates/rawshift-video-isobmff/src crates/rawshift-video-matroska/src \
+  crates/rawshift-video-hwdec/src; then
+  echo "::error::a backend type appears in a public signature"
+  exit 1
+fi
+echo "OK: no backend type in a public signature"
+
+tree=$(cargo tree -p rawshift --features video --prefix none --no-dedupe)
+if ! grep -q 'rawshift-video' <<<"$tree"; then
+  echo "::error::the facade's video feature does not pull in rawshift-video"
+  exit 1
+fi
+tree=$(cargo tree -p rawshift --no-default-features --features image --prefix none --no-dedupe)
+if grep -q 'rawshift-video' <<<"$tree"; then
+  echo "::error::an image-only facade build pulled in rawshift-video"
+  exit 1
+fi
+echo "OK: video is behind its own facade feature"
+"""
+
+# CI runs this on every tier-1 target with a native runner. It keeps cmake's
+# default generator, because Ninja would need the MSVC environment on Windows.
+[tasks."check:full"]
+description = "Check rawshift-image and the facade with `full`, building libjxl"
+run = [
+  "cargo check -p rawshift-image --features full",
+  "cargo check -p rawshift --features full",
+]
+
+# The `hw-*` backend pins are verified feature flags: rawshift-hwdec holds a
+# `compile_error!` for each explicit backend on any target its platform API does
+# not exist on (docs/SUPPORT.md is the permanent matrix). This proves the boundary
+# in both directions. `cargo check --target` needs only the target's std, and the
+# `compile_error!` fires long before linking, so Apple and musl targets check fine
+# from a Linux host.
+[tasks."check:boundaries"]
+description = "Check that each hw feature x target combination compiles, or fails, as documented"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+rustup target add aarch64-apple-darwin x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
+
+check_fails() {
+  local features="$1" target="$2" expect="$3" out
+  if out=$(cargo check -p rawshift-image --no-default-features \
+             --features "$features" --target "$target" 2>&1); then
+    echo "$out"
+    echo "::error::--features $features --target $target compiled, but must fail"
+    exit 1
+  fi
+  if ! grep -qF "$expect" <<<"$out"; then
+    echo "$out"
+    echo "::error::--features $features --target $target failed, but not with the expected compile_error (\\"$expect\\")"
+    exit 1
+  fi
+  echo "OK: --features $features --target $target fails with the expected compile_error"
+}
+check_fails hw-vaapi        aarch64-apple-darwin      "requires a linux-gnu target"
+check_fails hw-vaapi        x86_64-unknown-linux-musl "requires a linux-gnu target"
+check_fails hw-videotoolbox x86_64-unknown-linux-gnu  "requires an Apple target"
+check_fails hw-mediacodec   x86_64-unknown-linux-gnu  "requires an Android target"
+
+# An explicit pin on its native target.
+cargo check -p rawshift-image --no-default-features --features hw-vaapi --target x86_64-unknown-linux-gnu
+# The portable `hw` is valid everywhere: it selects the native backend where one
+# exists and compiles the no-backend stub (with a build-script warning) on musl.
+cargo check -p rawshift-image --no-default-features --features hw --target aarch64-apple-darwin
+cargo check -p rawshift-image --no-default-features --features hw --target x86_64-unknown-linux-musl
+"""
+
+# The MSRV is read from Cargo.toml and never repeated here. It is invoked as
+# `cargo +<msrv>`, because a bare `cargo` resolves to rust-toolchain.toml's
+# `stable` whatever is installed.
+[tasks."check:msrv"]
+description = "Check the workspace on the MSRV, with the committed lockfile and a fresh resolution"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+msrv=$(sed -nE 's/^rust-version = "([^"]+)".*/\\1/p' Cargo.toml)
+test -n "$msrv" || { echo "could not read rust-version from Cargo.toml"; exit 1; }
+rustup toolchain install "$msrv" --profile minimal
+
+# The committed lock must stay installable at the MSRV.
+cargo +"$msrv" check --workspace --all-targets --locked
+
+# What a downstream user gets: a fresh resolution, where `resolver = "3"` falls
+# back to rust-version compatible releases. The committed lock is put back after.
+lock=$(mktemp)
+cp Cargo.lock "$lock"
+trap 'cp "$lock" Cargo.lock; rm -f "$lock"' EXIT
+rm Cargo.lock
+cargo +stable generate-lockfile
+cargo +"$msrv" check --workspace --all-targets --locked
+"""
+
+# ── Docs, Miri, benchmarks ───────────────────────────────────────────────────
+
+[tasks.doc]
+description = "Build the docs for the whole workspace"
+env = { GAMUT_JXL_SYS_SKIP_NATIVE = "1" }
+run = "cargo doc --workspace --no-deps --features rawshift-image/full"
+
+# Tree Borrows, not the default Stacked Borrows: rayon's crossbeam-epoch
+# reclamation list retags a `*const Entry` into a `*const Local` (crossbeam-epoch
+# internal.rs `element_of`) in a way Stacked Borrows rejects outright, so every
+# rayon-parallel test (the demosaic and transform hot paths this exists to check)
+# aborted before Miri reached any rawshift code. Tree Borrows accepts it.
+# `ignore-leaks`: rayon's global pool is never joined, so its workers outlive main
+# and Miri's exit-time leak check fires on that alone.
+[tasks.miri]
+description = "Run Miri over the unit tests (nightly)"
+env = { MIRIFLAGS = "-Zmiri-disable-isolation -Zmiri-tree-borrows -Zmiri-ignore-leaks" }
+run = [
+  "rustup toolchain install nightly --profile minimal --component miri --component rust-src",
+  "cargo +nightly miri test -p rawshift-core -p rawshift-image --lib -- --skip tiff --skip dng --skip arw --skip export",
+]
+
+[tasks.bench]
+description = "Run the criterion benchmarks"
+run = "cargo bench -p rawshift-image --benches"
+
+# ── Release ──────────────────────────────────────────────────────────────────
+
+# Packages every publishable crate together and builds each one from its package,
+# resolving the workspace's own crates from those packages instead of crates.io.
+# release-plz.toml sets `publish_no_verify` on the strength of this check.
+#
+# A package does not carry `[patch.crates-io]`, so its build uses the published gamut.
+# While Cargo.toml takes gamut from git, that build says nothing about this code and may
+# fail, so it is skipped. A Release PR fails instead, and release-plz.yml publishes nothing
+# in that state. The full check returns by itself once the patch is removed.
+[tasks."check:publish"]
+description = "Rehearse the release: package and build every publishable crate (needs a clean tree)"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+if grep -qE '^gamut[a-z0-9-]* *= *\\{ *git *=' Cargo.toml; then
+  case "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-}}" in
+    release-plz-*)
+      echo "::error::gamut comes from git: remove [patch.crates-io] from Cargo.toml before a release"
+      exit 1
+      ;;
+  esac
+  echo "::warning::gamut comes from git: packaging only, the packages are not built"
+  cargo publish --workspace --dry-run --locked --no-verify
+else
+  cargo publish --workspace --dry-run --locked
+fi
+"""

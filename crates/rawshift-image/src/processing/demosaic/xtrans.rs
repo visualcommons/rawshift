@@ -6,6 +6,13 @@
 use super::{Demosaic, DemosaicError};
 use crate::core::image::{RawImage, XTransPattern};
 
+/// The layout `raw` states. X-Trans bodies use several, so none is assumed.
+fn sensor_pattern(raw: &RawImage) -> Result<XTransPattern, DemosaicError> {
+    raw.xtrans_pattern()
+        .copied()
+        .ok_or(DemosaicError::MissingXTransPattern)
+}
+
 /// Markesteijn demosaicing algorithm for X-Trans sensors.
 ///
 /// This is a single-pass weighted-interpolation implementation.  Green pixels
@@ -22,8 +29,8 @@ pub struct Markesteijn;
 
 impl Demosaic for Markesteijn {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -40,11 +47,7 @@ impl Demosaic for Markesteijn {
             return Err(DemosaicError::InvalidDimensions);
         }
 
-        // Use caller-supplied pattern or fall back to the standard Fujifilm one.
-        let pattern = raw
-            .xtrans_pattern()
-            .copied()
-            .unwrap_or_else(XTransPattern::standard);
+        let pattern = sensor_pattern(raw)?;
 
         // Color at active-area-relative position (x, y).
         let fc = |x: usize, y: usize| -> u8 { pattern.color_at(x + x_off, y + y_off) };
@@ -196,8 +199,8 @@ pub struct Markesteijn3Pass;
 
 impl Demosaic for Markesteijn3Pass {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -213,10 +216,7 @@ impl Demosaic for Markesteijn3Pass {
             return Err(DemosaicError::InvalidDimensions);
         }
 
-        let pattern = raw
-            .xtrans_pattern()
-            .copied()
-            .unwrap_or_else(XTransPattern::standard);
+        let pattern = sensor_pattern(raw)?;
         let fc = |x: usize, y: usize| -> u8 { pattern.color_at(x + x_off, y + y_off) };
         let get = |x: isize, y: isize| -> f32 {
             let cx = x.clamp(0, (width as isize) - 1) as usize;
@@ -361,8 +361,8 @@ pub struct XTransFast;
 
 impl Demosaic for XTransFast {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_off = raw.active_area().origin.x as usize;
         let y_off = raw.active_area().origin.y as usize;
         let raw_w = raw.width() as usize;
@@ -378,10 +378,7 @@ impl Demosaic for XTransFast {
             return Err(DemosaicError::InvalidDimensions);
         }
 
-        let pattern = raw
-            .xtrans_pattern()
-            .copied()
-            .unwrap_or_else(XTransPattern::standard);
+        let pattern = sensor_pattern(raw)?;
         let fc = |x: usize, y: usize| -> u8 { pattern.color_at(x + x_off, y + y_off) };
         let get = |x: isize, y: isize| -> f32 {
             let cx = x.clamp(0, (width as isize) - 1) as usize;
@@ -447,7 +444,7 @@ mod tests {
     /// standard Fujifilm pattern so the Markesteijn algorithm can identify
     /// which colour each sensor site carries.
     fn create_xtrans_raw(width: u32, height: u32, value: u16) -> RawImage {
-        let size = Dimensions { width, height };
+        let size = Dimensions::new(width, height).unwrap();
         let active_area = Rect::new(Point::ORIGIN, size);
         let pixel_count = (width * height) as usize;
         RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
@@ -574,21 +571,85 @@ mod tests {
     }
 
     #[test]
-    fn markesteijn_uses_default_pattern_when_xtrans_is_none() {
-        // When xtrans_pattern is None the algorithm must still succeed
-        // (falling back to XTransPattern::standard()).
-        let size = Dimensions {
-            width: 12,
-            height: 12,
-        };
-        let active_area = Rect::new(Point::ORIGIN, size);
-        // xtrans_pattern deliberately absent — algorithm should fall back to standard()
-        let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
+    fn the_stated_layout_is_used_and_none_is_assumed() {
+        // A flat colour sampled through a layout other than `standard`.
+        let mut layout = XTransPattern::standard();
+        layout.cells.rotate_left(2);
+        let rgb = [1000u16, 2000, 3000];
+        let size = Dimensions::new(12, 12).unwrap();
+        let data = (0..144)
+            .map(|i| rgb[usize::from(layout.color_at(i % 12, i / 12))])
+            .collect();
+        let mut raw = RawImage::builder(size, Rect::new(Point::ORIGIN, size), 14, CfaPattern::Rggb)
             .white_level(16383)
-            .data(vec![2000u16; 12 * 12])
+            .data(data)
             .build();
-        let mut output = vec![0u16; 12 * 12 * 3];
-        assert!(Markesteijn.demosaic_into(&raw, &mut output).is_ok());
+
+        let algorithms: [(&str, &dyn Demosaic); 3] = [
+            ("Markesteijn", &Markesteijn),
+            ("Markesteijn3Pass", &Markesteijn3Pass),
+            ("XTransFast", &XTransFast),
+        ];
+        for (name, algorithm) in algorithms {
+            let mut output = vec![0u16; 12 * 12 * 3];
+            raw.set_xtrans_pattern(None);
+            let refused = algorithm.demosaic_into(&raw, &mut output);
+            assert!(
+                matches!(refused, Err(DemosaicError::MissingXTransPattern)),
+                "{name}: {refused:?}"
+            );
+
+            raw.set_xtrans_pattern(Some(layout));
+            algorithm.demosaic_into(&raw, &mut output).unwrap();
+            // Skip the outer two pixels, whose windows are cut off by the edge.
+            for y in 2..10 {
+                for x in 2..10 {
+                    let pixel = &output[(y * 12 + x) * 3..][..3];
+                    let close = pixel.iter().zip(rgb).all(|(&a, b)| a.abs_diff(b) <= 5);
+                    assert!(close, "{name} gives {pixel:?} at ({x},{y}), not {rgb:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_flat_colour_keeps_its_value_up_to_the_border() {
+        // Every position of the active area relative to the pattern, in a sensor whose
+        // sites outside the area are zero.
+        let layout = XTransPattern::standard();
+        let rgb = [10000u16, 20000, 30000];
+        let algorithms: [(&str, &dyn Demosaic); 3] = [
+            ("Markesteijn", &Markesteijn),
+            ("Markesteijn3Pass", &Markesteijn3Pass),
+            ("XTransFast", &XTransFast),
+        ];
+        for (left, top) in (0..36).map(|i| (i % 6, i / 6)) {
+            for (width, height) in [(6, 6), (9, 8)] {
+                let mut data = vec![0u16; 16 * 16];
+                for y in top..top + height {
+                    for x in left..left + width {
+                        data[y * 16 + x] = rgb[usize::from(layout.color_at(x, y))];
+                    }
+                }
+                let size = Dimensions::new(16, 16).unwrap();
+                let area = Rect::from_coords(left as u32, top as u32, width as u32, height as u32)
+                    .unwrap();
+                let raw = RawImage::builder(size, area, 16, CfaPattern::Rggb)
+                    .xtrans_pattern(layout)
+                    .white_level(65535)
+                    .data(data)
+                    .build();
+
+                for (name, algorithm) in algorithms {
+                    let output = algorithm.demosaic(&raw).unwrap();
+                    for (i, pixel) in output.data().as_chunks::<3>().0.iter().enumerate() {
+                        let kept = pixel.iter().zip(rgb).all(|(v, c)| v.abs_diff(c) <= 1);
+                        let (x, y) = (i % width, i / width);
+                        assert!(kept, "{name} {area:?}: {pixel:?} at ({x},{y})");
+                    }
+                }
+            }
+        }
     }
 
     // ── Markesteijn3Pass tests ────────────────────────────────────────────────

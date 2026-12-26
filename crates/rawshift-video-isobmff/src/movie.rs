@@ -213,10 +213,7 @@ fn map_video_track(id: TrackId, codec: &Codec, time_base: URational) -> VideoTra
     let mut track = VideoTrack::new(
         id,
         video_codec,
-        Dimensions {
-            width: u32::from(visual.width),
-            height: u32::from(visual.height),
-        },
+        Dimensions::new(u32::from(visual.width), u32::from(visual.height)).ok(),
         time_base,
     );
     track.color = colour_of(colr);
@@ -493,6 +490,24 @@ mod tests {
             profile: vec![0u8; 16],
         };
         assert_eq!(colour_of(Some(&icc)), CicpColor::UNSPECIFIED);
+    }
+
+    #[test]
+    fn a_zero_size_is_none_and_the_track_survives() {
+        let size = |width, height| {
+            let mut entry = mp4_atom::Vp09::default();
+            entry.visual.width = width;
+            entry.visual.height = height;
+            let track = map_video_track(
+                TrackId::new(1),
+                &Codec::Vp09(entry),
+                URational::new(1, 1000),
+            );
+            assert_eq!(track.codec, VideoCodecId::Vp9);
+            track.dimensions.map(|d| (d.width(), d.height()))
+        };
+        assert_eq!(size(1920, 1080), Some((1920, 1080)));
+        assert_eq!(size(0, 1080), None);
     }
 
     #[test]

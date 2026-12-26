@@ -195,13 +195,7 @@ mod tests {
         let img = RgbImage::new(100, 200, vec![0u16; 100 * 200 * 3]).expect("valid buffer");
         assert_eq!(img.width(), 100);
         assert_eq!(img.height(), 200);
-        assert_eq!(
-            img.size(),
-            Dimensions {
-                width: 100,
-                height: 200
-            }
-        );
+        assert_eq!(img.size(), Dimensions::new(100, 200).unwrap());
         assert_eq!(img.baseline_exposure(), None);
         assert_eq!(img.default_crop(), None);
         assert_eq!(img.color(), ColorDescription::UNSPECIFIED);

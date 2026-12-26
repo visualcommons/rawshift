@@ -58,7 +58,7 @@ macro_rules! heic_or_skip {
 /// container bytes — decodable structure with no real HEVC codestream, which
 /// is exactly what the backend-less paths consume.
 fn synthetic_heic() -> Vec<u8> {
-    use gamut_isobmff::{IsoBmffImage, Item, ItemReference, Property, PropertyKind, write};
+    use gamut_isobmff::{IsoBmffImage, Item, ItemReference, Property, PropertyKind};
 
     // Minimal valid hvcC: version 1, 4:2:0, 4-byte NAL length prefixes.
     let mut hvcc = vec![0u8; 23];
@@ -66,50 +66,34 @@ fn synthetic_heic() -> Vec<u8> {
     hvcc[16] = 0b0000_0001;
     hvcc[21] = 0b0000_0011;
 
-    let coded = |id: u32, width: u32, height: u32| Item {
-        id,
-        item_type: *b"hvc1",
-        name: String::new(),
-        content_type: None,
-        content_encoding: None,
-        hidden: false,
-        references: vec![],
-        properties: vec![
-            Property {
-                essential: true,
-                kind: PropertyKind::CodecConfiguration {
-                    kind: *b"hvcC",
-                    data: hvcc.clone(),
-                },
-            },
-            Property {
-                essential: false,
-                kind: PropertyKind::ImageSpatialExtents { width, height },
-            },
-        ],
-        // 4-byte length prefix + an IDR_W_RADL NAL (type 19).
-        payload: vec![0x00, 0x00, 0x00, 0x03, 0x26, 0x01, 0xDD],
+    let coded = |id: u32, width: u32, height: u32| {
+        Item::new(id, *b"hvc1")
+            .with_properties(vec![
+                Property::new(
+                    true,
+                    PropertyKind::CodecConfiguration {
+                        kind: *b"hvcC",
+                        data: hvcc.clone(),
+                    },
+                ),
+                Property::new(false, PropertyKind::ImageSpatialExtents { width, height }),
+            ])
+            .with_payload(vec![0x00, 0x00, 0x00, 0x03, 0x26, 0x01, 0xDD])
     };
 
     let primary = coded(1, 8, 6);
     let mut thumb = coded(2, 4, 3);
-    thumb.references.push(ItemReference {
-        reference_type: *b"thmb",
-        to_item_ids: vec![1],
-    });
+    thumb.references.push(ItemReference::new(*b"thmb", vec![1]));
     let aux = |id: u32, urn: &str| {
         let mut item = coded(id, 8, 6);
-        item.references.push(ItemReference {
-            reference_type: *b"auxl",
-            to_item_ids: vec![1],
-        });
-        item.properties.push(Property {
-            essential: false,
-            kind: PropertyKind::AuxiliaryType {
+        item.references.push(ItemReference::new(*b"auxl", vec![1]));
+        item.properties.push(Property::new(
+            false,
+            PropertyKind::AuxiliaryType {
                 aux_type: urn.to_string(),
                 aux_subtype: vec![],
             },
-        });
+        ));
         item
     };
     let depth = aux(3, "urn:mpeg:hevc:2015:auxid:2");
@@ -123,29 +107,17 @@ fn synthetic_heic() -> Vec<u8> {
     exif_payload.extend_from_slice(&8u32.to_le_bytes());
     exif_payload.extend_from_slice(&0u16.to_le_bytes());
     exif_payload.extend_from_slice(&0u32.to_le_bytes());
-    let exif = Item {
-        id: 6,
-        item_type: *b"Exif",
-        name: String::new(),
-        content_type: None,
-        content_encoding: None,
-        hidden: false,
-        references: vec![ItemReference {
-            reference_type: *b"cdsc",
-            to_item_ids: vec![1],
-        }],
-        properties: vec![],
-        payload: exif_payload,
-    };
+    let exif = Item::new(6, *b"Exif")
+        .with_references(vec![ItemReference::new(*b"cdsc", vec![1])])
+        .with_payload(exif_payload);
 
-    write(&IsoBmffImage {
-        major_brand: *b"heic",
-        minor_version: 0,
-        compatible_brands: vec![*b"heic", *b"mif1"],
-        primary_item_id: 1,
-        items: vec![primary, thumb, depth, gain, alpha, exif],
-        groups: vec![],
-    })
+    IsoBmffImage::new(
+        *b"heic",
+        vec![*b"heic", *b"mif1"],
+        1,
+        vec![primary, thumb, depth, gain, alpha, exif],
+    )
+    .to_bytes()
     .expect("write synthetic HEIC")
 }
 

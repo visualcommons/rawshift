@@ -1,5 +1,6 @@
 use crate::core::RgbImage;
 use crate::core::image::RawImage;
+use crate::error::{ProcessingError, RawError};
 
 /// Error type for demosaicing operations.
 #[derive(Debug, Clone)]
@@ -15,6 +16,8 @@ pub enum DemosaicError {
     InvalidDimensions,
     /// The requested demosaicing algorithm is not yet implemented
     UnsupportedAlgorithm(&'static str),
+    /// An X-Trans algorithm was given an image without an X-Trans pattern
+    MissingXTransPattern,
 }
 
 impl std::fmt::Display for DemosaicError {
@@ -31,11 +34,20 @@ impl std::fmt::Display for DemosaicError {
             DemosaicError::UnsupportedAlgorithm(name) => {
                 write!(f, "demosaicing algorithm '{}' is not yet implemented", name)
             }
+            DemosaicError::MissingXTransPattern => {
+                write!(f, "the image has no X-Trans pattern")
+            }
         }
     }
 }
 
 impl std::error::Error for DemosaicError {}
+
+impl From<DemosaicError> for RawError {
+    fn from(error: DemosaicError) -> Self {
+        ProcessingError::Demosaic(error.to_string()).into()
+    }
+}
 
 // =============================================================================
 // High-Level API: DemosaicMethod enum
@@ -49,8 +61,8 @@ impl std::error::Error for DemosaicError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DemosaicMethod {
-    /// Automatically detects sensor pattern (Bayer vs X-Trans) from metadata
-    /// and chooses the best algorithm for the ISO/exposure.
+    /// The default X-Trans algorithm for an image with an X-Trans pattern, and the
+    /// default Bayer algorithm for any other.
     #[default]
     Auto,
 
@@ -78,14 +90,11 @@ impl std::fmt::Display for DemosaicMethod {
 impl DemosaicMethod {
     /// Get the demosaicing algorithm implementation.
     ///
-    /// For `Auto`, this defaults to AMaZE for Bayer sensors.
+    /// For `Auto`, this returns [`AutoDemosaic`], which chooses per image.
     /// For `None`, this returns a no-op passthrough.
     pub fn to_demosaic(&self) -> Box<dyn Demosaic + Send + Sync> {
         match self {
-            DemosaicMethod::Auto => {
-                // Default to AMaZE for Bayer sensors (best quality)
-                Box::new(bayer::Amaze)
-            }
+            DemosaicMethod::Auto => Box::new(AutoDemosaic),
             DemosaicMethod::Bayer(algo) => algo.to_demosaic(),
             DemosaicMethod::XTrans(algo) => algo.to_demosaic(),
             DemosaicMethod::None => Box::new(NoDemosaic),
@@ -179,7 +188,7 @@ impl XTransAlgorithm {
 /// ```ignore
 /// use rawshift::processing::demosaic::{Bilinear, Demosaic};
 ///
-/// let demosaiced = Bilinear.demosaic(&raw_image);
+/// let demosaiced = Bilinear.demosaic(&raw_image)?;
 /// ```
 pub trait Demosaic {
     /// Demosaic a raw image into a pre-allocated RGB buffer.
@@ -199,14 +208,28 @@ pub trait Demosaic {
     ///
     /// This is a convenience wrapper that allocates the output buffer
     /// and calls [`demosaic_into`](Self::demosaic_into).
-    #[must_use]
-    fn demosaic(&self, raw: &RawImage) -> RgbImage {
-        let width = raw.active_area().size.width;
-        let height = raw.active_area().size.height;
+    ///
+    /// # Errors
+    /// Returns [`DemosaicError::InvalidDimensions`], before it allocates, if the
+    /// active area reaches past the sensor or the data does not cover the sensor.
+    /// Otherwise returns the error of [`demosaic_into`](Self::demosaic_into).
+    fn demosaic(&self, raw: &RawImage) -> Result<RgbImage, DemosaicError> {
+        let area = raw.active_area();
+        let (width, height) = (area.size.width(), area.size.height());
+        let fits = |origin: u32, length: u32, sensor: u32| {
+            origin.checked_add(length).is_some_and(|end| end <= sensor)
+        };
+        let samples = u64::from(raw.width()) * u64::from(raw.height());
+        if !fits(area.origin.x, width, raw.width())
+            || !fits(area.origin.y, height, raw.height())
+            || (raw.data.len() as u64) < samples
+        {
+            return Err(DemosaicError::InvalidDimensions);
+        }
+
         let mut data = vec![0u16; (width as usize) * (height as usize) * 3];
-        self.demosaic_into(raw, &mut data)
-            .expect("demosaic_into failed with correctly sized buffer");
-        RgbImage::new(width, height, data).expect("width*height*3 buffer allocated above")
+        self.demosaic_into(raw, &mut data)?;
+        RgbImage::new(width, height, data).map_err(|_| DemosaicError::InvalidDimensions)
     }
 }
 
@@ -221,6 +244,28 @@ pub mod bayer;
 pub mod xtrans;
 
 // =============================================================================
+// Automatic selection (for DemosaicMethod::Auto)
+// =============================================================================
+
+/// Demosaics each image with the default algorithm for its sensor.
+///
+/// This is used when `DemosaicMethod::Auto` is selected. An image with an
+/// X-Trans pattern gets [`XTransAlgorithm::default`], and any other gets
+/// [`BayerAlgorithm::default`].
+pub struct AutoDemosaic;
+
+impl Demosaic for AutoDemosaic {
+    fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
+        let demosaic = if raw.xtrans_pattern().is_some() {
+            XTransAlgorithm::default().to_demosaic()
+        } else {
+            BayerAlgorithm::default().to_demosaic()
+        };
+        demosaic.demosaic_into(raw, output)
+    }
+}
+
+// =============================================================================
 // No-op Demosaic (for DemosaicMethod::None)
 // =============================================================================
 
@@ -232,8 +277,8 @@ pub struct NoDemosaic;
 
 impl Demosaic for NoDemosaic {
     fn demosaic_into(&self, raw: &RawImage, output: &mut [u16]) -> Result<(), DemosaicError> {
-        let width = raw.active_area().size.width as usize;
-        let height = raw.active_area().size.height as usize;
+        let width = raw.active_area().size.width() as usize;
+        let height = raw.active_area().size.height() as usize;
         let x_offset = raw.active_area().origin.x as usize;
         let y_offset = raw.active_area().origin.y as usize;
         let raw_width = raw.width() as usize;
@@ -297,6 +342,31 @@ mod tests {
     fn test_xtrans_algorithm_default() {
         let algo = XTransAlgorithm::default();
         assert_eq!(algo, XTransAlgorithm::Markesteijn);
+    }
+
+    #[test]
+    fn auto_picks_the_algorithm_from_the_sensor_pattern() {
+        use crate::core::image::{CfaPattern, Dimensions, Point, Rect, XTransPattern};
+
+        let size = Dimensions::new(12, 12).unwrap();
+        let area = Rect::new(Point::ORIGIN, size);
+        let mut raw = RawImage::builder(size, area, 14, CfaPattern::Rggb)
+            .data((0..144u16).map(|i| i * 37 % 101 * 100).collect())
+            .build();
+        let output = |method: DemosaicMethod, raw: &RawImage| {
+            let rgb = method.to_demosaic().demosaic(raw).unwrap();
+            rgb.data().to_vec()
+        };
+        let bayer = DemosaicMethod::Bayer(BayerAlgorithm::Amaze);
+        let xtrans = DemosaicMethod::XTrans(XTransAlgorithm::Markesteijn);
+
+        let auto = output(DemosaicMethod::Auto, &raw);
+        assert_eq!(auto, output(bayer, &raw));
+
+        raw.set_xtrans_pattern(Some(XTransPattern::standard()));
+        let auto = output(DemosaicMethod::Auto, &raw);
+        assert_eq!(auto, output(xtrans, &raw));
+        assert_ne!(auto, output(bayer, &raw));
     }
 
     #[test]

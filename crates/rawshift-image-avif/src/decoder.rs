@@ -4,25 +4,22 @@
 //! [`gamut_avif`], which owns everything around the coded picture: item roles,
 //! `grid`/`iden`/`iovl` derivation, colour conversion, alpha merge, and the
 //! `clap`/`irot`/`imir` transforms. The AV1 codestream itself is decoded
-//! through gamut-avif's pluggable [`Av1StillDecoder`](gamut_avif::Av1StillDecoder)
-//! seam, which rawshift plugs with a [`rawshift-hwdec`] hardware decoder when
-//! the `hw` feature is enabled.
+//! by a [`rawshift-hwdec`] hardware decoder when the `hw` feature is enabled and
+//! the machine has one that takes the stream, and by gamut-avif's own pure-Rust
+//! decoder (`gamut-av1`) otherwise.
 //!
-//! **Container parsing, metadata, and auxiliary-image enumeration always work
-//! with no hardware backend at all.** Only pixel decode
+//! **Every path works with no hardware backend at all**: container parsing,
+//! metadata, auxiliary-image enumeration, and pixel decode
 //! ([`decode_primary`](AvifFile::decode_primary) /
-//! [`decode_aux`](AvifFile::decode_aux) / [`thumbnail`](AvifFile::thumbnail))
-//! needs a hardware AV1 decoder; without one it fails with the matchable
-//! [`RawError::HwDecoderUnavailable`]. Probe up front with
-//! [`avif_hw_decode_available`].
+//! [`decode_aux`](AvifFile::decode_aux) / [`thumbnail`](AvifFile::thumbnail)).
+//! Neither path links a system AV1 library. Two kinds of image do not decode:
+//! the software decoder refuses streams that use intra block copy or film grain,
+//! and gamut-avif 3.0 refuses an image whose only colour box is an ICC profile.
+//! [`avif_hw_decode_available`] tells whether a hardware decoder is tried
+//! first.
 //!
-//! Presentation is 8-bit today: a 10/12-bit AVIF hardware-decodes fine at the
-//! rawshift-hwdec level (P010), but gamut-avif's RGBA presentation surface
-//! rejects `bit_depth > 8` until high-bit-depth presentation lands upstream
-//! (the visualcommons/gamut#303 program), so such files report a matchable
-//! [`RawError::Format`] here. Software AV1 decode (Windows/musl/wasm) is
-//! post-v1 via visualcommons/gamut#259 — AVIF pixel decode is hardware-only,
-//! like HEIC.
+//! 8-, 10- and 12-bit images are presented over the full 16-bit range; an
+//! 8-bit sample `s` becomes exactly `s * 257`.
 //!
 //! AVIF is also reachable through the generic standard-format API
 //! ([`decode_standard_image`](crate::formats::decode_standard_image)); use
@@ -30,33 +27,32 @@
 //!
 //! [`rawshift-hwdec`]: https://docs.rs/rawshift-hwdec
 
-use gamut_avif::{AvifContainer, AvifImage, AvifItem};
+use gamut_avif::{
+    Av1, Av1CodestreamDecoder, Av1Config, AvifContainer, DecodeOptions, HeifImage, HeifItem,
+};
+use gamut_codec_abi::Registry;
+use gamut_core::convert::{AlphaPolicy, ConvertPolicy, convert};
+use gamut_core::{DecodeLimits, ImageBuf, Rgb16};
 use gamut_isobmff::ColourInformation;
 
 use rawshift_image_core::RgbImage;
 use rawshift_image_core::metadata::{ImageMetadata, MetadataKey, MetadataNamespace, MetadataValue};
-use rawshift_image_core::{FormatError, RawError, RawResult};
+use rawshift_image_core::{
+    ColorDescription, ContainerColor, FormatError, RawError, RawResult, resolve_color,
+};
 use rawshift_image_metadata::exif::ExifParser;
 
-/// The codec name reported in [`RawError::HwDecoderUnavailable`].
-const AV1: &str = "AV1";
-
-/// Map a gamut container-parse error into a [`RawError`].
-fn avif_err(context: &str, source: gamut_core::Error) -> RawError {
-    RawError::Format(FormatError::ImageDecode {
-        format: "AVIF",
-        message: format!("{context}: {source}"),
-    })
-}
-
-/// The [`RawError::HwDecoderUnavailable`] for AV1 with `reason`.
-fn hw_unavailable(reason: &str) -> RawError {
-    RawError::HwDecoderUnavailable {
-        codec: AV1,
-        reason: reason.to_string(),
+/// Map a gamut error into a [`RawError`]: a refused budget and an unsupported
+/// feature keep their own variants, and the rest is a malformed file.
+fn avif_err(context: &'static str, source: gamut_core::Error) -> RawError {
+    match RawError::gamut_decode(context, source) {
+        RawError::Gamut { context, source } => RawError::Format(FormatError::ImageDecode {
+            format: "AVIF",
+            message: format!("{context}: {source}"),
+        }),
+        classified => classified,
     }
 }
-
 /// Classification of an auxiliary/derived image inside an AVIF file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -95,15 +91,16 @@ pub struct AvifAuxImage {
 /// A parsed AVIF file.
 ///
 /// Construct with [`AvifFile::open`]. Opening only parses the container
-/// (cheap) — the auxiliary-image table and all metadata are available with no
-/// hardware backend. The CPU/hardware-heavy AV1 decode happens in
+/// (cheap). The heavy AV1 decode happens in
 /// [`decode_primary`](Self::decode_primary) and
-/// [`decode_aux`](Self::decode_aux), and requires a hardware AV1 decoder
-/// (the `hw` feature + a platform backend; see [`avif_hw_decode_available`]).
+/// [`decode_aux`](Self::decode_aux).
 #[derive(Debug, Clone)]
 pub struct AvifFile {
-    image: AvifImage,
+    image: HeifImage,
     aux: Vec<AvifAuxImage>,
+    /// The C2PA manifest store, which is a top-level box and not part of `image`.
+    c2pa: Option<Vec<u8>>,
+    limits: DecodeLimits,
 }
 
 impl AvifFile {
@@ -120,36 +117,53 @@ impl AvifFile {
             .map_err(|e| avif_err("failed to parse AVIF container", e))?;
         let image = container.image().clone();
         let aux = enumerate_aux(&image);
-        Ok(Self { image, aux })
+        Ok(Self {
+            c2pa: manifest_store(&container),
+            image,
+            aux,
+            limits: DecodeLimits::new(),
+        })
+    }
+
+    /// Holds every later decode from this file to `limits`.
+    ///
+    /// Each coded picture is checked against the size its container item
+    /// declares and again against the size its codestream declares, and a
+    /// derived image against its canvas, before memory is reserved for it. The
+    /// default is 32768 pixels per side and 2^28 pixels, with no byte budget.
+    #[must_use]
+    pub fn with_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Decode the primary image to a 16-bit RGB image.
     ///
     /// Grid (tiled) stitching, overlay compositing, alpha merge, and the
     /// container's `clap`/`irot`/`imir` geometric transforms are applied by
-    /// gamut-avif's decode pipeline; 8-bit output is scaled to the full
-    /// 16-bit range.
+    /// gamut-avif's decode pipeline; samples of every coded depth are scaled
+    /// to the full 16-bit range.
     ///
     /// # Errors
-    /// Returns [`RawError::HwDecoderUnavailable`] when no hardware AV1
-    /// decoder is available (probe with [`avif_hw_decode_available`]), and
-    /// [`RawError::Format`] for a malformed or unsupported image — including
-    /// 10/12-bit content, whose RGBA presentation is pending upstream
-    /// (visualcommons/gamut#303; see the module docs).
+    /// Returns [`RawError::Format`] for a malformed image,
+    /// [`RawError::Unsupported`] for a feature no decoder handles, and
+    /// [`RawError::LimitExceeded`] for an image past the
+    /// [limits](Self::with_limits).
     pub fn decode_primary(&self) -> RawResult<RgbImage> {
         self.decode_item(self.image.primary_item().id())
     }
 
-    /// Extract embedded EXIF/XMP/ICC and full typed metadata.
-    ///
-    /// Works with no hardware backend.
+    /// Extract embedded EXIF/XMP/ICC and full typed metadata, and the C2PA
+    /// manifest store.
     pub fn metadata(&self) -> ImageMetadata {
-        metadata_from_image(&self.image)
+        ImageMetadata {
+            c2pa: self.c2pa.clone(),
+            ..metadata_from_image(&self.image)
+        }
     }
 
     /// All auxiliary images (thumbnails, alpha plane, depth maps, other
-    /// auxiliaries). Enumerated at [`open`](Self::open) time with no hardware
-    /// backend.
+    /// auxiliaries). Enumerated at [`open`](Self::open) time.
     pub fn aux_images(&self) -> &[AvifAuxImage] {
         &self.aux
     }
@@ -178,39 +192,56 @@ impl AvifFile {
         }
     }
 
-    /// Decode one item through the hardware AV1 decoder.
-    #[cfg(feature = "hw")]
+    /// Decode one item and tag it with its colour space.
     fn decode_item(&self, id: u32) -> RawResult<RgbImage> {
-        let Some(decoder) = rawshift_hwdec::decoder(rawshift_hwdec::HwCodec::Av1) else {
-            return Err(hw_unavailable(
-                "no hardware AV1 decode backend is compiled in or usable at runtime \
-                 on this target (see docs/SUPPORT.md)",
-            ));
-        };
-        let mut adapter = hw::HwAv1Adapter::new(decoder);
-        match self.image.decode_item_rgba8(id, &mut adapter) {
-            Ok(rgba) => rawshift_image_core::hw_planes::rgba8_to_rgb_image(&rgba),
-            Err(source) => Err(adapter.into_raw_error(source)),
-        }
+        let mut image = self.decode_pixels(id)?;
+        image.set_color(item_color(&self.image, id));
+        Ok(image)
     }
 
-    /// Without the `hw` feature there is no decoder to route to: pixel decode
-    /// is honestly unavailable (container/metadata paths above still work).
-    #[cfg(not(feature = "hw"))]
-    fn decode_item(&self, _id: u32) -> RawResult<RgbImage> {
-        Err(hw_unavailable(
-            "rawshift was built without the `hw` feature; AVIF pixel decode requires \
-             a hardware AV1 decoder (rawshift-hwdec)",
+    /// Decode one item: through the hardware AV1 decoder when there is one, in
+    /// software otherwise.
+    fn decode_pixels(&self, id: u32) -> RawResult<RgbImage> {
+        #[cfg(feature = "hw")]
+        if let Some(decoder) = rawshift_hwdec::decoder(rawshift_hwdec::HwCodec::Av1) {
+            return hw::decode_item(&self.image, id, decoder, self.limits);
+        }
+        present(decode_item_with(
+            &self.image,
+            id,
+            &Registry::new(),
+            self.limits,
         ))
     }
 }
 
-/// Whether AVIF pixel decode can work in this build on this machine: a
-/// hardware AV1 decoder is compiled in (`hw`/`hw-*` feature) **and** usable
-/// at runtime.
+/// Decode one item, offering each coded picture to `backends` before gamut's
+/// software decoder.
+fn decode_item_with(
+    image: &HeifImage,
+    id: u32,
+    backends: &Registry<dyn Av1CodestreamDecoder + Send>,
+    limits: DecodeLimits,
+) -> gamut_core::Result<ImageBuf<Rgb16>> {
+    let options = DecodeOptions::default().with_limits(limits);
+    let rgba = image.decode_item_rgba16::<Av1>(id, backends, options)?;
+    convert(
+        rgba.as_ref(),
+        ConvertPolicy::lossless().with_alpha(AlphaPolicy::Drop),
+    )
+}
+
+/// Lift a decode result into rawshift's image and error types.
+fn present(decoded: gamut_core::Result<ImageBuf<Rgb16>>) -> RawResult<RgbImage> {
+    let image = decoded.map_err(|e| avif_err("failed to decode AVIF image", e))?;
+    RgbImage::new(image.width(), image.height(), image.into_samples())
+}
+
+/// Whether AVIF pixel decode tries a hardware decoder first: a hardware AV1
+/// decoder is compiled in (`hw`/`hw-*` feature) **and** usable at runtime.
 ///
-/// Container parsing, metadata, and auxiliary-image enumeration do not depend
-/// on this — they always work.
+/// Nothing depends on this for correctness — without a hardware decoder, and
+/// for a stream it does not take, AVIF decodes in software.
 #[must_use]
 pub fn avif_hw_decode_available() -> bool {
     #[cfg(feature = "hw")]
@@ -223,15 +254,72 @@ pub fn avif_hw_decode_available() -> bool {
     }
 }
 
+/// The colour space an AVIF file declares for its primary image, without decoding
+/// pixels.
+///
+/// Returns [`ColorDescription::SRGB`] when the file declares nothing, and
+/// [`ColorDescription::UNSPECIFIED`] when it cannot be parsed or its colour space
+/// has no CICP expression.
+#[must_use]
+pub fn probe_avif_color(data: &[u8]) -> ColorDescription {
+    match AvifContainer::parse(data) {
+        Ok(container) => {
+            let image = container.image();
+            item_color(image, image.primary_item().id())
+        }
+        Err(_) => ColorDescription::UNSPECIFIED,
+    }
+}
+
+/// The colour space of one item, from its own `colr` boxes.
+///
+/// An item without one — typically a thumbnail — takes the primary image's.
+/// The samples of an auxiliary image (alpha, depth, gain map) are not colours,
+/// so it stays unspecified unless it carries a `colr` itself.
+fn item_color(image: &HeifImage, id: u32) -> ColorDescription {
+    let item = image.item(id);
+    if let Some(declared) = item.as_ref().and_then(declared_color) {
+        return resolve_color(declared);
+    }
+    if item.is_some_and(|item| item.auxiliary_type().is_some()) {
+        return ColorDescription::UNSPECIFIED;
+    }
+    resolve_color(declared_color(&image.primary_item()).unwrap_or_default())
+}
+
+/// What an item's `colr` boxes declare, if it has any.
+///
+/// An item may carry an ICC profile and an `nclx` pair at once. The profile is
+/// then the colour space, and the pair only names the YCbCr matrix and what a
+/// reader without colour management should assume (ISO/IEC 23008-12 §6.5.5).
+fn declared_color<'a>(item: &HeifItem<'a>) -> Option<ContainerColor<'a>> {
+    if let Some(icc) = item.icc_profile() {
+        return Some(ContainerColor {
+            cicp: None,
+            icc: Some(icc),
+        });
+    }
+    match item.presentation_colour()? {
+        ColourInformation::Nclx(cicp) => Some(ContainerColor {
+            cicp: Some((cicp.color_primaries, cicp.transfer_characteristics)),
+            icc: None,
+        }),
+        _ => None,
+    }
+}
+
 /// Extract unified metadata from AVIF file bytes.
 ///
-/// Reads the embedded EXIF, XMP, and ICC profile and maps them onto
+/// Reads the embedded EXIF, XMP, ICC profile, and C2PA manifest store and maps them onto
 /// [`ImageMetadata`]. Returns a default (empty) value when the file carries no
 /// metadata or cannot be parsed. Used by both [`AvifFile::metadata`] and the
 /// `rawshift-image` facade's standard metadata reader.
 pub fn read_avif_metadata(data: &[u8]) -> ImageMetadata {
     match AvifContainer::parse(data) {
-        Ok(container) => metadata_from_image(container.image()),
+        Ok(container) => ImageMetadata {
+            c2pa: manifest_store(&container),
+            ..metadata_from_image(container.image())
+        },
         Err(_) => ImageMetadata::default(),
     }
 }
@@ -262,15 +350,15 @@ fn classify_aux(aux_type: Option<&str>) -> AvifAuxKind {
 }
 
 /// The stored dimensions of an item, `(0, 0)` when it has no `ispe`.
-fn item_dims(item: &AvifItem<'_>) -> (u32, u32) {
+fn item_dims(item: &HeifItem<'_>) -> (u32, u32) {
     item.dimensions()
-        .map(|d| (d.width, d.height))
+        .map(|d| (d.width(), d.height()))
         .unwrap_or((0, 0))
 }
 
 /// Enumerate the thumbnails and auxiliary images referenced by the primary
 /// image — pure container work, no codestream decode.
-fn enumerate_aux(image: &AvifImage) -> Vec<AvifAuxImage> {
+fn enumerate_aux(image: &HeifImage) -> Vec<AvifAuxImage> {
     let primary = image.primary_item().id();
     let mut out = Vec::new();
 
@@ -319,22 +407,33 @@ fn strip_exif_prefix(raw: &[u8]) -> Option<&[u8]> {
 
 /// The bit depth of the primary item: the `pixi` property when present, else
 /// the `av1C` record's coded bit depth, else 8.
-fn primary_bit_depth(image: &AvifImage) -> u8 {
+fn primary_bit_depth(image: &HeifImage) -> u8 {
     let primary = image.primary_item();
     if let Some(bits) = primary.bits_per_channel()
         && let Some(&first) = bits.first()
     {
         return first;
     }
-    if let Some(Ok(config)) = primary.av1_config() {
+    if let Some((b"av1C", record)) = primary.codec_configuration()
+        && let Ok(config) = Av1Config::parse(record)
+    {
         return config.bit_depth();
     }
     8
 }
 
+/// The first C2PA manifest store in the file, without the padding a signer may
+/// leave after it. `None` for a reserved slot that holds no store yet.
+fn manifest_store(container: &AvifContainer<'_>) -> Option<Vec<u8>> {
+    container
+        .c2pa_slots()
+        .find_map(|slot| slot.store())
+        .map(<[u8]>::to_vec)
+}
+
 /// Map a parsed AVIF image onto [`ImageMetadata`] — EXIF, XMP, ICC, and the
 /// generic-table container facts.
-fn metadata_from_image(image: &AvifImage) -> ImageMetadata {
+fn metadata_from_image(image: &HeifImage) -> ImageMetadata {
     let primary = image.primary_item();
 
     // Parse the EXIF block (a raw TIFF stream) into typed + generic fields.
@@ -350,12 +449,8 @@ fn metadata_from_image(image: &AvifImage) -> ImageMetadata {
     md.xmp = image
         .xmp()
         .map(|item| item.as_isobmff_item().payload.clone());
-    md.icc_profile = primary.colour().and_then(|colour| match colour {
-        ColourInformation::RestrictedIcc(bytes) | ColourInformation::UnrestrictedIcc(bytes) => {
-            Some(bytes.clone())
-        }
-        _ => None,
-    });
+    // An ICC `colr` may sit on either side of an `nclx` one.
+    md.icc_profile = primary.icc_profile().map(<[u8]>::to_vec);
 
     let bit_depth = primary_bit_depth(image);
     if md.image.bit_depth == 0 {
@@ -388,74 +483,91 @@ fn metadata_from_image(image: &AvifImage) -> ImageMetadata {
 // ── rawshift-hwdec adapter ───────────────────────────────────────────────────
 
 /// The adapter that plugs a [`rawshift_hwdec::HwStillDecoder`] into
-/// gamut-avif's [`Av1StillDecoder`](gamut_avif::Av1StillDecoder) seam.
+/// gamut-avif's [`Av1CodestreamDecoder`] seam.
 ///
 /// gamut-avif drives the whole decode pipeline (derivation, grid tiles,
 /// colour, alpha, transforms) and calls
-/// [`decode_still`](gamut_avif::Av1StillDecoder::decode_still) once per coded
-/// picture; the adapter lowers each call to a
-/// [`StillDecodeRequest`](rawshift_hwdec::StillDecodeRequest) — `av1C` config
-/// bytes + the raw OBU item payload, exactly the shape hardware still-decode
-/// APIs consume — and lifts the returned surface back into gamut-avif's
-/// planar frame. This module contains **no** platform code — that lives
-/// exclusively in rawshift-hwdec.
+/// [`decode_still`](Av1CodestreamDecoder::decode_still) once per coded picture
+/// the adapter [`supports`](Av1CodestreamDecoder::supports); the adapter lowers
+/// each call to a [`StillDecodeRequest`](rawshift_hwdec::StillDecodeRequest) —
+/// `av1C` config bytes + the raw OBU item payload, exactly the shape hardware
+/// still-decode APIs consume — and lifts the returned surface back into
+/// gamut-avif's planar frame. This module contains **no** platform code — that
+/// lives exclusively in rawshift-hwdec.
 #[cfg(feature = "hw")]
 mod hw {
-    use gamut_avif::{Av1Config, Av1StillDecoder, ChromaFormat, DecodedFrame};
+    use std::sync::{Arc, Mutex};
+
+    use gamut_avif::{
+        Av1CodestreamDecoder, Av1Config, ChromaSubsampling, DecodeLimits, DecodedFrame, Dimensions,
+        HeifImage,
+    };
+    use gamut_codec_abi::Registry;
     use gamut_core::{Error as GamutError, Result as GamutResult};
     use rawshift_hwdec::{
-        ChromaSubsampling, CodecConfig, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder,
-        PixelFormat, StillDecodeRequest,
+        CodecConfig, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder, PixelFormat,
+        StillDecodeRequest,
     };
 
     use rawshift_image_core::hw_planes::{
         deinterleave_8, deinterleave_16, read_plane_8, read_plane_16,
     };
-    use rawshift_image_core::{FormatError, RawError};
+    use rawshift_image_core::{RawResult, RgbImage};
 
-    /// An [`Av1StillDecoder`] over a hardware [`HwStillDecoder`].
+    /// The message of the error [`HwAv1Adapter`] returns when the hardware
+    /// turns out not to take the stream, which [`decode_item`] recognises.
+    const HW_UNAVAILABLE: &str = "AVIF: hardware AV1 decoder unavailable";
+
+    /// The message of the error [`HwAv1Adapter`] returns when the coded picture
+    /// is past the caller's limits. [`RawError::gamut_decode`] reads the wording
+    /// as a refused budget.
     ///
-    /// gamut errors carry only `&'static str`, so the adapter records the
-    /// last rich [`HwDecodeError`] and [`into_raw_error`](Self::into_raw_error)
-    /// recovers it after the pipeline returns.
-    pub(super) struct HwAv1Adapter {
+    /// [`RawError::gamut_decode`]: rawshift_image_core::RawError::gamut_decode
+    const HW_LIMIT: &str = "AVIF: the coded picture exceeds the configured limit";
+
+    /// Decode one item through `decoder`, or in software when it does not take
+    /// the item's streams.
+    ///
+    /// The adapter declines up front what no backend can carry. What only the
+    /// driver knows — whether it has the profile — surfaces from the decode
+    /// call as [`HwDecodeError::Unavailable`], and the item is then decoded
+    /// again without the hardware. A decoder that takes a stream and fails on
+    /// it owns the failure: the software decoder is not a second opinion.
+    pub(super) fn decode_item(
+        image: &HeifImage,
+        id: u32,
+        decoder: Box<dyn HwStillDecoder>,
+        limits: DecodeLimits,
+    ) -> RawResult<RgbImage> {
+        let mut backends: Registry<dyn Av1CodestreamDecoder + Send> = Registry::new();
+        backends.push(Arc::new(Mutex::new(HwAv1Adapter { inner: decoder })));
+        let mut decoded = super::decode_item_with(image, id, &backends, limits);
+        if let Err(error) = &decoded
+            && error.static_message() == Some(HW_UNAVAILABLE)
+        {
+            decoded = super::decode_item_with(image, id, &Registry::new(), limits);
+        }
+        super::present(decoded)
+    }
+
+    /// An [`Av1CodestreamDecoder`] over a hardware [`HwStillDecoder`].
+    struct HwAv1Adapter {
         inner: Box<dyn HwStillDecoder>,
-        last_error: Option<HwDecodeError>,
     }
 
-    impl HwAv1Adapter {
-        pub(super) fn new(inner: Box<dyn HwStillDecoder>) -> Self {
-            Self {
-                inner,
-                last_error: None,
-            }
+    impl Av1CodestreamDecoder for HwAv1Adapter {
+        /// Accepts AV1 Profile 0 (8/10-bit, 4:2:0 or monochrome): the profile
+        /// every hardware backend is limited to, and the only one its 4:2:0
+        /// surfaces can carry.
+        fn supports(&mut self, config: &Av1Config) -> bool {
+            config.seq_profile == 0
         }
 
-        /// Map the pipeline's failure to a [`RawError`], preferring the rich
-        /// hardware error captured during the failing `decode_still` call.
-        pub(super) fn into_raw_error(self, source: GamutError) -> RawError {
-            match self.last_error {
-                Some(HwDecodeError::Unavailable { reason, .. }) => RawError::HwDecoderUnavailable {
-                    codec: super::AV1,
-                    reason,
-                },
-                Some(other) => RawError::Format(FormatError::ImageDecode {
-                    format: "AVIF",
-                    message: other.to_string(),
-                }),
-                None => RawError::Format(FormatError::ImageDecode {
-                    format: "AVIF",
-                    message: source.to_string(),
-                }),
-            }
-        }
-    }
-
-    impl Av1StillDecoder for HwAv1Adapter {
         fn decode_still(
             &mut self,
             config: &Av1Config,
             payload: &[u8],
+            limits: DecodeLimits,
         ) -> GamutResult<DecodedFrame> {
             let av1c = av1c_bytes(config);
             let request = StillDecodeRequest {
@@ -467,31 +579,25 @@ mod hw {
                 width: 0,
                 height: 0,
                 bit_depth: config.bit_depth(),
-                chroma: chroma_subsampling(config.chroma_format()),
+                chroma: config.chroma_subsampling(),
+                limits,
             };
             match self.inner.decode_still(&request) {
-                Ok(frame) => hw_frame_to_decoded(&frame, config.chroma_format()),
-                Err(error) => {
-                    let mapped = match &error {
-                        HwDecodeError::Unavailable { .. } => {
-                            GamutError::Unsupported("AVIF: hardware AV1 decoder unavailable")
-                        }
-                        _ => GamutError::InvalidInput("AVIF: hardware AV1 decode failed"),
-                    };
-                    self.last_error = Some(error);
-                    Err(mapped)
+                Ok(frame) => hw_frame_to_decoded(&frame, config.chroma_subsampling()),
+                Err(error) => Err(match &error {
+                    HwDecodeError::Unavailable { .. } => {
+                        GamutError::unsupported(env!("CARGO_PKG_NAME"), HW_UNAVAILABLE)
+                    }
+                    HwDecodeError::LimitExceeded { .. } => {
+                        GamutError::unsupported(env!("CARGO_PKG_NAME"), HW_LIMIT)
+                    }
+                    _ => GamutError::invalid_input(
+                        env!("CARGO_PKG_NAME"),
+                        "AVIF: hardware AV1 decode failed",
+                    ),
                 }
+                .with_detail(error.to_string())),
             }
-        }
-    }
-
-    /// gamut-avif's chroma format as rawshift-hwdec's advisory subsampling.
-    fn chroma_subsampling(chroma: ChromaFormat) -> ChromaSubsampling {
-        match chroma {
-            ChromaFormat::Monochrome => ChromaSubsampling::Cs400,
-            ChromaFormat::Yuv420 => ChromaSubsampling::Cs420,
-            ChromaFormat::Yuv422 => ChromaSubsampling::Cs422,
-            ChromaFormat::Yuv444 => ChromaSubsampling::Cs444,
         }
     }
 
@@ -535,22 +641,23 @@ mod hw {
     /// still comes back from hardware in one of them, with neutral chroma
     /// planes. `coded_chroma` (from the `av1C`) decides: monochrome streams
     /// drop the surface's chroma planes and present as
-    /// [`ChromaFormat::Monochrome`]; 4:2:0 streams present as
-    /// [`ChromaFormat::Yuv420`]. A 4:2:2/4:4:4 coded stream cannot be carried
+    /// [`ChromaSubsampling::Cs400`]; 4:2:0 streams present as
+    /// [`ChromaSubsampling::Cs420`]. A 4:2:2/4:4:4 coded stream cannot be carried
     /// by a 4:2:0 surface, so it is rejected honestly (today's hardware
     /// backends only decode AV1 Profile 0, which cannot code it either).
     /// `DecodedFrame::new` revalidates the geometry.
     pub(super) fn hw_frame_to_decoded(
         frame: &HwFrame,
-        coded_chroma: ChromaFormat,
+        coded_chroma: ChromaSubsampling,
     ) -> GamutResult<DecodedFrame> {
         let (w, h) = (frame.width(), frame.height());
+        let dimensions = Dimensions::new(w, h)?;
         let bit_depth = frame.bit_depth();
         let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
         let planes = frame.planes();
 
         match coded_chroma {
-            ChromaFormat::Monochrome => {
+            ChromaSubsampling::Cs400 => {
                 let y = match frame.format() {
                     PixelFormat::I420 | PixelFormat::Nv12 => {
                         read_plane_8(&planes[0], w as usize, h as usize)
@@ -566,9 +673,16 @@ mod hw {
                         bit_depth,
                     ),
                 };
-                DecodedFrame::new(w, h, bit_depth, ChromaFormat::Monochrome, y, vec![], vec![])
+                DecodedFrame::new(
+                    dimensions,
+                    bit_depth,
+                    ChromaSubsampling::Cs400,
+                    y,
+                    vec![],
+                    vec![],
+                )
             }
-            ChromaFormat::Yuv420 => {
+            ChromaSubsampling::Cs420 => {
                 let (y, cb, cr) = match frame.format() {
                     PixelFormat::I420 => (
                         read_plane_8(&planes[0], w as usize, h as usize),
@@ -595,11 +709,11 @@ mod hw {
                         )
                     }
                 };
-                DecodedFrame::new(w, h, bit_depth, ChromaFormat::Yuv420, y, cb, cr)
+                DecodedFrame::new(dimensions, bit_depth, ChromaSubsampling::Cs420, y, cb, cr)
             }
-            ChromaFormat::Yuv422 | ChromaFormat::Yuv444 => Err(GamutError::Unsupported(
-                "AVIF: the hardware surface is 4:2:0; 4:2:2/4:4:4 coded content is outside \
-                 the hardware decode scope (AV1 Profile 0 only)",
+            _ => Err(GamutError::unsupported(
+                env!("CARGO_PKG_NAME"),
+                "AVIF: a 4:2:0 hardware surface cannot carry a 4:2:2/4:4:4 stream",
             )),
         }
     }
@@ -608,7 +722,9 @@ mod hw {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gamut_isobmff::{IsoBmffImage, Item, ItemReference, Property, PropertyKind, write};
+    use gamut_avif::{AvifEncoder, BitDepth, ChromaSubsampling, Dimensions};
+    use gamut_core::{Cicp, EncodeImage, ImageRef, Rgb8, Rgba8};
+    use gamut_isobmff::{IsoBmffImage, Item, ItemReference, Property, PropertyKind};
 
     /// A minimal `av1C`: marker+version, profile 0 / level 0, 8-bit 4:2:0.
     fn av1c_420() -> Vec<u8> {
@@ -631,29 +747,28 @@ mod tests {
 
     /// A coded av01 item: av1C config + a conforming still payload.
     fn coded_item(id: u32, width: u32, height: u32) -> Item {
-        Item {
-            id,
-            item_type: *b"av01",
-            name: String::new(),
-            content_type: None,
-            content_encoding: None,
-            hidden: false,
-            references: vec![],
-            properties: vec![
-                Property {
-                    essential: true,
-                    kind: PropertyKind::CodecConfiguration {
+        Item::new(id, *b"av01")
+            .with_properties(vec![
+                Property::new(
+                    true,
+                    PropertyKind::CodecConfiguration {
                         kind: *b"av1C",
                         data: av1c_420(),
                     },
-                },
-                Property {
-                    essential: false,
-                    kind: PropertyKind::ImageSpatialExtents { width, height },
-                },
-            ],
-            payload: still_payload(),
-        }
+                ),
+                Property::new(false, PropertyKind::ImageSpatialExtents { width, height }),
+                // BT.601 matrix, limited range.
+                Property::new(
+                    false,
+                    PropertyKind::Colour(ColourInformation::Nclx(Cicp {
+                        color_primaries: 1,
+                        transfer_characteristics: 13,
+                        matrix_coefficients: 6,
+                        full_range: false,
+                    })),
+                ),
+            ])
+            .with_payload(still_payload())
     }
 
     /// A synthetic AVIF: primary image + thumbnail + alpha + depth
@@ -663,84 +778,55 @@ mod tests {
         let mut primary = coded_item(1, 2, 2);
 
         let mut thumb = coded_item(2, 1, 1);
-        thumb.references.push(ItemReference {
-            reference_type: *b"thmb",
-            to_item_ids: vec![1],
-        });
+        thumb.references.push(ItemReference::new(*b"thmb", vec![1]));
 
         let aux = |id: u32, urn: &str| {
             let mut item = coded_item(id, 2, 2);
-            item.references.push(ItemReference {
-                reference_type: *b"auxl",
-                to_item_ids: vec![1],
-            });
-            item.properties.push(Property {
-                essential: false,
-                kind: PropertyKind::AuxiliaryType {
+            item.references.push(ItemReference::new(*b"auxl", vec![1]));
+            item.properties.push(Property::new(
+                false,
+                PropertyKind::AuxiliaryType {
                     aux_type: urn.to_string(),
                     aux_subtype: vec![],
                 },
-            });
+            ));
             item
         };
         let mut alpha = aux(3, ALPHA_AUX_URN);
         // An alpha plane is coded monochrome.
-        alpha.properties[0] = Property {
-            essential: true,
-            kind: PropertyKind::CodecConfiguration {
+        alpha.properties[0] = Property::new(
+            true,
+            PropertyKind::CodecConfiguration {
                 kind: *b"av1C",
                 data: av1c_mono(),
             },
-        };
+        );
         let depth = aux(4, DEPTH_AUX_URN);
 
         // EXIF item: 4-byte exif_tiff_header_offset (0) + a TIFF header stub.
-        let exif = Item {
-            id: 5,
-            item_type: *b"Exif",
-            name: String::new(),
-            content_type: None,
-            content_encoding: None,
-            hidden: false,
-            references: vec![ItemReference {
-                reference_type: *b"cdsc",
-                to_item_ids: vec![1],
-            }],
-            properties: vec![],
-            payload: [&[0u8, 0, 0, 0][..], &tiff_stub()[..]].concat(),
-        };
-        let xmp = Item {
-            id: 6,
-            item_type: *b"mime",
-            name: String::new(),
-            content_type: Some("application/rdf+xml".to_string()),
-            content_encoding: None,
-            hidden: false,
-            references: vec![ItemReference {
-                reference_type: *b"cdsc",
-                to_item_ids: vec![1],
-            }],
-            properties: vec![],
-            payload: b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>".to_vec(),
-        };
+        let exif = Item::new(5, *b"Exif")
+            .with_references(vec![ItemReference::new(*b"cdsc", vec![1])])
+            .with_payload([&[0u8, 0, 0, 0][..], &tiff_stub()[..]].concat());
+        let xmp = Item::new(6, *b"mime")
+            .with_content_type("application/rdf+xml")
+            .with_references(vec![ItemReference::new(*b"cdsc", vec![1])])
+            .with_payload(b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>".to_vec());
 
         // `pixi`: 3 channels of 8 bits.
-        primary.properties.push(Property {
-            essential: false,
-            kind: PropertyKind::PixelInformation {
+        primary.properties.push(Property::new(
+            false,
+            PropertyKind::PixelInformation {
                 bits_per_channel: vec![8, 8, 8],
             },
-        });
+        ));
 
-        let image = IsoBmffImage {
-            major_brand: *b"avif",
-            minor_version: 0,
-            compatible_brands: vec![*b"avif", *b"mif1", *b"miaf"],
-            primary_item_id: 1,
-            items: vec![primary, thumb, alpha, depth, exif, xmp],
-            groups: vec![],
-        };
-        write(&image).expect("write synthetic AVIF")
+        let image = IsoBmffImage::new(
+            *b"avif",
+            vec![*b"avif", *b"mif1", *b"miaf"],
+            1,
+            vec![primary, thumb, alpha, depth, exif, xmp],
+        );
+        image.to_bytes().expect("write synthetic AVIF")
     }
 
     /// A minimal little-endian TIFF stream: header + one empty IFD.
@@ -814,6 +900,60 @@ mod tests {
         assert_eq!(alpha.aux_type.as_deref(), Some(ALPHA_AUX_URN));
     }
 
+    /// The synthetic container with the `colr` boxes of `item` replaced.
+    fn with_colr(data: &[u8], item: u32, boxes: Vec<ColourInformation>) -> Vec<u8> {
+        let mut image = IsoBmffImage::parse(data).unwrap();
+        let item = image.items.iter_mut().find(|i| i.id == item).unwrap();
+        item.properties
+            .retain(|p| !matches!(*p.kind, PropertyKind::Colour(_)));
+        item.properties.extend(
+            boxes
+                .into_iter()
+                .map(|colr| Property::new(false, PropertyKind::Colour(colr))),
+        );
+        image.to_bytes().unwrap()
+    }
+
+    fn nclx(color: ColorDescription) -> ColourInformation {
+        let (color_primaries, transfer_characteristics) = color.code_points();
+        ColourInformation::Nclx(gamut_core::Cicp {
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients: 6,
+            full_range: true,
+        })
+    }
+
+    #[test]
+    fn items_report_the_colour_space_of_their_colr_boxes() {
+        let p3 = ColorDescription::DISPLAY_P3;
+        let probe = |boxes| probe_avif_color(&with_colr(&synthetic_avif(), 1, boxes));
+        assert_eq!(probe(vec![nclx(p3)]), p3);
+        assert_eq!(probe(vec![]), ColorDescription::SRGB);
+        // The profile is the colour space, whichever box comes first.
+        let icc = || ColourInformation::UnrestrictedIcc(b"unclassifiable".to_vec());
+        assert_eq!(probe(vec![nclx(p3), icc()]), ColorDescription::UNSPECIFIED);
+        assert_eq!(probe(vec![icc(), nclx(p3)]), ColorDescription::UNSPECIFIED);
+        assert_eq!(
+            probe_avif_color(b"not a container"),
+            ColorDescription::UNSPECIFIED
+        );
+
+        // Neither auxiliary has a `colr` of its own.
+        let mut data = with_colr(&synthetic_avif(), 1, vec![nclx(p3)]);
+        for item in [2, 3, 4] {
+            data = with_colr(&data, item, vec![]);
+        }
+        let file = AvifFile::open(data).unwrap();
+        let color = |kind| {
+            let aux = file.aux_images().iter().find(|a| a.kind == kind).unwrap();
+            item_color(&file.image, aux.item_id)
+        };
+        assert_eq!(color(AvifAuxKind::Thumbnail), p3);
+        assert_eq!(color(AvifAuxKind::DepthMap), ColorDescription::UNSPECIFIED);
+        assert_eq!(color(AvifAuxKind::Alpha), ColorDescription::UNSPECIFIED);
+    }
+
     #[test]
     fn synthetic_container_metadata_backend_less() {
         let file = AvifFile::open(synthetic_avif()).expect("open synthetic AVIF");
@@ -839,35 +979,253 @@ mod tests {
         );
     }
 
-    /// Pixel decode of the synthetic container is honest about the build and
-    /// machine: without a usable hardware backend it reports the matchable
-    /// `HwDecoderUnavailable`; with one (VAAPI, #29) the synthetic stream —
-    /// whose frame OBU is not a real codestream — is rejected by the real
-    /// decoder as malformed, **not** as "unavailable". Enumeration/metadata
-    /// keep working either way.
+    /// The synthetic container's frame OBU is not a real codestream: software
+    /// and hardware alike reject it as malformed, never as "unavailable".
     #[test]
-    fn pixel_decode_reports_hw_decoder_unavailable() {
+    fn undecodable_payload_is_a_format_error() {
         let file = AvifFile::open(synthetic_avif()).expect("open synthetic AVIF");
         let err = file.decode_primary().unwrap_err();
-        if avif_hw_decode_available() {
-            assert!(
-                matches!(err, RawError::Format(_)),
-                "a real decoder must reject the synthetic stream as malformed, got: {err}"
-            );
-            return;
-        }
-        assert!(
-            matches!(err, RawError::HwDecoderUnavailable { codec: "AV1", .. }),
-            "expected HwDecoderUnavailable, got: {err}"
+        assert!(matches!(err, RawError::Format(_)), "got: {err}");
+        let err = file.thumbnail().unwrap_err();
+        assert!(matches!(err, RawError::Format(_)), "got: {err}");
+    }
+
+    #[test]
+    fn oversized_image_is_refused() {
+        let image = IsoBmffImage::new(
+            *b"avif",
+            vec![*b"avif", *b"mif1", *b"miaf"],
+            1,
+            vec![coded_item(1, 32_769, 1)],
         );
-        let thumb = file
-            .aux_images()
+        let file = AvifFile::open(image.to_bytes().unwrap()).expect("open");
+        let err = file.decode_primary().unwrap_err();
+        assert!(matches!(err, RawError::LimitExceeded { .. }), "got: {err}");
+    }
+
+    // ── software decode: encode with gamut-avif, decode with no hardware ─────
+
+    const WIDTH: u32 = 32;
+    const HEIGHT: u32 = 24;
+
+    /// A smooth full-scale 16-bit RGB gradient.
+    fn gradient() -> Vec<u16> {
+        let ramp = |i: u32, n: u32| (i * 65535 / (n - 1)) as u16;
+        (0..HEIGHT)
+            .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+            .flat_map(|(x, y)| {
+                [
+                    ramp(x, WIDTH),
+                    ramp(y, HEIGHT),
+                    ramp(x + y, WIDTH + HEIGHT - 1),
+                ]
+            })
+            .collect()
+    }
+
+    fn encode_gradient(encoder: AvifEncoder, depth: BitDepth) -> Vec<u8> {
+        let samples = gradient();
+        let dimensions = Dimensions::new(WIDTH, HEIGHT).unwrap();
+        // gamut-avif codes 8 bits from 8-bit input only; either way the coded
+        // sample is the input's top `depth` bits.
+        if depth == BitDepth::Eight {
+            let samples: Vec<u8> = samples.iter().map(|&s| (s >> 8) as u8).collect();
+            encoder.encode_to_vec(ImageRef::<Rgb8>::new(&samples, dimensions).unwrap())
+        } else {
+            encoder
+                .with_bit_depth(depth)
+                .encode_to_vec(ImageRef::<Rgb16>::new(&samples, dimensions).unwrap())
+        }
+        .expect("encode AVIF")
+    }
+
+    /// Asserts what the file really codes, so a decode test cannot pass on a
+    /// stream of another depth or layout.
+    fn assert_coded_as(data: &[u8], depth: BitDepth, chroma: ChromaSubsampling) {
+        let container = AvifContainer::parse(data).unwrap();
+        let config = container
+            .av1_config(container.image().primary_item().id())
+            .unwrap();
+        assert_eq!(config.bit_depth(), depth.bits());
+        assert_eq!(config.chroma_subsampling(), chroma);
+    }
+
+    /// Decodes with the software decoder alone, whatever this machine has.
+    fn decode_in_software(data: &[u8]) -> RgbImage {
+        let file = AvifFile::open(data.to_vec()).expect("open AVIF");
+        let id = file.image.primary_item().id();
+        present(decode_item_with(
+            &file.image,
+            id,
+            &Registry::new(),
+            DecodeLimits::new(),
+        ))
+        .expect("software decode")
+    }
+
+    /// Rewrites the primary item's properties of an encoded AVIF.
+    fn edit_properties(data: &[u8], edit: impl Fn(&mut PropertyKind)) -> Vec<u8> {
+        let mut image = IsoBmffImage::parse(data).unwrap();
+        for item in &mut image.items {
+            for property in &mut item.properties {
+                edit(std::sync::Arc::make_mut(&mut property.kind));
+            }
+        }
+        image.to_bytes().unwrap()
+    }
+
+    #[test]
+    fn decoded_image_is_tagged_with_the_declared_colour_space() {
+        use gamut_avif::ColorPrimaries;
+        let encoder = AvifEncoder::lossy(80).with_primaries(ColorPrimaries::DisplayP3);
+        let data = encode_gradient(encoder, BitDepth::Eight);
+        let file = AvifFile::open(data).unwrap();
+        assert_eq!(
+            file.decode_primary().unwrap().color(),
+            ColorDescription::DISPLAY_P3
+        );
+    }
+
+    const PIXELS: u64 = (WIDTH * HEIGHT) as u64;
+
+    #[test]
+    fn caller_budget_holds_the_declared_size() {
+        let data = encode_gradient(AvifEncoder::lossy(80), BitDepth::Eight);
+        let decode = |limits| {
+            AvifFile::open(data.clone())
+                .unwrap()
+                .with_limits(limits)
+                .decode_primary()
+        };
+        let limits = DecodeLimits::new();
+        assert!(decode(limits.with_max_pixels(PIXELS)).is_ok());
+        for limits in [
+            limits.with_max_pixels(PIXELS - 1),
+            limits.with_max_width(WIDTH - 1),
+            limits.with_max_height(HEIGHT - 1),
+            limits.with_max_image_bytes(64),
+        ] {
+            let err = decode(limits).unwrap_err();
+            assert!(matches!(err, RawError::LimitExceeded { .. }), "got: {err}");
+        }
+    }
+
+    /// The container can understate the picture: the size in the AV1 sequence
+    /// header is what the decoder allocates for, so it is held too.
+    #[test]
+    fn caller_budget_holds_the_coded_size_behind_a_lying_container() {
+        let data = encode_gradient(AvifEncoder::lossy(80), BitDepth::Eight);
+        let lying = edit_properties(&data, |kind| {
+            if let PropertyKind::ImageSpatialExtents { width, height } = kind {
+                (*width, *height) = (1, 1);
+            }
+        });
+        let file = AvifFile::open(lying).unwrap();
+        let id = file.image.primary_item().id();
+        let err = present(decode_item_with(
+            &file.image,
+            id,
+            &Registry::new(),
+            DecodeLimits::new().with_max_pixels(PIXELS - 1),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, RawError::LimitExceeded { .. }), "got: {err}");
+        assert!(err.to_string().contains("AV1"), "got: {err}");
+    }
+
+    #[test]
+    fn unsupported_feature_is_not_reported_as_a_malformed_file() {
+        // Identity matrix coefficients need 4:4:4 chroma; this stream is 4:2:0.
+        let data = encode_gradient(AvifEncoder::lossy(80), BitDepth::Eight);
+        let unsupported = edit_properties(&data, |kind| {
+            if let PropertyKind::Colour(ColourInformation::Nclx(cicp)) = kind {
+                cicp.matrix_coefficients = 0;
+            }
+        });
+        let file = AvifFile::open(unsupported).unwrap();
+        let err = file.decode_primary().unwrap_err();
+        assert!(matches!(err, RawError::Unsupported(_)), "got: {err}");
+        assert!(err.is_unsupported());
+    }
+
+    const DEPTHS: [BitDepth; 3] = [BitDepth::Eight, BitDepth::Ten, BitDepth::Twelve];
+
+    #[test]
+    fn software_decodes_lossless_444_exactly_at_every_depth() {
+        for depth in DEPTHS {
+            let data = encode_gradient(AvifEncoder::lossless(), depth);
+            assert_coded_as(&data, depth, ChromaSubsampling::Cs444);
+            let decoded = decode_in_software(&data);
+            assert_eq!((decoded.width(), decoded.height()), (WIDTH, HEIGHT));
+
+            // The encoder keeps the top `depth` bits; the decoder rescales
+            // them to the full 16-bit range, rounding to nearest.
+            let max = (1u32 << depth.bits()) - 1;
+            let expected: Vec<u16> = gradient()
+                .iter()
+                .map(|&sample| u32::from(sample >> (16 - depth.bits())))
+                .map(|code| ((code * 65535 + max / 2) / max) as u16)
+                .collect();
+            assert_eq!(decoded.data(), expected, "{}-bit 4:4:4", depth.bits());
+        }
+    }
+
+    #[test]
+    fn software_decodes_lossy_ycbcr_at_every_depth_and_layout() {
+        for depth in DEPTHS {
+            for chroma in [ChromaSubsampling::Cs420, ChromaSubsampling::Cs444] {
+                let data = encode_gradient(AvifEncoder::lossy(100).with_chroma(chroma), depth);
+                assert_coded_as(&data, depth, chroma);
+                let decoded = decode_in_software(&data);
+                assert_eq!((decoded.width(), decoded.height()), (WIDTH, HEIGHT));
+                let worst = decoded
+                    .data()
+                    .iter()
+                    .zip(gradient())
+                    .map(|(&got, want)| got.abs_diff(want))
+                    .max()
+                    .unwrap();
+                // 3% of full scale: 4:2:0 averages chroma across the ramps.
+                assert!(
+                    worst <= 2_000,
+                    "{}-bit {chroma:?}: worst error {worst}",
+                    depth.bits()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_is_dropped_from_the_primary_and_decodable_on_its_own() {
+        let rgba: Vec<u8> = (0..16u8)
+            .flat_map(|i| [i * 3, 200 - i, i, i * 16])
+            .collect();
+        let dimensions = Dimensions::new(4, 4).unwrap();
+        let data = AvifEncoder::lossless()
+            .encode_to_vec(ImageRef::<Rgba8>::new(&rgba, dimensions).unwrap())
+            .expect("encode AVIF");
+        let file = AvifFile::open(data).expect("open AVIF");
+        let widen = |sample: u8| u16::from(sample) * 257;
+
+        let colour: Vec<u16> = rgba
+            .as_chunks::<4>()
+            .0
             .iter()
-            .find(|a| a.kind == AvifAuxKind::Thumbnail)
-            .unwrap()
-            .clone();
-        let err = file.decode_aux(&thumb).unwrap_err();
-        assert!(matches!(err, RawError::HwDecoderUnavailable { .. }));
+            .flat_map(|&[r, g, b, _]| [widen(r), widen(g), widen(b)])
+            .collect();
+        assert_eq!(file.decode_primary().unwrap().data(), colour);
+
+        let [aux] = file.aux_images() else {
+            panic!("one auxiliary image, got {:?}", file.aux_images());
+        };
+        assert_eq!(aux.kind, AvifAuxKind::Alpha);
+        let alpha: Vec<u16> = rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|&[.., a]| [widen(a); 3])
+            .collect();
+        assert_eq!(file.decode_aux(aux).unwrap().data(), alpha);
     }
 
     // ── hardware adapter (compiled with the `hw` feature; exercised with a
@@ -876,13 +1234,12 @@ mod tests {
 
     #[cfg(feature = "hw")]
     mod hw_adapter {
-        use super::super::hw::{HwAv1Adapter, av1c_bytes, hw_frame_to_decoded};
+        use super::super::hw::{self, av1c_bytes, hw_frame_to_decoded};
         use super::*;
-        use gamut_avif::{Av1Config, ChromaFormat};
-        use gamut_color::{ColorRange, ycbcr_to_rgb};
+        use gamut_color::{ColorRange, bt601_ycbcr_to_rgb};
         use rawshift_hwdec::{
-            ChromaSubsampling, CodecConfig, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder,
-            PixelFormat, Plane, StillDecodeRequest,
+            CodecConfig, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder, PixelFormat,
+            Plane, StillDecodeRequest,
         };
 
         #[test]
@@ -911,7 +1268,7 @@ mod tests {
             ];
             let original = Av1Config::parse(&raw).unwrap();
             assert_eq!(original.bit_depth(), 12);
-            assert_eq!(original.chroma_format(), ChromaFormat::Yuv422);
+            assert_eq!(original.chroma_subsampling(), ChromaSubsampling::Cs422);
             let bytes = av1c_bytes(&original);
             assert_eq!(Av1Config::parse(&bytes).unwrap(), original);
         }
@@ -945,7 +1302,7 @@ mod tests {
         #[test]
         fn nv12_and_i420_lift_to_the_same_planar_frame() {
             let nv12 = hw_frame_nv12(2, 2, 81, 90, 240);
-            let frame = hw_frame_to_decoded(&nv12, ChromaFormat::Yuv420).unwrap();
+            let frame = hw_frame_to_decoded(&nv12, ChromaSubsampling::Cs420).unwrap();
             assert_eq!(frame.y(), &[81u16; 4]);
             assert_eq!(frame.cb(), &[90]);
             assert_eq!(frame.cr(), &[240]);
@@ -973,19 +1330,19 @@ mod tests {
             )
             .unwrap();
             assert_eq!(
-                hw_frame_to_decoded(&i420, ChromaFormat::Yuv420).unwrap(),
+                hw_frame_to_decoded(&i420, ChromaSubsampling::Cs420).unwrap(),
                 frame
             );
 
             // A monochrome coded stream (alpha/depth) drops the surface's
             // neutral chroma planes.
-            let mono = hw_frame_to_decoded(&nv12, ChromaFormat::Monochrome).unwrap();
-            assert_eq!(mono.chroma(), ChromaFormat::Monochrome);
+            let mono = hw_frame_to_decoded(&nv12, ChromaSubsampling::Cs400).unwrap();
+            assert_eq!(mono.chroma(), ChromaSubsampling::Cs400);
             assert_eq!(mono.y(), &[81u16; 4]);
             assert!(mono.cb().is_empty() && mono.cr().is_empty());
 
             // A 4:4:4 coded stream cannot be carried by a 4:2:0 surface.
-            assert!(hw_frame_to_decoded(&nv12, ChromaFormat::Yuv444).is_err());
+            assert!(hw_frame_to_decoded(&nv12, ChromaSubsampling::Cs444).is_err());
         }
 
         #[test]
@@ -1011,7 +1368,7 @@ mod tests {
                 ],
             )
             .unwrap();
-            let frame = hw_frame_to_decoded(&p010, ChromaFormat::Yuv420).unwrap();
+            let frame = hw_frame_to_decoded(&p010, ChromaSubsampling::Cs420).unwrap();
             assert_eq!(frame.y(), &[value, value]);
             assert_eq!((frame.cb(), frame.cr()), (&[value][..], &[value][..]));
             assert_eq!(frame.bit_depth(), 10);
@@ -1055,53 +1412,134 @@ mod tests {
         }
 
         #[test]
-        fn synthetic_frames_decode_through_the_adapter_with_alpha_merge() {
+        fn accepted_streams_decode_through_the_hardware() {
             let (y, cb, cr, alpha) = (81u8, 90u8, 240u8, 0x40u8);
-            let data = synthetic_avif();
-            let container = gamut_avif::AvifContainer::parse(&data).unwrap();
-
-            let mut adapter = HwAv1Adapter::new(Box::new(FakeAv1Decoder { y, cb, cr, alpha }));
-            let rgba = container
-                .decode_primary_rgba8(&mut adapter)
+            let file = AvifFile::open(synthetic_avif()).unwrap();
+            let decoder = Box::new(FakeAv1Decoder { y, cb, cr, alpha });
+            let rgb = hw::decode_item(&file.image, 1, decoder, DecodeLimits::new())
                 .expect("decode through the adapter");
 
-            // No `colr` in the synthetic container → gamut-avif's documented
-            // BT.601 limited-range default, i.e. gamut-color's ycbcr module;
-            // the alpha auxiliary's luma plane (8-bit) merges 1:1.
-            let (r, g, b) = ycbcr_to_rgb(y, cb, cr, ColorRange::Limited);
-            assert_eq!((rgba.width(), rgba.height()), (2, 2));
-            for px in rgba.as_samples().chunks_exact(4) {
-                assert_eq!(px, [r, g, b, alpha]);
+            // As the synthetic container's `colr` says.
+            let (r, g, b) = bt601_ycbcr_to_rgb(y, cb, cr, ColorRange::Limited);
+            let expected = [r, g, b].map(|sample| u16::from(sample) * 257);
+            assert_eq!((rgb.width(), rgb.height()), (2, 2));
+            for &px in rgb.data().as_chunks::<3>().0 {
+                assert_eq!(px, expected);
             }
         }
 
-        /// A backend that accepts and then fails must surface its rich error
-        /// message through `into_raw_error`, not gamut's `&'static str`.
+        /// A decoder that fails every request with a fixed error.
+        struct Failing(fn(rawshift_hwdec::HwCodec) -> HwDecodeError);
+
+        impl HwStillDecoder for Failing {
+            fn decode_still(
+                &mut self,
+                request: &StillDecodeRequest<'_>,
+            ) -> Result<HwFrame, HwDecodeError> {
+                Err((self.0)(request.codec()))
+            }
+        }
+
+        /// The backend allocates its surface from the coded size, so it has to
+        /// be told the caller's budget.
         #[test]
-        fn adapter_failure_maps_to_rich_error() {
-            struct Failing;
-            impl HwStillDecoder for Failing {
+        fn caller_budget_reaches_the_hardware() {
+            struct Expecting(DecodeLimits);
+            impl HwStillDecoder for Expecting {
                 fn decode_still(
                     &mut self,
                     request: &StillDecodeRequest<'_>,
                 ) -> Result<HwFrame, HwDecodeError> {
-                    Err(HwDecodeError::Decode {
-                        codec: request.codec(),
-                        message: "driver rejected the session".to_string(),
-                    })
+                    assert_eq!(request.limits, self.0);
+                    Ok(hw_frame_nv12(2, 2, 81, 90, 240))
                 }
             }
+            let file = AvifFile::open(synthetic_avif()).unwrap();
+            let limits = DecodeLimits::new().with_max_pixels(4);
+            hw::decode_item(&file.image, 1, Box::new(Expecting(limits)), limits).unwrap();
 
-            let data = synthetic_avif();
-            let container = gamut_avif::AvifContainer::parse(&data).unwrap();
-            let mut adapter = HwAv1Adapter::new(Box::new(Failing));
-            let err = container.decode_primary_rgba8(&mut adapter).unwrap_err();
-            let raw = adapter.into_raw_error(err);
-            let text = raw.to_string();
+            // A container size past the budget never reaches the hardware.
+            let unreachable = Failing(|_| panic!("the image must be refused first"));
+            let err = hw::decode_item(
+                &file.image,
+                1,
+                Box::new(unreachable),
+                limits.with_max_pixels(3),
+            )
+            .unwrap_err();
+            assert!(matches!(err, RawError::LimitExceeded { .. }), "got: {err}");
+        }
+
+        fn decode_with(data: &[u8], decoder: Failing) -> RawResult<RgbImage> {
+            let file = AvifFile::open(data.to_vec()).unwrap();
+            let id = file.image.primary_item().id();
+            hw::decode_item(&file.image, id, Box::new(decoder), DecodeLimits::new())
+        }
+
+        /// A decoder that takes the stream and then fails owns the error: it
+        /// reaches the caller, and software does not quietly take over.
+        #[test]
+        fn accepted_then_failed_decode_is_the_callers_error() {
+            let data = encode_gradient(AvifEncoder::lossy(80), BitDepth::Eight);
+            assert_coded_as(&data, BitDepth::Eight, ChromaSubsampling::Cs420);
+            let failing = Failing(|codec| HwDecodeError::Decode {
+                codec,
+                message: "driver rejected the session".to_string(),
+            });
+            let err = decode_with(&data, failing).unwrap_err();
+            assert!(matches!(err, RawError::Format(_)), "got: {err}");
             assert!(
-                text.contains("driver rejected the session"),
-                "rich backend message must survive: {text}"
+                err.to_string().contains("driver rejected the session"),
+                "the backend's message must survive: {err}"
             );
+        }
+
+        /// A container can understate the coded size, which only the backend
+        /// then sees. Its refusal is the caller's error, not a reason to decode
+        /// the item in software.
+        #[test]
+        fn coded_size_past_the_budget_is_a_refused_budget() {
+            let data = encode_gradient(AvifEncoder::lossy(80), BitDepth::Eight);
+            let refusing = Failing(|codec| HwDecodeError::LimitExceeded {
+                codec,
+                reason: "the 4000x3000 picture is too large".to_string(),
+            });
+            let err = decode_with(&data, refusing).unwrap_err();
+            assert!(
+                matches!(&err, RawError::LimitExceeded { reason, .. } if reason.contains("4000x3000")),
+                "got: {err}"
+            );
+            assert!(!err.is_unsupported());
+        }
+
+        #[test]
+        fn unavailable_hardware_falls_back_to_software() {
+            let data = encode_gradient(AvifEncoder::lossy(80), BitDepth::Ten);
+            let unavailable = Failing(|codec| HwDecodeError::Unavailable {
+                codec,
+                reason: "the driver lacks AV1 Profile 0 at VLD".to_string(),
+            });
+            assert_eq!(
+                decode_with(&data, unavailable).unwrap().data(),
+                decode_in_software(&data).data()
+            );
+        }
+
+        /// 4:4:4 and 12-bit streams never reach the hardware.
+        #[test]
+        fn streams_outside_profile_0_go_straight_to_software() {
+            let lossy = |chroma| AvifEncoder::lossy(80).with_chroma(chroma);
+            for (encoder, depth) in [
+                (lossy(ChromaSubsampling::Cs444), BitDepth::Eight),
+                (lossy(ChromaSubsampling::Cs420), BitDepth::Twelve),
+            ] {
+                let data = encode_gradient(encoder, depth);
+                let unreachable = Failing(|_| panic!("the stream must be declined"));
+                assert_eq!(
+                    decode_with(&data, unreachable).unwrap().data(),
+                    decode_in_software(&data).data()
+                );
+            }
         }
     }
 }

@@ -21,8 +21,8 @@
 //! the public seam moves, so it needs no second breaking release.
 
 use crate::{
-    CodecConfig, DecodedFrame, HwCodec, HwDecodeError, HwVideoDecoder, StillDecodeRequest,
-    VideoConfig, VideoFrame, VideoPacket,
+    CodecConfig, DecodeLimits, DecodedFrame, HwCodec, HwDecodeError, HwVideoDecoder,
+    StillDecodeRequest, VideoConfig, VideoFrame, VideoPacket,
 };
 
 use super::hevc;
@@ -59,10 +59,7 @@ pub fn open(config: VideoConfig<'_>) -> Result<Box<dyn HwVideoDecoder>, HwDecode
     let nal_length_size = match config {
         VideoConfig::Hvcc(bytes) => {
             hevc::parse_hvcc(bytes)
-                .map_err(|e| HwDecodeError::Decode {
-                    codec,
-                    message: format!("hvcC: {e}"),
-                })?
+                .map_err(|e| super::header_err(codec, e))?
                 .nal_length_size
         }
         VideoConfig::Avcc(bytes) => {
@@ -205,6 +202,8 @@ impl VaapiVideoDecoder {
             height: 0,
             bit_depth: 0,
             chroma: gamut_color::ChromaSubsampling::Cs420,
+            // The default bounds: the sequence seam takes none from its caller.
+            limits: DecodeLimits::new(),
         };
         self.still.decode_still(&request)
     }

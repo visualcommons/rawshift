@@ -17,7 +17,7 @@ Image processing is messy and no single library could do it all (e.g., accurate 
 rawshift is both a wrapper for image and video encoding/decoding needs, as well as implementations for various (often proprietary) RAW formats validated against specific camera bodies.
 
 The key priorities in order are:
-- **Porting and stabilizing capabilities into Rust:** A number of formats (e.g. HEIF, AV1) still depend on C/C++ libraries that are much more mature and battle-tested. It is unreasonable to port them in the short term and it is equally important to actively avoid implementations that are vibe-coded or that have dubious code licensing. The goal is to eventually support portable Rust equivalents that have the same features and performance characteristics of the benchmark implementations.
+- **Porting and stabilizing capabilities into Rust:** Most codecs, AV1 still images included, are now pure Rust through [gamut](https://github.com/visualcommons/gamut). JPEG XL encoding still wraps the reference C++ library, and HEVC (HEIC) pixels are decoded only by platform hardware decoders. It is unreasonable to port everything in the short term and it is equally important to actively avoid implementations that are vibe-coded or that have dubious code licensing. The goal is to eventually support portable Rust equivalents that have the same features and performance characteristics of the benchmark implementations.
 - **Output Quality:** Porting to Rust expands our test coverage and allows us to contribute to dependent libraries for feature parity. We validate these improvements by testing decoding against our camera database and encoding against our user base.
 - **Performance:** Given mature and feature-complete libraries, we optimize the cost of common operations for various tasks end-to-end (e.g. format transcoding, metadata modification)
 
@@ -45,7 +45,7 @@ current focus; video support is planned but not yet implemented (see
 Decode support spans the common compressed formats (JPEG, PNG, WebP, JXL, AVIF,
 HEIC, GIF, TIFF, SVG, PPM) plus a growing set of RAW formats, prioritised as:
 
-- Sony ARW (all variations at least up to v5.0.1)
+- Sony ARW (lossless, uncompressed, and lossy; not ARW 1, ARW 6, M/S sizes, or pixel shift)
 - Adobe DNG (up to v1.7, including what is necessary for Apple ProRAW)
 - Standard TIFF
 - Canon CR3
@@ -58,13 +58,11 @@ implementations — lives in the
 
 ### Video
 
-Video is **parked for v1** — rawshift v1 ships image only. No video code ships
-today, `rawshift-video` is unpublished (`publish = false`), and it is not a
-dependency of the `rawshift` facade, so there is no `video` feature to enable.
-The roadmap of formats (XAVC HS/S, Apple ProRes, HEVC, H.264) and the
-container-first implementation plan live in the
-[`rawshift-video` README](./crates/rawshift-video/README.md); the crate is
-re-added to the publish set and the facade when it has an implementation.
+With the `video` feature, rawshift reads the tracks, timeline, and metadata of
+MP4, M4V, QuickTime, Matroska, and WebM files on every target, and decodes HEVC
+keyframes where a VAAPI decoder is available. H.264, ProRes, and frames between
+keyframes do not decode yet, and there is no encoder. The full support table is in
+the [`rawshift-video` README](./crates/rawshift-video/README.md#support).
 
 ## Crates
 
@@ -72,11 +70,12 @@ rawshift is a Cargo workspace:
 
 | Crate            | Purpose                                                                                                          |
 | ---------------- | ---------------------------------------------------------------------------------------------------------------- |
-| [`rawshift`](./crates/rawshift)                       | Facade. Re-exports `rawshift-image` behind the coarse `image` feature. Most consumers depend on this.            |
+| [`rawshift`](./crates/rawshift)                       | Facade. Re-exports `rawshift-image` and `rawshift-video` behind the coarse `image` and `video` features. Most consumers depend on this. |
 | [`rawshift-image`](./crates/rawshift-image/README.md) | Still-image decoding, RAW processing, and encoding. Carries the full per-format feature system.                  |
 | `rawshift-image-*` format crates                     | Independently usable format leaves (`jpeg`, `png`, `dng`, `arw`, and others) behind shared `rawshift-image-core` contracts. |
 | `rawshift-image-{metadata,ifd,ljpeg}`                 | Focused support crates shared by format leaves; applications normally use them transitively.                    |
-| [`rawshift-video`](./crates/rawshift-video/README.md) | Video support — parked and unpublished for v1 (see [Video](#video)).                                             |
+| [`rawshift-video`](./crates/rawshift-video/README.md) | Video containers, tracks, timelines, metadata, and hardware frame decode (see [Video](#video)).                  |
+| `rawshift-video-{core,isobmff,matroska,symphonia,hwdec}` | Focused crates behind `rawshift-video`; applications normally use them transitively.                          |
 | [`rawshift-core`](./crates/rawshift-core/README.md)   | Shared types — geometry, codec descriptors, the metadata model. Charter is documented on the crate.              |
 
 ## Feature Flags
@@ -86,20 +85,19 @@ rawshift is a Cargo workspace:
 The `rawshift` facade deliberately exposes only coarse features:
 
 - `image` *(default)* — still-image support (`rawshift-image` with its own default formats).
+- `video` — video support (`rawshift-video` with every container and codec).
 - `serde` — `Serialize`/`Deserialize` for metadata and option types.
-- `hw`, `hw-videotoolbox`, `hw-vaapi`, `hw-mediacodec` — hardware still-frame
-  decode (HEVC for HEIC, AV1 for AVIF) via `rawshift-hwdec`; `hw` picks the
+- `hw`, `hw-videotoolbox`, `hw-vaapi`, `hw-mediacodec` — hardware decode
+  (required for HEIC and video; tried before software for AVIF) via `rawshift-hwdec`; `hw` picks the
   native backend for the compile target, the `hw-*` flags pin one explicitly
   and fail the compile elsewhere (see [docs/SUPPORT.md](./docs/SUPPORT.md)).
-- `full` — every image format, `serde`, and `hw`.
-
-There is no `video` feature: video is parked for v1 (see [Video](#video)).
+- `full` — every image format, `video`, `serde`, and `hw`.
 
 The facade does **not** re-export per-format flags. Cargo cannot forward a child
 crate's features, so re-listing them would be duplicated, rot-prone state — and
 a build that wants only video should never have to reason about image flags. For
-fine-grained control (individual formats, alternative codec backends) depend
-on `rawshift-image` directly.
+fine-grained control over individual formats, depend on `rawshift-image` or
+`rawshift-video` directly.
 
 ### Per-crate feature systems
 
@@ -108,18 +106,21 @@ them here would duplicate state that drifts. See each crate's README:
 
 - [`rawshift-image` feature flags](./crates/rawshift-image/README.md#feature-flags)
   — a tiered per-format system (bundles → formats → directions →
-  infrastructure; gamut is the backend, plus four retained implementation
-  aliases for the permanent exceptions and blocked TIFF migration).
+  infrastructure; gamut is the backend, plus three retained implementation
+  aliases for the permanent exceptions).
 - [`rawshift-video` feature flags](./crates/rawshift-video/README.md#feature-flags)
-  — mirrors the image tiers; currently gates no code (video is unimplemented).
+  — mirrors the image tiers: bundles, containers, codecs, directions, and
+  hardware backends.
 
 ## Official supported device list
 
 *A device is officially supported if we have thoroughly tested compatibility for it.*
 
-> Compatibility is verified against the **default decoder implementation** for each format (the named library for that format in the [`rawshift-image` support table](./crates/rawshift-image/README.md#format-support)). Non-default implementations selected via implementation feature flags are not covered by this list.
+> Compatibility is verified against the decoder named for each format in the [`rawshift-image` support table](./crates/rawshift-image/README.md#format-support).
 
-> The **Image Formats** column lists formats with verified decode support. The **Video Formats** column lists formats produced by the device that are on the [video roadmap](#video) — these are not yet implemented or verified.
+> This list predates v0.2.0, which replaced most decoders. What v0.2.0 was tested on is in [docs/SUPPORT.md](./docs/SUPPORT.md#what-v020-was-tested-on); a revised list is [#88](https://github.com/visualcommons/rawshift/issues/88).
+
+> The **Image Formats** column lists formats with verified decode support. The **Video Formats** column lists formats produced by the device — none is verified on a file from the device, and only part of them decodes (see [Video](#video)).
 
 | Device                 | Image Formats   | Video Formats         | Notes |
 | ---------------------- | --------------- | --------------------- | ----- |
@@ -137,6 +138,9 @@ The minimum supported Rust version (MSRV) tracks the minimum required by our ups
 
 rawshift consumes the published [gamut](https://github.com/visualcommons/gamut) crates for image primitives, color, metadata, container parsing, and codecs. Their versions are managed centrally in the workspace `Cargo.toml`; git dependencies are not permitted because they prevent publishing rawshift. See [AGENTS.md](AGENTS.md) for the upstream-first policy that governs when rawshift may change in response to a gamut gap.
 
+> [!NOTE]
+> **Temporarily, gamut comes from git.** The `[patch.crates-io]` block in `Cargo.toml` replaces the published crates with one pinned gamut commit, so that rawshift can use gamut changes before they are published. rawshift cannot be released while it is there. To undo it, wait until gamut has published what rawshift uses, raise the version requirements to those releases, delete the block, and run `cargo update`. In `mise.toml`, `check:publish` then builds each package again on its own.
+
 ### Updating gamut dependencies
 
 The workspace dependency table is the single point where upstream behaviour enters rawshift. Updating it is a deliberate, reviewed change, not a drive-by edit.
@@ -147,7 +151,7 @@ The workspace dependency table is the single point where upstream behaviour ente
    `cargo test -p rawshift-image --features full` must pass, including
    fixture-driven tests. Do not use workspace-wide `--all-features`: it
    deliberately enables mutually exclusive platform hardware backends.
-4. **Full benchmark run.** Run the criterion benches (`decode`, `demosaic`, `pipeline`) against the pre-update baseline. Unexplained regressions block the update.
+4. **Full benchmark run.** Run the criterion benches (`decode`, `demosaic`, `pipeline`) before and after the update on one idle machine, as [docs/BENCHMARKS.md](docs/BENCHMARKS.md) describes. Unexplained regressions block the update.
 5. **CHANGELOG note.** Any behavioural change — decoder output bytes, error variants, metadata round-trip fidelity — gets a `CHANGELOG.md` entry. A pure no-op update is recorded as such.
 
 Crates are added to `[workspace.dependencies]` **lazily**, as each migration issue starts consuming one, so the dependency list stays an accurate record of what rawshift actually uses.
@@ -158,38 +162,29 @@ It is important that development velocity is maintained regardless of project co
 
 ### Setup
 
-Install [lefthook](https://github.com/evilmartians/lefthook) and activate the pre-commit and pre-push hooks:
+Install [mise](https://mise.jdx.dev), then the pinned tools and the git hooks:
 
 ```sh
-# macOS / Homebrew
-brew install lefthook
-
-# Linux (Homebrew on Linux)
-brew install lefthook
-
-# via cargo
-cargo install lefthook
-
-# then install the hooks
-lefthook install
+mise trust && mise install
+mise run setup
 ```
 
-The pre-commit hook runs `cargo fmt --check` and `cargo clippy`.
-The pre-push hook runs the full test suite.
+The pre-commit hook formats the staged code. The pre-push hook checks formatting
+and runs Clippy on default features. Neither runs the tests.
 
 ### Testing
 
 ```sh
-# whole workspace, default features
-cargo test --workspace
+# before a pull request: Clippy and tests with all image formats
+mise run verify
 
-# everything, all image formats
-just test-all
+# whole workspace, default features
+mise run test:default
 ```
 
-Fixture-based integration tests need test data — `just setup-test-data` fetches
-real fixtures and generates synthetic ones. See the `justfile` for the full set
-of recipes (`just build-image`, `just build-video`, `just test-features`, …).
+Both fetch the real fixtures and generate the synthetic ones first. `mise tasks`
+lists every task, and [DEVELOPMENT.md](DEVELOPMENT.md) describes the gate tiers,
+system dependencies, and releases.
 
 ## Sovereignty
 

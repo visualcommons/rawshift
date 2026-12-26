@@ -21,5 +21,4 @@ gamut-xmp = { workspace = true, optional = true }
 
 [features]
 exif = ["dep:gamut-exif", "dep:gamut-metadata", "dep:gamut-xmp"]
-avif-encode = ["dep:gamut-xmp"]
 ifd-parser = ["dep:gamut-ifd"]

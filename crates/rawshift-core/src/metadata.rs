@@ -313,6 +313,78 @@ pub struct MetadataEntry {
     pub value: MetadataValue,
 }
 
+/// One of the lens correction arrays that Sony cameras write into ARW files.
+///
+/// The coefficients are the integers in the file. Sony does not document how they
+/// scale to gains or radii, so rawshift does not interpret them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SonyCorrectionParams {
+    coefficients: Vec<i16>,
+}
+
+impl SonyCorrectionParams {
+    /// Reads the value of an ARW `*CorrParams` tag: a count, that many
+    /// coefficients, and padding, which is dropped.
+    ///
+    /// Returns `None` when the count is missing, negative, or larger than the
+    /// number of values that follow it.
+    pub fn from_tag_values(values: &[i16]) -> Option<Self> {
+        let (&count, rest) = values.split_first()?;
+        let coefficients = rest.get(..usize::try_from(count).ok()?)?.to_vec();
+        Some(Self { coefficients })
+    }
+
+    /// The number of coefficients, as the first element of the tag states it.
+    ///
+    /// It depends on the camera body and its crop mode, not on the tag's length.
+    pub fn count(&self) -> usize {
+        self.coefficients.len()
+    }
+
+    /// The coefficients, without the leading count and without the padding.
+    pub fn coefficients(&self) -> &[i16] {
+        &self.coefficients
+    }
+}
+
+/// The lens corrections a Sony camera recorded in the raw SubIFD of an ARW file.
+///
+/// These are not the MakerNote copies, which carry no count. Every field is `None`
+/// when the file does not have its tag, as in all other formats.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SonyLensCorrection {
+    /// `VignettingCorrection` (0x7031): 256 is off, 257 and 272 are automatic, and
+    /// 511 means that the camera has no parameters for the lens.
+    pub vignetting_mode: Option<u16>,
+    /// `VignettingCorrParams` (0x7032): one coefficient for each knot.
+    pub vignetting: Option<SonyCorrectionParams>,
+    /// `ChromaticAberrationCorrection` (0x7034): 0 is off, 1 is automatic, and 255
+    /// means that the camera has no parameters for the lens.
+    pub chromatic_aberration_mode: Option<u16>,
+    /// `ChromaticAberrationCorrParams` (0x7035): two coefficients for each knot.
+    /// Use [`red_blue`](Self::red_blue) to tell the channels apart.
+    pub chromatic_aberration: Option<SonyCorrectionParams>,
+    /// `DistortionCorrection` (0x7036): 0 is off, 1 is automatic, 17 is automatic
+    /// and fixed by the lens, and 255 means that the camera has no parameters for
+    /// the lens.
+    pub distortion_mode: Option<u16>,
+    /// `DistortionCorrParams` (0x7037): one coefficient for each knot.
+    pub distortion: Option<SonyCorrectionParams>,
+}
+
+impl SonyLensCorrection {
+    /// The chromatic aberration coefficients of the red and of the blue channel.
+    ///
+    /// The tag stores all red ones and then all blue ones. Returns `None` when it
+    /// is absent or its count is odd.
+    pub fn red_blue(&self) -> Option<(&[i16], &[i16])> {
+        let both = self.chromatic_aberration.as_ref()?.coefficients();
+        (both.len() % 2 == 0).then(|| both.split_at(both.len() / 2))
+    }
+}
+
 /// Complete image metadata — unified superset of all supported formats.
 ///
 /// This struct is designed for extension. Common metadata has dedicated typed
@@ -337,6 +409,8 @@ pub struct ImageMetadata {
     pub dng_calibration: DngCalibrationInfo,
     /// DNG profile data
     pub dng_profile: DngProfileInfo,
+    /// Sony ARW lens corrections
+    pub sony_lens_correction: SonyLensCorrection,
     /// Image-level metadata
     pub image: ImageInfo,
     /// Raw XMP (XML) metadata bytes, if present in source image
@@ -349,6 +423,12 @@ pub struct ImageMetadata {
     pub makernote_raw: Option<Vec<u8>>,
     /// Raw IPTC IIM block, if present
     pub iptc_raw: Option<Vec<u8>>,
+    /// The C2PA manifest store exactly as embedded, if present.
+    ///
+    /// rawshift neither parses nor validates it: its presence says nothing about
+    /// whether the image is authentic. A store is signed over the bytes of the
+    /// file that holds it, so no encoder writes this field.
+    pub c2pa: Option<Vec<u8>>,
     /// Typed generic tag table.
     ///
     /// Holds metadata tags as a complete typed mirror of the source — including
@@ -385,6 +465,31 @@ impl ImageMetadata {
     }
 }
 
+/// Where an encoder reserved space for a C2PA manifest store.
+///
+/// All ranges are byte offsets from the start of the encoded file. The reserved
+/// bytes are zero: an external signer hashes the file, then writes a store over
+/// them. rawshift does neither.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct C2paSlot {
+    /// The reserved bytes, as many as were asked for.
+    ///
+    /// In a PNG, the four bytes after this range are the CRC of the chunk. Update
+    /// it with the store, or readers ignore the chunk.
+    pub store: std::ops::Range<u64>,
+    /// The ranges a `c2pa.hash.data` assertion leaves out of its hash, in file
+    /// order, as gamut reports them:
+    ///
+    /// - PNG: the whole chunk, from its length field to its CRC.
+    /// - WebP: the whole chunk, with its eight-byte header. C2PA 2.4 §18.5.1
+    ///   asks for exclusions that do not overlap a header, which [`store`](Self::store)
+    ///   alone satisfies.
+    /// - TIFF and DNG: the count field of the directory entry, and the store.
+    /// - AVIF: empty, because its hash excludes boxes by path, not by offset.
+    pub hash_exclusions: Vec<std::ops::Range<u64>>,
+}
+
 /// Trait for extracting unified metadata from format-specific structures.
 ///
 /// Implementors MUST provide metadata extraction for their format.
@@ -404,6 +509,41 @@ mod tests {
         assert!(meta.camera.make.is_empty());
         assert!(meta.exif.iso.is_none());
         assert!(meta.gps.latitude.is_none());
+    }
+
+    #[test]
+    fn sony_correction_params_keep_the_counted_values() {
+        // DistortionCorrParams of an ILCE-6700: the padding repeats the last value.
+        let tag = [
+            11, 7, 11, 25, 54, 97, 151, 223, 309, 417, 546, 704, 704, 704, 704, 704, 704,
+        ];
+        let params = SonyCorrectionParams::from_tag_values(&tag).unwrap();
+        assert_eq!(params.count(), 11);
+        assert_eq!(params.coefficients(), &tag[1..12]);
+
+        // A count may fill the tag, or be zero.
+        let full = SonyCorrectionParams::from_tag_values(&[2, -1, 5]).unwrap();
+        assert_eq!(full.coefficients(), [-1, 5]);
+        let none = SonyCorrectionParams::from_tag_values(&[0, 9]).unwrap();
+        assert_eq!(none.count(), 0);
+
+        for malformed in [&[][..], &[3, 1, 2], &[-1, 1, 2]] {
+            assert_eq!(SonyCorrectionParams::from_tag_values(malformed), None);
+        }
+    }
+
+    #[test]
+    fn sony_chromatic_aberration_splits_into_red_and_blue() {
+        let with = |tag: &[i16]| SonyLensCorrection {
+            chromatic_aberration: SonyCorrectionParams::from_tag_values(tag),
+            ..Default::default()
+        };
+        assert_eq!(
+            with(&[4, 1, 2, 3, 4, 0]).red_blue(),
+            Some((&[1, 2][..], &[3, 4][..]))
+        );
+        assert_eq!(with(&[3, 1, 2, 3]).red_blue(), None);
+        assert_eq!(SonyLensCorrection::default().red_blue(), None);
     }
 
     #[test]
