@@ -21,7 +21,7 @@ rawshift/                      facade — features: image (default), video, serd
 ├── crates/rawshift-image-{metadata,ifd,ljpeg}
 │                              focused support shared by the format leaves
 ├── crates/rawshift-hwdec      all platform FFI; hardware decode of HEVC + AV1 stills and of
-│                              HEVC + H.264 sequences (VideoToolbox / libva / NDK MediaCodec)
+│                              HEVC sequences (VideoToolbox / libva / NDK MediaCodec)
 ├── crates/rawshift-video      video aggregator: open, tracks, metadata, frames
 └── crates/rawshift-video-{core,isobmff,matroska,hwdec}
                                shared video types, one leaf per container family, and the

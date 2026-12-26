@@ -86,17 +86,20 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 
 `rawshift-video` is no longer a parked placeholder: it ships containers,
 tracks, timelines, metadata, and hardware-backed frame decode, and is wired
-into the `rawshift` facade behind a new `video` feature. Six crates make it up
+into the `rawshift` facade behind a new `video` feature. Five crates make it up
 — `rawshift-video-core` (the shared vocabulary), `-isobmff`, `-matroska`,
-`-symphonia` (an internal bridge), `-hwdec`, and the `rawshift-video` facade.
+`-hwdec`, and the `rawshift-video` facade.
 
 - **Containers** — MP4, M4V and QuickTime on `mp4-atom` with a rawshift-owned
   sample index; Matroska and WebM on `symphonia-format-mkv`. Both read tracks,
-  timelines, rotation, colour signalling and metadata. AVI and MXF are named
-  in the API and return a matchable `UnsupportedContainer`.
+  timelines and metadata. Rotation and colour signalling are read from MP4 and
+  QuickTime only. AVI and MXF files are recognised and return a matchable
+  `UnsupportedContainer`.
 - **Decode** — HEVC random access points through `rawshift-hwdec`, which
-  covers keyframe extraction, thumbnails, scrubbing, and All-Intra camera
-  modes end to end. H.264's seam is final and its backend path is a follow-up.
+  covers keyframe extraction, thumbnails, scrubbing, and All-Intra HEVC
+  recordings. H.264's seam is final and its backend path is a follow-up. ProRes
+  tracks in MP4 and QuickTime are listed, and return a matchable
+  `UnsupportedCodec`.
 - **Everything but decode works with no hardware decoder**, on every target
   in `docs/SUPPORT.md` including `wasm32` and `musl`. A missing backend
   surfaces as `VideoError::HwDecoderUnavailable`, and

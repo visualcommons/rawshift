@@ -39,7 +39,7 @@ without one it reports `VideoError::HwDecoderUnavailable`, and
 | --- | --- | --- |
 | MP4 / M4V | ✅ | `mp4-atom` boxes, rawshift sample index |
 | QuickTime (MOV) | ✅ | the same |
-| Matroska / WebM | ✅ | `symphonia-format-mkv` |
+| Matroska / WebM | ✅ without rotation and colour | `symphonia-format-mkv`, which surfaces neither |
 | AVI | named, not implemented | no viable Rust crate |
 | MXF | named, not implemented | the only `mxf` crate dates from 2017 |
 
@@ -47,12 +47,14 @@ without one it reports `VideoError::HwDecoderUnavailable`, and
 | --- | --- | --- |
 | HEVC / H.265 | ✅ random access points | via `rawshift-hwdec`; see below |
 | H.264 / AVC | seam ready, no backend path yet | the API is final; the VAAPI picture-parameter path is a follow-up |
-| ProRes | named, not implemented | |
+| ProRes | named, not implemented | MP4 and MOV list the track; Matroska lists it as a data track |
 | AV1, VP9 | named, not implemented | AV1 stills decode through `rawshift-image` |
 
-**Decode scope.** Every random access point decodes, which covers keyframe
-extraction, poster frames, thumbnails and scrubbing, and decodes All-Intra
-camera modes (Sony XAVC S-I, XAVC HS All-I) completely. Inter-frame decoding
+**Decode scope.** Every HEVC random access point decodes, which covers keyframe
+extraction, poster frames, thumbnails and scrubbing, and decodes an All-Intra
+HEVC recording completely. Sony XAVC S-I is H.264, so it does not decode yet. A
+frame between keyframes reports `VideoError::HwDecoderUnavailable`, and the
+decoder stays usable for the next keyframe. Inter-frame decoding
 is a purely internal change behind the same public API — it adds a decoded
 picture buffer and reference handling — so it needs no second breaking
 release.

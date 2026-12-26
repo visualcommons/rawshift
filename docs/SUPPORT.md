@@ -33,28 +33,28 @@ The list is intentionally minimal.
 
 rawshift decodes codestreams through platform hardware decoders in the
 `rawshift-hwdec` crate, on two seams: **still frames** (HEVC for HEIC, AV1 for
-AVIF) and **coded video sequences** (HEVC and H.264, for `rawshift-video`).
+AVIF) and **coded video sequences** (HEVC, for `rawshift-video`; H.264 is named
+there but not decoded yet).
 The API set is fixed:
 
 | API | Status | Platforms | HEVC | AV1 | H.264 | Linking |
 | --- | --- | --- | --- | --- | --- | --- |
 | VideoToolbox | ✅ in | macOS 11+, iOS 14+ | ✅ | ✅ runtime-probed (M3+ / A17 Pro+ hardware) | still: n/a · sequence: pending | system framework |
-| VAAPI (libva) | ✅ in | Linux (gnu) | ✅ Main / Main10 | ✅ AV1 Main (driver-dependent) | ✅ sequence only (Constrained Baseline / Main / High, 8-bit 4:2:0) | dlopen at runtime — absence degrades to "no decoder", never a link failure |
+| VAAPI (libva) | ✅ in | Linux (gnu) | ✅ Main / Main10 | ✅ AV1 Main (driver-dependent) | still: n/a · sequence: pending ([#70](https://github.com/visualcommons/rawshift/issues/70)) | dlopen at runtime — absence degrades to "no decoder", never a link failure |
 | MediaCodec (NDK) | ✅ in | Android | ✅ | ✅ (device codec; mandated on newer API levels) | still: n/a · sequence: pending | NDK |
 
 **Seam scope.** H.264 exists only on the sequence seam: `decoder(HwCodec::H264)`
 returns `None` and `available_codecs()` never lists it, because no rawshift
 still-image format uses H.264 and shipping an untested path would be dishonest.
 Conversely AV1 exists only on the still seam today; AV1 video sequences are a
-post-v1 follow-up over the same backend. Only VAAPI implements the sequence seam
-so far: on VideoToolbox and MediaCodec builds `video_decoder()` returns
-`HwDecodeError::Unavailable`, and `available_video_codecs()` is empty.
+post-v1 follow-up over the same backend.
 
-**Progressive frames only.** The sequence seam rejects H.264 `field_pic_flag = 1`
-(PAFF / interlaced field coding) with a clear error. Every camera-origin source
-in rawshift's device list shoots progressive frames, and paired-field reference
-management roughly doubles the decoder state machine for no covered use case.
-MBAFF is accepted — it is frame coding and does not affect the picture buffer.
+Only VAAPI implements the sequence seam so far, for HEVC random access points.
+Frames between them are
+[#69](https://github.com/visualcommons/rawshift/issues/69), and `video_decoder()`
+returns `HwDecodeError::Unavailable` for H.264 on every backend. On VideoToolbox
+and MediaCodec builds it does so for HEVC too, and `available_video_codecs()` is
+empty.
 
 VAAPI covers Intel and AMD natively, **and NVIDIA via the maintained
 [`nvidia-vaapi-driver`](https://github.com/elFarto/nvidia-vaapi-driver)
@@ -174,7 +174,7 @@ only.
 | JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with rawshift's own encoders. No corpus from other encoders |
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. **Pixel decode was not run**, because it needs a GPU |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
-| Video containers | Unit tests. The tests against MP4, MOV, MKV, and WebM files generate them with `ffmpeg`, and skip where it is not installed. No camera file |
+| Video containers | MP4, MOV, MKV, and WebM files that the tests build in memory. Further MP4 and MOV tests generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
 | Video decode | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU |
 | VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits, error kinds, and session handling changed since were **not run on a device** |
 | MediaCodec | Not implemented yet ([#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |
