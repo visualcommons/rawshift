@@ -7,6 +7,85 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/visualcommons/rawshift/compare/v0.1.1...v0.2.0) - 2026-12-26
+
+### Added
+
+- [**breaking**] decode uncompressed and lossy Sony ARW, and expose its lens-correction arrays ([#107](https://github.com/visualcommons/rawshift/pull/107))
+- [**breaking**] finish the container migration to gamut-tiff, gamut-isobmff, and gamut-avif metadata ([#103](https://github.com/visualcommons/rawshift/pull/103))
+- [**breaking**] move to the gamut 2026-12-25 release and decode AVIF in software ([#92](https://github.com/visualcommons/rawshift/pull/92))
+- *(api)* [**breaking**] finalize the v1 image API surface; consolidated CHANGELOG
+- *(hwdec,heic)* [**breaking**] create rawshift-hwdec; rebuild HEIC on gamut-heic; drop libheif-rs
+- *(image)* [**breaking**] read the C2PA manifest store, and reserve space for a signer ([#114](https://github.com/visualcommons/rawshift/pull/114))
+- *(avif)* [**breaking**] AVIF decode via gamut-avif container + hardware AV1; drop the image crate
+- *(avif)* [**breaking**] migrate AVIF encode to gamut-avif; delete libaom and ravif
+- *(core)* [**breaking**] replace generic primitives with gamut re-exports, keep sensor types
+- *(image)* add libaom as an optional AVIF encoder backend
+- [**breaking**] open untrusted RAW, AVIF and HEIC files within a caller's budget ([#98](https://github.com/visualcommons/rawshift/pull/98))
+- *(image)* keep the colour space of TIFF and JPEG XL, and declare it on every encode ([#112](https://github.com/visualcommons/rawshift/pull/112))
+- *(image)* recompress JPEG to JPEG XL, and encode 10- and 12-bit AVIF ([#106](https://github.com/visualcommons/rawshift/pull/106))
+- *(image)* [**breaking**] keep the real colour space through decode, encode, and conversion to sRGB ([#104](https://github.com/visualcommons/rawshift/pull/104))
+- *(image)* expose leaf encoder contracts
+- *(png)* [**breaking**] migrate PNG decode to gamut-png; drop zune-png
+- *(jpeg)* [**breaking**] migrate JPEG to gamut-jpeg; delete jpegli stack and img-parts
+- *(hwdec)* VAAPI backend — HEVC Main/Main10 + AV1 still decode over dlopen'd libva
+- *(jxl)* [**breaking**] migrate JXL to gamut-jxl; drop jxl-oxide, zune-jpegxl, and the libjxl glue
+- *(png)* [**breaking**] migrate PNG encode to gamut-png
+- *(dng)* [**breaking**] migrate DNG decode/encode to gamut-dng; delete the binrw TIFF layer
+- *(formats)* [**breaking**] migrate ARW/CR2/NEF/CR3 IFD walking to gamut-ifd
+- *(metadata)* [**breaking**] migrate metadata stack to gamut-exif/gamut-icc/gamut-xmp
+- *(deps)* add gamut as pinned git dependency and raise MSRV to 1.92
+
+### Fixed
+
+- *(core)* make XTransPattern::standard a real X-Trans layout ([#119](https://github.com/visualcommons/rawshift/pull/119))
+- *(hwdec)* report a refused decode budget as its own error ([#113](https://github.com/visualcommons/rawshift/pull/113))
+- *(image)* detect heix files as HEIC and read the brands of mif1 files ([#152](https://github.com/visualcommons/rawshift/pull/152))
+- *(image)* skip examples whose codecs are not compiled in ([#144](https://github.com/visualcommons/rawshift/pull/144))
+- *(image)* encode WebP at effort 0 by default and expose the setting ([#134](https://github.com/visualcommons/rawshift/pull/134))
+- *(image)* keep the colour of border pixels in AMaZE, LMMSE, and RCD ([#129](https://github.com/visualcommons/rawshift/pull/129))
+- *(image)* keep the colour of border pixels in bilinear demosaicing ([#128](https://github.com/visualcommons/rawshift/pull/128))
+- *(image)* keep RAW highlights and follow the X-Trans pattern ([#126](https://github.com/visualcommons/rawshift/pull/126))
+- *(image)* [**breaking**] pick the demosaicer from the sensor pattern and return its errors ([#123](https://github.com/visualcommons/rawshift/pull/123))
+- *(image)* return an error for undefined lossless JPEG differences ([#117](https://github.com/visualcommons/rawshift/pull/117))
+- *(image)* [**breaking**] hold ARW, CR2, and NEF decode to the caller's budget ([#115](https://github.com/visualcommons/rawshift/pull/115))
+- [**breaking**] follow the documented CR2, CRW, NEF, and RAF file layouts ([#109](https://github.com/visualcommons/rawshift/pull/109))
+- *(image)* allow metadata shim in hw-only builds
+- *(image)* complete extracted feature boundaries
+- *(ljpeg)* keep BitPump at an EOI marker ([#124](https://github.com/visualcommons/rawshift/pull/124))
+- *(ljpeg)* pad reads past the end of BitPump with zeros ([#121](https://github.com/visualcommons/rawshift/pull/121))
+- *(image)* keep empty leaf builds warning-free
+- *(image-webp)* use target-native C char
+
+### Other
+
+- take gamut from git until its next release ([#161](https://github.com/visualcommons/rawshift/pull/161))
+- record v0.2.0 benchmarks and match the documentation to the code ([#130](https://github.com/visualcommons/rawshift/pull/130))
+- move gates to mise and hk, and publish only when a release PR merges ([#90](https://github.com/visualcommons/rawshift/pull/90))
+- merge origin/master into format crate refactor
+- *(image)* document format crate boundaries
+- Merge branch 'master' of github.com:justin13888/rawshift
+- migrate gamut dependencies from git pin to crates.io versions
+- *(features,ci)* [**breaking**] consolidate the post-migration feature tree; add compile-boundary CI
+- Merge pull request #40 from justin13888/17-add-gamut-pinned-git-dependency
+- *(video)* park rawshift-video as an unpublished placeholder for v1
+- add v1 design doc, permanent support matrix, and gamut policy
+- Revise Scope section and add key priorities
+- Update README with project status and scope
+- update GitHub org references from justin13888 to visualcommons
+- float Rust toolchain on latest stable and test the MSRV for real ([#85](https://github.com/visualcommons/rawshift/pull/85))
+- *(image)* gate the integration tests on the features they use ([#143](https://github.com/visualcommons/rawshift/pull/143))
+- *(image)* gate the unit tests on the features they use ([#141](https://github.com/visualcommons/rawshift/pull/141))
+- *(image)* convert linear sRGB to sRGB with a lookup table ([#139](https://github.com/visualcommons/rawshift/pull/139))
+- *(image)* gate the GIF decode tests on gif-decode ([#138](https://github.com/visualcommons/rawshift/pull/138))
+- *(image)* describe the AVIF EXIF and XMP paths separately ([#101](https://github.com/visualcommons/rawshift/pull/101))
+- *(image)* extract standard decoder crates
+- *(image)* extract AVIF and HEIC crates
+- *(image)* extract RAW format crates
+- *(image-core)* add shared format contracts
+- *(tests,bench)* fixtures and benchmark final pass for the gamut migration
+- Merge branch 'master' into avif-libaom-encoder
+
 ### About v0.2.0
 
 rawshift's generic ground — image primitives, colour, containers, metadata, and
