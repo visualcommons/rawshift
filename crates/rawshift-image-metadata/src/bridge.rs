@@ -17,6 +17,7 @@
 //!   `white_level`, `default_crop_*`) — only `orientation` is projected;
 //! - the generic `extra` table (including the `Heic` container facts);
 //! - the raw blobs `makernote_raw` and `iptc_raw`;
+//! - `c2pa`, which is only valid in the file it was read from;
 //! - `camera.unique_camera_model` and `camera.lens_info`;
 //! - `exif_raw` (the projection re-serializes from the typed fields rather
 //!   than passing the source blob through).

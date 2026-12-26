@@ -96,6 +96,8 @@ pub struct AvifAuxImage {
 pub struct AvifFile {
     image: HeifImage,
     aux: Vec<AvifAuxImage>,
+    /// The C2PA manifest store, which is a top-level box and not part of `image`.
+    c2pa: Option<Vec<u8>>,
     limits: DecodeLimits,
 }
 
@@ -114,6 +116,7 @@ impl AvifFile {
         let image = container.image().clone();
         let aux = enumerate_aux(&image);
         Ok(Self {
+            c2pa: manifest_store(&container),
             image,
             aux,
             limits: DecodeLimits::new(),
@@ -148,10 +151,13 @@ impl AvifFile {
         self.decode_item(self.image.primary_item().id())
     }
 
-    /// Extract embedded EXIF/XMP/ICC and full typed metadata.
-    ///
+    /// Extract embedded EXIF/XMP/ICC and full typed metadata, and the C2PA
+    /// manifest store.
     pub fn metadata(&self) -> ImageMetadata {
-        metadata_from_image(&self.image)
+        ImageMetadata {
+            c2pa: self.c2pa.clone(),
+            ..metadata_from_image(&self.image)
+        }
     }
 
     /// All auxiliary images (thumbnails, alpha plane, depth maps, other
@@ -302,13 +308,16 @@ fn declared_color<'a>(item: &HeifItem<'a>) -> Option<ContainerColor<'a>> {
 
 /// Extract unified metadata from AVIF file bytes.
 ///
-/// Reads the embedded EXIF, XMP, and ICC profile and maps them onto
+/// Reads the embedded EXIF, XMP, ICC profile, and C2PA manifest store and maps them onto
 /// [`ImageMetadata`]. Returns a default (empty) value when the file carries no
 /// metadata or cannot be parsed. Used by both [`AvifFile::metadata`] and the
 /// `rawshift-image` facade's standard metadata reader.
 pub fn read_avif_metadata(data: &[u8]) -> ImageMetadata {
     match AvifContainer::parse(data) {
-        Ok(container) => metadata_from_image(container.image()),
+        Ok(container) => ImageMetadata {
+            c2pa: manifest_store(&container),
+            ..metadata_from_image(container.image())
+        },
         Err(_) => ImageMetadata::default(),
     }
 }
@@ -409,6 +418,15 @@ fn primary_bit_depth(image: &HeifImage) -> u8 {
         return config.bit_depth();
     }
     8
+}
+
+/// The first C2PA manifest store in the file, without the padding a signer may
+/// leave after it. `None` for a reserved slot that holds no store yet.
+fn manifest_store(container: &AvifContainer<'_>) -> Option<Vec<u8>> {
+    container
+        .c2pa_slots()
+        .find_map(|slot| slot.store())
+        .map(<[u8]>::to_vec)
 }
 
 /// Map a parsed AVIF image onto [`ImageMetadata`] — EXIF, XMP, ICC, and the

@@ -75,8 +75,8 @@ impl OutputFormat {
 /// Encoder-agnostic options shared by every backend.
 ///
 /// Embedded as the `common` field of each per-implementation config struct so
-/// that metadata-embedding and output bit-depth are configured uniformly,
-/// independent of the chosen backend.
+/// that metadata embedding, output bit depth, and the C2PA reservation are
+/// configured uniformly, independent of the chosen backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CommonEncodeOptions {
@@ -92,15 +92,27 @@ pub struct CommonEncodeOptions {
         serde(with = "rawshift_core::color::bit_depth_serde")
     )]
     pub bit_depth: BitDepth,
+    /// Bytes to reserve for a C2PA manifest store, at least 8. Default: `None`.
+    ///
+    /// The encoder writes that many zero bytes where the format keeps a store, and
+    /// [`encode_rgb_image_with_report`](super::encode_rgb_image_with_report) says
+    /// where they are. Hashing the file, signing, and writing the store there is
+    /// the caller's part, for example with `c2pa-rs`. The bytes are allocated, so
+    /// do not take this number from untrusted input.
+    ///
+    /// PNG, WebP, AVIF, and TIFF honour it (DNG has its own field). JPEG and JPEG
+    /// XL fail with [`RawError::Unsupported`](crate::error::RawError::Unsupported).
+    pub c2pa_reserve: Option<usize>,
 }
 
 impl Default for CommonEncodeOptions {
     /// Defaults to 16-bit output ([`BitDepth::Sixteen`]) with default metadata
-    /// embedding options.
+    /// embedding options and nothing reserved for C2PA.
     fn default() -> Self {
         Self {
             metadata: MetadataEmbedOptions::default(),
             bit_depth: BitDepth::Sixteen,
+            c2pa_reserve: None,
         }
     }
 }
@@ -566,7 +578,8 @@ impl EncodeOptions {
         }
     }
 
-    /// The encoder-agnostic options (metadata embedding, bit depth) in effect.
+    /// The encoder-agnostic options (metadata embedding, bit depth, C2PA
+    /// reservation) in effect.
     ///
     /// For DNG — which has its own configuration shape — a `CommonEncodeOptions`
     /// is synthesised from [`DngEncodeConfig`].
@@ -592,6 +605,7 @@ impl EncodeOptions {
                     embed_xmp: false,
                 },
                 bit_depth: BitDepth::Sixteen,
+                c2pa_reserve: c.c2pa_reserve,
             },
             #[allow(unreachable_patterns)]
             _ => unreachable!(),

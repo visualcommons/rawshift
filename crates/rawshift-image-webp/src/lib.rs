@@ -133,9 +133,28 @@ impl rawshift_image_core::ImageEncoder for WebP {
     }
 }
 
-/// Extract EXIF, ICC, and XMP metadata from a WebP container.
+/// Extract EXIF, ICC, and XMP metadata, and the C2PA manifest store, from a WebP
+/// container.
 #[cfg(any(feature = "decode", feature = "encode"))]
 pub fn read_metadata(data: &[u8]) -> rawshift_image_core::ImageMetadata {
+    let mut metadata = read_blocks(data);
+    metadata.c2pa = read_c2pa(data);
+    metadata
+}
+
+/// The payload of the first `C2PA` chunk.
+#[cfg(any(feature = "decode", feature = "encode"))]
+fn read_c2pa(data: &[u8]) -> Option<Vec<u8>> {
+    let chunk = gamut_webp::c2pa_span(data).ok()??;
+    // The span includes the chunk's eight-byte header.
+    let start = usize::try_from(chunk.start).ok()?.checked_add(8)?;
+    let end = usize::try_from(chunk.end).ok()?;
+    data.get(start..end).map(<[u8]>::to_vec)
+}
+
+/// The EXIF, ICC, and XMP chunks.
+#[cfg(any(feature = "decode", feature = "encode"))]
+fn read_blocks(data: &[u8]) -> rawshift_image_core::ImageMetadata {
     use gamut_metadata::{Metadata, MetadataBlock};
 
     let Ok(metadata) = gamut_webp::WebpDecoder::new().metadata(data) else {

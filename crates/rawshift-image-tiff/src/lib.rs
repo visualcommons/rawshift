@@ -48,6 +48,9 @@ pub struct TiffEncodeOptions {
     pub bit_depth: BitDepth,
     /// Which metadata blocks are written.
     pub metadata: MetadataEmbedOptions,
+    /// Bytes to reserve for a C2PA manifest store, at least 8. Default: `None`.
+    /// [`encode_with_c2pa_slot`] reports where they are.
+    pub c2pa_reserve: Option<usize>,
 }
 
 impl Default for TiffEncodeOptions {
@@ -56,6 +59,7 @@ impl Default for TiffEncodeOptions {
             compression: TiffCompression::default(),
             bit_depth: BitDepth::Sixteen,
             metadata: MetadataEmbedOptions::default(),
+            c2pa_reserve: None,
         }
     }
 }
@@ -167,12 +171,12 @@ fn decode_error(source: gamut_core::Error) -> RawError {
     }
 }
 
-/// Read a TIFF's EXIF directories and its ICC, XMP, and IPTC blocks, without
-/// decoding pixels.
+/// Read a TIFF's EXIF directories, its ICC, XMP, and IPTC blocks, and its C2PA
+/// manifest store, without decoding pixels.
 ///
 /// Returns what can be read: a file whose directories are malformed yields
 /// default (empty) metadata, and one with an unreadable EXIF or GPS pointer
-/// yields no ICC, XMP, or IPTC.
+/// yields no ICC, XMP, IPTC, or C2PA.
 #[cfg(any(feature = "decode", feature = "encode"))]
 pub fn read_metadata(data: &[u8]) -> ImageMetadata {
     use rawshift_image_metadata::exif::ExifParser;
@@ -185,6 +189,7 @@ pub fn read_metadata(data: &[u8]) -> ImageMetadata {
             metadata.xmp = blocks.xmp;
             metadata.icc_profile = blocks.icc;
             metadata.iptc_raw = blocks.iptc;
+            metadata.c2pa = blocks.c2pa;
         }
         Err(e) => tracing::warn!("Skipping TIFF metadata blocks: {e}"),
     }
@@ -201,18 +206,30 @@ impl rawshift_image_core::ImageEncoder for Tiff {
         options: &Self::Options,
         mut writer: W,
     ) -> RawResult<()> {
-        writer.write_all(&encode(input, metadata, options)?)?;
+        let (data, _) = encode_with_c2pa_slot(input, metadata, options)?;
+        writer.write_all(&data)?;
         Ok(())
     }
 }
 
+/// Encodes `image` as one RGB page, and reports where the space
+/// [`TiffEncodeOptions::c2pa_reserve`] asked for is.
+///
+/// The slot is `None` when nothing was reserved.
+///
+/// # Errors
+///
+/// [`EncodeError::UnsupportedBitDepth`](rawshift_image_core::EncodeError::UnsupportedBitDepth)
+/// for a depth other than 8 or 16 bits, and
+/// [`EncodeError::Encoding`](rawshift_image_core::EncodeError::Encoding) when
+/// gamut-tiff refuses the image or the reservation.
 #[cfg(feature = "encode")]
-fn encode(
+pub fn encode_with_c2pa_slot(
     image: &RgbImage,
     metadata: &ImageMetadata,
     options: &TiffEncodeOptions,
-) -> RawResult<Vec<u8>> {
-    use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8, Rgb16};
+) -> RawResult<(Vec<u8>, Option<rawshift_image_core::C2paSlot>)> {
+    use gamut_core::{Dimensions, ImageRef, Rgb8, Rgb16};
     use gamut_tiff::{Compression, Predictor, TiffEncoder, TiffMetadata};
     use rawshift_image_core::EncodeError;
     use rawshift_image_metadata::{exif::ExifBuilder, icc::IccProfile, xmp};
@@ -258,26 +275,38 @@ fn encode(
         }
     }
 
-    let encoder = TiffEncoder::new()
+    let mut encoder = TiffEncoder::new()
         .with_compression(compression)
         .with_predictor(predictor)
         .with_tiff_metadata(blocks);
+    if let Some(len) = options.c2pa_reserve {
+        encoder = encoder.with_c2pa_reserved(len);
+    }
     let dimensions = Dimensions::new(image.width(), image.height()).map_err(error)?;
-    match options.bit_depth {
+    let mut data = Vec::new();
+    let report = match options.bit_depth {
         BitDepth::Eight => {
             let samples: Vec<u8> = image.data().iter().map(|&v| (v >> 8) as u8).collect();
             let page = ImageRef::<Rgb8>::new(&samples, dimensions).map_err(error)?;
-            encoder.encode_to_vec(page).map_err(error)
+            encoder.encode_with_report(page, &mut data)
         }
         BitDepth::Sixteen => {
             let page = ImageRef::<Rgb16>::new(image.data(), dimensions).map_err(error)?;
-            encoder.encode_to_vec(page).map_err(error)
+            encoder.encode_with_report(page, &mut data)
         }
-        requested => Err(RawError::Encode(EncodeError::UnsupportedBitDepth {
-            format: "TIFF",
-            requested,
-        })),
+        requested => {
+            return Err(RawError::Encode(EncodeError::UnsupportedBitDepth {
+                format: "TIFF",
+                requested,
+            }));
+        }
     }
+    .map_err(error)?;
+    let slot = report.c2pa.map(|ranges| rawshift_image_core::C2paSlot {
+        store: ranges.store(),
+        hash_exclusions: vec![ranges.count_field(), ranges.store()],
+    });
+    Ok((data, slot))
 }
 
 #[cfg(all(test, feature = "decode"))]

@@ -1045,8 +1045,8 @@ mod probe_tests {
     }
 }
 
-/// Extract EXIF, ICC, and XMP metadata from a standard image without decoding
-/// pixel data.
+/// Extract EXIF, ICC, and XMP metadata, and the C2PA manifest store, from a
+/// standard image without decoding pixel data.
 ///
 /// Reads embedded EXIF from image file bytes and maps the tags to the unified
 /// [`ImageMetadata`](crate::core::metadata::ImageMetadata) type.  Returns a
@@ -1065,6 +1065,10 @@ mod probe_tests {
 /// | HEIC   | HEIF Exif + ICC + XMP items (requires the `heic` feature) |
 /// | JXL    | ICC profile only, where it describes the decoded samples (requires `jxl-decode`) |
 /// | GIF / SVG / APV | returns empty metadata |
+///
+/// [`ImageMetadata::c2pa`](crate::core::metadata::ImageMetadata::c2pa) is read
+/// from TIFF, WebP, AVIF, PNG, and HEIC. A store in a JPEG or JXL is not located.
+///
 /// When the `exif` feature is disabled the crate has no EXIF parser, so this
 /// degrades to returning empty metadata for every format.
 #[cfg(feature = "exif")]
@@ -1135,7 +1139,7 @@ pub fn read_standard_image_metadata(
     ExifParser::parse_from_bytes(data, container)
 }
 
-/// Extract EXIF / ICC / XMP from WebP RIFF chunks via `gamut-webp` and
+/// Extract EXIF / ICC / XMP / C2PA from WebP RIFF chunks via `gamut-webp` and
 /// `gamut-metadata`.
 #[cfg(all(
     feature = "exif",
@@ -1168,13 +1172,13 @@ fn read_jpeg_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
     md
 }
 
-/// Extract EXIF / ICC / XMP from a PNG's ancillary chunks via `gamut-png`.
+/// Extract EXIF / ICC / XMP / C2PA from a PNG's ancillary chunks via `gamut-png`.
 ///
 /// No pixels are decoded; the decoder's default 16 MiB budget for inflated
 /// metadata bounds the cost on hostile input.
 ///
 /// Returns default (empty) metadata when the stream is malformed or carries
-/// none of the three payloads.
+/// none of these payloads.
 #[cfg(all(feature = "exif", any(feature = "png-decode", feature = "png-encode")))]
 fn read_png_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
     use crate::metadata::exif::ExifParser;
@@ -1188,6 +1192,7 @@ fn read_png_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
     };
     md.xmp = png.xmp().map(<[u8]>::to_vec);
     md.icc_profile = png.icc_profile.map(|icc| icc.profile);
+    md.c2pa = png.c2pa;
     md
 }
 

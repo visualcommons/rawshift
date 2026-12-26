@@ -110,3 +110,29 @@ size, which fails to open with the same error:
 
 These follow the layouts under `references/` and are tested on synthetic files
 only. `RafFile` holds its image to `DecodeLimits`.
+
+## C2PA manifest stores
+
+rawshift carries a C2PA manifest store (Content Credentials) as opaque bytes. It
+does not parse, validate, hash, or sign one, so finding a store says nothing about
+whether the image is authentic. Use a C2PA implementation such as
+[c2pa-rs](https://github.com/contentauth/c2pa-rs) for that.
+
+| Format | Read the store | Reserve space on encode |
+| --- | --- | --- |
+| PNG, WebP, TIFF, DNG, AVIF | Yes | Yes |
+| HEIC | Yes | No encoder |
+| JPEG, JPEG XL | No: gamut does not locate one | No: `RawError::Unsupported` |
+| Others, including ARW, CR2, CR3, CRW, NEF, and RAF | No | No encoder |
+
+- **Read:** `ImageMetadata::c2pa`, from `read_standard_image_metadata`,
+  `RawFile::metadata`, `AvifFile::metadata`, or `HeicFile::metadata`. A file with
+  several stores gives the first. A reserved range that nobody filled reads as zero
+  bytes, except in AVIF, where it reads as no store.
+- **Reserve:** set `CommonEncodeOptions::c2pa_reserve`, or
+  `DngEncodeConfig::c2pa_reserve`, to the size the signer asks for, at least 8
+  bytes. `encode_rgb_image_with_report` returns the byte range as a `C2paSlot`, with
+  the ranges to leave out of the hash. After writing a store into a PNG, update the
+  CRC of its chunk; `gamut_png::fill_c2pa` does both.
+- **Re-encode:** a store read from a source is never written to the output, because
+  it is only valid in the file it was signed for.

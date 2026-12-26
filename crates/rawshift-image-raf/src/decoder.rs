@@ -534,6 +534,7 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for RafFile<R> {
             exif_raw: None,
             makernote_raw: None,
             iptc_raw: None,
+            c2pa: None,
             extra: Vec::new(),
         }
     }

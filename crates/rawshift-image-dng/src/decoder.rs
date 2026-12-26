@@ -962,6 +962,7 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for DngFile<R> {
             exif_raw: None,
             makernote_raw: None,
             iptc_raw: None,
+            c2pa: self.decoded.c2pa.clone(),
             extra: Vec::new(),
         }
     }

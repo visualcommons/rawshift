@@ -15,7 +15,7 @@ use gamut_dng::{
 };
 
 use rawshift_image_core::RgbImage;
-use rawshift_image_core::metadata::ImageMetadata;
+use rawshift_image_core::metadata::{C2paSlot, ImageMetadata};
 use rawshift_image_core::{RawError, RawResult};
 
 /// DNG encode configuration.
@@ -34,6 +34,9 @@ pub struct DngEncodeConfig {
     /// Currently not representable: gamut-dng's encoder has no GPS sub-IFD
     /// surface yet (tracked upstream).
     pub embed_gps: bool,
+    /// Bytes to reserve for a C2PA manifest store, at least 8. Default: `None`.
+    /// [`encode_dng_with_c2pa_slot`] reports where they are.
+    pub c2pa_reserve: Option<usize>,
 }
 
 impl DngEncodeConfig {
@@ -43,6 +46,7 @@ impl DngEncodeConfig {
             software: Some(format!("rawshift {}", env!("CARGO_PKG_VERSION"))),
             embed_exif: true,
             embed_gps: true,
+            c2pa_reserve: None,
         }
     }
 }
@@ -60,7 +64,7 @@ pub fn export_dng_to_writer<W: Write>(
     metadata: &ImageMetadata,
     config: &DngEncodeConfig,
 ) -> RawResult<()> {
-    let bytes = encode_dng(image, metadata, config)?;
+    let (bytes, _) = encode_dng_with_c2pa_slot(image, metadata, config)?;
     writer.write_all(&bytes)?;
     Ok(())
 }
@@ -79,12 +83,15 @@ pub fn export_dng(
     export_dng_to_writer(BufWriter::new(file), image, metadata, config)
 }
 
-/// Encode `image` + `metadata` to DNG bytes via [`DngEncoder`].
-fn encode_dng(
+/// Encodes an RGB image as [`export_dng_to_writer`] does, and reports where the
+/// space [`DngEncodeConfig::c2pa_reserve`] asked for is.
+///
+/// The slot is `None` when nothing was reserved.
+pub fn encode_dng_with_c2pa_slot(
     image: &RgbImage,
     metadata: &ImageMetadata,
     config: &DngEncodeConfig,
-) -> RawResult<Vec<u8>> {
+) -> RawResult<(Vec<u8>, Option<C2paSlot>)> {
     let raw = build_raw_image(image, metadata)?;
     let profile = build_camera_profile(metadata)?;
 
@@ -95,11 +102,19 @@ fn encode_dng(
         );
     }
 
+    if let Some(len) = config.c2pa_reserve {
+        encoder = encoder.with_c2pa_reserved(len);
+    }
+
     let mut out = Vec::new();
-    encoder
+    let report = encoder
         .encode(&raw, &profile, &mut out)
         .map_err(|e| RawError::gamut("DNG: encode", e))?;
-    Ok(out)
+    let slot = report.c2pa.map(|ranges| C2paSlot {
+        store: ranges.store(),
+        hash_exclusions: vec![ranges.count_field(), ranges.store()],
+    });
+    Ok((out, slot))
 }
 
 /// The image as a gamut-dng `LinearRaw` (3-plane, 16-bit) raw image with the

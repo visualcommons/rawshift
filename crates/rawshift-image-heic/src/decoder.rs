@@ -100,6 +100,8 @@ pub struct HeicAuxImage {
 pub struct HeicFile {
     image: HeifImage,
     aux: Vec<HeicAuxImage>,
+    /// The C2PA manifest store, which is a top-level box and not part of `image`.
+    c2pa: Option<Vec<u8>>,
     /// Read only where there is a decoder to hold to it.
     #[cfg_attr(not(feature = "hw"), allow(dead_code))]
     limits: DecodeLimits,
@@ -120,6 +122,7 @@ impl HeicFile {
         let image = container.image().clone();
         let aux = enumerate_aux(&image);
         Ok(Self {
+            c2pa: manifest_store(&container),
             image,
             aux,
             limits: DecodeLimits::new(),
@@ -156,11 +159,15 @@ impl HeicFile {
         self.decode_item(self.image.primary_item().id())
     }
 
-    /// Extract embedded EXIF/XMP/ICC and full typed metadata.
+    /// Extract embedded EXIF/XMP/ICC and full typed metadata, and the C2PA
+    /// manifest store.
     ///
     /// Works with no hardware backend.
     pub fn metadata(&self) -> ImageMetadata {
-        metadata_from_image(&self.image)
+        ImageMetadata {
+            c2pa: self.c2pa.clone(),
+            ..metadata_from_image(&self.image)
+        }
     }
 
     /// All auxiliary images (thumbnails, depth maps, HDR gain maps,
@@ -298,13 +305,16 @@ fn declared_color<'a>(item: &HeifItem<'a>) -> Option<ContainerColor<'a>> {
 
 /// Extract unified metadata from HEIC file bytes.
 ///
-/// Reads the embedded EXIF, XMP, and ICC profile and maps them onto
+/// Reads the embedded EXIF, XMP, ICC profile, and C2PA manifest store and maps them onto
 /// [`ImageMetadata`]. Returns a default (empty) value when the file carries no
 /// metadata or cannot be parsed. Used by both [`HeicFile::metadata`] and the
 /// `rawshift-image` facade's standard metadata reader.
 pub fn read_heic_metadata(data: &[u8]) -> ImageMetadata {
     match HeifContainer::parse(data) {
-        Ok(container) => metadata_from_image(container.image()),
+        Ok(container) => ImageMetadata {
+            c2pa: manifest_store(&container),
+            ..metadata_from_image(container.image())
+        },
         Err(_) => ImageMetadata::default(),
     }
 }
@@ -410,6 +420,12 @@ fn primary_bit_depth(image: &HeifImage) -> u8 {
         return config.bit_depth_luma();
     }
     8
+}
+
+/// The first C2PA manifest store in the file, without the padding a signer may
+/// leave after it. `None` for a reserved slot that holds no store yet.
+fn manifest_store(container: &HeifContainer<'_>) -> Option<Vec<u8>> {
+    container.c2pa().map(|store| store.bytes.to_vec())
 }
 
 /// Map a parsed HEIF image onto [`ImageMetadata`] — EXIF, XMP, ICC, and the
@@ -1017,6 +1033,30 @@ mod tests {
             Some(&MetadataValue::U64(1))
         );
         assert_eq!(md.icc_profile.as_deref(), Some(&b"icc"[..]));
+        assert_eq!(md.c2pa, None);
+    }
+
+    #[test]
+    fn manifest_store_is_read_without_its_padding() {
+        use gamut_isobmff::{C2PA_UUID, C2paBoxPurpose, TopLevelBox, content_provenance_payload};
+
+        let store = b"\x00\x00\x00\x0cjumbC2PA";
+        let with_slot = |slot: &[u8]| {
+            let payload = content_provenance_payload(C2paBoxPurpose::Manifest, slot);
+            IsoBmffImage::parse(&synthetic_heic())
+                .expect("parse synthetic HEIC")
+                .with_top_level_boxes(vec![TopLevelBox::uuid(C2PA_UUID, payload)])
+                .to_bytes()
+                .expect("write HEIC with a C2PA box")
+        };
+
+        let signed = with_slot(&[&store[..], &[0; 20]].concat());
+        let read = read_heic_metadata(&signed);
+        assert_eq!(read.c2pa.as_deref(), Some(&store[..]));
+        assert_eq!(HeicFile::open(signed).unwrap().metadata(), read);
+
+        // A slot that nobody filled holds no store.
+        assert_eq!(read_heic_metadata(&with_slot(&[0; 32])).c2pa, None);
     }
 
     /// Pixel decode of the synthetic container is honest about the build and

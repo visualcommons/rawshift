@@ -36,6 +36,7 @@ fn common(embed_exif: bool, embed_icc: bool, embed_xmp: bool) -> CommonEncodeOpt
             embed_xmp,
         },
         bit_depth: BitDepth::Sixteen,
+        c2pa_reserve: None,
     }
 }
 

@@ -26,7 +26,7 @@
 // core
 pub use crate::core::image::{CfaPattern, RawImage, Rect, XTransPattern};
 pub use crate::core::metadata::{
-    CameraInfo, DateTimeInfo, DngCalibrationInfo, DngColorInfo, DngProfileInfo, ExifInfo,
+    C2paSlot, CameraInfo, DateTimeInfo, DngCalibrationInfo, DngColorInfo, DngProfileInfo, ExifInfo,
     ExtractMetadata, GpsInfo, ImageInfo, ImageMetadata, MetadataEntry, MetadataKey,
     MetadataNamespace, MetadataValue, SonyCorrectionParams, SonyLensCorrection,
 };
@@ -54,12 +54,12 @@ pub use crate::formats::export::{
 };
 // formats — decoders, format detection, encode/decode entry points
 pub use crate::formats::{
-    AvifDecodeConfig, DecodeLimits, DecodeOptions, GifDecodeConfig, HeicDecodeConfig, ImageProbe,
-    JpegDecodeConfig, JxlDecodeConfig, PngDecodeConfig, ResvgDecodeConfig, StandardFormat,
-    TiffDecodeConfig, WebpDecodeConfig, ZunePpmDecodeConfig, available_decoders,
+    AvifDecodeConfig, DecodeLimits, DecodeOptions, EncodedImage, GifDecodeConfig, HeicDecodeConfig,
+    ImageProbe, JpegDecodeConfig, JxlDecodeConfig, PngDecodeConfig, ResvgDecodeConfig,
+    StandardFormat, TiffDecodeConfig, WebpDecodeConfig, ZunePpmDecodeConfig, available_decoders,
     available_encoders, decode_standard_image, decode_standard_image_with, detect_standard_format,
-    encode_rgb_image, encode_rgb_image_to_vec, encode_rgb_image_to_writer, probe_standard_image,
-    read_standard_image_metadata,
+    encode_rgb_image, encode_rgb_image_to_vec, encode_rgb_image_to_writer,
+    encode_rgb_image_with_report, probe_standard_image, read_standard_image_metadata,
 };
 
 #[cfg(any_raw)]
