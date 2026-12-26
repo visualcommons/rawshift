@@ -11,6 +11,7 @@ mod common;
 
 use common::{load_ground_truth, open_fixture, test_fixture_path};
 use rawshift_image::formats::RawFile;
+use rawshift_image::processing::{BayerAlgorithm, DemosaicMethod, ProcessingOptions};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::BufReader;
@@ -121,6 +122,41 @@ fn arw_uncompressed_matches_libraw() {
 #[test]
 fn arw_lossy_matches_libraw() {
     assert_arw_matches_libraw("ILCE-7M4/ILCE-7M4_DSC06681", 32767);
+}
+
+/// Bilinear averages samples and never clamps to the white level, so the default
+/// algorithm has to keep highlights about as bright as it does.
+#[test]
+fn arw_default_development_keeps_highlights() {
+    // The 99.9th percentile of green, which the default colour matrix saturates
+    // least of the three channels.
+    let green_highlight = |name: &str, options: &ProcessingOptions| {
+        let reader = open_fixture(&format!("SONY/{name}.ARW"))?;
+        let image = RawFile::open(reader).unwrap().process(options).unwrap();
+        let mut green: Vec<u16> = image.data().iter().skip(1).step_by(3).copied().collect();
+        let rank = (green.len() - 1) * 999 / 1000;
+        Some(*green.select_nth_unstable(rank).1)
+    };
+    let default = ProcessingOptions::default();
+    let bilinear =
+        ProcessingOptions::new().demosaic(DemosaicMethod::Bayer(BayerAlgorithm::Bilinear));
+
+    for name in [
+        "ILCE-6700/_JIC7790",
+        "ILCE-6700/_JIC7792",
+        "ILCE-7M4/ILCE-7M4_DSC06678",
+        "ILCE-7M4/ILCE-7M4_DSC06681",
+    ] {
+        let Some(expected) = green_highlight(name, &bilinear) else {
+            continue;
+        };
+        let actual = green_highlight(name, &default).unwrap();
+        // Clipping at a quarter of the range left at most 74% of it.
+        assert!(
+            f64::from(actual) >= 0.95 * f64::from(expected),
+            "{name}: highlights at {actual}, but Bilinear has {expected}"
+        );
+    }
 }
 
 /// The expected values are the ones ExifTool reads from the same files.

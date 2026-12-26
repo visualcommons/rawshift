@@ -444,20 +444,12 @@ impl<R: Read + Seek> RawFile<R> {
                 apply_bad_pixel_correction(&mut raw_image, mode, 0.5);
             }
 
-            let effective_white = raw_image
-                .white_level()
-                .saturating_sub(raw_image.black_levels()[0]);
             if let Some(coeffs) = cfa_wb {
                 apply_white_balance_raw(&mut raw_image, coeffs);
                 wb_applied_to_cfa = true;
             }
 
-            if effective_white > 0 && effective_white < 65535 {
-                let scale = 65535.0 / effective_white as f32;
-                for pixel in &mut raw_image.data {
-                    *pixel = (*pixel as f32 * scale).min(65535.0) as u16;
-                }
-            }
+            scale_to_16_bit(&mut raw_image);
 
             let demosaic_impl = processing_options.demosaic.to_demosaic();
             let mut rgb = demosaic_impl.demosaic(&raw_image)?;
@@ -772,6 +764,24 @@ impl<R: Read + Seek> RawFile<R> {
         Ok(ifd0.entry(ifd::tags::DNG_VERSION).is_some())
     }
 }
+
+/// Scale samples whose black level is already subtracted to the 16-bit range, and
+/// set the white level to match.
+///
+/// Demosaicing clamps to the white level, so one that still describes the sensor's
+/// range would clip the highlights.
+#[cfg(any_raw)]
+fn scale_to_16_bit(raw: &mut RawImage) {
+    let white = raw.white_level().saturating_sub(raw.black_levels()[0]);
+    if white > 0 && white < u16::MAX {
+        let scale = 65535.0 / white as f32;
+        for pixel in &mut raw.data {
+            *pixel = (*pixel as f32 * scale).min(65535.0) as u16;
+        }
+    }
+    raw.set_white_level(u16::MAX);
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(any_raw)]
@@ -1076,14 +1086,11 @@ mod tests {
         assert_eq!(img.data(), original_data);
     }
 
-    /// A RAF with a flat-colour sensor of `side` x `side`, and its X-Trans layout
-    /// if `state_layout`.
+    /// A 14-bit RAF of `side` x `side` whose red, green, and blue sites hold `rgb`
+    /// in the X-Trans arrangement, with that layout in the file if `state_layout`.
     #[cfg(feature = "raf-decode")]
-    fn xtrans_raf(side: u16, state_layout: bool) -> RawFile<Cursor<Vec<u8>>> {
+    fn xtrans_raf(side: u16, state_layout: bool, rgb: [u16; 3]) -> RawFile<Cursor<Vec<u8>>> {
         let layout = crate::core::image::XTransPattern::standard();
-        // Dark enough that no value reaches the white level.
-        let rgb = [500u16, 1000, 2000];
-
         let mut directory = vec![0, 0, 0, 1 + u8::from(state_layout)];
         directory.extend([0x01, 0x00, 0, 4]);
         directory.extend([side.to_be_bytes(), side.to_be_bytes()].concat());
@@ -1118,7 +1125,9 @@ mod tests {
 
         let process = |method| {
             let options = ProcessingOptions::new().demosaic(method);
-            let rgb = xtrans_raf(12, true).process(&options).unwrap();
+            let rgb = xtrans_raf(12, true, [500, 1000, 2000])
+                .process(&options)
+                .unwrap();
             rgb.data().to_vec()
         };
         let auto = process(DemosaicMethod::Auto);
@@ -1138,6 +1147,86 @@ mod tests {
         }
     }
 
+    #[cfg(any_raw)]
+    #[test]
+    fn a_flat_grey_scaled_to_16_bits_survives_every_demosaic() {
+        use crate::core::image::{CfaPattern, Dimensions, Point, RawImage, Rect, XTransPattern};
+        use crate::processing::{BayerAlgorithm, DemosaicMethod, XTransAlgorithm};
+
+        let size = Dimensions::new(12, 12).unwrap();
+        let area = Rect::new(Point::ORIGIN, size);
+        // Black level, white level, a sample with the black level subtracted, and that
+        // sample in 16 bits.
+        for (black, white, sample, expected) in [
+            (0, 16383, 8000, 32001),
+            (512, 16383, 8000, 33033),
+            (0, 65535, 32000, 32000),
+            // A white level not above the black level leaves the samples as they are.
+            (512, 512, 8000, 8000),
+            (1024, 512, 8000, 8000),
+        ] {
+            let mut raw = RawImage::builder(size, area, 14, CfaPattern::Rggb)
+                .black_levels([black; 4])
+                .white_level(white)
+                .xtrans_pattern(XTransPattern::standard())
+                .data(vec![sample; 144])
+                .build();
+            super::scale_to_16_bit(&mut raw);
+            assert_eq!(raw.white_level(), u16::MAX);
+
+            for method in [
+                DemosaicMethod::Auto,
+                DemosaicMethod::None,
+                DemosaicMethod::Bayer(BayerAlgorithm::Amaze),
+                DemosaicMethod::Bayer(BayerAlgorithm::Lmmse),
+                DemosaicMethod::Bayer(BayerAlgorithm::Rcd),
+                DemosaicMethod::Bayer(BayerAlgorithm::Bilinear),
+                DemosaicMethod::XTrans(XTransAlgorithm::Markesteijn),
+                DemosaicMethod::XTrans(XTransAlgorithm::Markesteijn3Pass),
+                DemosaicMethod::XTrans(XTransAlgorithm::Fast),
+            ] {
+                let rgb = method.to_demosaic().demosaic(&raw).unwrap();
+                // Bilinear reads sites past the sensor as zero, so skip the border.
+                // Interpolation in f32 may land one below the exact value.
+                for y in 1..11 {
+                    let row = &rgb.data()[(y * 12 + 1) * 3..(y * 12 + 11) * 3];
+                    let kept = row.iter().all(|v| v.abs_diff(expected) <= 1);
+                    assert!(kept, "{method} on {sample} of {white}: {row:?}");
+                }
+            }
+        }
+    }
+
+    /// The sites hold a grey of half the sensor's range, before the gains that
+    /// make it neutral.
+    #[cfg(feature = "raf-decode")]
+    #[test]
+    fn process_balances_an_xtrans_raf_and_keeps_its_highlights() {
+        use crate::processing::{DemosaicMethod, ProcessingOptions, XTransAlgorithm};
+
+        let process = |rgb, method| {
+            let options = ProcessingOptions::new()
+                .demosaic(method)
+                .white_balance(2.0, 1.0, 4.0)
+                .color_matrix([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+            let image = xtrans_raf(12, true, rgb).process(&options).unwrap();
+            image.data().to_vec()
+        };
+        // Without a demosaic there is nothing to clip: each site is its balanced value.
+        let expected = process([4000, 8000, 2000], DemosaicMethod::None);
+        assert!(expected.iter().all(|&v| v == expected[0]), "{expected:?}");
+
+        for method in [
+            DemosaicMethod::Auto,
+            DemosaicMethod::XTrans(XTransAlgorithm::Markesteijn3Pass),
+            DemosaicMethod::XTrans(XTransAlgorithm::Fast),
+        ] {
+            let output = process([4000, 8000, 2000], method);
+            let kept = output.iter().all(|v| v.abs_diff(expected[0]) <= 2);
+            assert!(kept, "{method}: {output:?} is not {}", expected[0]);
+        }
+    }
+
     #[cfg(feature = "raf-decode")]
     #[test]
     fn process_returns_a_demosaic_failure() {
@@ -1152,7 +1241,7 @@ mod tests {
             (5, false, DemosaicMethod::Auto),
         ] {
             let options = ProcessingOptions::new().demosaic(method);
-            let result = xtrans_raf(side, state_layout).process(&options);
+            let result = xtrans_raf(side, state_layout, [500, 1000, 2000]).process(&options);
             assert!(
                 matches!(
                     result,

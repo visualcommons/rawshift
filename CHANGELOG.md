@@ -411,6 +411,12 @@ hung off them:
 - `Demosaic::demosaic` returns a `Result` (**breaking**) and no longer panics. RAW
   processing and `CfaTransform::apply` report a failure as `ProcessingError::Demosaic`.
   An active area that reaches past the sensor is such a failure, for every algorithm.
+- RAW processing no longer clips highlights with AMaZE, which is the default, LMMSE,
+  RCD, or an X-Trans algorithm. They clamped 16-bit samples to the white level of the
+  sensor, so a 14-bit image lost everything above a quarter of the range.
+- White balance and bad pixel correction on RAW data follow the X-Trans pattern of an
+  image that has one. They took the sites of a Bayer sensor, which put the gains on
+  the wrong colours and compared sites of different colours.
 - **NEF** unpacked samples use the byte order of the file.
 - A lossless JPEG with a truncated header is an error and no longer a panic.
 - A lossless JPEG whose Huffman table holds a difference category above 16 is an
