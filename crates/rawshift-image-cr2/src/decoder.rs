@@ -25,6 +25,7 @@
 use std::io::{Read, Seek};
 use std::marker::PhantomData;
 
+use gamut_core::DecodeLimits;
 use gamut_ifd::{Ifd, Value};
 
 use rawshift_image_core::image::{
@@ -115,6 +116,20 @@ impl Slices {
     }
 }
 
+/// Refuses an image of `width` x `height` 16-bit samples past `limits`.
+fn check_budget(width: u32, height: u32, limits: DecodeLimits) -> RawResult<()> {
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(2);
+    if limits.admits_dimensions(width, height) && limits.admits_bytes(bytes) {
+        return Ok(());
+    }
+    Err(RawError::LimitExceeded {
+        context: "CR2 decode",
+        reason: format!("{width}x{height} is past the budget"),
+    })
+}
+
 /// Refuses an `ifd` that states another compression than JPEG.
 fn check_compression(ifd: &Ifd) -> RawResult<()> {
     match ifd::first_u32(ifd, tags::COMPRESSION) {
@@ -192,6 +207,7 @@ pub struct Cr2File<R> {
     ifds: Vec<Ifd>,
     /// Extracted metadata
     metadata: Option<Cr2Metadata>,
+    limits: DecodeLimits,
     /// The reader type this file was parsed from.
     _reader: PhantomData<R>,
 }
@@ -223,6 +239,7 @@ impl<R: Read + Seek> Cr2File<R> {
             data,
             ifds: tree.ifds,
             metadata: None,
+            limits: DecodeLimits::new(),
             _reader: PhantomData,
         };
 
@@ -243,6 +260,15 @@ impl<R: Read + Seek> Cr2File<R> {
         self.ifds
             .get(RAW_IFD)
             .ok_or_else(|| cr2_error("Could not find raw data IFD (IFD 3)"))
+    }
+
+    /// Holds a later [`decode_raw`](Self::decode_raw) to `limits`.
+    ///
+    /// The default is 32768 pixels per side and 2^28 pixels, with no byte budget.
+    #[must_use]
+    pub fn with_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Get the extracted metadata.
@@ -372,7 +398,8 @@ impl<R: Read + Seek> Cr2File<R> {
     ///
     /// # Errors
     /// [`RawError::Unsupported`] for sRaw and mRaw, which hold YCbCr, and for a
-    /// compression other than JPEG.
+    /// compression other than JPEG, and [`RawError::LimitExceeded`] for an image
+    /// past the [limits](Self::with_limits).
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
         let metadata = self.metadata.as_ref().cloned().ok_or_else(|| {
             RawError::Format(FormatError::Cr2("Metadata not extracted".to_string()))
@@ -391,10 +418,12 @@ impl<R: Read + Seek> Cr2File<R> {
         if LjpegDecoder::read_frame(data)?.components.len() == 3 {
             return Err(RawError::Unsupported("CR2 sRaw or mRaw (YCbCr)".into()));
         }
+        // The JPEG frame has as many samples as the image.
+        let size = metadata.sensor_size;
+        check_budget(size.width(), size.height(), self.limits)?;
         let slices = Slices::from_ifd(raw_ifd)?;
         let mut pixels = LjpegDecoder::new().decode_samples(data)?;
 
-        let size = metadata.sensor_size;
         let width = slices.map_or(u64::from(size.width()), Slices::total_width);
         if width != u64::from(size.width())
             || pixels.len() as u64 != width * u64::from(size.height())
@@ -953,6 +982,26 @@ mod tests {
         };
         let result = open(build_cr2(&jpeg, narrow)).unwrap().decode_raw();
         assert!(matches!(result, Err(RawError::Format(FormatError::Cr2(_)))));
+    }
+
+    #[test]
+    fn decode_is_held_to_its_limits() {
+        let data = build_cr2(&encode_ljpeg(2, 8, &image(8 * 4)), |_| {});
+        let decode = |limits| {
+            let cr2 = open(data.clone()).unwrap();
+            cr2.with_limits(limits).decode_raw()
+        };
+        let limits = DecodeLimits::new();
+        assert!(decode(limits.with_max_pixels(32).with_max_image_bytes(64)).is_ok());
+        for limits in [
+            limits.with_max_pixels(31),
+            limits.with_max_width(7),
+            limits.with_max_height(3),
+            limits.with_max_image_bytes(63),
+        ] {
+            let error = decode(limits).unwrap_err();
+            assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+        }
     }
 
     #[test]

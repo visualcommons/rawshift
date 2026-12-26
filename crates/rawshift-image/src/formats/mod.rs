@@ -234,6 +234,10 @@ impl<R: Read + Seek> RawFile<R> {
     /// A DNG's images are decoded here, within the default [`DecodeLimits`]. To
     /// inspect one first or to set another budget, use `DngContainer` (with the
     /// `dng-decode` feature).
+    ///
+    /// The images of the other families are decoded later, within the same
+    /// default. To set another budget for an ARW, CR2, NEF, or RAF, call
+    /// `with_limits` on the file inside its variant.
     pub fn open(mut reader: R) -> RawResult<Self> {
         let format = Self::detect_format(&mut reader)?;
         Self::parse_as(reader, format)

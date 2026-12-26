@@ -21,10 +21,12 @@ impl rawshift_image_core::FormatSniffer for Arw {
 
 #[cfg(feature = "decode")]
 impl rawshift_image_core::ImageDecoder for Arw {
-    type Options = ();
+    type Options = gamut_core::DecodeLimits;
     type Output = rawshift_image_core::RawImage;
-    fn decode(data: &[u8], _: &()) -> rawshift_image_core::RawResult<Self::Output> {
-        ArwFile::parse(std::io::Cursor::new(data))?.decode_raw()
+    fn decode(data: &[u8], limits: &Self::Options) -> rawshift_image_core::RawResult<Self::Output> {
+        ArwFile::parse(std::io::Cursor::new(data))?
+            .with_limits(*limits)
+            .decode_raw()
     }
 }
 
