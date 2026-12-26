@@ -99,9 +99,9 @@ What is slower, and why:
   gamut-tiff. Its LZW decoder allocates memory for every code. For 8-bit files, most
   of the added time is widening the samples to 16 bits.
 - **WebP encoding** ([#131](https://github.com/visualcommons/rawshift/issues/131)).
-  gamut-webp 1.0 searches harder by default, and rawshift does not expose the
-  setting. Its lossless effort levels 1 to 6 wrote files of the same size for this
-  image, and level 1 took less than a sixth of the default's time.
+  gamut-webp 1.0 searches harder by default, and at `5dd94e0` rawshift used that
+  default. It has since moved to effort 0, so the WebP encoding rows here no longer
+  describe it: see [WebP effort](#webp-effort).
 - **Linear sRGB to sRGB** ([#133](https://github.com/visualcommons/rawshift/issues/133)).
   The conversion now runs a matrix in double precision for every pixel, on every
   core.
@@ -136,6 +136,65 @@ Three rounds with 12 threads, features `avif,arw`.
 
 `raw_image_creation/8000x6000` is left out: the allocator hands out untouched zero
 pages at that size, so it does not measure throughput.
+
+### WebP effort
+
+`WebpEncodeConfig::effort` is 0 by default in both modes. gamut-webp's own default is
+4. These measurements, on the same machine, are why.
+
+The input is the five camera files that `fixtures.json` pins, developed with the default
+`ProcessingOptions` and cut to 8 bits. A temporary program, not in the repository, called
+gamut-webp 1.0.0 directly in the `test` profile. SSIM is the mean over 8×8 blocks of
+luma, against the 8-bit input.
+
+**Lossy: does it encode?** Each whole photograph at qualities 75, 90, 95, and 100.
+"Fails" is the error `control partition exceeds the frame tag's 19-bit size field`.
+
+| Photograph | Megapixels | Effort 0 | Effort 1 | Efforts 2 and 3 | Effort 4 |
+|---|---:|---|---|---|---|
+| `iPhone_12_Pro` | 12 | encodes | encodes | encodes | encodes |
+| `ILCE-7M4_DSC06678` | 14 | encodes | encodes | encodes | encodes |
+| `ILCE-7M4_DSC06681` | 14 | encodes | encodes | encodes | encodes |
+| `_JIC7790` | 26 | encodes | encodes | fails at all four | fails at 95 |
+| `_JIC7792` | 26 | encodes | fails at all four | fails at all four | fails at 90, 95, and 100 |
+
+Efforts 5 and 6 were tried on the last two only, and failed at quality 95 on both. A
+6000×4000 frame of noise at quality 95 fails at every effort from 1 to 6. Only effort 0
+cannot fail this way, so only it can be the default.
+
+**Lossy: what does it cost?** Size in bytes and SSIM at quality 75:
+
+| Photograph | Effort 0 | Effort 1 | Effort 4 | Effort 0 over 4 |
+|---|---:|---:|---:|---:|
+| `iPhone_12_Pro` | 1508352 (0.9703) | 1179364 (0.9706) | 867888 (0.9694) | 1.74 |
+| `ILCE-7M4_DSC06678` | 1847600 (0.9510) | 1469392 (0.9519) | 1087592 (0.9511) | 1.70 |
+| `ILCE-7M4_DSC06681` | 2049742 (0.9522) | 1609198 (0.9529) | 1207308 (0.9526) | 1.70 |
+| `_JIC7790` | 2798364 (0.9572) | 2390766 (0.9575) | 1836162 (0.9571) | 1.52 |
+| `_JIC7792` | 3382556 (0.9554) | fails | 2217446 (0.9551) | 1.53 |
+
+On one core, best of three, effort 0 took 0.94 s and effort 4 took 3.78 s for
+`ILCE-7M4_DSC06678`; for `_JIC7790` they took 1.93 s and 6.37 s. Before the upgrade,
+with gamut-webp 0.3.1, `_JIC7790` was 2065552 bytes at quality 75 and 7062502 at 95.
+At effort 0 it is 2798364 and 11749400. The quality curve changed between the
+versions, and the SSIM of the older files was not measured.
+
+**Lossless.** The central 1024×1024 pixels of `_JIC7790` on one core, best of three:
+
+| Effort | Time (ms) | Size (bytes) |
+|---:|---:|---:|
+| 0 | 341 | 1468324 |
+| 1 | 1076 | 1468324 |
+| 2 | 1972 | 1468316 |
+| 3 | 3756 | 1462244 |
+| 4 | 4813 | 1462244 |
+| 5 | 5757 | 1412810 |
+| 6 | 8243 | 1412810 |
+
+Over the central 2048×2048 pixels of all five photographs, effort 4 saved 0.3 to 0.6%
+over effort 0 and effort 6 saved 0.9 to 3.2%. Whole, `_JIC7790` took 7.4 s at effort 0
+and 22.7 s at effort 1, for the same size. The synthetic image of the tables above gains
+more: 605758 bytes in 348 ms at effort 0, against 566362 in 6805 ms at 4. Before the
+upgrade it took 211 ms.
 
 ### Demosaicing: the border colour fixes
 
