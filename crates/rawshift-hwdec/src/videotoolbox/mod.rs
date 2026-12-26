@@ -90,6 +90,9 @@ pub fn decoder(codec: HwCodec) -> Option<Box<dyn HwStillDecoder>> {
     let supported = match codec {
         HwCodec::Hevc => caps.hevc,
         HwCodec::Av1 => caps.av1,
+        // H.264 exists only on the sequence seam, which this backend does not
+        // implement. See `HwCodec`'s "Seams" documentation.
+        HwCodec::H264 => false,
     };
     if !supported {
         return None;

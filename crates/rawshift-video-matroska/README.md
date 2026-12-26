@@ -1,0 +1,30 @@
+# rawshift-video-matroska
+
+Matroska and WebM support for
+[rawshift](https://github.com/visualcommons/rawshift).
+
+Backed by [`symphonia-format-mkv`](https://crates.io/crates/symphonia-format-mkv)
+(MPL-2.0, pure Rust, no build script), which maps `V_MPEG4/ISO/AVC` and
+`V_MPEGH/ISO/HEVC` tracks and surfaces their `CodecPrivate` — the same `avcC`
+and `hvcC` records MP4 carries — as codec extra data.
+
+Random access points are read from the bitstream, for H.264, HEVC, AV1, and VP9,
+because the backend drops the container's keyframe mark. No symphonia type
+appears in the public API.
+
+A seek lands on the last random access point at or before the request. The file
+index does not name it reliably, so rawshift reads the packets before the request
+to find it, a few times over when keyframes are far apart.
+
+## Not covered
+
+Display rotation and colour. Matroska can state both, but the backend surfaces
+neither, so every track reports no rotation and unspecified colour. Decoded HEVC
+frames take their range and matrix from the bitstream where it states them.
+
+Keyframes of other video codecs, such as VP8. A seek on such a track lands on the
+last packet at or before the request, which need not be a keyframe.
+
+## License
+
+Licensed under [MPL-2.0](../../LICENSE).

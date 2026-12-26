@@ -23,6 +23,7 @@
 //! `slice_data()`) and the emulation-prevention-byte count VAAPI wants.
 
 use super::bits::{BitReader, OutOfScope, PResult, ParseError, Rbsp, rbsp_from_nal_payload};
+use crate::VideoSignal;
 #[cfg(hwdec_backend = "vaapi")]
 use crate::vaapi::sys;
 
@@ -174,8 +175,8 @@ pub struct Sps {
     pub num_long_term_ref_pics_sps: u32,
     pub sps_temporal_mvp_enabled: bool,
     pub strong_intra_smoothing_enabled: bool,
-    /// From VUI `video_full_range_flag`; `false` (limited) when absent.
-    pub video_full_range: bool,
+    /// The VUI `video_signal_type` fields, when present.
+    pub video_signal: Option<VideoSignal>,
 }
 
 impl Sps {
@@ -428,17 +429,17 @@ pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
     sps.sps_temporal_mvp_enabled = r.flag()?;
     sps.strong_intra_smoothing_enabled = r.flag()?;
 
-    // VUI: parsed only far enough to reach video_full_range_flag.
+    // VUI: parsed only as far as the video signal type.
     if r.flag()? {
-        sps.video_full_range = parse_vui_full_range(r)?;
+        sps.video_signal = parse_vui_video_signal(r)?;
     }
     // sps_extension_present_flag and beyond are irrelevant to decoding here.
 
     Ok(sps)
 }
 
-/// Parse `vui_parameters()` (H.265 §E.2.1) up to `video_full_range_flag`.
-fn parse_vui_full_range(r: &mut BitReader<'_>) -> PResult<bool> {
+/// Parse `vui_parameters()` (H.265 §E.2.1) up to `matrix_coeffs`.
+fn parse_vui_video_signal(r: &mut BitReader<'_>) -> PResult<Option<VideoSignal>> {
     if r.flag()? {
         // aspect_ratio_info_present_flag
         let idc = r.bits(8)?;
@@ -453,9 +454,19 @@ fn parse_vui_full_range(r: &mut BitReader<'_>) -> PResult<bool> {
     if r.flag()? {
         // video_signal_type_present_flag
         let _video_format = r.bits(3)?;
-        return r.flag(); // video_full_range_flag
+        let full_range = r.flag()?;
+        let mut matrix_coefficients = None;
+        if r.flag()? {
+            // colour_description_present_flag
+            r.skip(16)?; // colour_primaries + transfer_characteristics
+            matrix_coefficients = Some(r.bits(8)? as u8);
+        }
+        return Ok(Some(VideoSignal {
+            full_range,
+            matrix_coefficients,
+        }));
     }
-    Ok(false)
+    Ok(None)
 }
 
 // ── PPS ─────────────────────────────────────────────────────────────────────
@@ -1002,19 +1013,21 @@ pub fn build_slice_param(
     }
 }
 
+// A real SPS/PPS pair produced by x265 (via heif-enc) for a 64x64 8-bit
+// 4:2:0 full-range HEIC still picture — byte-identical to the parameter
+// sets in `test_data/standard/heic/test_64x64.heic`'s hvcC record
+// (extracted with `ffmpeg -i test_64x64.heic -c copy -f hevc`).
+#[cfg(test)]
+pub(crate) const SPS_64X64_X265: &[u8] = &[
+    0x42, 0x01, 0x01, 0x03, 0x70, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+    0x00, 0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0xea, 0x49, 0x29, 0xae, 0x6e, 0x02, 0x1a, 0x0c, 0x08,
+    0x00, 0x00, 0x03, 0x00, 0xc8, 0x00, 0x00, 0x03, 0x00, 0x08, 0x40,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // A real SPS/PPS pair produced by x265 (via heif-enc) for a 64x64 8-bit
-    // 4:2:0 full-range HEIC still picture — byte-identical to the parameter
-    // sets in `test_data/standard/heic/test_64x64.heic`'s hvcC record
-    // (extracted with `ffmpeg -i test_64x64.heic -c copy -f hevc`).
-    const SPS_64X64_X265: &[u8] = &[
-        0x42, 0x01, 0x01, 0x03, 0x70, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
-        0x03, 0x00, 0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0xea, 0x49, 0x29, 0xae, 0x6e, 0x02, 0x1a,
-        0x0c, 0x08, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x00, 0x00, 0x03, 0x00, 0x08, 0x40,
-    ];
     const PPS_64X64_X265: &[u8] = &[0x44, 0x01, 0xc1, 0x72, 0xb0, 0x22, 0x40];
 
     #[test]
@@ -1053,10 +1066,33 @@ mod tests {
         assert_eq!(sps.chroma_format_idc, 1);
         assert_eq!(sps.bit_depth_luma, 8);
         assert_eq!(sps.bit_depth_chroma, 8);
-        assert!(sps.video_full_range, "heif-enc marks full range");
+        assert_eq!(
+            sps.video_signal.map(|signal| signal.full_range),
+            Some(true),
+            "heif-enc marks full range"
+        );
         assert_eq!(sps.cropped_size(), (64, 64));
         assert_eq!(sps.num_short_term_ref_pic_sets, 0);
         assert!(!sps.scaling_list_enabled);
+    }
+
+    #[test]
+    fn vui_video_signal_is_read_only_where_the_stream_states_it() {
+        let read = |bytes: &[u8]| parse_vui_video_signal(&mut BitReader::new(bytes));
+        let signal = |full_range, matrix_coefficients| {
+            Ok(Some(VideoSignal {
+                full_range,
+                matrix_coefficients,
+            }))
+        };
+        // No aspect ratio, no overscan, then video_signal_type_present_flag,
+        // video_format 5, the range, and colour_description_present_flag.
+        assert_eq!(read(&[0b0011_0100]), signal(false, None));
+        assert_eq!(read(&[0b0011_0110]), signal(true, None));
+        assert_eq!(read(&[0b0000_0000]), Ok(None));
+        assert_eq!(read(&[0b0011_0101, 9, 16, 9]), signal(false, Some(9)));
+        assert_eq!(read(&[0b0011_0111, 1, 1, 1]), signal(true, Some(1)));
+        assert!(read(&[0b0011_0101, 9]).is_err(), "cut short");
     }
 
     /// A minimal SPS: 64x48, with the given chroma format, bit depths, and
