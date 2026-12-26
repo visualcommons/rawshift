@@ -15,25 +15,19 @@
 //! - Mode 5: Ra + (Rb - Rc) / 2
 //! - Mode 6: Rb + (Ra - Rc) / 2
 //! - Mode 7: (Ra + Rb) / 2
+#![forbid(unsafe_code)]
 
 pub mod bit_pump;
 
 use rawshift_image_core::{FormatError, RawError, RawResult};
 
 /// JPEG Markers
-#[allow(dead_code)]
 mod markers {
-    pub const SOI: u16 = 0xFFD8; // Start of Image
     pub const EOI: u16 = 0xFFD9; // End of Image
     pub const SOF3: u16 = 0xFFC3; // Lossless, Huffman
     pub const DHT: u16 = 0xFFC4; // Define Huffman Table
     pub const SOS: u16 = 0xFFDA; // Start of Scan
     pub const DRI: u16 = 0xFFDD; // Define Restart Interval
-    pub const RST0: u16 = 0xFFD0; // Restart marker 0
-    pub const RST7: u16 = 0xFFD7; // Restart marker 7
-    pub const APP0: u16 = 0xFFE0; // Application marker 0
-    pub const APP15: u16 = 0xFFEF; // Application marker 15
-    pub const COM: u16 = 0xFFFE; // Comment
 }
 
 fn malformed(message: impl Into<String>) -> RawError {
@@ -59,7 +53,6 @@ fn check_scan_length(scan: &[u8], width: u64, height: u64) -> RawResult<()> {
 }
 
 /// Component information from SOF marker
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct Component {
     pub id: u8,
@@ -197,14 +190,12 @@ pub struct LjpegDecoder {
 /// Builder for [`LjpegDecoder`].
 ///
 /// Provides a fluent API for constructing an LJPEG decoder.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Default)]
 pub struct LjpegDecoderBuilder {
     width: Option<u32>,
     height: Option<u32>,
 }
 
-#[allow(dead_code)]
 impl LjpegDecoderBuilder {
     /// Create a new builder with default settings.
     pub fn new() -> Self {
@@ -260,7 +251,6 @@ impl LjpegDecoder {
     }
 
     /// Create a builder for configuring a new decoder.
-    #[allow(dead_code)]
     pub fn builder() -> LjpegDecoderBuilder {
         LjpegDecoderBuilder::new()
     }
@@ -272,7 +262,6 @@ impl LjpegDecoder {
     }
 
     /// Get the frame information (parsed from JPEG header).
-    #[allow(dead_code)]
     pub fn frame_info(&self) -> &FrameInfo {
         &self.frame
     }

@@ -10,7 +10,13 @@
 
 use std::path::Path;
 
-#[cfg(any_standard_encode)]
+#[cfg(any(
+    feature = "png-encode",
+    feature = "jpeg-encode",
+    feature = "webp-encode",
+    feature = "avif-encode",
+    feature = "jxl-encode"
+))]
 use crate::core::BitDepth;
 use crate::core::RgbImage;
 use crate::core::metadata::{C2paSlot, ImageMetadata};
@@ -51,9 +57,9 @@ pub struct EncodedImage {
     pub c2pa: Option<C2paSlot>,
 }
 
-#[cfg(any_standard_encode)]
+/// For the formats that have no C2PA support.
+#[cfg(any(feature = "jpeg-encode", feature = "jxl-encode"))]
 impl EncodedImage {
-    #[allow(dead_code)] // unused without a format that has no C2PA support
     fn without_slot(data: Vec<u8>) -> Self {
         Self { data, c2pa: None }
     }
@@ -158,8 +164,13 @@ fn check_c2pa_reserve(encode_options: &EncodeOptions) -> RawResult<()> {
 // ── Sample packing helpers ────────────────────────────────────────────────────
 
 /// Pack 16-bit RGB samples down to 8 bits each (the high byte of each sample).
-#[cfg(any_standard_encode)]
-#[allow(dead_code)] // unused when only `dng-encode` is enabled
+#[cfg(any(
+    feature = "png-encode",
+    feature = "jpeg-encode",
+    feature = "webp-encode",
+    feature = "avif-encode",
+    feature = "jxl-encode"
+))]
 fn pack_rgb8(image: &RgbImage) -> Vec<u8> {
     image.data().iter().map(|&p| (p >> 8) as u8).collect()
 }
@@ -169,8 +180,7 @@ fn pack_rgb8(image: &RgbImage) -> Vec<u8> {
 /// `Eight` and `Sixteen` are both accepted (`Sixteen`, the default, is
 /// down-converted); `Ten` and `Twelve` yield
 /// [`EncodeError::UnsupportedBitDepth`].
-#[cfg(any_standard_encode)]
-#[allow(dead_code)] // unused when only `dng-encode` is enabled
+#[cfg(any(feature = "jpeg-encode", feature = "webp-encode"))]
 fn check_8bit_backend(bit_depth: BitDepth, format: &'static str) -> Result<(), EncodeError> {
     match bit_depth {
         BitDepth::Eight | BitDepth::Sixteen => Ok(()),
