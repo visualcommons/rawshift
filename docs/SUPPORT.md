@@ -46,7 +46,9 @@ The API set is fixed:
 returns `None` and `available_codecs()` never lists it, because no rawshift
 still-image format uses H.264 and shipping an untested path would be dishonest.
 Conversely AV1 exists only on the still seam today; AV1 video sequences are a
-post-v1 follow-up over the same backend.
+post-v1 follow-up over the same backend. Only VAAPI implements the sequence seam
+so far: on VideoToolbox and MediaCodec builds `video_decoder()` returns
+`HwDecodeError::Unavailable`, and `available_video_codecs()` is empty.
 
 **Progressive frames only.** The sequence seam rejects H.264 `field_pic_flag = 1`
 (PAFF / interlaced field coding) with a clear error. Every camera-origin source
