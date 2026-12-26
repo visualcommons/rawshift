@@ -140,7 +140,20 @@ pages at that size, so it does not measure throughput.
 ### Demosaicing: the border colour fixes
 
 #128 corrected the border pixels of `Bilinear` (`98c9256` to `c02452f`), and #129
-those of AMaZE, LMMSE, and RCD (`c02452f` to `5dd94e0`). Five rounds on one core:
+those of AMaZE, LMMSE, and RCD (`c02452f` to `5dd94e0`).
+
+The benchmark is `crates/rawshift-image/benches/demosaic.rs`. Its input is a
+synthetic 14-bit RGGB sensor image: a diagonal gradient from 0 to 8000, with a
+white level of 16383. The copies of the file at these three commits have no LMMSE or
+RCD, so copy the current one over them before building:
+
+```bash
+cargo bench -p rawshift-image --bench demosaic --no-run
+RAYON_NUM_THREADS=1 taskset -c 6 <benchmark binary> --bench \
+  --sample-size 10 --measurement-time 1 --warm-up-time 1 '[05]00x|000x'
+```
+
+Five rounds on one core:
 
 | Algorithm | Size | `98c9256` | `c02452f` | `5dd94e0` | Ratio across its fix |
 |---|---|---:|---:|---:|---:|
@@ -157,12 +170,22 @@ those of AMaZE, LMMSE, and RCD (`c02452f` to `5dd94e0`). Five rounds on one core
 | RCD | 1000×1000 | 21.9 | 20.5 | 19.9 | 0.96 (0.87–1.08) |
 | RCD | 2000×2000 | 113 | 114 | 114 | 1.00 (0.75–1.11) |
 
-- `Bilinear` became 6 to 10% slower on one core, which is about the size of the
-  noise. With 12 threads, 4 megapixels took 6.9 ms before the fix and 6.7 ms after
-  it. This is the price of a correct border, and nothing was changed for it.
-- AMaZE, LMMSE, and RCD show no slowdown above the noise on one core. Four rounds
-  with 12 threads were too noisy to tell: their ratios across the fix ranged from
-  0.8 to 1.7.
+The LMMSE and RCD rows were timed before those two were added to the benchmark, and
+the code that timed them was not kept. A second set of five rounds therefore ran the
+benchmark above at all three commits. The host was busier, and ratios within a round
+ranged from 0.45 to 2.06, so the table keeps the first set. The fastest round of the
+second set is within 15% of the table for every algorithm, size, and commit except
+AMaZE at 2000×2000, which was 9 to 16% faster.
+
+- `Bilinear` became slower on one core: 6 to 10% in the table, and 15 to 19% between
+  the fastest rounds of the second set. Both are inside the noise of single rounds,
+  but they agree in direction at every size. With 12 threads, 4 megapixels took
+  6.9 ms before the fix and 6.7 ms after it. This is the price of a correct border,
+  and nothing was changed for it.
+- AMaZE, LMMSE, and RCD show no slowdown above the noise on one core. Between the
+  fastest rounds of the second set they changed by -4 to +4%. With 12 threads both
+  sets were too noisy to tell: the ratios across the fix ranged from 0.8 to 1.7 in
+  the first and from 0.5 to 1.7 in the second.
 
 ### Not measured
 
