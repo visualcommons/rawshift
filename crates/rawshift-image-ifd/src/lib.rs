@@ -22,6 +22,7 @@
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 
+use gamut_core::DecodeLimits;
 use gamut_ifd::{ByteOrder, Ifd, IfdReader, Value, Variant};
 
 use rawshift_core::Dimensions;
@@ -293,6 +294,29 @@ pub fn dimensions(ifd: &Ifd) -> RawResult<Dimensions> {
     let (width, height) = (side(tags::IMAGE_WIDTH)?, side(tags::IMAGE_LENGTH)?);
     Dimensions::new(width, height)
         .map_err(|_| RawError::Parse(ParseError::InvalidDimensions { width, height }))
+}
+
+/// Refuses `width` x `height` 16-bit samples past `limits`. `context` names what
+/// was being decoded.
+///
+/// # Errors
+/// [`RawError::LimitExceeded`] past any of the limits.
+pub fn check_budget(
+    context: &'static str,
+    width: u32,
+    height: u32,
+    limits: DecodeLimits,
+) -> RawResult<()> {
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(2);
+    if limits.admits_dimensions(width, height) && limits.admits_bytes(bytes) {
+        return Ok(());
+    }
+    Err(RawError::LimitExceeded {
+        context,
+        reason: format!("{width}x{height} is past the budget"),
+    })
 }
 
 /// Borrows `len` bytes at `offset` of `data`, or reports the out-of-bounds
@@ -621,6 +645,27 @@ mod tests {
         assert_eq!(clean_ascii("SONY\0\0"), "SONY");
         assert_eq!(clean_ascii("  ILCE-6700 \0"), "ILCE-6700");
         assert_eq!(clean_ascii("plain"), "plain");
+    }
+
+    #[test]
+    fn budget_counts_two_bytes_a_sample() {
+        let limits = DecodeLimits::new()
+            .with_max_width(u32::MAX)
+            .with_max_height(u32::MAX)
+            .with_max_pixels(u64::MAX);
+        let check = |width, height, bytes| {
+            check_budget("test", width, height, limits.with_max_image_bytes(bytes))
+        };
+        assert!(check(4, 2, 16).is_ok());
+        for result in [check(4, 2, 15), check(u32::MAX, u32::MAX, usize::MAX - 1)] {
+            assert!(matches!(
+                result,
+                Err(RawError::LimitExceeded {
+                    context: "test",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]

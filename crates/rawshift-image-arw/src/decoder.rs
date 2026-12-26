@@ -126,21 +126,6 @@ fn lens_correction(raw_ifd: &Ifd) -> SonyLensCorrection {
     }
 }
 
-/// Refuses a `part`, the image or one tile, of `width` x `height` 16-bit samples
-/// past `limits`.
-fn check_budget(part: &str, width: u32, height: u32, limits: DecodeLimits) -> RawResult<()> {
-    let bytes = u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(2);
-    if limits.admits_dimensions(width, height) && limits.admits_bytes(bytes) {
-        return Ok(());
-    }
-    Err(RawError::LimitExceeded {
-        context: "ARW decode",
-        reason: format!("{part} of {width}x{height} is past the budget"),
-    })
-}
-
 /// Decodes the lossless JPEG tiles of an image of `size`.
 fn decode_tiles(data: &[u8], metadata: &ArwMetadata, limits: DecodeLimits) -> RawResult<Vec<u16>> {
     let width = metadata.sensor_size.width() as usize;
@@ -160,7 +145,12 @@ fn decode_tiles(data: &[u8], metadata: &ArwMetadata, limits: DecodeLimits) -> Ra
     }
 
     // A tile can be larger than the image, and is decoded whole.
-    check_budget("tile", metadata.tile_width, metadata.tile_height, limits)?;
+    ifd::check_budget(
+        "ARW tile decode",
+        metadata.tile_width,
+        metadata.tile_height,
+        limits,
+    )?;
 
     let mut output = vec![0u16; width * height];
     for (index, (&offset, &size)) in offsets.iter().zip(sizes).enumerate() {
@@ -767,7 +757,7 @@ impl<R: Read + Seek> ArwFile<R> {
                     size.height()
                 ))
             })?;
-        check_budget("image", size.width(), size.height(), self.limits)?;
+        ifd::check_budget("ARW decode", size.width(), size.height(), self.limits)?;
 
         let output = match storage {
             Storage::LosslessJpeg

@@ -430,15 +430,8 @@ impl<R: Read + Seek> RafFile<R> {
         )?;
         let samples = self.unpacked_samples(metadata.sensor_size, bytes)?;
 
-        let (width, height) = (metadata.sensor_size.width(), metadata.sensor_size.height());
-        if !self.limits.admits_dimensions(width, height)
-            || !self.limits.admits_bytes(samples.len() as u64)
-        {
-            return Err(RawError::LimitExceeded {
-                context: "RAF decode",
-                reason: format!("{width}x{height} is past the budget"),
-            });
-        }
+        let size = metadata.sensor_size;
+        ifd::check_budget("RAF decode", size.width(), size.height(), self.limits)?;
 
         let sample = match self.order {
             ByteOrder::LittleEndian => u16::from_le_bytes,

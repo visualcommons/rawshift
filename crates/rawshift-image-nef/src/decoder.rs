@@ -302,7 +302,7 @@ impl<R: Read + Seek> NefFile<R> {
         })?;
         check_unpacked(metadata)?;
         let size = metadata.sensor_size;
-        check_budget(size.width(), size.height(), self.limits)?;
+        ifd::check_budget("NEF decode", size.width(), size.height(), self.limits)?;
 
         let bytes = ifd::read_range(
             &self.data,
@@ -342,20 +342,6 @@ fn contiguous(offsets: &[u64], counts: &[u64]) -> Option<(u64, u64)> {
         end = end.checked_add(count)?;
     }
     Some((start, end - start))
-}
-
-/// Refuses an image of `width` x `height` 16-bit samples past `limits`.
-fn check_budget(width: u32, height: u32, limits: DecodeLimits) -> RawResult<()> {
-    let bytes = u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(2);
-    if limits.admits_dimensions(width, height) && limits.admits_bytes(bytes) {
-        return Ok(());
-    }
-    Err(RawError::LimitExceeded {
-        context: "NEF decode",
-        reason: format!("{width}x{height} is past the budget"),
-    })
 }
 
 /// Checks that the sensor data holds one sample per 16-bit word, and names the

@@ -116,20 +116,6 @@ impl Slices {
     }
 }
 
-/// Refuses an image of `width` x `height` 16-bit samples past `limits`.
-fn check_budget(width: u32, height: u32, limits: DecodeLimits) -> RawResult<()> {
-    let bytes = u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(2);
-    if limits.admits_dimensions(width, height) && limits.admits_bytes(bytes) {
-        return Ok(());
-    }
-    Err(RawError::LimitExceeded {
-        context: "CR2 decode",
-        reason: format!("{width}x{height} is past the budget"),
-    })
-}
-
 /// Refuses an `ifd` that states another compression than JPEG.
 fn check_compression(ifd: &Ifd) -> RawResult<()> {
     match ifd::first_u32(ifd, tags::COMPRESSION) {
@@ -420,7 +406,7 @@ impl<R: Read + Seek> Cr2File<R> {
         }
         // The JPEG frame has as many samples as the image.
         let size = metadata.sensor_size;
-        check_budget(size.width(), size.height(), self.limits)?;
+        ifd::check_budget("CR2 decode", size.width(), size.height(), self.limits)?;
         let slices = Slices::from_ifd(raw_ifd)?;
         let mut pixels = LjpegDecoder::new().decode_samples(data)?;
 

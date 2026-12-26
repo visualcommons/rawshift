@@ -1375,6 +1375,7 @@ dependencies = [
 name = "rawshift-image-ifd"
 version = "0.1.1"
 dependencies = [
+ "gamut-core",
  "gamut-ifd",
  "rawshift-core",
  "rawshift-image-core",
