@@ -10,6 +10,7 @@ description = "Metadata adapters shared by rawshift image format crates"
 documentation = "https://docs.rs/rawshift-image-metadata"
 keywords = ["image", "exif", "icc", "xmp"]
 categories = ["multimedia::images"]
+readme = "README.md"
 
 [dependencies]
 rawshift-core = { workspace = true }

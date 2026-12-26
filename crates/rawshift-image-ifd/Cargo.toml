@@ -10,6 +10,7 @@ description = "Shared IFD helpers for rawshift RAW format crates"
 documentation = "https://docs.rs/rawshift-image-ifd"
 keywords = ["raw", "image", "ifd", "tiff"]
 categories = ["multimedia::images", "parser-implementations"]
+readme = "README.md"
 
 [dependencies]
 rawshift-core = { workspace = true }

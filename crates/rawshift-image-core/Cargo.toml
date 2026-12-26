@@ -10,6 +10,7 @@ description = "Shared contracts and image types for rawshift format crates"
 documentation = "https://docs.rs/rawshift-image-core"
 keywords = ["raw", "image", "codec", "metadata"]
 categories = ["multimedia::images"]
+readme = "README.md"
 
 [dependencies]
 rawshift-core = { workspace = true }

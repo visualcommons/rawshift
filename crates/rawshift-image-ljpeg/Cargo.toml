@@ -10,6 +10,7 @@ description = "Lossless JPEG decode support for rawshift RAW format crates"
 documentation = "https://docs.rs/rawshift-image-ljpeg"
 keywords = ["raw", "image", "jpeg", "lossless"]
 categories = ["multimedia::images", "compression"]
+readme = "README.md"
 
 [dependencies]
 rawshift-image-core = { workspace = true }

@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Canon CR2 decoding for rawshift"
+readme = "README.md"
 
 [dependencies]
 rawshift-image-core = { workspace = true, features = ["cr2-decode"] }
