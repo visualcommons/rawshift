@@ -574,18 +574,43 @@ mod tests {
     }
 
     #[test]
-    fn markesteijn_uses_default_pattern_when_xtrans_is_none() {
-        // When xtrans_pattern is None the algorithm must still succeed
-        // (falling back to XTransPattern::standard()).
+    fn missing_pattern_falls_back_to_a_real_layout() {
+        // A flat colour sampled through the X-T3's layout, with no pattern set.
+        let layout = [
+            b"GGRGGB", b"GGBGGR", b"BRGRBG", b"GGBGGR", b"GGRGGB", b"RBGBRG",
+        ];
+        let rgb = [1000u16, 2000, 3000];
         let size = Dimensions::new(12, 12).unwrap();
-        let active_area = Rect::new(Point::ORIGIN, size);
-        // xtrans_pattern deliberately absent — algorithm should fall back to standard()
-        let raw = RawImage::builder(size, active_area, 14, CfaPattern::Rggb)
+        let data = (0..144)
+            .map(|i| match layout[i / 12 % 6][i % 12 % 6] {
+                b'R' => rgb[0],
+                b'G' => rgb[1],
+                _ => rgb[2],
+            })
+            .collect();
+        let raw = RawImage::builder(size, Rect::new(Point::ORIGIN, size), 14, CfaPattern::Rggb)
             .white_level(16383)
-            .data(vec![2000u16; 12 * 12])
+            .data(data)
             .build();
-        let mut output = vec![0u16; 12 * 12 * 3];
-        assert!(Markesteijn.demosaic_into(&raw, &mut output).is_ok());
+        assert!(raw.xtrans_pattern().is_none());
+
+        let algorithms: [(&str, &dyn Demosaic); 3] = [
+            ("Markesteijn", &Markesteijn),
+            ("Markesteijn3Pass", &Markesteijn3Pass),
+            ("XTransFast", &XTransFast),
+        ];
+        for (name, algorithm) in algorithms {
+            let mut output = vec![0u16; 12 * 12 * 3];
+            algorithm.demosaic_into(&raw, &mut output).unwrap();
+            // Skip the outer two pixels, whose windows are cut off by the edge.
+            for y in 2..10 {
+                for x in 2..10 {
+                    let pixel = &output[(y * 12 + x) * 3..][..3];
+                    let close = pixel.iter().zip(rgb).all(|(&a, b)| a.abs_diff(b) <= 5);
+                    assert!(close, "{name} gives {pixel:?} at ({x},{y}), not {rgb:?}");
+                }
+            }
+        }
     }
 
     // ── Markesteijn3Pass tests ────────────────────────────────────────────────

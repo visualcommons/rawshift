@@ -216,16 +216,20 @@ pub struct XTransPattern {
 }
 
 impl XTransPattern {
-    /// Standard Fujifilm X-Trans I pattern (as used in RawTherapee/darktable).
+    /// The most common Fujifilm X-Trans layout, used by the X-T3 among others.
+    ///
+    /// Other bodies start the same tile at another row, or shift its transpose, so
+    /// prefer the layout a file states over this one. Source: the `CFA` elements in
+    /// [rawspeed's `cameras.xml`](https://github.com/darktable-org/rawspeed/blob/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/data/cameras.xml).
     pub fn standard() -> Self {
         Self {
             cells: [
-                [1, 2, 1, 1, 0, 1],
-                [0, 1, 0, 2, 1, 2],
-                [1, 2, 1, 1, 0, 1],
-                [1, 0, 1, 2, 1, 2],
-                [1, 2, 1, 1, 0, 1],
-                [0, 1, 0, 2, 1, 2],
+                [1, 1, 0, 1, 1, 2],
+                [1, 1, 2, 1, 1, 0],
+                [2, 0, 1, 0, 2, 1],
+                [1, 1, 2, 1, 1, 0],
+                [1, 1, 0, 1, 1, 2],
+                [0, 2, 1, 2, 0, 1],
             ],
         }
     }
@@ -618,6 +622,20 @@ mod tests {
 
         img.set_xtrans_pattern(Some(XTransPattern::standard()));
         assert!(img.xtrans_pattern().is_some());
+    }
+
+    #[test]
+    fn standard_xtrans_pattern_is_a_real_layout() {
+        let cells = XTransPattern::standard().cells;
+        let count = |color| cells.as_flattened().iter().filter(|&&c| c == color).count();
+        assert_eq!([count(0), count(1), count(2)], [8, 20, 8]);
+
+        // The X-T3's rows, as rawspeed writes them.
+        let rows = cells.map(|row| row.map(|c| ['R', 'G', 'B'][usize::from(c)]));
+        assert_eq!(
+            rows.map(String::from_iter),
+            ["GGRGGB", "GGBGGR", "BRGRBG", "GGBGGR", "GGRGGB", "RBGBRG"]
+        );
     }
 
     #[cfg(feature = "serde")]

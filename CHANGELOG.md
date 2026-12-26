@@ -401,6 +401,9 @@ hung off them:
 - **RAF** reads the sensor data block instead of the RAF directory, as
   little-endian unless the block says otherwise. The sensor size, black level, and
   X-Trans layout come from the file and not from the preview or the model name.
+- `XTransPattern::standard` returns a real X-Trans layout, with 8 red, 20 green, and
+  8 blue cells. It returned one that no sensor has, so an image without a pattern
+  came out of the X-Trans demosaicers in wrong colours.
 - **NEF** unpacked samples use the byte order of the file.
 - A lossless JPEG with a truncated header is an error and no longer a panic.
 - A lossless JPEG whose Huffman table holds a difference category above 16 is an
