@@ -30,7 +30,7 @@ fn bench_bilinear(c: &mut Criterion) {
     for &(w, h) in &[(100, 100), (500, 500), (1000, 1000), (2000, 2000)] {
         let raw = create_test_raw(w, h);
         group.bench_function(format!("{}x{}", w, h), |b| {
-            b.iter(|| Bilinear.demosaic(&raw));
+            b.iter(|| Bilinear.demosaic(&raw).unwrap());
         });
     }
 
@@ -43,7 +43,7 @@ fn bench_amaze(c: &mut Criterion) {
     for &(w, h) in &[(100, 100), (500, 500), (1000, 1000), (2000, 2000)] {
         let raw = create_test_raw(w, h);
         group.bench_function(format!("{}x{}", w, h), |b| {
-            b.iter(|| Amaze.demosaic(&raw));
+            b.iter(|| Amaze.demosaic(&raw).unwrap());
         });
     }
 

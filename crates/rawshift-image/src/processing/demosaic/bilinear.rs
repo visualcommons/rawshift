@@ -283,7 +283,7 @@ mod tests {
         // A uniform input should produce roughly uniform output
         let raw = create_test_raw(10, 10, CfaPattern::Rggb, 5000);
         let demosaic = Bilinear;
-        let rgb = demosaic.demosaic(&raw);
+        let rgb = demosaic.demosaic(&raw).unwrap();
 
         assert_eq!(rgb.width(), 10);
         assert_eq!(rgb.height(), 10);
@@ -320,7 +320,7 @@ mod tests {
 
         for pattern in patterns {
             let raw = create_test_raw(8, 8, pattern, 2000);
-            let rgb = Bilinear.demosaic(&raw);
+            let rgb = Bilinear.demosaic(&raw).unwrap();
 
             assert_eq!(rgb.width(), 8);
             assert_eq!(rgb.height(), 8);
@@ -342,7 +342,7 @@ mod tests {
     fn test_demosaic_rggb_pattern() {
         // Test that RGGB pattern is correctly interpreted
         let raw = create_bayer_2x2(CfaPattern::Rggb);
-        let rgb = Bilinear.demosaic(&raw);
+        let rgb = Bilinear.demosaic(&raw).unwrap();
 
         // For RGGB, position (0,0) is Red
         // The output should have interpolated values
@@ -374,7 +374,7 @@ mod tests {
                 .build()
         };
 
-        let rgb = Bilinear.demosaic(&raw);
+        let rgb = Bilinear.demosaic(&raw).unwrap();
 
         // Output dimensions should match active area
         assert_eq!(rgb.width(), 4);
@@ -410,7 +410,7 @@ mod tests {
 
         for pattern in patterns {
             let raw = create_test_raw(6, 6, pattern, 8000);
-            let rgb = Bilinear.demosaic(&raw);
+            let rgb = Bilinear.demosaic(&raw).unwrap();
 
             assert_eq!(rgb.width(), 6, "width for {:?}", pattern);
             assert_eq!(rgb.height(), 6, "height for {:?}", pattern);
@@ -439,7 +439,7 @@ mod tests {
                 .build()
         };
 
-        let rgb = Bilinear.demosaic(&raw);
+        let rgb = Bilinear.demosaic(&raw).unwrap();
 
         assert_eq!(
             rgb.width(),
@@ -483,7 +483,7 @@ mod tests {
             .data(data)
             .build();
 
-        let rgb = Bilinear.demosaic(&raw);
+        let rgb = Bilinear.demosaic(&raw).unwrap();
 
         // Check that the green channel (index 1) generally increases left to right
         // for a middle row. Allow for some non-monotonicity at edges.

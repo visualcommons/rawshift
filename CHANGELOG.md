@@ -404,6 +404,13 @@ hung off them:
 - `XTransPattern::standard` returns a real X-Trans layout, with 8 red, 20 green, and
   8 blue cells. It returned one that no sensor has, so an image without a pattern
   came out of the X-Trans demosaicers in wrong colours.
+- `DemosaicMethod::Auto` uses an X-Trans algorithm for an image with an X-Trans
+  pattern, where it always used AMaZE. An X-Trans algorithm refuses an image without
+  a pattern with the new `DemosaicError::MissingXTransPattern`; it assumed
+  `XTransPattern::standard`.
+- `Demosaic::demosaic` returns a `Result` (**breaking**) and no longer panics. RAW
+  processing and `CfaTransform::apply` report a failure as `ProcessingError::Demosaic`.
+  An active area that reaches past the sensor is such a failure, for every algorithm.
 - **NEF** unpacked samples use the byte order of the file.
 - A lossless JPEG with a truncated header is an error and no longer a panic.
 - A lossless JPEG whose Huffman table holds a difference category above 16 is an
