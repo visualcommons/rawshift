@@ -58,13 +58,11 @@ implementations — lives in the
 
 ### Video
 
-Video is **parked for v1** — rawshift v1 ships image only. No video code ships
-today, `rawshift-video` is unpublished (`publish = false`), and it is not a
-dependency of the `rawshift` facade, so there is no `video` feature to enable.
-The roadmap of formats (XAVC HS/S, Apple ProRes, HEVC, H.264) and the
-container-first implementation plan live in the
-[`rawshift-video` README](./crates/rawshift-video/README.md); the crate is
-re-added to the publish set and the facade when it has an implementation.
+With the `video` feature, rawshift reads the tracks, timeline, and metadata of
+MP4, M4V, QuickTime, Matroska, and WebM files on every target, and decodes HEVC
+keyframes where a VAAPI decoder is available. H.264, ProRes, and frames between
+keyframes do not decode yet, and there is no encoder. The full support table is in
+the [`rawshift-video` README](./crates/rawshift-video/README.md#support).
 
 ## Crates
 
@@ -72,11 +70,12 @@ rawshift is a Cargo workspace:
 
 | Crate            | Purpose                                                                                                          |
 | ---------------- | ---------------------------------------------------------------------------------------------------------------- |
-| [`rawshift`](./crates/rawshift)                       | Facade. Re-exports `rawshift-image` behind the coarse `image` feature. Most consumers depend on this.            |
+| [`rawshift`](./crates/rawshift)                       | Facade. Re-exports `rawshift-image` and `rawshift-video` behind the coarse `image` and `video` features. Most consumers depend on this. |
 | [`rawshift-image`](./crates/rawshift-image/README.md) | Still-image decoding, RAW processing, and encoding. Carries the full per-format feature system.                  |
 | `rawshift-image-*` format crates                     | Independently usable format leaves (`jpeg`, `png`, `dng`, `arw`, and others) behind shared `rawshift-image-core` contracts. |
 | `rawshift-image-{metadata,ifd,ljpeg}`                 | Focused support crates shared by format leaves; applications normally use them transitively.                    |
-| [`rawshift-video`](./crates/rawshift-video/README.md) | Video support — parked and unpublished for v1 (see [Video](#video)).                                             |
+| [`rawshift-video`](./crates/rawshift-video/README.md) | Video containers, tracks, timelines, metadata, and hardware frame decode (see [Video](#video)).                  |
+| `rawshift-video-{core,isobmff,matroska,symphonia,hwdec}` | Focused crates behind `rawshift-video`; applications normally use them transitively.                          |
 | [`rawshift-core`](./crates/rawshift-core/README.md)   | Shared types — geometry, codec descriptors, the metadata model. Charter is documented on the crate.              |
 
 ## Feature Flags
@@ -86,20 +85,19 @@ rawshift is a Cargo workspace:
 The `rawshift` facade deliberately exposes only coarse features:
 
 - `image` *(default)* — still-image support (`rawshift-image` with its own default formats).
+- `video` — video support (`rawshift-video` with every container and codec).
 - `serde` — `Serialize`/`Deserialize` for metadata and option types.
-- `hw`, `hw-videotoolbox`, `hw-vaapi`, `hw-mediacodec` — hardware still-frame
-  decode (required for HEIC; tried before software for AVIF) via `rawshift-hwdec`; `hw` picks the
+- `hw`, `hw-videotoolbox`, `hw-vaapi`, `hw-mediacodec` — hardware decode
+  (required for HEIC and video; tried before software for AVIF) via `rawshift-hwdec`; `hw` picks the
   native backend for the compile target, the `hw-*` flags pin one explicitly
   and fail the compile elsewhere (see [docs/SUPPORT.md](./docs/SUPPORT.md)).
-- `full` — every image format, `serde`, and `hw`.
-
-There is no `video` feature: video is parked for v1 (see [Video](#video)).
+- `full` — every image format, `video`, `serde`, and `hw`.
 
 The facade does **not** re-export per-format flags. Cargo cannot forward a child
 crate's features, so re-listing them would be duplicated, rot-prone state — and
 a build that wants only video should never have to reason about image flags. For
-fine-grained control over individual formats, depend on `rawshift-image`
-directly.
+fine-grained control over individual formats, depend on `rawshift-image` or
+`rawshift-video` directly.
 
 ### Per-crate feature systems
 
@@ -111,7 +109,8 @@ them here would duplicate state that drifts. See each crate's README:
   infrastructure; gamut is the backend, plus three retained implementation
   aliases for the permanent exceptions).
 - [`rawshift-video` feature flags](./crates/rawshift-video/README.md#feature-flags)
-  — mirrors the image tiers; currently gates no code (video is unimplemented).
+  — mirrors the image tiers: bundles, containers, codecs, directions, and
+  hardware backends.
 
 ## Official supported device list
 
@@ -121,7 +120,7 @@ them here would duplicate state that drifts. See each crate's README:
 
 > This list predates v0.2.0, which replaced most decoders. What v0.2.0 was tested on is in [docs/SUPPORT.md](./docs/SUPPORT.md#what-v020-was-tested-on); a revised list is [#88](https://github.com/visualcommons/rawshift/issues/88).
 
-> The **Image Formats** column lists formats with verified decode support. The **Video Formats** column lists formats produced by the device that are on the [video roadmap](#video) — these are not yet implemented or verified.
+> The **Image Formats** column lists formats with verified decode support. The **Video Formats** column lists formats produced by the device — none is verified on a file from the device, and only part of them decodes (see [Video](#video)).
 
 | Device                 | Image Formats   | Video Formats         | Notes |
 | ---------------------- | --------------- | --------------------- | ----- |

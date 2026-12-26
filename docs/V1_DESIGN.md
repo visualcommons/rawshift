@@ -3,8 +3,8 @@
 The finalized shape of rawshift v1: full dependence on
 [gamut](https://github.com/visualcommons/gamut) wherever it covers the ground,
 upstream-first for every gap (see the policy in [AGENTS.md](../AGENTS.md)),
-hardware codestream decode for HEVC/AV1, and no video. **v1 is the clean
-final state: 0.x source compatibility is a non-goal.**
+hardware codestream decode for HEVC/AV1, and video outside gamut's charter.
+**v1 is the clean final state: 0.x source compatibility is a non-goal.**
 
 gamut is consumed as versioned crates.io dependencies managed in the workspace
 `Cargo.toml` (see README "Updating gamut dependencies" for the procedure). For now a
@@ -13,21 +13,24 @@ gamut is consumed as versioned crates.io dependencies managed in the workspace
 ## Workspace layout
 
 ```
-rawshift/                      facade — features: image (default), serde, hw, hw-*, full
+rawshift/                      facade — features: image (default), video, serde, hw, hw-*, full
 ├── crates/rawshift-core       #![forbid(unsafe_code)]; deps: gamut-core, gamut-color, serde(opt)
 ├── crates/rawshift-image-core shared image/error/capability contracts
 ├── crates/rawshift-image      compatibility aggregator plus processing, transforms, and camera data
 ├── crates/rawshift-image-*    one publishable leaf per format (ARW through WebP)
 ├── crates/rawshift-image-{metadata,ifd,ljpeg}
 │                              focused support shared by the format leaves
-├── crates/rawshift-hwdec      all platform FFI; hardware still-frame decode of HEVC + AV1
-│                              (VideoToolbox / libva / NDK MediaCodec)
-└── crates/rawshift-video      parked placeholder — excluded from publish set + facade
+├── crates/rawshift-hwdec      all platform FFI; hardware decode of HEVC + AV1 stills and of
+│                              HEVC + H.264 sequences (VideoToolbox / libva / NDK MediaCodec)
+├── crates/rawshift-video      video aggregator: open, tracks, metadata, frames
+└── crates/rawshift-video-{core,isobmff,matroska,symphonia,hwdec}
+                               shared video types, one leaf per container family, the internal
+                               symphonia bridge, and the rawshift-hwdec adapter
 ```
 
 ## rawshift-core
 
-Charter: only types needed by both image and (future) video.
+Charter: only types needed by both image and video.
 Modules: `image` (geometry and sensor types), `color`, `codec`, `metadata`.
 
 | Type | v1 disposition |
@@ -164,7 +167,7 @@ gamut metadata stack hang off.
 ## Hardware decode (rawshift-hwdec)
 
 ```rust
-pub enum HwCodec  { Hevc, Av1 }
+pub enum HwCodec  { Hevc, Av1, H264 /* sequences only */ }
 pub enum HwBackend { VideoToolbox, Vaapi, MediaCodec }
 pub enum CodecConfig<'a> { Hvcc(&'a [u8]), Av1c(&'a [u8]) } // variant implies the codec
 pub struct StillDecodeRequest<'a> { config: CodecConfig<'a>,
@@ -176,6 +179,12 @@ pub trait HwStillDecoder: Send { fn decode_still(&mut self, req: &StillDecodeReq
 pub fn decoder(codec: HwCodec) -> Option<Box<dyn HwStillDecoder>>;
 pub fn backend() -> Option<HwBackend>;
 pub fn available_codecs() -> &'static [HwCodec];
+
+// Coded video sequences, for rawshift-video.
+pub enum VideoConfig<'a> { Avcc(&'a [u8]), Hvcc(&'a [u8]) } // variant implies the codec
+pub trait HwVideoDecoder: Send { /* send_packet / receive_frame / flush / reset */ }
+pub fn video_decoder(config: VideoConfig<'_>) -> Result<Box<dyn HwVideoDecoder>, HwDecodeError>;
+pub fn available_video_codecs() -> &'static [HwCodec];
 ```
 
 - HEIC: gamut-heic parses the container → hwdec

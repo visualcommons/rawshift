@@ -54,10 +54,10 @@ publishes to crates.io, tags the commit, and creates a GitHub release.
 
 ### Model
 
-- **One version, in lockstep.** The workspace has 25 publishable crates: the `rawshift`
-  facade, `rawshift-core`, `rawshift-hwdec`, `rawshift-image`, and 21 `rawshift-image-*`
-  crates. They share one version through `version.workspace = true` and are released
-  together. `rawshift-video` is parked (`publish = false`) and never released.
+- **One version, in lockstep.** The workspace has 31 publishable crates: the `rawshift`
+  facade, `rawshift-core`, `rawshift-hwdec`, `rawshift-image`, 21 `rawshift-image-*`
+  crates, `rawshift-video`, and 5 `rawshift-video-*` crates. They share one version
+  through `version.workspace = true` and are released together.
 - **One changelog.** A single root [`CHANGELOG.md`](CHANGELOG.md) aggregates every crate's
   changes. The facade owns it through `changelog_include` in
   [`release-plz.toml`](release-plz.toml), so a new crate must be added to that list.
@@ -96,7 +96,7 @@ the new version.
 
 The Package job runs `cargo publish --workspace --dry-run`: it packages every crate and
 builds each one from its package. The release job therefore publishes without building again
-(`publish_no_verify`). That keeps 25 publishes inside the 30-minute life of the one
+(`publish_no_verify`). That keeps 31 publishes inside the 30-minute life of the one
 trusted-publishing token they share.
 
 ### Pre-release hardware verification

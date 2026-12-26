@@ -149,17 +149,22 @@ run = [
   "cargo build -p rawshift-image",
 ]
 
-# `rawshift-video` is parked and unpublished for v1. Its tree must stay free of
-# image crates (the contract the image/video split exists to guarantee), and the
-# facade must not depend on it.
+# `full`, never `--all-features`, for the reason given at `lint`. Four contracts:
+# - Video shares only rawshift-core and rawshift-hwdec with image, and pulls in none
+#   of the image codec stack, which is what the image/video split guarantees.
+# - No backend type appears in a public signature, so swapping a backend is not a
+#   breaking change.
+# - The facade exposes video, and still builds without it.
+# - Containers and metadata build with no decoder, as on every backend-less target.
 [tasks."build:video"]
-description = "Build the parked video crate and assert the image/video split"
+description = "Build the video crates and assert the image/video split"
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
-cargo build -p rawshift-video --all-features
+cargo build -p rawshift-video --features full
+cargo build -p rawshift-video --no-default-features --features mp4,mkv
 
-tree=$(cargo tree -p rawshift-video --all-features --prefix none --no-dedupe)
+tree=$(cargo tree -p rawshift-video --features full --prefix none --no-dedupe)
 echo "$tree"
 if grep -qiE 'rawshift-image|zune-|libheif|libwebp|img-parts|little_exif|resvg|ravif|jxl-oxide|^image ' <<<"$tree"; then
   echo "::error::video build pulled in image crates"
@@ -167,12 +172,27 @@ if grep -qiE 'rawshift-image|zune-|libheif|libwebp|img-parts|little_exif|resvg|r
 fi
 echo "OK: video build is free of image crates"
 
-tree=$(cargo tree -p rawshift --all-features --prefix none --no-dedupe)
-if grep -q 'rawshift-video' <<<"$tree"; then
-  echo "::error::rawshift facade depends on the parked rawshift-video crate"
+if grep -rnE --include='*.rs' \
+  '^[[:space:]]*pub (fn|struct|enum|trait|type|const)[^;{]*(symphonia_[a-z_]*|mp4_atom|rawshift_hwdec)::' \
+  crates/rawshift-video/src crates/rawshift-video-core/src \
+  crates/rawshift-video-isobmff/src crates/rawshift-video-matroska/src \
+  crates/rawshift-video-hwdec/src; then
+  echo "::error::a backend type appears in a public signature"
   exit 1
 fi
-echo "OK: facade is free of rawshift-video"
+echo "OK: no backend type in a public signature"
+
+tree=$(cargo tree -p rawshift --features video --prefix none --no-dedupe)
+if ! grep -q 'rawshift-video' <<<"$tree"; then
+  echo "::error::the facade's video feature does not pull in rawshift-video"
+  exit 1
+fi
+tree=$(cargo tree -p rawshift --no-default-features --features image --prefix none --no-dedupe)
+if grep -q 'rawshift-video' <<<"$tree"; then
+  echo "::error::an image-only facade build pulled in rawshift-video"
+  exit 1
+fi
+echo "OK: video is behind its own facade feature"
 """
 
 # CI runs this on every tier-1 target with a native runner. It keeps cmake's

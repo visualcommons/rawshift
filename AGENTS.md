@@ -48,6 +48,44 @@ one pinned gamut `master` commit. Until that block is removed:
   that only updates the version requirements and lockfile, a full test +
   benchmark run, and a CHANGELOG.md note for any behavioral change.
 
+### Video is outside gamut's charter
+
+The policy above governs **image** work. It does not apply to video, because
+gamut has declared video permanently out of scope. From gamut's README:
+
+> **gamut is image-first.** Even where a format's codec (AV1, AV2, VVC, HEVC)
+> is fundamentally a video codec, gamut implements only the intra-frame,
+> still-image subset those formats use — no inter-frame prediction, no motion
+> compensation, no video sequences. […] gamut will not grow video primitives.
+
+`gamut-isobmff` says the same at the container level: *"Image sequences/tracks
+and item protection are out of scope."* It parses the HEIF still-image item
+model (`meta`/`iloc`/`iinf`/`iprp`), not the movie model (`moov`/`trak`/`stbl`),
+so it cannot back MP4/MOV video however much the two formats share a box
+grammar.
+
+Consequently, for `rawshift-video` and the `rawshift-video-*` crates:
+
+- Do **not** open gamut issues for video containers, video codecs, or
+  multi-frame primitives. They will be declined as out of charter, and
+  `blocked-upstream` is the wrong label for them.
+- Third-party dependencies are permitted where a mature library exists —
+  judged by the `PRINCIPLES.md` rule ("reinvent the wheel only when
+  necessary"), not by the upstream-first rule. Current choices:
+  `mp4-atom` (MIT) and `symphonia-format-mkv` (MPL-2.0) for demuxing, both pure
+  Rust with no build script.
+- Video **decode** stays in `rawshift-hwdec`. `docs/SUPPORT.md` fixes the
+  reasons: software HEVC is ruled out by the patent posture, and linking or
+  bundling FFmpeg/libav is ruled out on license and portability grounds (see
+  "Excluded" there).
+- Everything else in this file still applies to video: no git dependencies,
+  the fixed target list, the MSRV rule, and a CHANGELOG note for behavioral
+  change.
+
+Image work is unaffected — gamut remains the upstream home for image
+primitives, color, metadata, still-image container parsing, and codecs, and the
+upstream-first sequence above is still mandatory there.
+
 ## Proprietary Format References
 
 Findings about undocumented RAW formats live in `references/<family>/README.md`;

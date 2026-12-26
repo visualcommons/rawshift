@@ -141,8 +141,8 @@ jobs:
           install: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # Also asserts that the video tree has no image crates, and that the facade
-      # does not depend on the parked crate.
+      # Also asserts that the video tree has no image crates, that no backend type is
+      # public, and that the facade keeps video behind its own feature.
       - run: mise run build:video
 
   # ── Compile boundaries (issue #34) ──────────────────────────────────────────

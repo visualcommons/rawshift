@@ -10,12 +10,12 @@
 #
 # Publish order is dependency order, which cargo resolves on its own:
 #
-#   rawshift-core -> rawshift-hwdec -> rawshift-image-core -> the format
-#   crates (rawshift-image-{ifd,ljpeg,metadata,arw,…}) -> rawshift-image
-#   -> rawshift
-#
-# `rawshift-video` is parked and unpublished for v1 (`publish = false`) and so
-# is absent from that order.
+#   rawshift-core -> rawshift-hwdec
+#     -> rawshift-image-core -> the image format crates
+#        (rawshift-image-{ifd,ljpeg,metadata,arw,…}) -> rawshift-image
+#     -> rawshift-video-core -> rawshift-video-{symphonia,isobmff,matroska,hwdec}
+#        -> rawshift-video
+#     -> rawshift
 
 [workspace]
 # Publish only when the pushed commit came from a merged release PR. The default
@@ -26,7 +26,7 @@ release_always = false
 pr_branch_prefix = "release-plz-"
 # Don't build each crate again while publishing it. CI's `package` job
 # (`mise run check:publish`) builds every crate from its package, on master and on
-# the release PR, and all 25 publishes share one trusted-publishing token that
+# the release PR, and all 31 publishes share one trusted-publishing token that
 # crates.io expires after 30 minutes.
 publish_no_verify = true
 # The lockstep defaults, applied to *every* member so a newly added crate is
@@ -66,6 +66,12 @@ changelog_include = [
     "rawshift-image-svg",
     "rawshift-image-tiff",
     "rawshift-image-webp",
+    "rawshift-video",
+    "rawshift-video-core",
+    "rawshift-video-hwdec",
+    "rawshift-video-isobmff",
+    "rawshift-video-matroska",
+    "rawshift-video-symphonia",
 ]
 changelog_update = true
 git_tag_enable = true
@@ -73,8 +79,3 @@ git_release_enable = true
 git_tag_name = "v{{ version }}"      # e.g. v0.1.0 (not rawshift-v0.1.0)
 git_release_name = "v{{ version }}"
 
-[[package]]
-name = "rawshift-video"
-# Parked for v1: the crate carries `publish = false`, so release-plz must not
-# try to release it either.
-publish = false
