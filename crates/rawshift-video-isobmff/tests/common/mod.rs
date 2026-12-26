@@ -44,8 +44,9 @@ pub fn clip(name: &str, args: &[&str]) -> Option<PathBuf> {
     // and share this cache; writing directly to `path` would make it exist —
     // and so look ready — while ffmpeg is still filling it, and the other
     // tests would open a half-written file.
-    let staging = path.with_extension(format!(
-        "tmp.{}.{}",
+    // The name keeps its extension, which ffmpeg picks the container by.
+    let staging = path.with_file_name(format!(
+        "{}.{}.{name}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
