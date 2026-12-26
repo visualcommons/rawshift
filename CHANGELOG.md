@@ -403,6 +403,10 @@ hung off them:
   X-Trans layout come from the file and not from the preview or the model name.
 - **NEF** unpacked samples use the byte order of the file.
 - A lossless JPEG with a truncated header is an error and no longer a panic.
+- A lossless JPEG whose Huffman table holds a difference category above 16 is an
+  error, and a scan that ends inside a difference reads zeros. Both could panic,
+  from an ARW or CR2, in a build with overflow checks. `LjpegDecoder::decode` reads
+  category 16 as T.81 defines it, with no further bits.
 - The synthesised sRGB ICC profile's `desc` element was a malformed
   `textDescriptionType`; the gamut-icc-built profile is spec-valid (pinned by
   a test parsing back colorants and TRC).

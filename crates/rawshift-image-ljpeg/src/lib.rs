@@ -610,16 +610,30 @@ impl LjpegDecoder {
     /// Decodes one coded difference (T.81 H.1.2.2).
     #[inline]
     fn decode_difference(&self, pump: &mut BitPump, table: &HuffmanTable) -> RawResult<i32> {
-        match Self::huffman_symbol(pump, table) {
-            Some(0) => Ok(0),
-            Some(category @ 1..=15) => {
-                let bits = pump.get_bits(category as u32) as i32;
-                Ok(Self::extend(bits, category))
-            }
+        let category =
+            Self::huffman_symbol(pump, table).ok_or_else(|| malformed("invalid Huffman code"))?;
+        Self::difference(pump, category)
+    }
+
+    /// Reads the difference of a `category`. The table comes from the file, so
+    /// the category can be any byte, of which T.81 defines 0 to 16.
+    #[inline]
+    fn difference(pump: &mut BitPump, category: i32) -> RawResult<i32> {
+        match category {
+            0 => Ok(0),
+            1..=15 => Ok(Self::extend(Self::bits(pump, category as u32), category)),
             // Category 16 has a single value and no further bits.
-            Some(16) => Ok(32768),
-            _ => Err(malformed("invalid Huffman code")),
+            16 => Ok(32768),
+            _ => Err(malformed(format!("invalid difference category {category}"))),
         }
+    }
+
+    /// Reads `n` bits, up to 16, with those past the end of the data as zeros.
+    #[inline]
+    fn bits(pump: &mut BitPump, n: u32) -> i32 {
+        // Past the end, the pump leaves bits it has already returned above the
+        // lowest `n`.
+        (pump.get_bits(n) & ((1 << n) - 1)) as i32
     }
 
     /// Decodes the next Huffman symbol, or `None` for an invalid code.
@@ -639,7 +653,7 @@ impl LjpegDecoder {
         // Slow path: full decode
         let mut code = 0i32;
         for bits in 1..=16 {
-            code = (code << 1) | (pump.get_bits(1) as i32);
+            code = (code << 1) | Self::bits(pump, 1);
             if code <= table.maxcode[bits] {
                 let idx = (table.valptr[bits] + code - table.mincode[bits]) as usize;
                 if idx < table.huffval.len() {
@@ -726,12 +740,7 @@ impl LjpegDecoder {
 
                         // Decode the DPCM difference
                         let category = self.decode_huffman(&mut pump, table);
-                        let diff = if category == 0 {
-                            0
-                        } else {
-                            let bits = pump.get_bits(category as u32) as i32;
-                            Self::extend(bits, category)
-                        };
+                        let diff = Self::difference(&mut pump, category)?;
 
                         // DPCM prediction:
                         // First pixel of first line: initial
@@ -806,12 +815,7 @@ impl LjpegDecoder {
 
                     // Decode difference
                     let category = self.decode_huffman(&mut pump, table);
-                    let diff = if category == 0 {
-                        0
-                    } else {
-                        let bits = pump.get_bits(category as u32) as i32;
-                        Self::extend(bits, category)
-                    };
+                    let diff = Self::difference(&mut pump, category)?;
 
                     let value = ((predicted + diff) as u32).min(max_val) as u16;
                     output[y * out_width + x] = value;
@@ -1066,6 +1070,111 @@ mod tests {
             LjpegDecoder::new().decode_samples(&twice),
         ] {
             assert!(matches!(result, Err(RawError::Format(_))));
+        }
+    }
+
+    /// Every way to read a stream: both layouts, and the frame header alone.
+    fn read_all(data: &[u8]) -> [RawResult<()>; 3] {
+        [
+            LjpegDecoder::new().decode(data).map(drop),
+            LjpegDecoder::new().decode_samples(data).map(drop),
+            LjpegDecoder::read_frame(data).map(drop),
+        ]
+    }
+
+    #[test]
+    fn a_segment_past_the_end_is_malformed() {
+        // SOF3, DHT, SOS, DRI, APP0, APP15, and COM.
+        for marker in [0xC3, 0xC4, 0xDA, 0xDD, 0xE0, 0xEF, 0xFE] {
+            // No length, half of one, one below its own size, and one past the end.
+            for rest in [&[][..], &[0], &[0, 0], &[0, 1], &[0, 3], &[0xFF, 0xFF]] {
+                let data = [&[0xFF, 0xD8, 0xFF, marker], rest].concat();
+                for result in read_all(&data) {
+                    assert!(
+                        matches!(result, Err(RawError::Format(FormatError::Decompression(_)))),
+                        "{data:02X?}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `decode` reads missing bits as zeros once the scan is long enough to hold
+    /// its samples, so only a cut before that point is an error.
+    #[test]
+    fn a_sony_stream_cut_at_any_byte_does_not_panic() {
+        let line: Vec<u16> = (0..64).map(|i| i * 200).collect();
+        for components in [1, 4] {
+            let jpeg = encode(components, 14, 1, &[&line, &line]);
+            assert!(LjpegDecoder::new().decode(&jpeg).is_ok());
+            let sos = jpeg.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+            let scan = sos + 8 + 2 * components;
+            for length in 0..jpeg.len() {
+                let result = LjpegDecoder::new().decode(&jpeg[..length]);
+                if length <= scan {
+                    assert!(
+                        matches!(result, Err(RawError::Format(_))),
+                        "{components} components, {length} bytes: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn any_table_selector_and_precision_do_not_panic() {
+        let jpeg = encode(1, 14, 1, &[&[1, 2, 3, 4]]);
+        let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC3]).unwrap();
+        let sos = jpeg.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        for value in 0..=u8::MAX {
+            let mut selector = jpeg.clone();
+            selector[sos + 6] = value;
+            let [_, samples, _] = read_all(&selector);
+            assert!(value < 0x40 || matches!(samples, Err(RawError::Format(_))));
+
+            let mut precision = jpeg.clone();
+            precision[sof + 4] = value;
+            for result in read_all(&precision) {
+                assert_eq!(result.is_ok(), (2..=16).contains(&value), "{value}");
+            }
+        }
+    }
+
+    /// Every difference category, with scans that end inside a difference. The
+    /// table has the one-bit code `0` for the category, and no other code.
+    #[test]
+    fn any_difference_category_and_scan_do_not_panic() {
+        let equal = (0..=u8::MAX).map(|byte| [byte; 9]);
+        // The bits left in the pump past the end of the scan are not data.
+        let one_bit = (0..72).map(|bit| {
+            let mut scan = [0; 9];
+            scan[bit / 8] = 0x80 >> (bit % 8);
+            scan
+        });
+        let scans: Vec<[u8; 9]> = equal.chain(one_bit).collect();
+        for components in [1u8, 4] {
+            for category in 0..=u8::MAX {
+                let mut head = vec![0xFF, 0xD8, 0xFF, 0xC4, 0, 20, 0, 1];
+                head.extend([0; 15]);
+                head.push(category);
+                head.extend([0xFF, 0xC3, 0, 8 + 3 * components, 16, 0, 2, 0, 8]);
+                head.push(components);
+                head.extend((1..=components).flat_map(|id| [id, 0x11, 0]));
+                head.extend([0xFF, 0xDA, 0, 6 + 2 * components, components]);
+                head.extend((1..=components).flat_map(|id| [id, 0]));
+                head.extend([1, 0, 0]);
+                for scan in &scans {
+                    let [sony, samples, _] = read_all(&[&head[..], scan].concat());
+                    if category > 16 && scan[0] < 0x80 {
+                        for result in [sony, samples] {
+                            assert!(
+                                matches!(result, Err(RawError::Format(_))),
+                                "category {category}, scan {scan:02X?}: {result:?}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
