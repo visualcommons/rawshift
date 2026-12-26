@@ -1587,6 +1587,7 @@ mod tests {
     ///   index 1 → green (0, 255, 0)
     ///   index 2 → blue  (0, 0, 255)
     ///   index 3 → white (255, 255, 255)
+    #[cfg(feature = "gif-decode")]
     fn make_minimal_gif() -> Vec<u8> {
         // We hand-craft the GIF binary so we don't need a separate encoder crate.
         // The LZW-compressed pixel data for indices [0, 1, 2, 3] with min_code_size=2
@@ -1619,6 +1620,7 @@ mod tests {
         out
     }
 
+    #[cfg(feature = "gif-decode")]
     #[test]
     fn gif_decode_dimensions() {
         let gif_data = make_minimal_gif();
@@ -1633,6 +1635,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "gif-decode")]
     #[test]
     fn gif_decode_detect_then_decode() {
         let gif_data = make_minimal_gif();
@@ -1647,6 +1650,7 @@ mod tests {
         assert_eq!(img.height(), 2);
     }
 
+    #[cfg(feature = "gif-decode")]
     #[test]
     fn gif_decode_first_pixel_is_red() {
         let gif_data = make_minimal_gif();
