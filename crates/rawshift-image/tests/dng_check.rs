@@ -1,5 +1,5 @@
 //! Structural sanity checks on a real DNG fixture, run over the gamut-ifd
-//! tree the DNG decoder is built on (results feed visualcommons/gamut#174).
+//! tree the DNG decoder is built on.
 
 use gamut_ifd::{Ifd, IfdReader, tags};
 use std::io::Read;

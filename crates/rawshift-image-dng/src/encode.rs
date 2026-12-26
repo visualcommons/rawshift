@@ -24,15 +24,14 @@ use rawshift_image_core::{RawError, RawResult};
 pub struct DngEncodeConfig {
     /// Software name to embed.
     ///
-    /// Currently not representable: gamut-dng's encoder writes its own
-    /// `Software` tag and has no override yet (tracked upstream).
+    /// Has no effect: gamut-dng's encoder writes its own `Software` tag and
+    /// has no override.
     pub software: Option<String>,
     /// Whether to embed EXIF metadata
     pub embed_exif: bool,
     /// Whether to embed GPS metadata (if available).
     ///
-    /// Currently not representable: gamut-dng's encoder has no GPS sub-IFD
-    /// surface yet (tracked upstream).
+    /// Has no effect: gamut-dng's encoder does not write a GPS sub-IFD.
     pub embed_gps: bool,
     /// Bytes to reserve for a C2PA manifest store, at least 8. Default: `None`.
     /// [`encode_dng_with_c2pa_slot`] reports where they are.

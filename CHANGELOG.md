@@ -36,8 +36,8 @@ a goal.
 - A decoded image is no longer always tagged `SRGB`. An encoder no longer always
   embeds an sRGB profile.
 - `Demosaic::demosaic` returns a `Result`.
-- The `ImageDecoder` options of ARW, CR2, NEF, and RAF are `DecodeLimits`, and those
-  of AVIF, HEIC, and DNG are config types that hold one. In earlier commits on
+- The `ImageDecoder` options of ARW, CR2, DNG, NEF, and RAF are `DecodeLimits`, and
+  those of AVIF and HEIC are config types that hold one. In earlier commits on
   `master` they were `()`.
 - `RawError` has the new variants `Gamut`, `HwDecoderUnavailable`,
   `LimitExceeded`, and `FormatMismatch`. A file this build cannot decode is
@@ -130,8 +130,9 @@ All entries below are **breaking**, grouped by area.
 - `RawFile::open_as` opens a file as one named RAW family and refuses any other
   with `RawError::FormatMismatch`.
 - `AvifDecodeConfig` and `HeicDecodeConfig` carry `DecodeLimits`, and
-  `AvifFile`/`HeicFile` take them through `with_limits`. The `ImageDecoder`
-  options of `Avif`, `Heic`, and `Dng` are now these types instead of `()`.
+  `AvifFile`/`HeicFile` take them through `with_limits`. They are now the
+  `ImageDecoder` options of `Avif` and `Heic` instead of `()`, and `DecodeLimits`
+  itself is that of `Dng`.
 - `ArwFile`, `Cr2File`, and `NefFile` hold a decode to `DecodeLimits`, set through
   `with_limits`, which are now the `ImageDecoder` options of `Arw`, `Cr2`, and `Nef`
   instead of `()`. Without one, `decode_raw` refuses more than 32768 pixels on a side
