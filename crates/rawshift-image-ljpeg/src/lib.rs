@@ -998,6 +998,16 @@ mod tests {
     }
 
     #[test]
+    fn a_sony_layout_has_one_or_four_components() {
+        for components in [2, 3] {
+            let line: Vec<u16> = (0..4 * components as u16).collect();
+            let jpeg = encode(components, 14, 1, &[&line]);
+            let error = LjpegDecoder::new().decode(&jpeg).unwrap_err();
+            assert!(matches!(error, RawError::Unsupported(_)), "got: {error}");
+        }
+    }
+
+    #[test]
     fn truncated_streams_are_malformed() {
         let line: Vec<u16> = (0..64).map(|i| i * 200).collect();
         let jpeg = encode(2, 14, 1, &[&line, &line]);
