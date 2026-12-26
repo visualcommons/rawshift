@@ -18,7 +18,8 @@ use iced::widget::{
 use iced::{Alignment, Element, Fill, Length, Task, Theme};
 
 use rawshift_image::formats::export::{
-    BitDepth, JpegSubsampling, PngCompressionLevel, PngFilterStrategy, PngFilterType, WebPMode,
+    BitDepth, JpegSubsampling, PngCompressionLevel, PngFilterStrategy, PngFilterType,
+    TiffCompression, WebPMode,
 };
 
 use crate::pipeline::{self, RawSettings, Source, Variant};
@@ -105,12 +106,14 @@ pub enum ConfigEdit {
     JpegRestart(u16),
     WebpMode(WebPMode),
     WebpQuality(u8),
+    WebpEffort(u8),
     AvifLossless(bool),
     AvifQuality(u8),
     JxlLossless(bool),
     JxlDistance(f32),
     JxlEffort(u8),
     JxlContainer(bool),
+    TiffCompression(TiffCompression),
 }
 
 impl State {
@@ -321,7 +324,7 @@ impl State {
             row![
                 text(format!("gamma {:.2}", self.raw.gamma)).size(12),
                 Space::new().width(Fill),
-                slider(1.0..=3.0, self.raw.gamma, Message::RawGamma).step(0.05),
+                slider(1.0..=3.0, self.raw.gamma, Message::RawGamma).step(0.05_f32),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -629,6 +632,13 @@ fn config_controls(index: usize, config: &FormatConfig) -> Element<'_, Message> 
                     .into(),
                 ));
             }
+            controls = controls.push(labelled(
+                &format!("effort {}", cfg.effort),
+                slider(0..=6u8, cfg.effort, move |v| {
+                    edit(ConfigEdit::WebpEffort(v))
+                })
+                .into(),
+            ));
             controls.into()
         }
 
@@ -668,7 +678,7 @@ fn config_controls(index: usize, config: &FormatConfig) -> Element<'_, Message> 
                     slider(0.1..=25.0f32, cfg.distance, move |v| {
                         edit(ConfigEdit::JxlDistance(v))
                     })
-                    .step(0.1)
+                    .step(0.1_f32)
                     .into(),
                 ));
             }
@@ -688,6 +698,15 @@ fn config_controls(index: usize, config: &FormatConfig) -> Element<'_, Message> 
             );
             controls.into()
         }
+
+        FormatConfig::Tiff(cfg) => labelled("compression", {
+            let (options, selected) = choices(TIFF_COMPRESSION, &cfg.compression);
+            pick_list(options, selected, move |c: Choice<TiffCompression>| {
+                edit(ConfigEdit::TiffCompression(c.value))
+            })
+            .text_size(11)
+            .into()
+        }),
     }
 }
 
@@ -715,6 +734,13 @@ const PNG_COMPRESSION: &[(PngCompressionLevel, &str)] = &[
     (PngCompressionLevel::Fast, "fast"),
     (PngCompressionLevel::Default, "default"),
     (PngCompressionLevel::Best, "best (zopfli)"),
+];
+
+const TIFF_COMPRESSION: &[(TiffCompression, &str)] = &[
+    (TiffCompression::None, "none"),
+    (TiffCompression::PackBits, "PackBits"),
+    (TiffCompression::Lzw, "LZW"),
+    (TiffCompression::Deflate, "Deflate"),
 ];
 
 const JPEG_SUBSAMPLING: &[(JpegSubsampling, &str)] = &[
@@ -751,12 +777,14 @@ fn apply_edit(config: &mut FormatConfig, edit: ConfigEdit) {
         (FormatConfig::Jpeg(cfg), ConfigEdit::JpegRestart(v)) => cfg.restart_interval = v,
         (FormatConfig::WebP(cfg), ConfigEdit::WebpMode(v)) => cfg.mode = v,
         (FormatConfig::WebP(cfg), ConfigEdit::WebpQuality(v)) => cfg.quality = v,
+        (FormatConfig::WebP(cfg), ConfigEdit::WebpEffort(v)) => cfg.effort = v,
         (FormatConfig::Avif(cfg), ConfigEdit::AvifLossless(v)) => cfg.lossless = v,
         (FormatConfig::Avif(cfg), ConfigEdit::AvifQuality(v)) => cfg.quality = v,
         (FormatConfig::Jxl(cfg), ConfigEdit::JxlLossless(v)) => cfg.lossless = v,
         (FormatConfig::Jxl(cfg), ConfigEdit::JxlDistance(v)) => cfg.distance = v,
         (FormatConfig::Jxl(cfg), ConfigEdit::JxlEffort(v)) => cfg.effort = v,
         (FormatConfig::Jxl(cfg), ConfigEdit::JxlContainer(v)) => cfg.use_container = v,
+        (FormatConfig::Tiff(cfg), ConfigEdit::TiffCompression(v)) => cfg.compression = v,
         // A control can only be built from its own config variant, so a
         // mismatch would mean the panel and the model disagreed.
         (config, edit) => {
@@ -868,6 +896,7 @@ mod tests {
 
     #[test]
     fn clear_empties_every_collection() {
+        let _scratch = pipeline::lock_scratch();
         let mut state = State::default();
         state.rejected.push((PathBuf::from("a"), "bad".into()));
         state.queue.push(PathBuf::from("b"));

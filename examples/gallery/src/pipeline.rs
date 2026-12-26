@@ -225,9 +225,11 @@ fn run_round_trip(source: &Source, config: &FormatConfig) -> Result<VariantOk, S
     let decode_ms = started.elapsed().as_secs_f64() * 1000.0;
 
     let comparison = compare(&source.image, &image);
-    // A lossless configuration that did not come back bit-exact is the one
-    // result worth flagging as a defect rather than as expected loss.
-    let lossless_violated = config.is_lossless() && comparison.is_some_and(|c| !c.bit_exact);
+    // A lossless configuration that changed a bit it codes is the one result
+    // worth flagging as a defect rather than as expected loss.
+    let lossless_violated = config.is_lossless()
+        && comparison.is_some()
+        && !exact_at_depth(&source.image, &image, config.coded_bits());
 
     Ok(VariantOk {
         encoded_bytes: encoded.len(),
@@ -252,6 +254,7 @@ fn decode_encoded(bytes: &[u8], format: OutputFormat) -> Result<RgbImage, String
         OutputFormat::WebP => StandardFormat::WebP,
         OutputFormat::Avif => StandardFormat::Avif,
         OutputFormat::Jxl => StandardFormat::Jxl,
+        OutputFormat::Tiff => StandardFormat::Tiff,
         OutputFormat::Dng => {
             return Err("DNG re-decode goes through the RAW pipeline, not implemented here".into());
         }
@@ -305,12 +308,31 @@ pub fn compare(source: &RgbImage, actual: &RgbImage) -> Option<Comparison> {
     })
 }
 
+/// Whether two images of the same size agree in the top `bits` bits of every
+/// sample, which is all an encoder working at that depth was given.
+fn exact_at_depth(source: &RgbImage, actual: &RgbImage, bits: u32) -> bool {
+    let dropped = u16::BITS - bits;
+    source
+        .data()
+        .iter()
+        .zip(actual.data())
+        .all(|(&x, &y)| x >> dropped == y >> dropped)
+}
+
 /// Remove this process's scratch directory.
 ///
 /// Best-effort: a leftover directory in the system temp area is not worth
 /// failing a run over, and the OS reclaims it.
 pub fn clean_scratch() {
     let _ = std::fs::remove_dir_all(scratch_dir());
+}
+
+/// Held by every test that writes to or clears the scratch directory, which all
+/// tests of one process share.
+#[cfg(test)]
+pub fn lock_scratch() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(test)]
@@ -381,6 +403,7 @@ mod tests {
     /// come back bit-exact.
     #[test]
     fn png_round_trip_is_bit_exact_through_the_filesystem() {
+        let _scratch = lock_scratch();
         use rawshift_image::formats::export::PngEncodeConfig;
 
         let source = Source {
@@ -402,9 +425,58 @@ mod tests {
         clean_scratch();
     }
 
+    #[test]
+    fn exactness_is_judged_at_the_coded_depth() {
+        assert!(exact_at_depth(
+            &image(2, 2, 0x1234),
+            &image(2, 2, 0x1212),
+            8
+        ));
+        assert!(!exact_at_depth(
+            &image(2, 2, 0x1234),
+            &image(2, 2, 0x1212),
+            16
+        ));
+        assert!(!exact_at_depth(
+            &image(2, 2, 0x1234),
+            &image(2, 2, 0x1334),
+            8
+        ));
+    }
+
+    /// Every format decodes its own output, with no hardware decoder. The source
+    /// has detail below 8 bits, which an 8-bit lossless format may drop without
+    /// breaking its promise.
+    #[test]
+    fn every_format_round_trips() {
+        let _scratch = lock_scratch();
+        let samples = (0..16 * 16 * 3).map(|i: u32| (i * 83) as u16).collect();
+        let source = Source {
+            path: PathBuf::from("every-format.png"),
+            kind: SourceKind::Standard(StandardFormat::Png),
+            image: RgbImage::new(16, 16, samples).expect("valid buffer"),
+            metadata: ImageMetadata::default(),
+            file_bytes: 0,
+        };
+        let mut settings = crate::settings::EncodeSettings::default();
+        for format in &mut settings.formats {
+            format.enabled = true;
+        }
+        for config in settings.selected() {
+            let variant = round_trip(&source, &config);
+            let ok = variant
+                .outcome
+                .unwrap_or_else(|e| panic!("{}: {e}", variant.format.name()));
+            assert!(ok.comparison.is_some(), "{}", variant.format.name());
+            assert!(!ok.lossless_violated, "{}", variant.format.name());
+        }
+        clean_scratch();
+    }
+
     /// A lossy configuration must not be reported as a lossless violation.
     #[test]
     fn lossy_jpeg_is_not_flagged_as_a_lossless_violation() {
+        let _scratch = lock_scratch();
         use rawshift_image::formats::export::JpegEncodeConfig;
 
         let source = Source {

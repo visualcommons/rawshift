@@ -11,8 +11,8 @@
 //! drive this module directly.
 
 use rawshift_image::formats::export::{
-    AvifEncodeConfig, CommonEncodeOptions, EncodeOptions, JpegEncodeConfig, JxlEncodeConfig,
-    OutputFormat, PngEncodeConfig, WebpEncodeConfig,
+    AvifEncodeConfig, BitDepth, CommonEncodeOptions, EncodeOptions, JpegEncodeConfig,
+    JxlEncodeConfig, OutputFormat, PngEncodeConfig, TiffEncodeConfig, WebpEncodeConfig,
 };
 
 /// One format's configuration, as the library models it.
@@ -26,6 +26,7 @@ pub enum FormatConfig {
     WebP(WebpEncodeConfig),
     Avif(AvifEncodeConfig),
     Jxl(JxlEncodeConfig),
+    Tiff(TiffEncodeConfig),
 }
 
 impl FormatConfig {
@@ -37,16 +38,18 @@ impl FormatConfig {
             FormatConfig::WebP(_) => OutputFormat::WebP,
             FormatConfig::Avif(_) => OutputFormat::Avif,
             FormatConfig::Jxl(_) => OutputFormat::Jxl,
+            FormatConfig::Tiff(_) => OutputFormat::Tiff,
         }
     }
 
     /// Whether this configuration is a mathematically lossless one, so the
-    /// round trip can be asserted bit-exact rather than merely close.
+    /// round trip can be asserted exact at [`Self::coded_bits`] rather than
+    /// merely close.
     ///
-    /// PNG is lossless by construction. The others carry an explicit mode.
+    /// PNG and TIFF are lossless by construction. The others carry an explicit mode.
     pub fn is_lossless(&self) -> bool {
         match self {
-            FormatConfig::Png(_) => true,
+            FormatConfig::Png(_) | FormatConfig::Tiff(_) => true,
             FormatConfig::Jpeg(_) => false,
             FormatConfig::WebP(cfg) => {
                 matches!(
@@ -59,6 +62,27 @@ impl FormatConfig {
         }
     }
 
+    /// How many bits of each 16-bit sample the encoder keeps.
+    ///
+    /// A format that cannot store the requested depth codes 8 bits, so even a
+    /// lossless encode of a 16-bit source drops the bits below this.
+    pub fn coded_bits(&self) -> u32 {
+        match self {
+            FormatConfig::Jpeg(_) | FormatConfig::WebP(_) => 8,
+            FormatConfig::Avif(cfg) => match cfg.common.bit_depth {
+                BitDepth::Ten => 10,
+                BitDepth::Twelve => 12,
+                _ => 8,
+            },
+            FormatConfig::Png(PngEncodeConfig { common, .. })
+            | FormatConfig::Jxl(JxlEncodeConfig { common, .. })
+            | FormatConfig::Tiff(TiffEncodeConfig { common, .. }) => match common.bit_depth {
+                BitDepth::Eight => 8,
+                _ => 16,
+            },
+        }
+    }
+
     /// The encoder-agnostic options in effect, for the UI to edit.
     pub fn common_mut(&mut self) -> &mut CommonEncodeOptions {
         match self {
@@ -67,6 +91,7 @@ impl FormatConfig {
             FormatConfig::WebP(cfg) => &mut cfg.common,
             FormatConfig::Avif(cfg) => &mut cfg.common,
             FormatConfig::Jxl(cfg) => &mut cfg.common,
+            FormatConfig::Tiff(cfg) => &mut cfg.common,
         }
     }
 
@@ -78,6 +103,7 @@ impl FormatConfig {
             FormatConfig::WebP(cfg) => EncodeOptions::WebP(cfg),
             FormatConfig::Avif(cfg) => EncodeOptions::Avif(cfg),
             FormatConfig::Jxl(cfg) => EncodeOptions::Jxl(cfg),
+            FormatConfig::Tiff(cfg) => EncodeOptions::Tiff(cfg),
         }
     }
 
@@ -106,9 +132,11 @@ impl FormatConfig {
                 }
             ),
             FormatConfig::WebP(cfg) => match cfg.mode {
-                rawshift_image::formats::export::WebPMode::Lossless => "lossless".to_owned(),
+                rawshift_image::formats::export::WebPMode::Lossless => {
+                    format!("lossless, effort {}", cfg.effort)
+                }
                 rawshift_image::formats::export::WebPMode::Lossy => {
-                    format!("lossy q{}", cfg.quality)
+                    format!("lossy q{}, effort {}", cfg.quality, cfg.effort)
                 }
             },
             FormatConfig::Avif(cfg) => {
@@ -130,6 +158,7 @@ impl FormatConfig {
                     if cfg.use_container { ", container" } else { "" }
                 )
             }
+            FormatConfig::Tiff(cfg) => format!("{:?} compression", cfg.compression),
         }
     }
 }
@@ -173,6 +202,7 @@ impl Default for EncodeSettings {
         push(FormatConfig::WebP(WebpEncodeConfig::lossy()), false);
         push(FormatConfig::Avif(AvifEncodeConfig::default()), false);
         push(FormatConfig::Jxl(JxlEncodeConfig::default()), false);
+        push(FormatConfig::Tiff(TiffEncodeConfig::default()), false);
         Self {
             common: CommonEncodeOptions::default(),
             formats,
@@ -202,7 +232,7 @@ impl EncodeSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rawshift_image::formats::export::{BitDepth, WebPMode};
+    use rawshift_image::formats::export::WebPMode;
 
     #[test]
     fn defaults_enable_one_lossless_and_one_lossy_format() {
@@ -238,6 +268,7 @@ mod tests {
                 OutputFormat::WebP,
                 OutputFormat::Avif,
                 OutputFormat::Jxl,
+                OutputFormat::Tiff,
             ]
         );
     }

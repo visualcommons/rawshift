@@ -59,7 +59,7 @@ struct Args {
 /// One line describing what this build can decode on this machine.
 ///
 /// Shown in the window header and at the top of the headless report, because
-/// "the AVIF column is empty" means something entirely different depending on
+/// "this HEIC does not decode" means something entirely different depending on
 /// whether a hardware decoder exists.
 pub fn backend_banner() -> String {
     let backend = rawshift_hwdec::backend()
