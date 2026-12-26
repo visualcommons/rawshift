@@ -62,7 +62,8 @@ trap 'rm -rf "${WORK}"' EXIT
 # last list seen still applies.
 WITHDRAWN_LIST="${CACHE}/withdrawn.json"
 LIST_IS_CURRENT=false
-if curl -fsSL --connect-timeout 5 --max-time 30 -o "${WORK}/withdrawn.json" \
+if curl -fsSL --retry 3 --retry-max-time 30 --connect-timeout 5 --max-time 30 \
+    -o "${WORK}/withdrawn.json" \
     "https://raw.githubusercontent.com/${REPO}/HEAD/withdrawn.json"; then
     mv -f "${WORK}/withdrawn.json" "${WITHDRAWN_LIST}"
     LIST_IS_CURRENT=true
