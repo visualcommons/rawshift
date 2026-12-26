@@ -612,6 +612,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_flat_colour_keeps_its_value_up_to_the_border() {
+        // Every position of the active area relative to the pattern, in a sensor whose
+        // sites outside the area are zero.
+        let layout = XTransPattern::standard();
+        let rgb = [10000u16, 20000, 30000];
+        let algorithms: [(&str, &dyn Demosaic); 3] = [
+            ("Markesteijn", &Markesteijn),
+            ("Markesteijn3Pass", &Markesteijn3Pass),
+            ("XTransFast", &XTransFast),
+        ];
+        for (left, top) in (0..36).map(|i| (i % 6, i / 6)) {
+            for (width, height) in [(6, 6), (9, 8)] {
+                let mut data = vec![0u16; 16 * 16];
+                for y in top..top + height {
+                    for x in left..left + width {
+                        data[y * 16 + x] = rgb[usize::from(layout.color_at(x, y))];
+                    }
+                }
+                let size = Dimensions::new(16, 16).unwrap();
+                let area = Rect::from_coords(left as u32, top as u32, width as u32, height as u32)
+                    .unwrap();
+                let raw = RawImage::builder(size, area, 16, CfaPattern::Rggb)
+                    .xtrans_pattern(layout)
+                    .white_level(65535)
+                    .data(data)
+                    .build();
+
+                for (name, algorithm) in algorithms {
+                    let output = algorithm.demosaic(&raw).unwrap();
+                    for (i, pixel) in output.data().as_chunks::<3>().0.iter().enumerate() {
+                        let kept = pixel.iter().zip(rgb).all(|(v, c)| v.abs_diff(c) <= 1);
+                        let (x, y) = (i % width, i / width);
+                        assert!(kept, "{name} {area:?}: {pixel:?} at ({x},{y})");
+                    }
+                }
+            }
+        }
+    }
+
     // ── Markesteijn3Pass tests ────────────────────────────────────────────────
 
     #[test]

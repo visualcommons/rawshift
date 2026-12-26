@@ -419,6 +419,8 @@ hung off them:
   the wrong colours and compared sites of different colours.
 - Bilinear demosaicing keeps the colour of the outermost pixels of the sensor. It
   darkened the last row and column and tinted the first ones.
+- AMaZE, LMMSE, and RCD demosaicing keep the colour of the pixels near the edge of the
+  active area. They took sites of another colour for the ones outside it.
 - **NEF** unpacked samples use the byte order of the file.
 - A lossless JPEG with a truncated header is an error and no longer a panic.
 - A lossless JPEG whose Huffman table holds a difference category above 16 is an
