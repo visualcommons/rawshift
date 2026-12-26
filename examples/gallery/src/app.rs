@@ -8,7 +8,7 @@
 //! Work runs off the UI thread via [`iced::Task::perform`], one source at a
 //! time, so a large RAW cannot freeze the window.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use iced::widget::{
@@ -48,7 +48,8 @@ pub fn run(initial: Vec<PathBuf>) -> iced::Result {
 }
 
 /// One loaded source and its round-trip results.
-struct Row {
+#[derive(Debug, Clone)]
+pub struct Row {
     source: Source,
     preview: Preview,
     variants: Vec<Variant>,
@@ -66,22 +67,31 @@ pub struct State {
     queue: Vec<PathBuf>,
     /// Files that could not even be decoded, shown as their own placeholders.
     rejected: Vec<(PathBuf, String)>,
-    busy: bool,
+    /// The file the worker has, if it is running.
+    in_flight: Option<InFlight>,
     banner: String,
 }
 
-/// The outcome of processing one source off-thread.
-///
-/// `Arc` because `Message` must be `Clone` while `Source` holds a full decoded
-/// image — cloning that per message would copy the pixels.
-type Processed = Arc<Result<(Source, Vec<Variant>), (PathBuf, String)>>;
+/// The source being processed off-thread.
+struct InFlight {
+    path: PathBuf,
+    /// Set when the user cleared or re-ran the list meanwhile. The worker cannot
+    /// be stopped, so its result is dropped when it arrives.
+    discard: bool,
+}
+
+/// What processing one source gave: its row, or the path and why it failed.
+type Processed = Result<Row, (PathBuf, String)>;
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Browse,
     FilesChosen(Vec<PathBuf>),
     /// One source finished processing off-thread.
-    SourceDone(Processed),
+    ///
+    /// `Arc` because `Message` must be `Clone` while a row holds full decoded
+    /// images — cloning those per message would copy the pixels.
+    SourceDone(Arc<Processed>),
     Clear,
     Rerun,
     ToggleFormat(usize, bool),
@@ -130,36 +140,35 @@ impl State {
                 return self.pump();
             }
             Message::SourceDone(result) => {
-                self.busy = false;
-                match Arc::try_unwrap(result) {
-                    Ok(Ok((source, variants))) => self.push_row(source, variants),
-                    Ok(Err((path, error))) => self.rejected.push((path, error)),
-                    // Another handle exists only if this message were cloned,
-                    // which the runtime does not do; recover rather than panic.
-                    Err(shared) => match &*shared {
-                        Ok((source, variants)) => {
-                            self.push_row(source.clone(), variants.clone());
-                        }
-                        Err((path, error)) => self.rejected.push((path.clone(), error.clone())),
-                    },
+                if self.in_flight.take().is_some_and(|job| job.discard) {
+                    // The list was emptied after this source started and nothing
+                    // has finished since, so every intermediate is stale.
+                    pipeline::clean_scratch();
+                } else {
+                    match Arc::unwrap_or_clone(result) {
+                        Ok(row) => self.rows.push(row),
+                        Err(rejected) => self.rejected.push(rejected),
+                    }
                 }
                 return self.pump();
             }
-            Message::Clear => {
-                self.rows.clear();
-                self.rejected.clear();
-                self.queue.clear();
-                pipeline::clean_scratch();
-            }
+            Message::Clear => self.reset(),
             Message::Rerun => {
-                let paths: Vec<PathBuf> = self
+                let mut paths: Vec<PathBuf> = self
                     .rows
                     .iter()
                     .map(|r| r.source.path.clone())
                     .chain(self.rejected.iter().map(|(p, _)| p.clone()))
                     .collect();
-                self.rows.clear();
-                self.rejected.clear();
+                // The current source started with the old settings, so it runs
+                // again, unless an earlier Clear or Re-run already dropped it.
+                if let Some(job) = &self.in_flight
+                    && !job.discard
+                {
+                    paths.push(job.path.clone());
+                }
+                paths.append(&mut self.queue);
+                self.reset();
                 self.queue = paths;
                 return self.pump();
             }
@@ -190,23 +199,19 @@ impl State {
         Task::none()
     }
 
-    fn push_row(&mut self, source: Source, variants: Vec<Variant>) {
-        let preview = render::preview(&source.image, &source.metadata);
-        let variant_previews = variants
-            .iter()
-            .map(|v| {
-                v.outcome
-                    .as_ref()
-                    .ok()
-                    .map(|ok| render::preview(&ok.image, &source.metadata))
-            })
-            .collect();
-        self.rows.push(Row {
-            source,
-            preview,
-            variants,
-            variant_previews,
-        });
+    /// Empty the list, including the result of the source being processed.
+    ///
+    /// The scratch directory is removed now only if the worker is idle.
+    /// Otherwise that waits for [`Message::SourceDone`], because the worker still
+    /// writes to it and reads back from it.
+    fn reset(&mut self) {
+        self.rows.clear();
+        self.rejected.clear();
+        self.queue.clear();
+        match &mut self.in_flight {
+            Some(job) => job.discard = true,
+            None => pipeline::clean_scratch(),
+        }
     }
 
     /// Start the next queued file, if the worker is free.
@@ -216,24 +221,19 @@ impl State {
     /// once would compete for the same cores while making the UI's progress
     /// report meaningless.
     fn pump(&mut self) -> Task<Message> {
-        if self.busy || self.queue.is_empty() {
+        if self.in_flight.is_some() || self.queue.is_empty() {
             return Task::none();
         }
         let path = self.queue.remove(0);
         let configs = self.settings.selected();
         let raw = self.raw;
-        self.busy = true;
+        self.in_flight = Some(InFlight {
+            path: path.clone(),
+            discard: false,
+        });
         Task::perform(
-            async move {
-                Arc::new(
-                    tokio::task::spawn_blocking(move || process(path.clone(), &configs, raw))
-                        .await
-                        .unwrap_or_else(|e| {
-                            Err((PathBuf::from("<worker>"), format!("worker panicked: {e}")))
-                        }),
-                )
-            },
-            Message::SourceDone,
+            on_worker(path, move |path| process(path, &configs, raw)),
+            |result| Message::SourceDone(Arc::new(result)),
         )
     }
 
@@ -263,7 +263,7 @@ impl State {
         ]
         .spacing(4);
 
-        let status = if self.busy || !self.queue.is_empty() {
+        let status = if self.in_flight.is_some() || !self.queue.is_empty() {
             text(format!("working… {} queued", self.queue.len())).size(12)
         } else if self.rows.is_empty() && self.rejected.is_empty() {
             text("No images loaded. Use “Add images…” to pick some.").size(13)
@@ -794,21 +794,46 @@ fn apply_edit(config: &mut FormatConfig, edit: ConfigEdit) {
     }
 }
 
-/// Decode one source and round-trip it through every selected format.
+/// Run `work` for one source on a blocking worker.
+///
+/// A panic becomes an error under the source's own path, so the user sees which
+/// file caused it and Re-run tries that file again.
+async fn on_worker(
+    path: PathBuf,
+    work: impl FnOnce(&Path) -> Processed + Send + 'static,
+) -> Processed {
+    let source = path.clone();
+    tokio::task::spawn_blocking(move || work(&source))
+        .await
+        .unwrap_or_else(|e| Err((path, format!("worker panicked: {e}"))))
+}
+
+/// Decode one source, round-trip it through every selected format, and build
+/// the previews of both.
 ///
 /// Runs on a blocking worker; returns everything the UI needs so the update
 /// handler does no image work of its own.
-fn process(
-    path: PathBuf,
-    configs: &[FormatConfig],
-    raw: RawSettings,
-) -> Result<(Source, Vec<Variant>), (PathBuf, String)> {
-    let source = pipeline::load_source(&path, raw).map_err(|e| (path.clone(), e))?;
-    let variants = configs
+fn process(path: &Path, configs: &[FormatConfig], raw: RawSettings) -> Processed {
+    let source = pipeline::load_source(path, raw).map_err(|e| (path.to_path_buf(), e))?;
+    let variants: Vec<Variant> = configs
         .iter()
         .map(|config| pipeline::round_trip(&source, config))
         .collect();
-    Ok((source, variants))
+    let variant_previews = variants
+        .iter()
+        .map(|v| {
+            v.outcome
+                .as_ref()
+                .ok()
+                .map(|ok| render::preview(&ok.image, &source.metadata))
+        })
+        .collect();
+    Ok(Row {
+        preview: render::preview(&source.image, &source.metadata),
+        source,
+        variants,
+        variant_previews,
+    })
 }
 
 /// The native file picker.
@@ -836,6 +861,7 @@ fn human_bytes(bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::TestDir;
     use rawshift_image::formats::export::{JpegEncodeConfig, PngEncodeConfig};
 
     #[test]
@@ -905,5 +931,125 @@ mod tests {
         assert!(state.rejected.is_empty());
         assert!(state.queue.is_empty());
         assert!(state.rows.is_empty());
+    }
+
+    /// Does what the worker does with the source in flight, and delivers it.
+    /// The tasks that `update` returns are dropped, so nothing else runs.
+    fn finish_current(state: &mut State) {
+        let path = state.in_flight.as_ref().expect("busy").path.clone();
+        let result = process(&path, &state.settings.selected(), state.raw);
+        let _ = state.update(Message::SourceDone(Arc::new(result)));
+    }
+
+    fn row_paths(state: &State) -> Vec<PathBuf> {
+        state.rows.iter().map(|r| r.source.path.clone()).collect()
+    }
+
+    fn current(state: &State) -> Option<&Path> {
+        state.in_flight.as_ref().map(|job| job.path.as_path())
+    }
+
+    #[test]
+    fn queued_files_run_one_at_a_time() {
+        let _scratch = pipeline::lock_scratch();
+        let dir = TestDir::new("queue");
+        let (a, b) = (dir.write_png("a.png"), dir.write("b.png", b"broken"));
+        let mut state = State::default();
+        let _ = state.update(Message::FilesChosen(vec![a.clone(), b.clone()]));
+        assert_eq!(current(&state), Some(a.as_path()));
+        assert_eq!(state.queue, std::slice::from_ref(&b));
+
+        finish_current(&mut state);
+        assert_eq!(row_paths(&state), [a]);
+        assert_eq!(current(&state), Some(b.as_path()));
+
+        finish_current(&mut state);
+        assert_eq!(state.rejected.len(), 1);
+        assert_eq!(state.rejected[0].0, b);
+        assert!(state.in_flight.is_none() && state.queue.is_empty());
+        pipeline::clean_scratch();
+    }
+
+    #[test]
+    fn a_row_has_a_preview_for_each_format_that_worked() {
+        let _scratch = pipeline::lock_scratch();
+        let dir = TestDir::new("previews");
+        let mut settings = EncodeSettings::default();
+        settings.common.bit_depth = BitDepth::Ten;
+        settings.formats[3].enabled = true;
+        // PNG and JPEG refuse 10 bits, and AVIF takes them.
+        let row = process(
+            &dir.write_png("a.png"),
+            &settings.selected(),
+            RawSettings::default(),
+        )
+        .expect("the source loads");
+        let shown: Vec<bool> = row.variant_previews.iter().map(Option::is_some).collect();
+        assert_eq!(shown, [false, false, true]);
+        assert_eq!(row.preview.source_size, (4, 4));
+        pipeline::clean_scratch();
+    }
+
+    #[test]
+    fn rerun_while_busy_keeps_every_file() {
+        let _scratch = pipeline::lock_scratch();
+        let dir = TestDir::new("rerun");
+        let paths = ["a.png", "b.png", "c.png"].map(|name| dir.write_png(name));
+        let mut state = State::default();
+        let _ = state.update(Message::FilesChosen(paths.to_vec()));
+        finish_current(&mut state);
+
+        // `a` is done, `b` is in flight, and `c` waits. Pressing it twice must
+        // not queue `b` twice.
+        let _ = state.update(Message::Rerun);
+        let _ = state.update(Message::Rerun);
+        assert_eq!(state.queue, paths);
+
+        // The result with the old settings is dropped, and `b` runs again.
+        finish_current(&mut state);
+        assert!(state.rows.is_empty());
+        for _ in &paths {
+            finish_current(&mut state);
+        }
+        assert_eq!(row_paths(&state), paths);
+        assert!(state.in_flight.is_none());
+        pipeline::clean_scratch();
+    }
+
+    #[test]
+    fn clear_while_busy_spares_the_worker_and_drops_its_result() {
+        let _scratch = pipeline::lock_scratch();
+        let dir = TestDir::new("clear");
+        let mut state = State::default();
+        let _ = state.update(Message::FilesChosen(vec![dir.write_png("a.png")]));
+        std::fs::create_dir_all(pipeline::scratch_dir()).expect("writable");
+
+        let _ = state.update(Message::Clear);
+        assert!(
+            pipeline::scratch_dir().exists(),
+            "the worker still needs its directory"
+        );
+        // A file chosen meanwhile is not part of what was cleared.
+        let next = dir.write_png("next.png");
+        let _ = state.update(Message::FilesChosen(vec![next.clone()]));
+
+        finish_current(&mut state);
+        assert!(state.rows.is_empty() && state.rejected.is_empty());
+        assert!(!pipeline::scratch_dir().exists(), "removed once it is idle");
+        finish_current(&mut state);
+        assert_eq!(row_paths(&state), [next]);
+        pipeline::clean_scratch();
+    }
+
+    #[test]
+    fn a_worker_panic_is_reported_under_the_source() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime starts");
+        let path = PathBuf::from("photo.dng");
+        let result = runtime.block_on(on_worker(path.clone(), |_| panic!("decoder bug")));
+        let (reported, error) = result.expect_err("a panic is a failure");
+        assert_eq!(reported, path);
+        assert!(error.contains("worker panicked"), "got: {error}");
     }
 }

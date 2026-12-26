@@ -19,6 +19,7 @@ use crate::color::{self, ColorReport};
 pub const PREVIEW_MAX_EDGE: u32 = 512;
 
 /// A texture plus the account of how its colour was handled.
+#[derive(Debug, Clone)]
 pub struct Preview {
     pub handle: Handle,
     pub report: ColorReport,
