@@ -679,17 +679,11 @@ mod avif {
     }
 
     /// A container that declares 2x2 does not hide the size the AV1 stream
-    /// declares, which is what the decoder allocates for.
+    /// declares, which is what the decoder allocates for. A hardware decoder
+    /// that takes the stream refuses it as the software one does.
     #[test]
     fn coded_size_is_refused_before_it_is_allocated() {
         let limits = DecodeLimits::new().with_max_pixels(1_000_000);
-        // A hardware decoder, where one takes the stream, reports its own
-        // refusal as a failed decode.
-        #[cfg(feature = "hw")]
-        if rawshift_image::formats::avif_hw_decode_available() {
-            decode_within(limits, &avif((2, 2), (4000, 2000)));
-            return;
-        }
         let error = decode_within(limits, &avif((2, 2), (4000, 2000)));
         assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
         assert!(error.to_string().contains("AV1"), "{error}");

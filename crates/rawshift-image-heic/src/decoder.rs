@@ -500,6 +500,13 @@ mod hw {
     /// turns out not to take the stream, which [`decode_item`] recognises.
     const HW_UNAVAILABLE: &str = "HEIC: hardware HEVC decoder unavailable";
 
+    /// The message of the error [`HwHevcAdapter`] returns when the coded picture
+    /// is past the caller's limits. [`RawError::gamut_decode`] reads the wording
+    /// as a refused budget.
+    ///
+    /// [`RawError::gamut_decode`]: rawshift_image_core::RawError::gamut_decode
+    const HW_LIMIT: &str = "HEIC: the coded picture exceeds the configured limit";
+
     /// Decode one item through `decoder`, the only HEVC decoder there is.
     pub(super) fn decode_item(
         image: &HeifImage,
@@ -575,6 +582,10 @@ mod hw {
                     HW_UNAVAILABLE,
                 )
                 .with_detail(reason)),
+                Err(error @ HwDecodeError::LimitExceeded { .. }) => {
+                    Err(GamutError::unsupported(env!("CARGO_PKG_NAME"), HW_LIMIT)
+                        .with_detail(error.to_string()))
+                }
                 Err(error) => Err(GamutError::invalid_input(
                     env!("CARGO_PKG_NAME"),
                     "HEIC: hardware HEVC decode failed",
@@ -1333,6 +1344,18 @@ mod tests {
                 "got: {err}"
             );
             assert!(err.is_unsupported());
+
+            // A container can understate the coded size, which only the backend
+            // then sees.
+            let err = decode(Failing(|codec| HwDecodeError::LimitExceeded {
+                codec,
+                reason: "the 4000x3000 picture is too large".to_string(),
+            }));
+            assert!(
+                matches!(&err, RawError::LimitExceeded { reason, .. } if reason.contains("4000x3000")),
+                "got: {err}"
+            );
+            assert!(!err.is_unsupported());
         }
     }
 }

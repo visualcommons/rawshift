@@ -498,6 +498,13 @@ mod hw {
     /// turns out not to take the stream, which [`decode_item`] recognises.
     const HW_UNAVAILABLE: &str = "AVIF: hardware AV1 decoder unavailable";
 
+    /// The message of the error [`HwAv1Adapter`] returns when the coded picture
+    /// is past the caller's limits. [`RawError::gamut_decode`] reads the wording
+    /// as a refused budget.
+    ///
+    /// [`RawError::gamut_decode`]: rawshift_image_core::RawError::gamut_decode
+    const HW_LIMIT: &str = "AVIF: the coded picture exceeds the configured limit";
+
     /// Decode one item through `decoder`, or in software when it does not take
     /// the item's streams.
     ///
@@ -560,6 +567,9 @@ mod hw {
                 Err(error) => Err(match &error {
                     HwDecodeError::Unavailable { .. } => {
                         GamutError::unsupported(env!("CARGO_PKG_NAME"), HW_UNAVAILABLE)
+                    }
+                    HwDecodeError::LimitExceeded { .. } => {
+                        GamutError::unsupported(env!("CARGO_PKG_NAME"), HW_LIMIT)
                     }
                     _ => GamutError::invalid_input(
                         env!("CARGO_PKG_NAME"),
@@ -1462,6 +1472,24 @@ mod tests {
                 err.to_string().contains("driver rejected the session"),
                 "the backend's message must survive: {err}"
             );
+        }
+
+        /// A container can understate the coded size, which only the backend
+        /// then sees. Its refusal is the caller's error, not a reason to decode
+        /// the item in software.
+        #[test]
+        fn coded_size_past_the_budget_is_a_refused_budget() {
+            let data = encode_gradient(AvifEncoder::lossy(80), BitDepth::Eight);
+            let refusing = Failing(|codec| HwDecodeError::LimitExceeded {
+                codec,
+                reason: "the 4000x3000 picture is too large".to_string(),
+            });
+            let err = decode_with(&data, refusing).unwrap_err();
+            assert!(
+                matches!(&err, RawError::LimitExceeded { reason, .. } if reason.contains("4000x3000")),
+                "got: {err}"
+            );
+            assert!(!err.is_unsupported());
         }
 
         #[test]

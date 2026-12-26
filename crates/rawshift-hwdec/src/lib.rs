@@ -437,7 +437,8 @@ pub trait HwStillDecoder: Send {
     /// # Errors
     ///
     /// Returns [`HwDecodeError`] when the backend rejects the configuration,
-    /// the bitstream is malformed, or the platform decoder fails.
+    /// the coded picture is past the request's limits, the bitstream is
+    /// malformed, or the platform decoder fails.
     fn decode_still(
         &mut self,
         request: &StillDecodeRequest<'_>,
@@ -458,6 +459,16 @@ pub enum HwDecodeError {
         codec: HwCodec,
         /// Why no decoder is available (which probe failed, or that no
         /// backend is compiled in).
+        reason: String,
+    },
+    /// The coded picture is past [`StillDecodeRequest::limits`], and was refused
+    /// before a surface was allocated for it. The stream may be well formed: a
+    /// caller that trusts it can retry with a larger budget.
+    #[error("hardware {codec} decode refused: {reason}")]
+    LimitExceeded {
+        /// The codec being decoded.
+        codec: HwCodec,
+        /// Which size was refused.
         reason: String,
     },
     /// The bitstream is malformed, or the platform decoder accepted the job and
