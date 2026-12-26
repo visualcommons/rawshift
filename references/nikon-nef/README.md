@@ -96,17 +96,18 @@ implementation found. It documents these differences:
 
 ## rawshift today
 
-Checked at `cf33081`, in `crates/rawshift-image-nef/src/decoder.rs`:
+As of [rawshift#95], in `crates/rawshift-image-nef/src/decoder.rs`:
 
-- `Compression` 1 is read as little-endian u16. Packed samples are not handled.
-  LibRaw reads the unpacked variant of 34713 as big-endian.
-- 34713 goes to the lossless JPEG decoder, which requires JPEG markers. By the
-  description above, **real compressed files should fail**.
-- Does not read the linearization table, `0x0093`, or `0x003d`. Black is assumed to
-  be 2% of the sample range.
-- Does not support sNEF or High Efficiency.
+- Decodes one sample per u16, for `Compression` 1 and 34713 alike, when the size
+  of the sensor data is width x height x 2. The samples are read in the byte order
+  of the TIFF, as [rawspeed] does. LibRaw always takes them as big-endian under
+  34713, which gives the same result for a big-endian file.
+- Returns `Unsupported` for everything else: compressed data, packed 12- and 14-bit
+  samples, sNEF, High Efficiency, and strips that do not follow each other.
+- Tells these apart by size. It does not read `0x0093`, the linearization table,
+  or `0x003d`. Black is assumed to be 2% of the sample range.
 
-These come from reading the code. There is no NEF sample in the fixtures
+Only synthetic files test this. There is no NEF sample in the fixtures
 ([rawshift#88]).
 
 ## Open questions
@@ -131,4 +132,5 @@ These come from reading the code. There is no NEF sample in the fixtures
 [LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
 [rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
+[rawshift#95]: https://github.com/visualcommons/rawshift/issues/95
 [tico]: https://www.intopix.com/blogs/post/TicoRAW-technology-added-with-High-Efficiency-RAW-recording-of-Nikon-Z-9-flagship-mirrorless-camera
