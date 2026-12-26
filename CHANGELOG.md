@@ -48,8 +48,15 @@ a goal.
   new public fields. Code that lists every field has to add them.
 - HEIC pixels need a hardware HEVC decoder. libheif is gone.
 
-**Speed.** See `docs/BENCHMARKS.md` for measurements before and after the gamut
-upgrade.
+**Speed.** Compared with the commit before the upgrade to the 2026-12-25 gamut
+release, on one machine. `docs/BENCHMARKS.md` has the measurements.
+
+- Faster: JPEG decode (about 3 times) and PNG encode (1.3 to 4 times).
+- Slower: WebP encode (lossy about 3.5 times, lossless about 17 times), LZW TIFF
+  decode (about 6 times), 8-bit Deflate and uncompressed TIFF decode (about 2 times),
+  lossless AVIF encode (about 1.5 times), and lossless WebP decode (about 1.3 times).
+- Conversion from linear sRGB to sRGB now uses every core. It takes half the time
+  with 12 threads and 2.8 times as long on one.
 
 **Not verified**
 
@@ -62,6 +69,9 @@ upgrade.
 
 **Known limits**
 
+- Lossy WebP encode can fail on a large, detailed image at high quality. A
+  26-megapixel photograph fails at quality 95 and encodes at 75 to 90
+  ([#131](https://github.com/visualcommons/rawshift/issues/131)).
 - An AVIF or HEIC whose only colour box is an ICC profile does not decode
   ([#93](https://github.com/visualcommons/rawshift/issues/93)).
 - A JPEG XL without an ICC profile is tagged `UNSPECIFIED`
@@ -346,9 +356,10 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
 - Lossy AVIF encodes BT.709 4:2:0 instead of identity 4:4:4, and lossy WebP
   quality follows gamut's new curve: files change size and content at the same
   quality.
-- Lossy WebP encode searches harder by default (libwebp's default effort):
-  about three times slower than gamut-webp 0.3.1 on a 512×512 test image, for a
-  file about 30% smaller.
+- WebP encode searches harder by default (libwebp's default effort). On a
+  1024×1024 test image, lossy encode takes about 3.5 times as long as with
+  gamut-webp 0.3.1 for a file 46% smaller, and lossless encode about 17 times as
+  long for a file 7% smaller.
 - AVIF export keeps the `nclx` colour box when it embeds an ICC profile
   (it used to be replaced), so rawshift's own files decode. AVIF and HEIC
   metadata reads find an ICC profile that follows an `nclx` box.

@@ -38,6 +38,8 @@ Each gate is defined once, as a task in [`mise.toml`](mise.toml). The git hooks
   with `cargo +<msrv>`, against both the committed `Cargo.lock` and a fresh MSRV-aware
   resolution.
 - `mise run check:publish` needs a clean working tree, because `cargo publish` does.
+- `mise run bench` shows that the benchmarks run. To compare two commits, follow
+  [docs/BENCHMARKS.md](docs/BENCHMARKS.md#comparing-two-commits).
 
 ## Releasing
 
