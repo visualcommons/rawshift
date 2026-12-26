@@ -87,18 +87,20 @@ the normal picture.
 
 ## rawshift today
 
-Checked at `cf33081`, in `crates/rawshift-image-cr2/src/decoder.rs`:
+As of [rawshift#95], in `crates/rawshift-image-cr2/src/decoder.rs`:
 
-- The shared lossless JPEG decoder (`crates/rawshift-image-ljpeg`) accepts 1 or 4
-  components, so two-component bodies fail. It lays four components out as a 2x2
-  block, as Sony does, not along the row.
-- Does not apply `0xc640`, so a sliced file would come out scrambled.
-- Requires `ImageWidth` in IFD3. Without it, the search falls back to the largest
-  `Compression` 6 image, which is then the IFD0 preview.
-- Does not read SensorInfo or ColorData. Black is 0 without a DNG tag.
-- Does not support sRaw or mRaw.
+- Decodes files with one, two, or four components, taking them as neighbouring
+  pixels of a row, and applies `0xc640`. `[0, 0, w]` counts as one slice.
+- Reads the raw data from IFD3 only. The size comes from `ImageWidth` and
+  `ImageLength` if they match the number of samples in the JPEG frame, and
+  otherwise from the slices or the frame header. The bit depth is the frame's.
+- Returns `Unsupported` for sRaw, mRaw, and a compression other than 6, after
+  reading their metadata. With another compression, IFD3 must state the size.
+- Does not read SensorInfo or ColorData. The picture includes the masked borders,
+  and black is 0 without a DNG tag.
+- Ignores IFD4 of Dual Pixel files.
 
-These come from reading the code. There is no CR2 sample in the fixtures
+Only synthetic files test this. There is no CR2 sample in the fixtures
 ([rawshift#88]).
 
 ## Open questions
@@ -124,3 +126,4 @@ These come from reading the code. There is no CR2 sample in the fixtures
 [libcraw2]: https://github.com/lclevy/libcraw2/tree/54caceb6aa3ec8aff1ae3102a498cb5438a75d74
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
 [rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
+[rawshift#95]: https://github.com/visualcommons/rawshift/issues/95

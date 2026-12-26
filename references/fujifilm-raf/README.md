@@ -35,14 +35,15 @@ bytes of data.
 | `0x0100` | Full sensor size, height first |
 | `0x0110` / `0x0111` | Crop origin / size |
 | `0x0121` | RAW image size |
-| `0x0130` | Fuji layout flags, for Super CCD |
+| `0x0130` | Fuji layout flags. [LibRaw] takes the sensor for a Super CCD, with diagonal rows, if bit 3 of the second byte is clear |
 | `0x0131` | X-Trans colour layout, 36 bytes; present only on X-Trans sensors |
 | `0x2000` to `0x2ff0` | White balance presets, GRGB |
-| `0x4000` | Black level |
+| `0x4000` | Black level, u16, GRGB. [LibRaw] averages a second set of four if there is one |
 | `0xc000` | RAFData, a further block that varies by model |
 
-LibRaw stores the 36 layout bytes in reverse order. Check orientation against a
-real image before using them.
+[LibRaw] reads the 36 layout bytes in reverse order, as colours 0 to 2 for red,
+green, and blue, row by row from the corner of the full sensor. This is known from
+one implementation. Check it against a real image.
 
 ### Sensor data block
 
@@ -63,14 +64,17 @@ On older models the samples start directly.
 ## Sensor data
 
 **Uncompressed** samples take 12, 14, or 16 bits. Packing and byte order vary by
-model, and [rawspeed] records them as hints in `data/cameras.xml`. Super CCD
+model, and [rawspeed] records them as hints in `data/cameras.xml`. It and [LibRaw]
+infer the packing from the size of the data, and read samples of 16 bits as
+little-endian unless the file is big-endian. Super CCD
 sensors are rotated by 45 degrees, and some models store two exposures.
 
 **X-Trans or Bayer** cannot be told from the model prefix. These X-branded
 models are Bayer in [rawspeed]'s `data/cameras.xml`: the X-A series, X-T100, X-T200,
 X-S1, X10, XF1, XF10, and the original X100, though its successors (X100S onwards)
 are X-Trans. The GFX bodies are also Bayer. Use tag `0x0131`, or the type field
-below.
+below. The Bayer pattern is RGGB on most of them, and BGGR on the X-S1, X10, XF1,
+and FinePix F900EXR, HS10, and HS50EXR (`data/cameras.xml`).
 
 ### Compressed
 
@@ -115,21 +119,28 @@ The codec:
 
 ## rawshift today
 
-Checked at `cf33081`, in `crates/rawshift-image-raf/src/decoder.rs`:
+As of [rawshift#95], in `crates/rawshift-image-raf/src/decoder.rs`:
 
-- Takes `0x5c` as the sensor data offset and `0x64` as its size. By the layout
-  above, these are the **directory offset** and the **sensor data offset**.
-- Skips 32 bytes, then reads big-endian u16 samples. Packed and compressed data
-  are not handled.
-- Takes the size from the JPEG preview, or else assumes 6240 x 4168.
-- Decides X-Trans by model name (`is_xtrans_model`), which is wrong in both
-  directions. The X-A series, X-T100, X-T200, X-S1, original X100, GFX100S,
-  GFX100S II, GFX100 II, and GFX100RF are Bayer but count as X-Trans. The GFX names
-  match because they contain `X100`; `GFX 100`, with a space, does not match. The
-  X-M1, X-M5, X20, X30, X70, XQ1, and XQ2 are X-Trans but count as Bayer.
-- Assumes black 512.
+- Reads the sensor data block at `0x64` and its size at `0x68`, and the IFD behind
+  `0xf000` if the block has a TIFF structure.
+- Takes the sensor size from `0xf001` and `0xf002`, or else from directory tag
+  `0x0100`. A file with neither is refused.
+- Decodes one sample per 16 bits, when the data has that size. The byte order is
+  that of the TIFF structure, and little-endian without one, as in [rawspeed].
+- Returns `Unsupported` for compressed and packed samples, data of two frames, and
+  Super CCD sensors.
+- Is X-Trans if tag `0x0131` is present, and uses the layout from that tag.
+  Other sensors are RGGB, or BGGR on the models that [rawspeed] lists as such.
+- Refuses a file whose block has a TIFF signature but does not give the offset and
+  length of the samples.
+- Takes black from `0xf00a`, then `0x4000`, and otherwise 0. The bit depth is
+  `0xf003`, or else 14.
+- Gives each Bayer position its own level from `0x4000`, with the second green in
+  the blue rows as in [LibRaw]. X-Trans sensors get the average of the four, because
+  black is kept for a 2x2 block.
+- Does not read the crop, white balance, or the second frame.
 
-These come from reading the code. There is no RAF sample in the fixtures
+Only synthetic files test this. There is no RAF sample in the fixtures
 ([rawshift#88]).
 
 ## Open questions
@@ -153,3 +164,4 @@ These come from reading the code. There is no RAF sample in the fixtures
 [LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6
 [rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
+[rawshift#95]: https://github.com/visualcommons/rawshift/issues/95

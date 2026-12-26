@@ -11,9 +11,10 @@ description = "Fujifilm RAF decoding for rawshift"
 [dependencies]
 rawshift-image-core = { workspace = true, features = ["raf-decode"] }
 rawshift-image-ifd = { workspace = true, optional = true }
+gamut-core = { workspace = true, optional = true }
 gamut-ifd = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }
 
 [features]
 default = ["decode"]
-decode = ["dep:gamut-ifd", "dep:rawshift-image-ifd", "dep:tracing"]
+decode = ["dep:gamut-core", "dep:gamut-ifd", "dep:rawshift-image-ifd", "dep:tracing"]

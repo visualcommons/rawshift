@@ -36,7 +36,7 @@ Tags needed to decode an image:
 | Tag | Content |
 | --- | --- |
 | `0x080a` | Make and model, two consecutive strings |
-| `0x1031` | SensorInfo: width at index 1, height at 2, borders at 5 to 8 |
+| `0x1031` | SensorInfo: width at index 1, height at 2, borders (left, top, right, bottom) at 5 to 8 |
 | `0x1835` | Decoder table: u32 table number, then data offset and length at 2 and 3 |
 | `0x2005` | Sensor data |
 | `0x2007` / `0x2008` | JPEG preview / thumbnail |
@@ -92,14 +92,16 @@ cameras.
 
 ## rawshift today
 
-Checked at `cf33081`, in `crates/rawshift-image-crw/src/decoder.rs`:
+As of [rawshift#95], in `crates/rawshift-image-crw/src/decoder.rs`:
 
-- Expects u16 `0x0001` at offset 2. The published layout has the header length
-  there, so **real files should be rejected** before any metadata is read.
-- Reports a fixed 5616 x 3744 sensor and does not read SensorInfo.
+- Reads the header length, then walks the root block and those nested in it.
+- Reports make, model, the sensor size and image area from SensorInfo, and where
+  the sensor data is. A file without SensorInfo is refused.
+- Assumes 12 bits, RGGB, and black 0. Does not read the decoder table, white
+  balance, or the embedded JPEGs.
 - `decode_raw` always returns `Unsupported`.
 
-These come from reading the code. There is no CRW sample in the fixtures
+Only synthetic files test this. There is no CRW sample in the fixtures
 ([rawshift#88]).
 
 ## Open questions
@@ -126,3 +128,4 @@ These come from reading the code. There is no CRW sample in the fixtures
 [LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
 [rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
+[rawshift#95]: https://github.com/visualcommons/rawshift/issues/95

@@ -19,6 +19,7 @@ pub struct BitPump<'a> {
     pos: usize,
     bits: u64,      // Bit buffer
     bits_left: u32, // Bits remaining in buffer
+    overrun: bool,  // More bits were consumed than the data holds
 }
 
 impl<'a> BitPump<'a> {
@@ -31,6 +32,7 @@ impl<'a> BitPump<'a> {
             pos: 0,
             bits: 0,
             bits_left: 0,
+            overrun: false,
         };
         pump.fill();
         pump
@@ -137,6 +139,7 @@ impl<'a> BitPump<'a> {
             self.bits_left -= n;
         } else {
             self.bits_left = 0;
+            self.overrun = true;
         }
         if self.bits_left < 32 {
             self.fill();
@@ -157,6 +160,13 @@ impl<'a> BitPump<'a> {
         let val = self.peek(n);
         self.consume(n);
         val
+    }
+
+    /// Whether more bits were consumed than the data holds. The missing ones read
+    /// as zeros.
+    #[inline]
+    pub fn overrun(&self) -> bool {
+        self.overrun
     }
 
     /// Get the current byte position in the input data.
@@ -189,6 +199,15 @@ mod tests {
 
         // 0xCD = 1100_1101
         assert_eq!(pump.get_bits(8), 0xCD);
+    }
+
+    #[test]
+    fn test_bit_pump_reports_an_overrun() {
+        let mut pump = BitPump::new(&[0xAB]);
+        pump.get_bits(8);
+        assert!(!pump.overrun());
+        pump.get_bits(1);
+        assert!(pump.overrun());
     }
 
     #[test]

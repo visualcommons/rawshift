@@ -118,6 +118,22 @@ All entries below are **breaking**, grouped by area.
   unspecified, is decoded with the BT.2020 10-bit curve. PQ and HLG are still
   `RawError::Unsupported`.
 
+#### RAW storage variants
+
+- NEF `Compression` 34713 and 6 are no longer handed to the lossless JPEG decoder.
+  Compressed, packed, and small NEFs, CR2 sRaw and mRaw, and compressed, packed,
+  two-frame, and Super CCD RAFs are `RawError::Unsupported`.
+- A CRW without SensorInfo and a RAF that states no sensor size are refused, where
+  both used to report a fixed size.
+- A RAF whose sensor data block has a TIFF structure that does not locate the
+  samples is refused.
+- `is_xtrans_model` and `unpack_raw_16bit` are gone from the RAF decoder: a model
+  name does not tell the sensor type.
+- `RafFile::with_limits` holds a decode to `DecodeLimits`, which are now the
+  `ImageDecoder` options of `Raf` instead of `()`.
+- `LjpegDecoder::decode_samples` returns samples in stream order for any component
+  count, and `LjpegDecoder::read_frame` reads the frame header alone.
+
 #### Metadata stack
 
 - little_exif → gamut-exif/gamut-icc/gamut-xmp for all EXIF parse/build, ICC
@@ -213,7 +229,6 @@ All entries below are **breaking**, grouped by area.
 - **CR3** boxes are read by gamut-isobmff, from at most the first 16 MiB of the
   file. A CR3 whose `moov` box ends past that is refused; Canon writes it ahead
   of the image data.
-- **RAF** dimensions in the embedded EXIF are read by gamut-ifd.
 - **ARW/CR2/NEF/CR3** IFD walking → gamut-ifd. New numeric `ParseError::MissingTag(u16)`
   replaces the `TiffTag`-typed variant; corrupt top-level value offsets now
   fail at parse instead of on first touch.
@@ -352,7 +367,16 @@ hung off them:
 
 ### Fixed
 
-- Big-endian SHORT dimensions in a RAF's embedded EXIF read correctly.
+- **CR2** lays components out along the row and puts slices side by side. Files
+  with two components decode, a missing `ImageWidth` no longer makes the preview
+  the raw image, and the size and bit depth come from the JPEG frame.
+- **CRW** files open: the header length was taken for a type field that
+  had to be 1. The camera, sensor size, and image area come from the file.
+- **RAF** reads the sensor data block instead of the RAF directory, as
+  little-endian unless the block says otherwise. The sensor size, black level, and
+  X-Trans layout come from the file and not from the preview or the model name.
+- **NEF** unpacked samples use the byte order of the file.
+- A lossless JPEG with a truncated header is an error and no longer a panic.
 - The synthesised sRGB ICC profile's `desc` element was a malformed
   `textDescriptionType`; the gamut-icc-built profile is spec-valid (pinned by
   a test parsing back colorants and TRC).
