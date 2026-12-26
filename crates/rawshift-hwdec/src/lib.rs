@@ -100,6 +100,7 @@ compile_error!(
 use thiserror::Error;
 
 pub use gamut_color::{ChromaSubsampling, ColorRange};
+pub use gamut_core::DecodeLimits;
 
 // ── Codec / backend identity ────────────────────────────────────────────────
 
@@ -230,6 +231,10 @@ pub struct StillDecodeRequest<'a> {
     pub bit_depth: u8,
     /// Advisory chroma subsampling (from the configuration record).
     pub chroma: ChromaSubsampling,
+    /// The size bounds of the calling decode. The coded bitstream is untrusted
+    /// and states its own size, so a backend holds that size to these before
+    /// it allocates a surface.
+    pub limits: DecodeLimits,
 }
 
 impl StillDecodeRequest<'_> {
@@ -446,7 +451,8 @@ pub trait HwStillDecoder: Send {
     /// # Errors
     ///
     /// Returns [`HwDecodeError`] when the backend rejects the configuration,
-    /// the bitstream is malformed, or the platform decoder fails.
+    /// the coded picture is past the request's limits, the bitstream is
+    /// malformed, or the platform decoder fails.
     fn decode_still(
         &mut self,
         request: &StillDecodeRequest<'_>,
@@ -457,8 +463,10 @@ pub trait HwStillDecoder: Send {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum HwDecodeError {
-    /// No hardware decoder is available for the codec — none compiled in, or
-    /// the runtime probe (driver, entry point, codec support) failed.
+    /// No hardware decoder is available for the stream — none compiled in, the
+    /// runtime probe (driver, entry point, codec support) failed, or the
+    /// backend or its driver does not decode the stream's profile, coding tools,
+    /// or geometry. This says nothing against the stream itself.
     #[error("no hardware decoder available for {codec}: {reason}")]
     Unavailable {
         /// The codec that was requested.
@@ -467,7 +475,18 @@ pub enum HwDecodeError {
         /// backend is compiled in).
         reason: String,
     },
-    /// The platform decoder accepted the job and then failed.
+    /// The coded picture is past [`StillDecodeRequest::limits`], and was refused
+    /// before a surface was allocated for it. The stream may be well formed: a
+    /// caller that trusts it can retry with a larger budget.
+    #[error("hardware {codec} decode refused: {reason}")]
+    LimitExceeded {
+        /// The codec being decoded.
+        codec: HwCodec,
+        /// Which size was refused.
+        reason: String,
+    },
+    /// The bitstream is malformed, or the platform decoder accepted the job and
+    /// then failed.
     #[error("hardware {codec} decode failed: {message}")]
     Decode {
         /// The codec being decoded.
@@ -616,6 +635,7 @@ mod tests {
             height: 48,
             bit_depth: 8,
             chroma: ChromaSubsampling::Cs420,
+            limits: DecodeLimits::new(),
         };
         assert_eq!(request.codec(), HwCodec::Hevc);
     }

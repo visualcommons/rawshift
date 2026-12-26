@@ -33,7 +33,7 @@ use objc2_core_media::{
 };
 
 use super::status::{NO_ERR, decode_err, map_status};
-use crate::bitstream::{av1, hevc};
+use crate::bitstream::{av1, header_err, hevc};
 use crate::{HwCodec, HwDecodeError, StillDecodeRequest};
 
 /// The NAL unit types `CMVideoFormatDescriptionCreateFromHEVCParameterSets`
@@ -75,7 +75,7 @@ pub(super) fn hevc_format_description(
     request: &StillDecodeRequest<'_>,
 ) -> Result<CFRetained<CMFormatDescription>, HwDecodeError> {
     let codec = HwCodec::Hevc;
-    let to_err = |e: crate::bitstream::bits::ParseError| decode_err(codec, e.0);
+    let to_err = |e| header_err(codec, e);
     let hvcc = hevc::parse_hvcc(hvcc_bytes).map_err(to_err)?;
 
     // Parameter sets from the hvcC arrays, in record order.
@@ -212,7 +212,7 @@ fn av1_sequence_header(
     payload: &[u8],
 ) -> Result<(av1::SequenceHeader, Option<Vec<u8>>), HwDecodeError> {
     let codec = HwCodec::Av1;
-    let to_err = |e: crate::bitstream::bits::ParseError| decode_err(codec, e.0);
+    let to_err = |e| header_err(codec, e);
     // `parse_sequence_header` takes an OBU *payload*, so the stream has to be
     // split first — handing it the raw stream would parse the OBU header bytes
     // as sequence-header fields and yield nonsense dimensions.
@@ -241,7 +241,7 @@ pub(super) fn av1_format_description(
     request: &StillDecodeRequest<'_>,
 ) -> Result<CFRetained<CMFormatDescription>, HwDecodeError> {
     let codec = HwCodec::Av1;
-    let to_err = |e: crate::bitstream::bits::ParseError| decode_err(codec, e.0);
+    let to_err = |e| header_err(codec, e);
     let av1c = av1::parse_av1c(av1c_bytes).map_err(to_err)?;
     if av1c.seq_profile != 0 {
         return Err(decode_err(
@@ -324,7 +324,7 @@ pub(super) fn av1_format_description(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChromaSubsampling, CodecConfig};
+    use crate::{ChromaSubsampling, CodecConfig, DecodeLimits};
 
     fn request<'a>(config: CodecConfig<'a>, payload: &'a [u8]) -> StillDecodeRequest<'a> {
         StillDecodeRequest {
@@ -334,6 +334,7 @@ mod tests {
             height: 0,
             bit_depth: 8,
             chroma: ChromaSubsampling::Cs420,
+            limits: DecodeLimits::new(),
         }
     }
 

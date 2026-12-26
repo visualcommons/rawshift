@@ -8,8 +8,9 @@ on:
     branches: [master]
 
 jobs:
-  # Publishes any crates whose version isn't yet on crates.io, then pushes the
-  # `vX.Y.Z` tag and cuts the GitHub release. Runs after a Release PR is merged.
+  # When the pushed commit is a merged Release PR, publishes every crate, pushes the
+  # `vX.Y.Z` tag, and cuts the GitHub release. On any other push it does nothing
+  # (`release_always = false` in release-plz.toml).
   release-plz-release:
     name: Release-plz release
     runs-on: ubuntu-latest
@@ -22,12 +23,18 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # Match rust-toolchain.toml exactly ("1.92.0"): rustup resolves the repo's
-      # cargo to this toolchain regardless of what we install, so install it here.
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.92.0"
+      - uses: dtolnay/rust-toolchain@stable
+      # Packages do not carry `[patch.crates-io]`, so crates written against a git gamut
+      # would be published against the older one on crates.io.
+      - name: Look for a git gamut
+        id: gamut
+        run: |
+          if grep -qE '^gamut[a-z0-9-]* *= *\{ *git *=' Cargo.toml; then
+            echo "git=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::gamut comes from git, so nothing is published"
+          fi
       - name: Run release-plz
+        if: steps.gamut.outputs.git != 'true'
         uses: release-plz/action@v0.5.129
         with:
           command: release
@@ -44,6 +51,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      actions: write        # start CI on the Release PR branch
     # Don't cancel an in-flight PR update; let each run finish to avoid a
     # half-written Release PR.
     concurrency:
@@ -54,12 +62,20 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.92.0"
+      - uses: dtolnay/rust-toolchain@stable
       - name: Run release-plz
+        id: release-plz
         uses: release-plz/action@v0.5.129
         with:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # GitHub starts no `pull_request` workflow for a branch pushed with the default
+      # token, but it does honour an explicit dispatch. This is what puts the
+      # packaging check on the Release PR before anyone merges it.
+      - name: Start CI on the Release PR
+        if: steps.release-plz.outputs.prs_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ fromJSON(steps.release-plz.outputs.pr).head_branch }}
+        run: gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"

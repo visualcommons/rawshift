@@ -1,141 +1,159 @@
 #!/usr/bin/env bash
-# Download per-device test fixtures from GitHub Releases.
+# Fetch the per-device test fixtures that fixtures.json pins.
 #
 # Usage:
-#   bash scripts/fetch_test_fixtures.sh                          # all devices
-#   bash scripts/fetch_test_fixtures.sh sony-ilce-6700           # one device
-#   bash scripts/fetch_test_fixtures.sh sony-ilce-6700 apple-*   # multiple
+#   bash scripts/fetch_test_fixtures.sh                    # all devices
+#   bash scripts/fetch_test_fixtures.sh sony-ilce-6700     # one device
+#   bash scripts/fetch_test_fixtures.sh 'sony-*'           # a glob over the slugs
 #
-# Each device (camera Make/Model) has its own GitHub Release containing a
-# tarball with test images and fixture metadata. The manifest at fixtures.json
-# pins which devices and versions to download.
+# Each device is a tarball on a GitHub Release, pinned by version and sha256. A
+# tarball is unpacked once into a cache that every checkout shares, and each
+# checkout links to it:
 #
-# To add a new device, add an entry to fixtures.json and re-run this script.
+#   ~/.cache/rawshift-fixtures/<sha256>/{test_data,test_fixtures}/<Make>/<Model>
+#
+# RAWSHIFT_FIXTURES_CACHE names another cache directory. A pin that is already
+# cached needs no network. Anything else that goes wrong is an error: a pin that
+# is not known, cannot be downloaded, does not match its hash, or was withdrawn.
 
 set -euo pipefail
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST="${PROJECT_ROOT}/fixtures.json"
-VERSIONS_DIR="${PROJECT_ROOT}/test_data/.device-versions"
-DOWNLOAD_DIR="${TMPDIR:-/tmp}"
+CACHE="${RAWSHIFT_FIXTURES_CACHE:-${HOME}/.cache/rawshift-fixtures}"
 
-if [[ ! -f "${MANIFEST}" ]]; then
-    echo "ERROR: ${MANIFEST} not found" >&2
+die() {
+    echo "ERROR: $*" >&2
     exit 1
-fi
-
-# ---------------------------------------------------------------------------
-# Parse manifest with python3
-# ---------------------------------------------------------------------------
-# The manifest is piped in on stdin rather than passed as a path: on Git Bash
-# (Windows CI) `${MANIFEST}` is an MSYS path that native Python cannot open.
-REPO="$(python3 -c "import json, sys; print(json.load(sys.stdin)['repo'])" < "${MANIFEST}")"
-
-# Get device info as tab-separated lines: slug\tversion\tmake\tmodel
-get_devices() {
-    python3 -c "
-import json, sys
-d = json.load(sys.stdin)
-for slug, info in sorted(d['devices'].items()):
-    print(f\"{slug}\t{info['version']}\t{info['make']}\t{info['model']}\")
-" < "${MANIFEST}"
 }
 
-# ---------------------------------------------------------------------------
-# Filter to requested devices
-# ---------------------------------------------------------------------------
-ALL_DEVICES="$(get_devices)"
-
-if [[ $# -gt 0 ]]; then
-    FILTERED=""
-    for arg in "$@"; do
-        matched="$(echo "${ALL_DEVICES}" | grep "^${arg}	" || true)"
-        if [[ -z "${matched}" ]]; then
-            echo "WARNING: device '${arg}' not found in fixtures.json — skipping" >&2
-        else
-            FILTERED="${FILTERED}${matched}"$'\n'
-        fi
-    done
-    ALL_DEVICES="$(echo "${FILTERED}" | sed '/^$/d')"
-fi
-
-if [[ -z "${ALL_DEVICES}" ]]; then
-    echo "No devices to fetch."
-    exit 0
-fi
-
-# ---------------------------------------------------------------------------
-# Download helper
-# ---------------------------------------------------------------------------
-download_asset() {
-    local tag="$1" tarball="$2"
-    local dest="${DOWNLOAD_DIR}/${tarball}"
-
-    if command -v gh &>/dev/null; then
-        gh release download "${tag}" \
-            --repo "${REPO}" \
-            --pattern "${tarball}" \
-            --dir "${DOWNLOAD_DIR}" \
-            --clobber
+sha256_of() {
+    if command -v sha256sum >/dev/null; then
+        sha256sum < "$1" | cut -d' ' -f1
     else
-        local url="https://github.com/${REPO}/releases/download/${tag}/${tarball}"
-        echo "  (gh CLI not found — using curl)"
-        curl -fsSL -o "${dest}" "${url}"
+        shasum -a 256 < "$1" | cut -d' ' -f1
     fi
 }
 
+# The JSON files are piped in on stdin rather than passed as a path: on Git Bash
+# (Windows CI) the path is an MSYS one that native Python cannot open. Native
+# Python also ends its lines with CRLF there, hence `tr`.
+json_lines() {
+    python3 -c "$1" | tr -d '\r'
+}
+
+[[ -f "${MANIFEST}" ]] || die "${MANIFEST} not found"
+REPO="$(json_lines 'import json, sys; print(json.load(sys.stdin)["repo"])' < "${MANIFEST}")"
+DEVICES="$(json_lines '
+import json, sys
+for slug, d in sorted(json.load(sys.stdin)["devices"].items()):
+    print(slug, d["version"], d["sha256"], d["make"], d["model"], sep="\t")
+' < "${MANIFEST}")"
+
+mkdir -p "${CACHE}"
+WORK="$(mktemp -d "${CACHE}/.work.XXXXXX")"
+trap 'rm -rf "${WORK}"' EXIT
+
 # ---------------------------------------------------------------------------
-# Fetch each device
+# Withdrawn fixtures
 # ---------------------------------------------------------------------------
-mkdir -p "${PROJECT_ROOT}/test_data" "${PROJECT_ROOT}/test_fixtures" "${VERSIONS_DIR}"
+# The fixtures repository lists every tarball withdrawn for licence or privacy
+# reasons. Those leave the cache here and are never unpacked again. Offline, the
+# last list seen still applies.
+WITHDRAWN_LIST="${CACHE}/withdrawn.json"
+LIST_IS_CURRENT=false
+if curl -fsSL --connect-timeout 5 --max-time 30 -o "${WORK}/withdrawn.json" \
+    "https://raw.githubusercontent.com/${REPO}/HEAD/withdrawn.json"; then
+    mv -f "${WORK}/withdrawn.json" "${WITHDRAWN_LIST}"
+    LIST_IS_CURRENT=true
+else
+    echo "Could not refresh the list of withdrawn fixtures; using the last one seen."
+fi
 
-echo "Fetching test fixtures from ${REPO}..."
-echo ""
+WITHDRAWN=""
+if [[ -f "${WITHDRAWN_LIST}" ]]; then
+    WITHDRAWN="$(json_lines '
+import json, re, sys
+for f in json.load(sys.stdin)["files"]:
+    if re.fullmatch("[0-9a-f]{64}", f["sha256"]):
+        print(f["sha256"])
+' < "${WITHDRAWN_LIST}")"
+fi
+for sha in ${WITHDRAWN}; do
+    if [[ -e "${CACHE}/${sha}" ]]; then
+        echo "Removing withdrawn fixture ${sha} from the cache."
+        rm -rf "${CACHE:?}/${sha}"
+    fi
+done
 
-FETCHED=0
-SKIPPED=0
+# ---------------------------------------------------------------------------
+# Fetch and link
+# ---------------------------------------------------------------------------
+# Downloads, checks, and unpacks one tarball into the cache. The rename at the
+# end means that a cache entry which exists is complete.
+download() {
+    local slug="$1" version="$2" sha="$3"
+    local tarball="rawshift-fixtures-${slug}-v${version}.tar.gz"
+    local url="https://github.com/${REPO}/releases/download/device/${slug}/v${version}/${tarball}"
+    local unpacked="${WORK}/${sha}" actual
 
-while IFS=$'\t' read -r slug version make model; do
-    [[ -z "${slug}" ]] && continue
+    "${LIST_IS_CURRENT}" || die "[${slug}] not cached, and the withdrawn list is unreachable"
+    echo "  [${slug}] downloading v${version}"
+    curl -fsSL --retry 3 --connect-timeout 15 -o "${WORK}/${tarball}" "${url}" \
+        || die "[${slug}] could not download ${url}"
+    actual="$(sha256_of "${WORK}/${tarball}")"
+    [[ "${actual}" == "${sha}" ]] \
+        || die "[${slug}] ${tarball} has sha256 ${actual}, but fixtures.json pins ${sha}"
 
-    tag="device/${slug}/v${version}"
-    tarball="rawshift-fixtures-${slug}-v${version}.tar.gz"
-    stamp_file="${VERSIONS_DIR}/${slug}"
+    mkdir "${unpacked}"
+    tar -xzf "${WORK}/${tarball}" -C "${unpacked}"
+    rm -f "${WORK}/${tarball}"
+    if [[ ! -d "${CACHE}/${sha}" ]]; then
+        mv "${unpacked}" "${CACHE}/"
+        # Had another checkout won the race, `mv` would have nested this copy.
+        rm -rf "${CACHE:?}/${sha}/${sha}"
+    fi
+}
 
-    # Idempotency: skip if already at this version
-    if [[ -f "${stamp_file}" ]] && [[ "$(cat "${stamp_file}")" == "${version}" ]]; then
-        echo "  [${slug}] already at v${version} — skipping"
-        SKIPPED=$((SKIPPED + 1))
-        continue
+fetch() {
+    local slug="$1" version="$2" sha="$3" make="$4" model="$5" tree link
+
+    # Whatever happens next, no stale version stays linked.
+    for tree in test_data test_fixtures; do
+        rm -rf "${PROJECT_ROOT:?}/${tree}/${make}/${model}"
+    done
+
+    if grep -qxF "${sha}" <<<"${WITHDRAWN}"; then
+        die "[${slug}] v${version} was withdrawn; pin a newer version in fixtures.json"
+    fi
+    if [[ -d "${CACHE}/${sha}" ]]; then
+        echo "  [${slug}] v${version} is cached"
+    else
+        download "${slug}" "${version}" "${sha}"
     fi
 
-    echo "  [${slug}] downloading v${version} (${make}/${model})..."
+    # Where Git Bash cannot make symlinks, `ln -s` copies instead.
+    for tree in test_data test_fixtures; do
+        link="${PROJECT_ROOT}/${tree}/${make}/${model}"
+        [[ -d "${CACHE}/${sha}/${tree}/${make}/${model}" ]] \
+            || die "[${slug}] v${version} holds no ${tree}/${make}/${model}"
+        mkdir -p "$(dirname "${link}")"
+        ln -s "${CACHE}/${sha}/${tree}/${make}/${model}" "${link}"
+    done
+}
 
-    # Clean old data to handle file removals between versions
-    rm -rf "${PROJECT_ROOT}/test_data/${make}/${model}"
-    rm -rf "${PROJECT_ROOT}/test_fixtures/${make}/${model}"
+[[ $# -gt 0 ]] || set -- '*'
 
-    # Download
-    dest="${DOWNLOAD_DIR}/${tarball}"
-    if ! download_asset "${tag}" "${tarball}" 2>/dev/null; then
-        echo "  [${slug}] not available at ${tag} — skipping"
-        continue
-    fi
-
-    # Extract
-    echo "  [${slug}] extracting..."
-    tar -xzf "${dest}" -C "${PROJECT_ROOT}"
-    rm -f "${dest}"
-
-    # Write version stamp
-    echo "${version}" > "${stamp_file}"
-    echo "  [${slug}] done"
-    FETCHED=$((FETCHED + 1))
-
-done <<< "${ALL_DEVICES}"
-
-echo ""
-echo "Test fixtures ready (${FETCHED} fetched, ${SKIPPED} already up-to-date)."
+echo "Test fixtures from ${REPO}, cached in ${CACHE}:"
+for pattern in "$@"; do
+    matched=false
+    while IFS=$'\t' read -r slug version sha make model; do
+        # Unquoted on purpose: the argument is a glob.
+        # shellcheck disable=SC2053
+        [[ "${slug}" == ${pattern} ]] || continue
+        matched=true
+        fetch "${slug}" "${version}" "${sha}" "${make}" "${model}"
+    done <<<"${DEVICES}"
+    "${matched}" || die "no device in fixtures.json matches '${pattern}'"
+done
+echo "Test fixtures ready."

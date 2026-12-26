@@ -13,6 +13,16 @@ primitives, color, metadata, container parsing, and codecs. gamut is consumed
 as versioned crates.io dependencies in the workspace `Cargo.toml`; git
 dependencies are not permitted because they prevent publishing rawshift.
 
+**Temporary exception.** While both projects are in active development,
+`[patch.crates-io]` in the workspace `Cargo.toml` replaces every gamut crate with
+one pinned gamut `master` commit. Until that block is removed:
+
+- Step (3) below is waived: a change may depend on gamut work as soon as it is on
+  gamut `master`. Update the pinned commit instead of the version requirements, on
+  every line at once. Every other rule still holds.
+- Add a line for each gamut crate that newly enters `Cargo.lock`.
+- rawshift cannot be released, so leave the release pull request unmerged.
+
 - If a rawshift change needs any change in gamut (new API, bug fix, missing
   format capability), you MUST: (1) open an issue on `visualcommons/gamut`
   first, (2) wait for it to land on gamut `master`, (3) wait for the affected
@@ -37,6 +47,19 @@ dependencies are not permitted because they prevent publishing rawshift.
 - Updating gamut dependencies is a deliberate, reviewed change: one commit
   that only updates the version requirements and lockfile, a full test +
   benchmark run, and a CHANGELOG.md note for any behavioral change.
+
+## Proprietary Format References
+
+Findings about undocumented RAW formats live in `references/<family>/README.md`;
+the rules are in `references/README.md`. In short:
+
+- Read the family's README before changing its decoder, and update it in the same
+  change when you learn something or change what rawshift supports.
+- Cite every finding with its author and a pinned link. Describe it in your own
+  words; never copy code, tables, or prose.
+- Keep unknowns in the open questions table until resolved, or marked out of scope
+  with a brief reason.
+- Leave out standard codecs and containers; those belong to gamut.
 
 ## Testing Methodology
 

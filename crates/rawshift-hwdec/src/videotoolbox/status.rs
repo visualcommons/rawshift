@@ -8,6 +8,7 @@
 //! keep theirs `pub(crate)`. They are plain integer aliases, so naming them
 //! locally is a readability convenience, not a redefinition of the ABI.
 
+pub(super) use crate::bitstream::decode_err;
 use crate::{HwCodec, HwDecodeError};
 
 /// `MacTypes.h` `OSStatus` — the return type of every VideoToolbox and
@@ -219,14 +220,6 @@ pub(super) fn map_status(codec: HwCodec, operation: &str, status: OSStatus) -> H
             codec,
             message: format!("{operation}: {}", describe(status)),
         }
-    }
-}
-
-/// `HwDecodeError::Decode` shorthand, matching the VAAPI backend's helper.
-pub(super) fn decode_err(codec: HwCodec, message: impl Into<String>) -> HwDecodeError {
-    HwDecodeError::Decode {
-        codec,
-        message: message.into(),
     }
 }
 

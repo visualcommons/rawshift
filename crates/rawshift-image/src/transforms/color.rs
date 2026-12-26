@@ -7,6 +7,8 @@
 //! It re-exports the optimized primitives from [`crate::processing::color`] and
 //! provides the [`ColorSpaceTransform`] struct for bundled pipeline steps.
 
+use std::sync::LazyLock;
+
 use crate::core::RgbImage;
 use crate::error::{RawError, RawResult};
 
@@ -186,37 +188,100 @@ pub fn estimate_cct_from_as_shot_neutral(as_shot_neutral: [f64; 3]) -> ColorTemp
     (3000.0 + 9000.0 * rb).clamp(2000.0, 10000.0) as f32
 }
 
+/// The sRGB encoding of every 16-bit linear sample.
+///
+/// Built once per process, on first use: building it takes longer than converting
+/// a thumbnail with it.
+static LINEAR_TO_SRGB: LazyLock<Vec<u16>> = LazyLock::new(|| {
+    (0..=u16::MAX)
+        .map(|v| {
+            let linear = f64::from(v) / 65535.0;
+            (gamut_color::transfer::srgb_oetf(linear) * 65535.0).round() as u16
+        })
+        .collect()
+});
+
 /// Convert an [`RgbImage`] into sRGB-encoded color space, in place.
 ///
 /// Behaviour depends on the image's current [`ColorDescription`](crate::core::ColorDescription):
 /// - `SRGB` / `UNSPECIFIED` — no-op (`UNSPECIFIED` is assumed to be sRGB already).
-/// - `LINEAR_SRGB` — applies the sRGB transfer function (OETF).
-/// - `DISPLAY_P3` / `REC2020` and other descriptions — not yet supported;
-///   returns [`RawError::Unsupported`]. Wide-gamut conversion needs a
-///   color-management engine, which is planned follow-up work.
+/// - `LINEAR_SRGB`, `DISPLAY_P3`, `REC2020`, and every other pair of known
+///   primaries with an sRGB, linear, or BT.709-family transfer — converted in
+///   linear light. `REC2020` leaves its transfer unspecified, and is decoded
+///   with the BT.2020 10-bit curve.
+/// - PQ and HLG — [`RawError::Unsupported`], because fitting HDR into sRGB takes
+///   a choice of tone mapping. So is a pair with unspecified primaries, or with
+///   an unspecified transfer on primaries other than BT.2020.
 ///
-/// On success the image's color description is updated to `SRGB`.
+/// Colors outside the sRGB gamut are clipped: each linear channel is clamped to
+/// `[0, 1]`, which can shift the hue of a saturated color. Neutrals stay
+/// neutral.
+///
+/// On success the image's color description is updated to `SRGB`; on error the
+/// image is unchanged.
 pub fn convert_to_srgb(image: &mut RgbImage) -> RawResult<()> {
-    use crate::core::ColorDescription;
-    use crate::transforms::tonemap::srgb_encode;
+    use crate::core::{ColorDescription, TransferCharacteristics};
+    use gamut_color::linalg::matvec3;
+    use gamut_color::transfer::{srgb_oetf, standard_eotf_for};
+    use rayon::prelude::*;
+
+    /// Samples per parallel task: a whole number of pixels.
+    const TASK: usize = 3 * 4096;
 
     let color = image.color();
-    if color == ColorDescription::SRGB || color == ColorDescription::UNSPECIFIED {
-        // Already sRGB (or assumed to be) — nothing to do.
-    } else if color == ColorDescription::LINEAR_SRGB {
-        for sample in image.data_mut() {
-            let linear = *sample as f32 / 65535.0;
-            *sample = (srgb_encode(linear) * 65535.0 + 0.5) as u16;
-        }
-    } else {
-        return Err(RawError::Unsupported(format!(
-            "conversion from {} to sRGB requires a color-management engine \
-             (not yet implemented)",
-            color.name()
-        )));
+    if color == ColorDescription::LINEAR_SRGB {
+        // The primaries are already sRGB's, so there is no matrix to apply and each
+        // output sample depends on one input sample.
+        let encoded: &[u16] = &LINEAR_TO_SRGB;
+        image.data_mut().par_chunks_mut(TASK).for_each(|task| {
+            for sample in task {
+                *sample = encoded[usize::from(*sample)];
+            }
+        });
+    } else if color != ColorDescription::SRGB && color != ColorDescription::UNSPECIFIED {
+        let transfer = rawshift_image_core::color_resolve::effective_transfer(color);
+        let is_hdr = matches!(
+            transfer,
+            TransferCharacteristics::Pq | TransferCharacteristics::Hlg
+        );
+        let (Some(eotf), Some(matrix), false) = (
+            standard_eotf_for(transfer),
+            linear_to_srgb_matrix(color.primaries),
+            is_hdr,
+        ) else {
+            return Err(RawError::Unsupported(format!(
+                "conversion from {} {:?} to sRGB",
+                color.name(),
+                color.code_points()
+            )));
+        };
+        let to_linear: Vec<f64> = (0..=u16::MAX)
+            .map(|v| eotf(f64::from(v) / 65535.0))
+            .collect();
+        image.data_mut().par_chunks_mut(TASK).for_each(|task| {
+            for pixel in task.as_chunks_mut::<3>().0 {
+                let linear = pixel.map(|v| to_linear[usize::from(v)]);
+                *pixel = matvec3(&matrix, linear)
+                    .map(|v| (srgb_oetf(v.clamp(0.0, 1.0)) * 65535.0).round() as u16);
+            }
+        });
     }
     image.set_color(ColorDescription::SRGB);
     Ok(())
+}
+
+/// The matrix from linear RGB on `primaries` to linear sRGB, or `None` when the
+/// primaries are unspecified.
+fn linear_to_srgb_matrix(primaries: crate::core::ColorPrimaries) -> Option<[[f64; 3]; 3]> {
+    use gamut_color::linalg::{mat_inv_3x3, mat_mul3};
+    use gamut_color::matrix::{bradford_adapt, rgb_to_xyz_matrix};
+
+    let source = primaries.chromaticities()?;
+    let srgb = crate::core::ColorPrimaries::Bt709.chromaticities()?;
+    let to_xyz = rgb_to_xyz_matrix(&source.primaries, source.white)?;
+    let adapt = bradford_adapt(source.white, srgb.white)?;
+    let from_xyz = mat_inv_3x3(&rgb_to_xyz_matrix(&srgb.primaries, srgb.white)?)?;
+    Some(mat_mul3(&from_xyz, &mat_mul3(&adapt, &to_xyz)))
 }
 
 #[cfg(test)]
@@ -239,6 +304,34 @@ mod convert_srgb_tests {
         assert!(img.data().iter().all(|&v| v > 32768));
     }
 
+    /// The table must give what the general path, a matrix and then the curve in
+    /// double precision, gives for linear sRGB.
+    #[test]
+    fn linear_srgb_table_matches_the_general_path_for_every_input() {
+        use gamut_color::{linalg::matvec3, transfer::srgb_oetf};
+
+        // Each channel takes every value, and the channels of a pixel differ.
+        let source: Vec<u16> = (0..=u16::MAX)
+            .flat_map(|v| [v, u16::MAX - v, v ^ 0x5555])
+            .collect();
+        let color = ColorDescription::LINEAR_SRGB;
+        let matrix = linear_to_srgb_matrix(color.primaries).unwrap();
+        let expected: Vec<u16> = source
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|pixel| {
+                matvec3(&matrix, pixel.map(|v| f64::from(v) / 65535.0))
+                    .map(|v| (srgb_oetf(v.clamp(0.0, 1.0)) * 65535.0).round() as u16)
+            })
+            .collect();
+
+        let mut img = RgbImage::with_color(256, 256, source, color).unwrap();
+        convert_to_srgb(&mut img).unwrap();
+        assert_eq!(img.color(), ColorDescription::SRGB);
+        assert!(img.data() == expected);
+    }
+
     #[test]
     fn srgb_and_unknown_are_noops() {
         for cs in [ColorDescription::SRGB, ColorDescription::UNSPECIFIED] {
@@ -251,11 +344,109 @@ mod convert_srgb_tests {
         }
     }
 
+    fn converted(color: ColorDescription, pixel: [u16; 3]) -> [u16; 3] {
+        let mut img = RgbImage::with_color(1, 1, pixel.to_vec(), color).expect("valid RGB buffer");
+        convert_to_srgb(&mut img).expect("conversion");
+        assert_eq!(img.color(), ColorDescription::SRGB);
+        [img.data()[0], img.data()[1], img.data()[2]]
+    }
+
     #[test]
-    fn wide_gamut_is_rejected() {
-        let mut img = RgbImage::with_color(1, 1, vec![0, 0, 0], ColorDescription::DISPLAY_P3)
-            .expect("valid RGB buffer");
-        assert!(convert_to_srgb(&mut img).is_err());
+    fn matrices_match_the_published_ones() {
+        // CSS Color 4 (Display P3) and ITU-R BT.2087-0 (BT.2020), linear light.
+        for (color, tolerance, published) in [
+            (
+                ColorDescription::DISPLAY_P3,
+                1e-6,
+                [
+                    [1.224_940_2, -0.224_940_2, 0.0],
+                    [-0.042_057_0, 1.042_057_0, 0.0],
+                    [-0.019_637_6, -0.078_636_0, 1.098_273_6],
+                ],
+            ),
+            (
+                ColorDescription::REC2020,
+                1e-4,
+                [
+                    [1.6605, -0.5876, -0.0728],
+                    [-0.1246, 1.1329, -0.0083],
+                    [-0.0182, -0.1006, 1.1187],
+                ],
+            ),
+        ] {
+            let matrix = linear_to_srgb_matrix(color.primaries).unwrap();
+            for (got, want) in matrix.iter().flatten().zip(published.iter().flatten()) {
+                assert!((got - want).abs() < tolerance, "{matrix:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn colors_inside_srgb_convert_exactly() {
+        // sRGB (0.8, 0.4, 0.2) expressed in each space by an independent
+        // evaluation of the CSS Color 4, BT.2020, and H.273 definitions.
+        let color =
+            |primaries, transfer| ColorDescription::from_code_points(primaries, transfer).unwrap();
+        let expected = [52428, 26214, 13107];
+        for (color, source) in [
+            (ColorDescription::DISPLAY_P3, [49054, 27629, 16252]),
+            (ColorDescription::REC2020, [42461, 25452, 12412]),
+            // BT.709 with its own transfer, then the two BT.601 primary sets.
+            (color(1, 1), [50904, 22541, 9036]),
+            (color(5, 6), [50046, 22541, 8782]),
+            (color(6, 6), [52245, 21784, 9322]),
+        ] {
+            let got = converted(color, source);
+            assert!(
+                got.iter().zip(expected).all(|(&g, w)| g.abs_diff(w) <= 2),
+                "{}: {got:?}",
+                color.name()
+            );
+        }
+    }
+
+    #[test]
+    fn colors_outside_srgb_are_clipped() {
+        for color in [ColorDescription::DISPLAY_P3, ColorDescription::REC2020] {
+            assert_eq!(converted(color, [65535, 0, 0]), [65535, 0, 0]);
+            let [r, g, b] = converted(color, [0, 65535, 0]);
+            assert_eq!((r, g, b), (0, 65535, 0), "{}", color.name());
+        }
+    }
+
+    #[test]
+    fn neutrals_stay_neutral() {
+        let grays: Vec<u16> = (0..=u16::MAX).flat_map(|v| [v; 3]).collect();
+        for color in [ColorDescription::DISPLAY_P3, ColorDescription::REC2020] {
+            let mut img = RgbImage::with_color(256, 256, grays.clone(), color).unwrap();
+            convert_to_srgb(&mut img).unwrap();
+            let pixels = img.data().as_chunks::<3>().0;
+            assert!(pixels.iter().all(|&[r, g, b]| r == g && g == b));
+            assert_eq!(pixels[0], [0; 3]);
+            assert_eq!(pixels[65535], [65535; 3]);
+            // Display P3 shares sRGB's transfer, so its grays are the same.
+            if color == ColorDescription::DISPLAY_P3 {
+                assert_eq!(img.data(), grays);
+            }
+        }
+    }
+
+    #[test]
+    fn unspecified_transfer_is_assumed_on_bt2020_only() {
+        let rec2020_10 = ColorDescription::from_code_points(9, 14).unwrap();
+        let pixel = [40000, 30000, 20000];
+        assert_eq!(
+            converted(ColorDescription::REC2020, pixel),
+            converted(rec2020_10, pixel)
+        );
+        // PQ, HLG, Display P3 and BT.709 with no transfer, no primaries.
+        for (primaries, transfer) in [(9, 16), (9, 18), (12, 2), (1, 2), (2, 13)] {
+            let color = ColorDescription::from_code_points(primaries, transfer).unwrap();
+            let mut img = RgbImage::with_color(1, 1, pixel.to_vec(), color).unwrap();
+            let err = convert_to_srgb(&mut img).unwrap_err();
+            assert!(matches!(err, RawError::Unsupported(_)), "got: {err}");
+            assert_eq!((img.data(), img.color()), (&pixel[..], color));
+        }
     }
 }
 

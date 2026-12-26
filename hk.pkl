@@ -1,0 +1,41 @@
+/// rawshift git hooks, managed by hk (https://hk.jdx.dev) and provisioned by mise.
+///
+/// Run `mise run setup` once to register them. The steps only call mise tasks, so
+/// each command is defined once, in mise.toml, for the hooks and CI alike.
+///
+///   pre-commit  formatting only: fix the staged snapshot and re-stage it
+///   pre-push    format check, and Clippy on default features
+///
+/// Neither hook runs tests or downloads fixtures. Those are `mise run verify`, run
+/// once before a pull request, and CI.
+amends "package://github.com/jdx/hk/releases/download/v2.18.0/hk@2.18.0#/Config.pkl"
+
+// The tasks cover the whole workspace, so they ignore hk's {{files}}. On
+// pre-commit that is still only the staged snapshot, because `stash` hides
+// unstaged work first.
+local fmt = new Step {
+    glob = List("**/*.rs")
+    check = "mise run fmt:check"
+    fix = "mise run fmt"
+}
+
+local clippy = new Step {
+    glob = List("**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain.toml")
+    check = "mise run lint:quick"
+}
+
+hooks {
+    ["pre-commit"] {
+        fix = true
+        stash = "git"
+        steps {
+            ["fmt"] = fmt
+        }
+    }
+    ["pre-push"] {
+        steps {
+            ["fmt"] = fmt
+            ["clippy"] = clippy
+        }
+    }
+}

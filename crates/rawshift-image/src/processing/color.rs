@@ -10,42 +10,43 @@
 use crate::core::RgbImage;
 use crate::core::image::RawImage;
 
-/// Apply white balance to a raw Bayer CFA image.
+/// Apply white balance to a raw CFA image.
 ///
-/// Multiplies each pixel by the coefficient corresponding to its CFA channel
-/// (determined by the pixel's position within the 2x2 Bayer pattern).
+/// Multiplies each pixel by the coefficient for the color of its site, from the
+/// X-Trans pattern where the image has one and the Bayer pattern otherwise.
 /// Data is clamped to the u16 range [0, 65535].
 ///
 /// # Arguments
 /// * `image` - The raw image to modify in place
 /// * `coeffs` - (red_scale, green_scale, blue_scale) multipliers
 pub fn apply_white_balance_raw(image: &mut RawImage, coeffs: (f32, f32, f32)) {
-    let (r_scale, g_scale, b_scale) = coeffs;
-    let pattern = image.cfa_pattern().to_array();
+    let scales = [coeffs.0, coeffs.1, coeffs.2];
+    let bayer = image.cfa_pattern().to_array();
+    let xtrans = image.xtrans_pattern().copied();
 
-    // Build a 2x2 gain lookup from the CFA pattern.
-    // Pattern values: 0=Red, 1=Green, 2=Blue
-    let scale_for = |color: u8| -> f32 {
-        match color {
-            0 => r_scale,
-            2 => b_scale,
-            _ => g_scale,
-        }
-    };
-    let gains: [f32; 4] = [
-        scale_for(pattern[0]),
-        scale_for(pattern[1]),
-        scale_for(pattern[2]),
-        scale_for(pattern[3]),
-    ];
+    // One 6x6 tile of gains: the X-Trans period, and three Bayer periods.
+    // Color values: 0=Red, 1=Green, 2=Blue
+    let gains: [[f32; 6]; 6] = std::array::from_fn(|y| {
+        std::array::from_fn(|x| {
+            let color = match &xtrans {
+                Some(pattern) => pattern.color_at(x, y),
+                None => bayer[(y % 2) * 2 + (x % 2)],
+            };
+            match color {
+                0 => scales[0],
+                2 => scales[2],
+                _ => scales[1],
+            }
+        })
+    });
 
     let width = image.width() as usize;
-    for (idx, pixel) in image.data.iter_mut().enumerate() {
-        let x = idx % width;
-        let y = idx / width;
-        let gain = gains[(y % 2) * 2 + (x % 2)];
-        let val = *pixel as f32 * gain;
-        *pixel = clamp_u16(val);
+    for (y, row) in image.data.chunks_mut(width).enumerate() {
+        for tile in row.chunks_mut(6) {
+            for (pixel, gain) in tile.iter_mut().zip(&gains[y % 6]) {
+                *pixel = clamp_u16(*pixel as f32 * gain);
+            }
+        }
     }
 }
 
@@ -67,7 +68,7 @@ pub fn apply_white_balance(image: &mut RgbImage, coeffs: (f32, f32, f32)) {
     let (r_scale, g_scale, b_scale) = coeffs;
 
     // Process pixel triplets
-    for chunk in image.data_mut().chunks_exact_mut(3) {
+    for chunk in image.data_mut().as_chunks_mut::<3>().0 {
         // Red
         let r = chunk[0] as f32 * r_scale;
         chunk[0] = clamp_u16(r);
@@ -97,7 +98,7 @@ pub fn apply_white_balance(image: &mut RgbImage, coeffs: (f32, f32, f32)) {
 /// * `image` - The image to modify in place
 /// * `matrix` - 3x3 row-major color transformation matrix
 pub fn apply_color_matrix(image: &mut RgbImage, matrix: &[f32; 9]) {
-    for chunk in image.data_mut().chunks_exact_mut(3) {
+    for chunk in image.data_mut().as_chunks_mut::<3>().0 {
         let r = chunk[0] as f32;
         let g = chunk[1] as f32;
         let b = chunk[2] as f32;
@@ -197,11 +198,11 @@ pub fn clamp_u16(val: f32) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::image::{CfaPattern, Dimensions, Rect};
+    use crate::core::image::{CfaPattern, Dimensions, Rect, XTransPattern};
 
     fn create_test_raw_image(width: u32, height: u32, pattern: CfaPattern) -> RawImage {
-        let size = Dimensions { width, height };
-        let active = Rect::from_coords(0, 0, width, height);
+        let size = Dimensions::new(width, height).unwrap();
+        let active = Rect::from_coords(0, 0, width, height).unwrap();
         RawImage::new(size, active, 14, pattern)
     }
 
@@ -209,9 +210,7 @@ mod tests {
     fn test_white_balance_raw_identity() {
         let mut image = create_test_raw_image(4, 4, CfaPattern::Rggb);
         // Fill with uniform value
-        for pixel in &mut image.data {
-            *pixel = 1000;
-        }
+        image.data.fill(1000);
         apply_white_balance_raw(&mut image, (1.0, 1.0, 1.0));
 
         for &pixel in &image.data {
@@ -222,9 +221,7 @@ mod tests {
     #[test]
     fn test_white_balance_raw_rggb() {
         let mut image = create_test_raw_image(4, 4, CfaPattern::Rggb);
-        for pixel in &mut image.data {
-            *pixel = 1000;
-        }
+        image.data.fill(1000);
         apply_white_balance_raw(&mut image, (2.0, 1.0, 0.5));
 
         // RGGB: row 0: R G R G, row 1: G B G B, ...
@@ -247,9 +244,7 @@ mod tests {
     #[test]
     fn test_white_balance_raw_bggr() {
         let mut image = create_test_raw_image(2, 2, CfaPattern::Bggr);
-        for pixel in &mut image.data {
-            *pixel = 1000;
-        }
+        image.data.fill(1000);
         apply_white_balance_raw(&mut image, (3.0, 1.0, 2.0));
 
         // BGGR: (0,0)=B (1,0)=G (0,1)=G (1,1)=R
@@ -262,9 +257,7 @@ mod tests {
     #[test]
     fn test_white_balance_raw_grbg() {
         let mut image = create_test_raw_image(2, 2, CfaPattern::Grbg);
-        for pixel in &mut image.data {
-            *pixel = 1000;
-        }
+        image.data.fill(1000);
         apply_white_balance_raw(&mut image, (2.0, 1.0, 3.0));
 
         // GRBG: (0,0)=G (1,0)=R (0,1)=B (1,1)=G
@@ -277,9 +270,7 @@ mod tests {
     #[test]
     fn test_white_balance_raw_gbrg() {
         let mut image = create_test_raw_image(2, 2, CfaPattern::Gbrg);
-        for pixel in &mut image.data {
-            *pixel = 1000;
-        }
+        image.data.fill(1000);
         apply_white_balance_raw(&mut image, (2.0, 1.0, 3.0));
 
         // GBRG: (0,0)=G (1,0)=B (0,1)=R (1,1)=G
@@ -287,6 +278,24 @@ mod tests {
         assert_eq!(image.data[1], 3000); // B
         assert_eq!(image.data[2], 2000); // R
         assert_eq!(image.data[3], 1000); // G
+    }
+
+    #[test]
+    fn white_balance_raw_follows_the_xtrans_pattern() {
+        // Not a multiple of the 6x6 tile, so the last tile of each row is cut.
+        let mut image = create_test_raw_image(14, 13, CfaPattern::Rggb);
+        let pattern = XTransPattern::standard();
+        image.set_xtrans_pattern(Some(pattern));
+        image.data.fill(1000);
+        apply_white_balance_raw(&mut image, (2.0, 1.0, 3.0));
+
+        // The first row is G G R G G B.
+        assert_eq!(image.data[..6], [1000, 1000, 2000, 1000, 1000, 3000]);
+        for (i, &pixel) in image.data.iter().enumerate() {
+            let color = pattern.color_at(i % 14, i / 14);
+            let expected = [2000, 1000, 3000][usize::from(color)];
+            assert_eq!(pixel, expected, "at ({}, {})", i % 14, i / 14);
+        }
     }
 
     #[test]

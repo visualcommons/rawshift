@@ -10,7 +10,6 @@
 //! `tests/standard_decode_fixtures.rs`.
 
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use rawshift_image::core::RgbImage;
@@ -281,7 +280,7 @@ fn generate_gif(data_dir: &Path, fixture_dir: &Path) {
 }
 
 fn generate_tiff(data_dir: &Path, fixture_dir: &Path) {
-    use tiff::encoder::{TiffEncoder, colortype::RGB8};
+    use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
 
     let dir = data_dir.join("tiff");
     let fdir = fixture_dir.join("tiff");
@@ -289,14 +288,11 @@ fn generate_tiff(data_dir: &Path, fixture_dir: &Path) {
     fs::create_dir_all(&fdir).unwrap();
 
     let (w, h, pixels) = reference_pixels_u8();
-    let mut cursor = Cursor::new(Vec::new());
-    {
-        let mut enc = TiffEncoder::new(&mut cursor).unwrap();
-        enc.write_image::<RGB8>(w, h, &pixels).unwrap();
-    }
+    let image = ImageRef::<Rgb8>::new(&pixels, Dimensions::new(w, h).unwrap()).unwrap();
+    let tiff = gamut_tiff::TiffEncoder::new().encode_to_vec(image).unwrap();
 
     let name = "test_8x8.tiff";
-    fs::write(dir.join(name), cursor.into_inner()).expect("write TIFF");
+    fs::write(dir.join(name), tiff).expect("write TIFF");
     write_expected_json(&fdir, name, w, h, "TIFF", false);
     println!("  Generated {}", name);
 }

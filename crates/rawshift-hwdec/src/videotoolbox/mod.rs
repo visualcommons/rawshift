@@ -586,6 +586,7 @@ mod tests {
             height: 64,
             bit_depth: 8,
             chroma: crate::ChromaSubsampling::Cs420,
+            limits: crate::DecodeLimits::new(),
         };
         let err = decoder
             .decode_still(&request)
@@ -604,6 +605,7 @@ mod tests {
             height: 64,
             bit_depth: 8,
             chroma: crate::ChromaSubsampling::Cs420,
+            limits: crate::DecodeLimits::new(),
         };
         let err = decoder
             .decode_still(&request)

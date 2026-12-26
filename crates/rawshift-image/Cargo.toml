@@ -43,17 +43,15 @@ rawshift-image-svg = { workspace = true, default-features = false }
 rawshift-image-tiff = { workspace = true, default-features = false }
 rawshift-image-webp = { workspace = true, default-features = false }
 gamut-core     = { workspace = true }
-# gamut-icc backs the sRGB profile construction and validation in
-# `metadata/icc.rs`, which compiles unconditionally (the `IccProfile` type is
-# part of the public `core` surface), so it is a required dependency.
-gamut-icc      = { workspace = true }
+# Primaries, matrices, and transfer curves for `transforms::convert_to_srgb`.
+gamut-color    = { workspace = true }
 gamut-exif     = { workspace = true, optional = true }
 # gamut-ifd backs the TIFF IFD structure walking of the TIFF-based RAW decoders
 # (ARW/CR2/NEF, CR3's embedded CMT TIFF blocks, and DNG's metadata/thumbnail
 # tree). `bigtiff` is enabled so BigTIFF-shaped containers parse (DNG 1.7
 # permits 64-bit offsets).
 gamut-ifd      = { workspace = true, optional = true, features = ["bigtiff"] }
-# gamut-dng backs DNG decode (DngDecoder: uncompressed/Deflate/lossless-JPEG/
+# gamut-dng backs DNG decode (DngDecoder: uncompressed/Deflate/JPEG/
 # JPEG XL raw data, RawLevels, CameraProfile) and encode (DngEncoder). JPEG XL
 # *decode* is built in (pure Rust); the `jxl-encode` feature (libjxl, cmake +
 # C++ toolchain) is deliberately not enabled — rawshift only writes
@@ -66,14 +64,13 @@ gamut-metadata = { workspace = true, optional = true }
 # strategy + lossless auto-reduce, and eXIf/iCCP/XMP-iTXt chunk embedding).
 gamut-png      = { workspace = true, optional = true }
 gamut-webp     = { workspace = true, optional = true }
-# gamut-avif backs both AVIF halves. Encode: AvifEncoder (8-bit RGB, lossless
-# or lossy AV1 intra at identity 4:4:4 — pure Rust, no C toolchain); 10/12-bit
-# and alpha encode are pending upstream (visualcommons/gamut#251). Decode:
-# container parsing, item/metadata enumeration, grid/iden/iovl derivation,
-# colour conversion, alpha merge, and the clap/irot/imir transforms. The AV1
-# codestream itself is decoded through the pluggable Av1StillDecoder seam,
-# which rawshift plugs with a rawshift-hwdec hardware decoder (the `hw`
-# feature). Container and metadata paths work with no hardware backend at all.
+# gamut-avif backs both AVIF halves, pure Rust with no C toolchain or system
+# AV1 library. Encode: AvifEncoder, coding 8-, 10- or 12-bit RGB (lossless
+# identity 4:4:4 or lossy 4:2:0 AV1 intra). Decode: container parsing,
+# item/metadata enumeration, grid/iden/iovl derivation, colour conversion,
+# alpha merge, the clap/irot/imir transforms, and software AV1 (gamut-av1) for
+# every item that no backend takes. With the `hw` feature a rawshift-hwdec
+# hardware decoder is offered each item first.
 gamut-avif     = { workspace = true, optional = true }
 gamut-xmp      = { workspace = true, optional = true }
 # gamut-jpeg backs JPEG decode (baseline + progressive, grayscale/YCbCr/RGB/
@@ -88,15 +85,10 @@ gamut-jpeg     = { workspace = true, optional = true }
 # hardware decoder (the `hw` feature). Container and metadata paths work with
 # no hardware backend at all.
 gamut-heic     = { workspace = true, optional = true }
-# gamut-isobmff surfaces in gamut-heic's and gamut-avif's public APIs
-# (`HeifItem::colour()` / `AvifItem::colour()` return its `ColourInformation`),
-# so the HEIC/AVIF ICC-extraction paths need the crate directly. Its workspace
-# version stays aligned with the other gamut container crates.
-gamut-isobmff  = { workspace = true, optional = true }
 # rawshift-hwdec provides hardware HEVC/AV1 still-frame decode. Optional and
-# pulled only by the `hw`/`hw-*` features: a `heic`- or `avif`-only build is a
-# valid container/metadata-only configuration whose pixel decode reports
-# `RawError::HwDecoderUnavailable`.
+# pulled only by the `hw`/`hw-*` features: without it AVIF decodes in software
+# and a `heic`-only build is a valid container/metadata-only configuration
+# whose pixel decode reports `RawError::HwDecoderUnavailable`.
 rawshift-hwdec = { workspace = true, optional = true }
 # gamut-jxl backs JPEG XL decode (a pure-Rust jxl-rs wrapper — no C toolchain)
 # and encode (the reference libjxl, vendored, cmake-built, and statically
@@ -111,26 +103,29 @@ tracing        = { workspace = true }
 zune-core      = { version = "0.5",    optional = true }
 zune-ppm       = { version = "0.5",    optional = true }
 gif            = { version = "0.13",   optional = true }
-tiff           = { version = "0.11",   optional = true }
 
 [dev-dependencies]
 clap = { version = "4.5", features = ["derive"] }
 criterion = { version = "0.5", features = ["html_reports"] }
 eyre = "0.6.12"
-# dng_check exercises the gamut-ifd tree directly (structural DNG assertions
-# feeding visualcommons/gamut#174).
+# dng_check exercises the gamut-ifd tree directly (structural DNG assertions).
 gamut-ifd = { workspace = true, features = ["bigtiff"] }
 # export_format_tests reads back the ICC profile gamut-jxl embeds in the JXL
 # codestream (`JxlDecoder::embedded_icc_profile`) — a box-scan cannot see it.
 gamut-jxl = { workspace = true, features = ["decode"] }
 # heic/avif tests construct synthetic HEIF/AVIF containers (gamut-isobmff
-# `write`) so the backend-less enumeration/metadata/decode-pipeline paths
+# writer) so the backend-less enumeration/metadata/decode-pipeline paths
 # always run, with or without an on-disk fixture; gamut-color's ycbcr module
 # supplies the expected values for the YCbCr→RGB conversion assertions.
 gamut-isobmff = { workspace = true }
-gamut-color = { workspace = true }
+# Builds the TIFF inputs of the decode tests and the TIFF fixture.
+gamut-tiff = { workspace = true }
+# Builds the source profiles that export_format_tests expects to survive encode.
+gamut-icc = { workspace = true }
 serde = { workspace = true }
 serde_json = "1.0"
+# raw_decode_fixtures compares decoded samples with the hash of LibRaw's.
+sha2 = "0.10"
 tokio = { version = "1.50", features = ["full"] }
 tracing = { workspace = true, features = ["release_max_level_debug"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -138,21 +133,21 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [features]
 # Feature flags — the consolidated post-migration tree. gamut is the backend:
 # every gamut-backed direction feature pulls its `dep:gamut-*` directly, so
-# the tier-4 implementation layer has collapsed to the four retained aliases
-# documented in the tier-4 section below (permanent exceptions and one blocked
-# migration). See the "Feature Flags" section of README.md and the
+# the tier-4 implementation layer has collapsed to the three retained aliases
+# documented in the tier-4 section below (all permanent exceptions).
+# See the "Feature Flags" section of README.md and the
 # feature table in docs/V1_DESIGN.md.
 #
 #   tier 1  bundles            full, experimental, raw-stabilizing, …
 #   tier 2  format             jpeg, png, dng, …            (decode + encode)
 #   tier 3  direction          jpeg-decode, dng-encode, …   (pulls the backend)
-#   tier 4  implementation     four retained aliases only (see section comment)
+#   tier 4  implementation     three retained aliases only (see section comment)
 #   tier 5  infrastructure     ifd-parser, serde, exif, hw/hw-*, …
 #
 # `jxl-encode` is deliberately absent from `default`: it wraps the reference
 # libjxl (cmake + C++ toolchain via gamut-jxl-sys), which a default build must
 # not require. It is part of `jxl` and `full`.
-default = ["jpeg", "png", "webp", "jxl-decode", "gif-decode", "tiff-decode", "ppm-decode"]
+default = ["jpeg", "png", "webp", "jxl-decode", "gif-decode", "tiff", "ppm-decode"]
 
 # ── Tier 1: bundle features ───────────────────────────────────────────────────
 full = ["jpeg", "png", "webp", "jxl", "gif", "tiff", "avif", "heic", "svg", "ppm",
@@ -168,7 +163,7 @@ webp = ["webp-decode", "webp-encode"]
 jxl  = ["jxl-decode", "jxl-encode"]
 avif = ["avif-decode", "avif-encode"]
 gif  = ["gif-decode"]                 # decode-only
-tiff = ["tiff-decode"]                # decode-only
+tiff = ["tiff-decode", "tiff-encode"]
 heic = ["heic-decode"]                # decode-only
 svg  = ["svg-decode"]                 # decode-only
 ppm  = ["ppm-decode"]                 # decode-only
@@ -183,10 +178,9 @@ raf  = ["raf-decode"]
 # ── Tier 3: direction features ────────────────────────────────────────────────
 # gamut-backed direction features pull their `dep:gamut-*` directly — gamut is
 # the backend, so there is no implementation choice and no tier-4 layer. Only
-# the four retained tier-4 aliases (gif/tiff/svg/ppm — permanent exceptions or
-# a blocked migration, see the tier-4 section) still route a
-# direction feature through an implementation feature. RAW direction features
-# reference infra/deps directly: RAW formats have a single in-repo
+# the three retained tier-4 aliases (gif/svg/ppm — permanent exceptions, see the
+# tier-4 section) still route a direction feature through an implementation
+# feature. RAW direction features reference infra/deps directly: RAW formats have a single in-repo
 # implementation and no tier-4 layer.
 # JPEG is backed directly by gamut-jpeg (no tier-4 layer): like PNG
 # and the RAW direction features, each half has a single gamut-backed
@@ -215,35 +209,35 @@ webp-encode = ["dep:gamut-webp", "exif", "rawshift-image-webp/encode"]
 # implementation, so the format-direction feature itself pulls the dependency.
 # Decode wraps the pure-Rust jxl-rs decoder; encode wraps the reference libjxl
 # (statically built and linked by gamut-jxl-sys — cmake + C++ toolchain).
+# Encode also repacks a JPEG losslessly (`recompress_jpeg`).
 # `exif` supplies the ExifBuilder used for the container `Exif` box on encode.
 jxl-decode  = ["dep:gamut-jxl", "gamut-jxl/decode", "rawshift-image-jxl/decode"]
 jxl-encode  = ["dep:gamut-jxl", "gamut-jxl/encode", "exif", "rawshift-image-jxl/encode"]
 gif-decode  = ["gif-decode-gif"]
-tiff-decode = ["tiff-decode-tiff"]
-# AVIF decode is backed directly by gamut-avif (no tier-4 layer): container
-# parsing, metadata, and auxiliary-image enumeration always work; pixel decode
-# additionally needs a hardware AV1 decoder (`hw`/`hw-*`, see below) and
-# reports `RawError::HwDecoderUnavailable` without one. 10/12-bit content
-# hardware-decodes but its RGBA presentation is pending upstream
-# (visualcommons/gamut#303); software AV1 decode is post-v1
-# (visualcommons/gamut#259). `exif` supplies the parser for the container's
-# Exif item; `gamut-isobmff` surfaces in the ICC-extraction path
-# (`AvifItem::colour()`).
-avif-decode = ["dep:gamut-avif", "dep:gamut-isobmff", "exif", "rawshift-image-avif/decode"]
+# TIFF is backed directly by gamut-tiff, inside `rawshift-image-tiff` (no tier-4
+# layer). Decode covers 1-, 8-, and 16-bit pages and 4-bit grey; encode writes 8- or 16-bit RGB,
+# Deflate-compressed by default. `exif` supplies the EXIF model both ways.
+tiff-decode = ["exif", "rawshift-image-tiff/decode"]
+tiff-encode = ["exif", "rawshift-image-tiff/encode"]
+# AVIF decode is backed directly by gamut-avif (no tier-4 layer): 8-, 10- and
+# 12-bit pixels decode in software, after a hardware AV1 decoder where one is
+# compiled in (`hw`/`hw-*`, see below) and takes the stream. `exif` supplies
+# the parser for the container's Exif item.
+avif-decode = ["dep:gamut-avif", "exif", "rawshift-image-avif/decode"]
 # AVIF encode is backed directly by gamut-avif (no tier-4 layer): like
 # PNG and the RAW direction features, it has a single gamut-backed
 # implementation, so the format-direction feature itself pulls the dependency.
-# Pure Rust (gamut-av1 AV1 intra + gamut-isobmff container) — 8-bit RGB,
-# lossless or lossy; 10/12-bit output is pending visualcommons/gamut#251.
-# `exif` supplies the ExifBuilder and the `gamut-xmp` validation used when
-# splicing EXIF/ICC/XMP items into the encoded container.
-avif-encode = ["dep:gamut-avif", "exif", "rawshift-image-metadata/avif-encode", "rawshift-image-avif/encode"]
+# Pure Rust (gamut-av1 AV1 intra + gamut-isobmff container) — 8-, 10-
+# or 12-bit RGB, lossless or lossy.
+# `exif` supplies the ExifBuilder and the XMP validation for the items the
+# encoder writes.
+avif-encode = ["dep:gamut-avif", "exif", "rawshift-image-avif/encode"]
 # HEIC decode is backed directly by gamut-heic (no tier-4 layer): container
 # parsing, metadata, and auxiliary-image enumeration always work; pixel decode
 # additionally needs a hardware HEVC decoder (`hw`/`hw-*`, see below) and
 # reports `RawError::HwDecoderUnavailable` without one. `exif` supplies the
 # parser for the container's Exif item.
-heic-decode = ["dep:gamut-heic", "dep:gamut-isobmff", "exif", "rawshift-image-heic/decode"]
+heic-decode = ["dep:gamut-heic", "exif", "rawshift-image-heic/decode"]
 svg-decode  = ["svg-decode-resvg"]
 ppm-decode  = ["ppm-decode-zune"]
 arw-decode  = ["ifd-parser", "dep:rawshift-image-ljpeg", "rawshift-image-arw/decode"]
@@ -260,9 +254,9 @@ dng-encode  = ["dep:gamut-dng", "rawshift-image-dng/encode"]
 nef-decode  = ["ifd-parser", "dep:rawshift-image-ljpeg", "rawshift-image-core/nef-decode", "rawshift-image-nef/decode"]
 raf-decode  = ["rawshift-image-core/raf-decode", "rawshift-image-raf/decode"]
 
-# ── Tier 4: implementation features (four retained aliases only) ──────────────
+# ── Tier 4: implementation features (three retained aliases only) ──────────────
 # The gamut migrations collapsed this tier for every gamut-backed format — the
-# direction features above pull their `dep:gamut-*` directly. The four flags
+# direction features above pull their `dep:gamut-*` directly. The three flags
 # below are the deliberate remainder; each names its gate:
 #
 #   gif-decode-gif       permanent exception (`gif`) — AGENTS.md upstream policy
@@ -270,14 +264,10 @@ raf-decode  = ["rawshift-image-core/raf-decode", "rawshift-image-raf/decode"]
 #   ppm-decode-zune      permanent exception (`zune-ppm`) — AGENTS.md upstream
 #                        policy; builds on `zune-core`, so also pulls
 #                        `zune-runtime`
-#   tiff-decode-tiff     blocked migration to gamut-tiff — gamut#299/#300,
-#                        tracked by rawshift#22 (`blocked-upstream`)
 #
 # Each also enables its tier-3 direction feature, so it can be selected
-# standalone. When a blocked migration unblocks, its alias dissolves into the
-# direction feature exactly like the gamut-backed formats above.
+# standalone.
 gif-decode-gif       = ["gif-decode", "dep:gif", "rawshift-image-gif/decode"]
-tiff-decode-tiff     = ["tiff-decode", "dep:tiff", "exif", "rawshift-image-tiff/decode"]
 svg-decode-resvg     = ["svg-decode", "dep:resvg", "rawshift-image-svg/decode"]
 ppm-decode-zune      = ["ppm-decode", "dep:zune-ppm", "zune-runtime", "rawshift-image-ppm/decode"]
 
@@ -302,8 +292,9 @@ exif          = ["dep:gamut-exif", "dep:gamut-metadata", "dep:gamut-xmp", "rawsh
 #            (build-script warning + no-backend stub on targets with no
 #            hardware decode API).
 #   `hw-*` — pin one explicit backend; `compile_error!` on any other target.
-# Without any of them, `heic`/`avif` are valid container/metadata-only builds
-# whose pixel decode returns `RawError::HwDecoderUnavailable`.
+# Without any of them, AVIF decodes in software and `heic` is a valid
+# container/metadata-only build whose pixel decode returns
+# `RawError::HwDecoderUnavailable`.
 hw              = ["dep:rawshift-hwdec", "rawshift-hwdec/hw", "rawshift-image-avif/hw", "rawshift-image-heic/hw"]
 hw-videotoolbox = ["hw", "rawshift-hwdec/videotoolbox", "rawshift-image-avif/hw-videotoolbox", "rawshift-image-heic/hw-videotoolbox"]
 hw-vaapi        = ["hw", "rawshift-hwdec/vaapi", "rawshift-image-avif/hw-vaapi", "rawshift-image-heic/hw-vaapi"]
@@ -326,8 +317,16 @@ name = "develop_image"
 required-features = ["experimental"]
 
 [[example]]
+name = "encode_in_memory"
+required-features = ["jpeg-encode", "png-encode", "webp-encode"]
+
+[[example]]
 name = "export_image"
 required-features = ["experimental"]
+
+[[example]]
+name = "generate_test_fixtures"
+required-features = ["gif-decode", "jpeg-encode", "png-encode", "webp-encode"]
 
 [[example]]
 name = "metadata_dump"
@@ -340,6 +339,10 @@ required-features = ["heic"]
 [[example]]
 name = "avif_inspect"
 required-features = ["avif-decode"]
+
+[[example]]
+name = "recompress_jpeg"
+required-features = ["jxl-encode"]
 
 [[test]]
 name = "raw_decode_fixtures"

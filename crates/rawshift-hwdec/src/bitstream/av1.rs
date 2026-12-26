@@ -7,7 +7,7 @@
 //! monochrome), one intra frame (`KEY_FRAME` or `INTRA_ONLY_FRAME`,
 //! `show_existing_frame == 0`), any tiling, optional film grain. Inter
 //! frames, `OBU_TILE_LIST` (large-scale tile), and profiles 1/2 fail with a
-//! clear `HwDecodeError::Decode` message.
+//! clear `HwDecodeError::Unavailable` reason.
 //!
 //! Structures parsed: the `av1C` AV1CodecConfigurationRecord (AV1-ISOBMFF
 //! §2.3), the OBU framing (AV1 §5.3), `sequence_header_obu` (§5.5), the
@@ -15,7 +15,7 @@
 //! to fill VAAPI's `VADecPictureParameterBufferAV1` and one
 //! `VASliceParameterBufferAV1` per tile.
 
-use super::bits::{BitReader, PResult, ParseError, clip3};
+use super::bits::{BitReader, OutOfScope, PResult, ParseError, clip3};
 #[cfg(hwdec_backend = "vaapi")]
 use crate::vaapi::sys;
 
@@ -159,7 +159,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> PResult<SequenceHeader> {
 
     s.seq_profile = r.bits(3)? as u8;
     if s.seq_profile != 0 {
-        return Err(ParseError(
+        return Err(OutOfScope(
             "AV1 profile 1/2 is outside the VAAPI backend scope (Profile 0 only)",
         ));
     }
@@ -276,7 +276,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> PResult<SequenceHeader> {
         s.subsampling_y = true;
     } else if color_primaries == 1 && transfer_characteristics == 13 && matrix_coefficients == 0 {
         // sRGB/identity: 4:4:4 full range — requires profile 1.
-        return Err(ParseError(
+        return Err(OutOfScope(
             "AV1 identity-matrix 4:4:4 requires profile 1, outside the backend scope",
         ));
     } else {
@@ -469,13 +469,13 @@ pub fn parse_frame_header(payload: &[u8], seq: &SequenceHeader) -> PResult<Frame
     } else {
         let show_existing_frame = r.flag()?;
         if show_existing_frame {
-            return Err(ParseError(
+            return Err(OutOfScope(
                 "AV1 show_existing_frame is outside the still-picture scope",
             ));
         }
         fh.frame_type = r.bits(2)?;
         if fh.frame_type != FRAME_KEY && fh.frame_type != FRAME_INTRA_ONLY {
-            return Err(ParseError(
+            return Err(OutOfScope(
                 "AV1 inter frame is outside the still-picture scope",
             ));
         }
@@ -486,7 +486,7 @@ pub fn parse_frame_header(payload: &[u8], seq: &SequenceHeader) -> PResult<Frame
             // NOTE: the length is frame_presentation_time_length_minus_1+1,
             // which we did not retain; still-picture streams do not carry
             // decoder model timing, so reject rather than misparse.
-            return Err(ParseError(
+            return Err(OutOfScope(
                 "AV1 decoder-model temporal_point_info is outside the still-picture scope",
             ));
         }
@@ -842,14 +842,14 @@ fn parse_loop_filter_params(
     if fh.loop_filter_delta_enabled {
         fh.loop_filter_delta_update = r.flag()?;
         if fh.loop_filter_delta_update {
-            for i in 0..8 {
+            for delta in &mut fh.loop_filter_ref_deltas {
                 if r.flag()? {
-                    fh.loop_filter_ref_deltas[i] = r.su(7)?;
+                    *delta = r.su(7)?;
                 }
             }
-            for i in 0..2 {
+            for delta in &mut fh.loop_filter_mode_deltas {
                 if r.flag()? {
-                    fh.loop_filter_mode_deltas[i] = r.su(7)?;
+                    *delta = r.su(7)?;
                 }
             }
         }
@@ -893,10 +893,9 @@ fn parse_lr_params(
     let num_planes = if seq.mono_chrome { 1 } else { 3 };
     let mut uses_lr = false;
     let mut uses_chroma_lr = false;
-    for plane in 0..num_planes {
-        let lr_type = r.bits(2)? as usize;
-        fh.lr_type[plane] = REMAP_LR_TYPE[lr_type];
-        if fh.lr_type[plane] != 0 {
+    for (plane, lr_type) in fh.lr_type.iter_mut().take(num_planes).enumerate() {
+        *lr_type = REMAP_LR_TYPE[r.bits(2)? as usize];
+        if *lr_type != 0 {
             uses_lr = true;
             if plane > 0 {
                 uses_chroma_lr = true;
@@ -972,21 +971,21 @@ fn parse_film_grain_params(
     g.ar_coeff_lag = r.bits(2)?;
     let num_pos_luma = (2 * g.ar_coeff_lag * (g.ar_coeff_lag + 1)) as usize;
     let num_pos_chroma = if g.num_y_points > 0 {
-        for i in 0..num_pos_luma {
-            g.ar_coeffs_y[i] = r.bits(8)? as i32 - 128;
+        for coeff in &mut g.ar_coeffs_y[..num_pos_luma] {
+            *coeff = r.bits(8)? as i32 - 128;
         }
         num_pos_luma + 1
     } else {
         num_pos_luma
     };
     if g.chroma_scaling_from_luma || g.num_cb_points > 0 {
-        for i in 0..num_pos_chroma {
-            g.ar_coeffs_cb[i] = r.bits(8)? as i32 - 128;
+        for coeff in &mut g.ar_coeffs_cb[..num_pos_chroma] {
+            *coeff = r.bits(8)? as i32 - 128;
         }
     }
     if g.chroma_scaling_from_luma || g.num_cr_points > 0 {
-        for i in 0..num_pos_chroma {
-            g.ar_coeffs_cr[i] = r.bits(8)? as i32 - 128;
+        for coeff in &mut g.ar_coeffs_cr[..num_pos_chroma] {
+            *coeff = r.bits(8)? as i32 - 128;
         }
     }
     g.ar_coeff_shift_minus_6 = r.bits(2)?;
@@ -1124,7 +1123,7 @@ pub fn parse_still_picture(config_obus: &[u8], payload: &[u8]) -> PResult<StillP
                 }
             }
             OBU_TILE_LIST => {
-                return Err(ParseError(
+                return Err(OutOfScope(
                     "AV1 large-scale tile lists are outside the still-picture scope",
                 ));
             }
@@ -1566,7 +1565,69 @@ mod tests {
         stream.push(0x42); // OBU_TILE_LIST (8 << 3 | has_size)
         stream.push(0x00);
         let err = parse_still_picture(&[], &stream).unwrap_err();
-        assert!(err.0.contains("large-scale tile"), "{}", err.0);
+        assert!(
+            matches!(err, OutOfScope(m) if m.contains("large-scale tile")),
+            "{err:?}"
+        );
+    }
+
+    /// Packs `(value, width)` fields MSB first, zero-padding the last byte.
+    fn pack_bits(fields: &[(u32, usize)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut pos = 0;
+        for &(value, width) in fields {
+            for shift in (0..width).rev() {
+                if pos % 8 == 0 {
+                    bytes.push(0);
+                }
+                let bit = ((value >> shift) & 1) as u8;
+                bytes[pos / 8] |= bit << (7 - pos % 8);
+                pos += 1;
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn loop_filter_deltas_update_only_flagged_entries() {
+        let fields = [
+            (10, 6), // loop_filter_level[0]
+            (11, 6), // loop_filter_level[1]
+            (12, 6), // loop_filter_level[2]
+            (13, 6), // loop_filter_level[3]
+            (5, 3),  // loop_filter_sharpness
+            (1, 1),  // loop_filter_delta_enabled
+            (1, 1),  // loop_filter_delta_update
+            // Reference deltas: update flag, then su(7) when it is set.
+            (1, 1),
+            (0x40, 7), // [0] = -64
+            (0, 1),    // [1] keeps 0
+            (1, 1),
+            (5, 7), // [2] = 5
+            (0, 1), // [3] keeps 0
+            (0, 1), // [4] keeps -1
+            (1, 1),
+            (63, 7), // [5] = 63
+            (0, 1),  // [6] keeps -1
+            (1, 1),
+            (0, 7), // [7] = 0, replacing -1
+            // Mode deltas.
+            (0, 1), // [0] keeps 0
+            (1, 1),
+            (0x7d, 7), // [1] = -3
+        ];
+        let data = pack_bits(&fields);
+        let mut r = BitReader::new(&data);
+        let mut fh = FrameHeader::default();
+        parse_loop_filter_params(&mut r, &SequenceHeader::default(), &mut fh, false).unwrap();
+
+        assert_eq!(fh.loop_filter_level, [10, 11, 12, 13]);
+        assert_eq!(fh.loop_filter_sharpness, 5);
+        assert!(fh.loop_filter_delta_enabled && fh.loop_filter_delta_update);
+        assert_eq!(fh.loop_filter_ref_deltas, [-64, 0, 5, 0, -1, 63, -1, 0]);
+        assert_eq!(fh.loop_filter_mode_deltas, [0, -3]);
+        let written: usize = fields.iter().map(|&(_, width)| width).sum();
+        assert_eq!(r.bit_pos(), written);
     }
 
     #[test]

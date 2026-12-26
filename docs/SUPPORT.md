@@ -22,7 +22,7 @@ upstream dependencies require — it is never raised independently.
 | `aarch64-apple-darwin` | 1 (CI build + test) | VideoToolbox | |
 | `aarch64-apple-ios` | 1 (CI build) | VideoToolbox | device tests are manual |
 | `aarch64-linux-android` | 1 (CI build) | MediaCodec | minimum API level fixed when the backend lands |
-| `x86_64-pc-windows-msvc` | 1 (CI build + test) | none (justified below) | HEIC/AVIF pixel decode unavailable until a software AV1 decoder lands upstream; everything else works |
+| `x86_64-pc-windows-msvc` | 1 (CI build + test) | none (justified below) | AVIF decodes in software; HEIC pixel decode unavailable |
 | `x86_64-unknown-linux-musl` | 2 (CI build) | none | static deploys; no dlopen |
 | `wasm32-unknown-unknown` | 2 (CI build) | none | in-memory API only; no hardware decode, threads, or file IO |
 
@@ -50,8 +50,7 @@ translation layer over NVDEC**.
 - **Windows Media Foundation** — deliberate scope decision: HEVC decode
   depends on the paid "HEVC Video Extensions" store codec pack, and the
   COM/MFT integration surface is disproportionate for a single target.
-  Windows AVIF decode recovers post-v1 through gamut's planned pure-Rust AV1
-  decoder.
+  Windows decodes AVIF through gamut's pure-Rust AV1 decoder.
 - **NVDEC (NVIDIA Video Codec SDK)** — (1) on Linux, NVDEC is already
   reachable through our VAAPI entry point via `nvidia-vaapi-driver`, so a
   native backend duplicates coverage; (2) on Windows the SDK would be the
@@ -59,7 +58,7 @@ translation layer over NVDEC**.
   MPL-2.0 redistribution, while adding CUDA/driver FFI for one vendor;
   (3) still-image decode is single-frame — vendor-specific throughput gains
   do not materialize. Net new coverage would be NVIDIA-on-Windows only,
-  which the software AV1 fallback serves post-v1.
+  where AVIF decodes in software.
 - **D3D12 / Vulkan Video** — pre-1.0 API churn (Vulkan Video), the largest
   implementation surface of all options, and no coverage gain over the three
   chosen APIs on any tier-1 target.
@@ -68,13 +67,92 @@ translation layer over NVDEC**.
 
 - **HEVC: never.** No acceptable pure-Rust implementation exists, and the
   patent posture rules out shipping one.
-- **AV1: post-v1.** gamut's planned pure-Rust AV1 still decoder will restore
-  AVIF decode on Windows, musl, and wasm as a software fallback.
+- **AV1: on every target.** gamut's pure-Rust AV1 still decoder decodes each
+  AVIF item that no hardware decoder takes: 8, 10 and 12 bits, 4:2:0 and
+  4:4:4, with no system AV1 library. A hardware decoder, where compiled in and
+  usable, is offered the item first. The software decoder refuses a stream that
+  uses intra block copy or film grain, so such a file needs a hardware decoder.
 
 ### Behavior without a hardware decoder
 
 Container parsing, metadata, and auxiliary-image enumeration always work on
-every target. Pixel decode without a compiled-in, runtime-probed backend
-fails with the matchable `RawError::HwDecoderUnavailable`; capability is
-exposed honestly via `heic_hw_decode_available()` /
-`avif_hw_decode_available()` and the codec registry.
+every target, and AVIF pixels decode in software, except streams that use intra
+block copy or film grain, which fail with `RawError::Unsupported`. HEIC pixel
+decode without a compiled-in, runtime-probed backend fails with the matchable
+`RawError::HwDecoderUnavailable`; hardware capability is exposed honestly via
+`heic_hw_decode_available()` / `avif_hw_decode_available()`.
+
+### Limits and refusals
+
+AVIF and HEIC decode hold each picture to the caller's `DecodeLimits`, against
+the size its container declares and again against the size its codestream
+declares. A picture past them fails with `RawError::LimitExceeded`, whether a
+software or a hardware decoder refuses it.
+
+`RawError::is_unsupported()` is true for a file this build or machine has no
+decoder for: `RawError::HwDecoderUnavailable`, which includes a HEIC whose
+stream the hardware does not take (4:2:2, 4:4:4, over 10 bits, scaling lists),
+and `RawError::Unsupported` for a codec, compression, or coding tool nothing
+here decodes, such as LZW in a DNG. It is false for a malformed file and
+for a refused budget.
+
+Of the camera RAW formats with no sample files yet, `decode_raw` reads these
+storage variants. Any other fails with `RawError::Unsupported`, and the metadata
+stays readable. The exception is a CR2 of another compression whose IFD3 states no
+size, which fails to open with the same error:
+
+| Format | Decoded |
+| --- | --- |
+| CR2 | Lossless JPEG of one, two, or four components, with or without slices; not sRaw or mRaw |
+| CRW, CR3 | None |
+| NEF | Unpacked, one sample per 16 bits |
+| RAF | Unpacked, one sample per 16 bits, Bayer and X-Trans; not Super CCD |
+
+These follow the layouts under `references/` and are tested on synthetic files
+only.
+
+`ArwFile`, `Cr2File`, `NefFile`, and `RafFile` hold `decode_raw` to a
+`DecodeLimits` budget, set through `with_limits`.
+
+## What v0.2.0 was tested on
+
+| Area | Evidence |
+| --- | --- |
+| ARW | Files from a Sony ILCE-6700 and ILCE-7M4. Lossless, uncompressed, and lossy sensor values match LibRaw |
+| DNG | One iPhone 12 Pro ProRAW, whose raw data is lossless JPEG. No camera file with JPEG XL raw data |
+| CR2, NEF, RAF | Synthetic files only |
+| CR3, CRW | Metadata, on synthetic files only |
+| JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with rawshift's own encoders. No corpus from other encoders |
+| HEIC | Container, metadata, and auxiliary images, on synthetic files. **Pixel decode was not run**, because it needs a GPU |
+| VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
+| VideoToolbox, MediaCodec | Not implemented yet ([#28](https://github.com/visualcommons/rawshift/issues/28), [#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |
+| C2PA | Placeholder stores. No store from a real signer |
+
+[#88](https://github.com/visualcommons/rawshift/issues/88) tracks camera files for the
+remaining RAW formats.
+
+## C2PA manifest stores
+
+rawshift carries a C2PA manifest store (Content Credentials) as opaque bytes. It
+does not parse, validate, hash, or sign one, so finding a store says nothing about
+whether the image is authentic. Use a C2PA implementation such as
+[c2pa-rs](https://github.com/contentauth/c2pa-rs) for that.
+
+| Format | Read the store | Reserve space on encode |
+| --- | --- | --- |
+| PNG, WebP, TIFF, DNG, AVIF | Yes | Yes |
+| HEIC | Yes | No encoder |
+| JPEG, JPEG XL | No: gamut does not locate one | No: `RawError::Unsupported` |
+| Others, including ARW, CR2, CR3, CRW, NEF, and RAF | No | No encoder |
+
+- **Read:** `ImageMetadata::c2pa`, from `read_standard_image_metadata`,
+  `RawFile::metadata`, `AvifFile::metadata`, or `HeicFile::metadata`. A file with
+  several stores gives the first. A reserved range that nobody filled reads as zero
+  bytes, except in AVIF and HEIC, where it reads as no store.
+- **Reserve:** set `CommonEncodeOptions::c2pa_reserve`, or
+  `DngEncodeConfig::c2pa_reserve`, to the size the signer asks for, at least 8
+  bytes. `encode_rgb_image_with_report` returns the byte range as a `C2paSlot`, with
+  the ranges to leave out of the hash. After writing a store into a PNG, update the
+  CRC of its chunk; `gamut_png::fill_c2pa` does both.
+- **Re-encode:** a store read from a source is never written to the output, because
+  it is only valid in the file it was signed for.

@@ -10,8 +10,9 @@ Real RAW test images and their reference sidecar files live in a **separate repo
 > **[visualcommons/rawshift-test-fixtures](https://github.com/visualcommons/rawshift-test-fixtures)**
 
 Each camera device (Make/Model) is independently versioned and released as a
-tarball via GitHub Releases. This repo pins specific device versions in
-`fixtures.json` and fetches only the devices it needs.
+tarball via GitHub Releases. This repo pins a version and a sha256 for each device
+in `fixtures.json` and fetches only the devices it needs. The repo is public, so
+fetching needs no account or token.
 
 Standard-format fixtures (JPEG, PNG, GIF, TIFF, WebP, SVG, AVIF, JXL) are
 generated locally by `examples/generate_test_fixtures.rs` with full EXIF, ICC,
@@ -19,15 +20,10 @@ and XMP metadata embedded. The HEIC fixture is generated with external tools
 (`heif-enc`, see `tests/heic_hw_decode.rs` module docs) because rawshift is
 deliberately HEIC decode-only.
 
-> **Post-gamut-migration note:** the standard-format encoders are now gamut
-> backends (gamut-jpeg, gamut-png, gamut-avif, gamut-jxl — replacing
-> zune-jpeg/jpegli, the `png`/zune-png stack, ravif/libaom, and the libjxl
-> glue; HEIC dropped libheif for gamut-heic + rawshift-hwdec). Encoded bytes
-> differ from pre-migration outputs, so locally generated fixtures from
-> before the migration are stale — re-run
-> `cargo run -p rawshift-image --example generate_test_fixtures --features full`
-> (or `just generate-fixtures`) to refresh them. `expected.json` ground truth
-> is byte-format-independent and remains valid.
+> **After a gamut update:** the JPEG, PNG, WebP, TIFF, AVIF, and JXL fixtures are
+> written by gamut encoders, whose output bytes change between releases. Re-run
+> `mise run fixtures:generate` to refresh them. The `expected.json` ground truth
+> does not depend on the encoded bytes and stays valid.
 
 ---
 
@@ -35,23 +31,33 @@ deliberately HEIC decode-only.
 
 ```bash
 # Download + extract all pinned device fixtures
-just fetch-fixtures
+mise run fixtures:fetch
 
 # Also generate the tiny synthetic standard-format images
-just setup-test-data     # fetch-fixtures + generate-fixtures
+mise run fixtures     # fixtures:fetch + fixtures:generate
 
 # Fetch a specific device only
-just fetch-fixtures sony-ilce-6700
+mise run fixtures:fetch sony-ilce-6700
 ```
 
 Or manually:
 ```bash
 bash scripts/fetch_test_fixtures.sh
-cargo run --example generate_test_fixtures
+cargo run -p rawshift-image --example generate_test_fixtures
 ```
 
-The download script is **idempotent** — re-running it is a no-op if you
-already have the correct version for each device.
+### The shared cache
+
+A tarball is unpacked once, into `~/.cache/rawshift-fixtures/<sha256>/`, and
+`test_data/` and `test_fixtures/` link into it. Every checkout and worktree on the
+machine shares that cache. Set `RAWSHIFT_FIXTURES_CACHE` to put it elsewhere.
+
+- A pin that is already cached needs no network.
+- A download that fails, or whose sha256 differs from the pin, is an error.
+- A tarball listed in the fixtures repository's `withdrawn.json` is deleted from
+  the cache and refused. Each run refreshes the list; offline, the last one seen
+  applies. Nothing is downloaded while the list cannot be read.
+- Where Git Bash cannot create symlinks on Windows, the files are copied.
 
 ---
 
@@ -62,21 +68,18 @@ already have the correct version for each device.
 ```
 test_data/
 ├── <Make>/                         # RAW formats (from fixtures repo)
-│   └── <Model>/
+│   └── <Model>/                    # link into the shared cache
 │       └── <Filename>.<Ext>
-├── standard/                       # Standard formats (synthetic)
-│   ├── jpeg/test_8x8.jpg
-│   ├── png/test_8x8.png
-│   ├── gif/test_4x4.gif
-│   ├── tiff/test_8x8.tiff
-│   ├── webp/test_8x8.webp
-│   ├── svg/test_8x8.svg
-│   ├── avif/test_8x8.avif         # (with avif-encode feature)
-│   ├── jxl/test_8x8.jxl           # (with jxl-encode feature)
-│   └── heic/test_64x64.heic       # (external: heif-enc, see tests/heic_hw_decode.rs)
-└── .device-versions/               # Per-device version stamps (written by fetch script)
-    ├── sony-ilce-6700              # contains "1"
-    └── apple-iphone-17-pro-max     # contains "1"
+└── standard/                       # Standard formats (synthetic)
+    ├── jpeg/test_8x8.jpg
+    ├── png/test_8x8.png
+    ├── gif/test_4x4.gif
+    ├── tiff/test_8x8.tiff
+    ├── webp/test_8x8.webp
+    ├── svg/test_8x8.svg
+    ├── avif/test_8x8.avif         # (with avif-encode feature)
+    ├── jxl/test_8x8.jxl           # (with jxl-encode feature)
+    └── heic/test_64x64.heic       # (external: heif-enc, see tests/heic_hw_decode.rs)
 ```
 
 ### `test_fixtures/` (local, gitignored)
@@ -84,7 +87,7 @@ test_data/
 ```
 test_fixtures/
 ├── <Make>/                         # RAW format fixtures
-│   └── <Model>/
+│   └── <Model>/                    # link into the shared cache
 │       └── <Filename>/
 │           ├── expected.json         # Source-of-truth for Rust tests
 │           ├── exiftool.json         # Full `exiftool -j -g -struct` output
@@ -98,13 +101,17 @@ test_fixtures/
 
 ### `fixtures.json` (committed, project root)
 
-Pins which device versions to fetch:
+Pins which device versions to fetch, and what each tarball must hash to:
 ```json
 {
   "repo": "visualcommons/rawshift-test-fixtures",
   "devices": {
-    "sony-ilce-6700": { "version": 1, "make": "SONY", "model": "ILCE-6700" },
-    "apple-iphone-17-pro-max": { "version": 1, "make": "Apple", "model": "iPhone_17_Pro_Max" }
+    "sony-ilce-6700": {
+      "version": 2,
+      "sha256": "63fa052f…",
+      "make": "SONY",
+      "model": "ILCE-6700"
+    }
   }
 }
 ```
@@ -130,7 +137,9 @@ Formats with metadata (JPEG, PNG, WebP, AVIF) include a `metadata` block:
 }
 ```
 
-Formats without metadata support (GIF, SVG, TIFF) omit the `metadata` block.
+The GIF and SVG fixtures omit the `metadata` block because rawshift reads no
+metadata from those formats. The TIFF and JXL ones omit it because the generator
+does not write it (see [Metadata coverage gaps](#metadata-coverage-gaps)).
 
 ---
 
@@ -139,7 +148,7 @@ Formats without metadata support (GIF, SVG, TIFF) omit the `metadata` block.
 See which decoders have test data and which test aspects are covered:
 
 ```bash
-just coverage-report
+mise run coverage-report
 # or:
 python3 scripts/test_coverage_report.py
 ```
@@ -154,7 +163,7 @@ python3 scripts/test_coverage_report.py
 | PNG    | Complete | EXIF + ICC + XMP                    |
 | WebP   | Complete | EXIF + ICC + XMP                    |
 | GIF    | Complete | None (format limitation)            |
-| TIFF   | Complete | None (tiff crate encoder, no embed) |
+| TIFF   | Complete | None (the fixture carries no blocks) |
 | SVG    | Complete | None (not raster metadata)          |
 | AVIF   | Feature  | EXIF + ICC + XMP (`avif-encode`)    |
 | JXL    | Feature  | EXIF + ICC + XMP (`jxl-encode`)     |
@@ -171,7 +180,8 @@ for the full workflow. Summary:
 1. Source a CC0-licensed sample from **raw.pixls.us** or **DPReview**
 2. In the fixtures repo: `bash ingest.sh /path/to/file.ARW`
 3. Review `expected.json`, commit, then `bash pack.sh <device-slug>`
-4. In this repo: add the device to `fixtures.json` with its version
+4. In this repo: add the device to `fixtures.json` with its version and the
+   sha256 that `pack.sh` recorded in `devices.json`
 5. Run `bash scripts/fetch_test_fixtures.sh <device-slug>` to verify
 
 ---
@@ -180,7 +190,7 @@ for the full workflow. Summary:
 
 ```bash
 # Full test suite (fetches fixtures + generates standard ones first)
-just test-fixtures
+mise run test
 
 # Individual test files
 cargo test --features=experimental --test raw_decode_fixtures
@@ -190,10 +200,10 @@ cargo test --features=dng --test dng_check
 cargo test --features=heic --test heic_aux
 
 # Hardware decode (compiled with `hw`; skips gracefully without a decoder).
-# Prefer the `just` target: it also runs the backend's own device tests and
+# Prefer the mise task: it also runs the backend's own device tests and
 # prints what was actually exercised, which matters because these tests skip
 # silently when no hardware decoder is present.
-just test-hw
+mise run test:hw
 
 # ...or the end-to-end half on its own:
 cargo test --features=full --test heic_hw_decode --test avif_hw_decode
@@ -207,8 +217,10 @@ parser (rawshift#21) — IFD structure walking is now gamut-ifd, exercised by
 `ifd_decoder_tests` and `dng_check`; its malformed-input corpus was
 contributed upstream (visualcommons/gamut#262, #264).
 
-Tests skip gracefully when fixture files are missing — `cargo test` always
-passes even without test data.
+A plain `cargo test` skips the tests whose fixture files are missing. The mise
+tasks `test` and `test:default`, which CI runs, set `RAWSHIFT_REQUIRE_FIXTURES`:
+a missing file that `fixtures.json` pins then fails its test. Each file a RAW test
+opens is logged as `opened fixture <path>`.
 
 ---
 
@@ -216,10 +228,10 @@ passes even without test data.
 
 ### Infrastructure
 - [ ] End-to-end validation: pack → upload → fetch → test cycle
-- [ ] Windows CI compatibility — `fetch_test_fixtures.sh` uses bash; needs
-      validation on windows-latest runner (git-bash)
 
 ### Test data gaps
+- [ ] DNG with JPEG XL data (ProRAW from an iPhone 16 or later) — the published
+      ProRAW sample is lossless JPEG
 - [ ] RAW formats: CR2, CR3, CRW, NEF, RAF — need sample images sourced and
       added to rawshift-test-fixtures repo
 - [ ] JXL fixture decode test — generator (gated behind `jxl-encode`) writes
@@ -227,13 +239,18 @@ passes even without test data.
       has no JXL case yet (decode itself is covered by the
       `export_format_tests` round-trips)
 - [ ] TIFF metadata — library reads EXIF from TIFF but no metadata is embedded
-      in the TIFF test fixture (tiff crate encoder doesn't use encode_rgb_image
-      path; TIFF is a blocked migration — gamut#299/#300, rawshift#22)
+      in the TIFF test fixture (the round trip through rawshift's own encoder is
+      covered by `export_format_tests`)
 
 ### Metadata coverage gaps
-- [ ] IPTC metadata — not implemented in rawshift at all
-- [ ] ICC profile round-trip — library embeds sRGB profiles but no test reads
-      them back and verifies the profile data
-- [ ] XMP round-trip — library embeds raw XMP bytes but no test reads them back
-- [ ] Custom ICC profiles — only hardcoded sRGB; no custom profile reading
+- [ ] IPTC metadata — read from TIFF only, as raw bytes (`iptc_raw`); no other
+      format reads it, and no encoder writes it
+- [ ] EXIF and XMP from JXL — rawshift reads only the ICC profile of a JXL.
+      gamut-jxl 1.0 can read the `Exif` and `xml ` boxes
+      (`JxlDecoder::metadata`), but rawshift does not call it yet
+- [ ] XMP round-trip — tests read the packet back from AVIF, JPEG, TIFF, and
+      WebP (WebP only that one is present); the PNG export test only looks for the
+      written chunk
+- [ ] Custom ICC profiles — tests decode Adobe RGB and Display P3 profiles, but
+      they are built by gamut-icc or by hand; no camera or phone file is used
 - [ ] Metadata loss detection — no tests verify what metadata is lost per format

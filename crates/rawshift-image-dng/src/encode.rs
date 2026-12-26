@@ -9,11 +9,13 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use gamut_dng::values::CalibrationIlluminant;
-use gamut_dng::{CameraProfile, DngEncoder, RawLevels};
+use gamut_dng::{
+    ByteOrder, CalibrationIlluminant, CameraProfile, DngCompression, DngEncoder, Exif, ExifTag,
+    RawLevels, Value,
+};
 
 use rawshift_image_core::RgbImage;
-use rawshift_image_core::metadata::ImageMetadata;
+use rawshift_image_core::metadata::{C2paSlot, ImageMetadata};
 use rawshift_image_core::{RawError, RawResult};
 
 /// DNG encode configuration.
@@ -22,16 +24,18 @@ use rawshift_image_core::{RawError, RawResult};
 pub struct DngEncodeConfig {
     /// Software name to embed.
     ///
-    /// Currently not representable: gamut-dng's encoder writes its own
-    /// `Software` tag and has no override yet (tracked upstream).
+    /// Has no effect: gamut-dng's encoder writes its own `Software` tag and
+    /// has no override.
     pub software: Option<String>,
     /// Whether to embed EXIF metadata
     pub embed_exif: bool,
     /// Whether to embed GPS metadata (if available).
     ///
-    /// Currently not representable: gamut-dng's encoder has no GPS sub-IFD
-    /// surface yet (tracked upstream).
+    /// Has no effect: gamut-dng's encoder does not write a GPS sub-IFD.
     pub embed_gps: bool,
+    /// Bytes to reserve for a C2PA manifest store, at least 8. Default: `None`.
+    /// [`encode_dng_with_c2pa_slot`] reports where they are.
+    pub c2pa_reserve: Option<usize>,
 }
 
 impl DngEncodeConfig {
@@ -41,6 +45,7 @@ impl DngEncodeConfig {
             software: Some(format!("rawshift {}", env!("CARGO_PKG_VERSION"))),
             embed_exif: true,
             embed_gps: true,
+            c2pa_reserve: None,
         }
     }
 }
@@ -58,7 +63,7 @@ pub fn export_dng_to_writer<W: Write>(
     metadata: &ImageMetadata,
     config: &DngEncodeConfig,
 ) -> RawResult<()> {
-    let bytes = encode_dng(image, metadata, config)?;
+    let (bytes, _) = encode_dng_with_c2pa_slot(image, metadata, config)?;
     writer.write_all(&bytes)?;
     Ok(())
 }
@@ -77,29 +82,38 @@ pub fn export_dng(
     export_dng_to_writer(BufWriter::new(file), image, metadata, config)
 }
 
-/// Encode `image` + `metadata` to DNG bytes via [`DngEncoder`].
-fn encode_dng(
+/// Encodes an RGB image as [`export_dng_to_writer`] does, and reports where the
+/// space [`DngEncodeConfig::c2pa_reserve`] asked for is.
+///
+/// The slot is `None` when nothing was reserved.
+pub fn encode_dng_with_c2pa_slot(
     image: &RgbImage,
     metadata: &ImageMetadata,
     config: &DngEncodeConfig,
-) -> RawResult<Vec<u8>> {
+) -> RawResult<(Vec<u8>, Option<C2paSlot>)> {
     let raw = build_raw_image(image, metadata)?;
     let profile = build_camera_profile(metadata)?;
 
-    let mut encoder = DngEncoder::new();
+    let mut encoder = DngEncoder::new().with_compression(DngCompression::Uncompressed);
     if config.embed_exif {
-        let exif = build_exif_metadata(metadata);
-        encoder = encoder.with_metadata(gamut_dng::DngMetadata {
-            exif,
-            ..Default::default()
-        });
+        encoder = encoder.with_dng_metadata(
+            gamut_dng::DngMetadata::new().with_exif(build_exif_metadata(metadata)),
+        );
+    }
+
+    if let Some(len) = config.c2pa_reserve {
+        encoder = encoder.with_c2pa_reserved(len);
     }
 
     let mut out = Vec::new();
-    encoder
+    let report = encoder
         .encode(&raw, &profile, &mut out)
         .map_err(|e| RawError::gamut("DNG: encode", e))?;
-    Ok(out)
+    let slot = report.c2pa.map(|ranges| C2paSlot {
+        store: ranges.store(),
+        hash_exclusions: vec![ranges.count_field(), ranges.store()],
+    });
+    Ok((out, slot))
 }
 
 /// The image as a gamut-dng `LinearRaw` (3-plane, 16-bit) raw image with the
@@ -153,7 +167,7 @@ fn build_camera_profile(metadata: &ImageMetadata) -> RawResult<CameraProfile> {
     let illuminant1 = metadata
         .dng_color
         .calibration_illuminant_1
-        .and_then(CalibrationIlluminant::from_code)
+        .and_then(|code| CalibrationIlluminant::try_from(code).ok())
         .unwrap_or(CalibrationIlluminant::D65);
     // AsShotNeutral is mandatory in a gamut-dng profile (components must be
     // positive); fall back to neutral when the metadata has none.
@@ -170,7 +184,7 @@ fn build_camera_profile(metadata: &ImageMetadata) -> RawResult<CameraProfile> {
         let illuminant2 = metadata
             .dng_color
             .calibration_illuminant_2
-            .and_then(CalibrationIlluminant::from_code)
+            .and_then(|code| CalibrationIlluminant::try_from(code).ok())
             .unwrap_or(CalibrationIlluminant::StandardLightA);
         profile = profile.with_second_illuminant(cm2, illuminant2);
     }
@@ -183,16 +197,49 @@ fn build_camera_profile(metadata: &ImageMetadata) -> RawResult<CameraProfile> {
     Ok(profile)
 }
 
-/// The EXIF capture settings gamut-dng can embed.
-fn build_exif_metadata(metadata: &ImageMetadata) -> gamut_dng::ExifMetadata {
-    let rational = |r: &rawshift_image_core::metadata::URational| (r.numerator, r.denominator);
-    gamut_dng::ExifMetadata {
-        exposure_time: metadata.exif.exposure_time.as_ref().map(rational),
-        f_number: metadata.exif.f_number.as_ref().map(rational),
-        iso_speed: metadata.exif.iso.and_then(|v| u16::try_from(v).ok()),
-        date_time_original: metadata.datetime.datetime_original.clone(),
-        focal_length: metadata.exif.focal_length.as_ref().map(rational),
+/// The EXIF capture settings of `metadata`, as the DNG's Exif sub-IFD.
+fn build_exif_metadata(metadata: &ImageMetadata) -> Exif {
+    let rational = |r: &rawshift_image_core::metadata::URational| {
+        Value::Rational(vec![(r.numerator, r.denominator)])
+    };
+    let fields = [
+        (
+            ExifTag::ExposureTime,
+            metadata.exif.exposure_time.as_ref().map(rational),
+        ),
+        (
+            ExifTag::FNumber,
+            metadata.exif.f_number.as_ref().map(rational),
+        ),
+        (
+            ExifTag::PhotographicSensitivity,
+            metadata
+                .exif
+                .iso
+                .and_then(|iso| u16::try_from(iso).ok())
+                .map(|iso| Value::Short(vec![iso])),
+        ),
+        (
+            ExifTag::DateTimeOriginal,
+            metadata
+                .datetime
+                .datetime_original
+                .clone()
+                .map(Value::Ascii),
+        ),
+        (
+            ExifTag::FocalLength,
+            metadata.exif.focal_length.as_ref().map(rational),
+        ),
+    ];
+
+    let mut exif = Exif::new(ByteOrder::LittleEndian);
+    for (tag, value) in fields {
+        if let Some(value) = value {
+            exif.set_tag(tag, value);
+        }
     }
+    exif
 }
 
 #[cfg(test)]
@@ -229,21 +276,24 @@ mod tests {
         export_dng_to_writer(&mut buf, &image, &metadata, &config).expect("export");
 
         let decoded = DngDecoder::new().decode(&buf).expect("decode");
-        assert_eq!(decoded.raw.dimensions().width, width);
-        assert_eq!(decoded.raw.dimensions().height, height);
+        assert_eq!(decoded.raw.dimensions().width(), width);
+        assert_eq!(decoded.raw.dimensions().height(), height);
         assert_eq!(
             decoded.raw.photometry(),
             &RawPhotometry::LinearRaw { planes: 3 }
         );
         assert_eq!(decoded.raw.samples(), data.as_slice());
-        assert_eq!(decoded.profile.unique_camera_model(), "TestModel");
-        assert_eq!(decoded.profile.as_shot_neutral(), &[0.5, 1.0, 0.6]);
+        let profile = decoded.profile.expect("camera profile");
+        assert_eq!(profile.unique_camera_model(), "TestModel");
+        assert_eq!(profile.as_shot_neutral(), &[0.5, 1.0, 0.6]);
+        let exif = decoded.metadata.exif.expect("EXIF");
         assert_eq!(
-            decoded.metadata.exif.exposure_time,
-            Some((1, 125)),
+            exif.get_tag(ExifTag::ExposureTime),
+            Some(&Value::Rational(vec![(1, 125)])),
             "EXIF exposure time should round-trip"
         );
-        assert_eq!(decoded.metadata.exif.iso_speed, Some(200));
+        assert_eq!(exif.iso(), Some(200));
+        assert_eq!(exif.datetime_original(), Some("2026:01:01 00:00:00"));
     }
 
     #[test]
@@ -256,9 +306,10 @@ mod tests {
         export_dng_to_writer(&mut buf, &image, &metadata, &config).expect("export");
 
         let decoded = DngDecoder::new().decode(&buf).expect("decode");
-        assert_eq!(decoded.profile.unique_camera_model(), "Unknown Camera");
-        assert_eq!(decoded.profile.as_shot_neutral(), &[1.0, 1.0, 1.0]);
+        let profile = decoded.profile.expect("camera profile");
+        assert_eq!(profile.unique_camera_model(), "Unknown Camera");
+        assert_eq!(profile.as_shot_neutral(), &[1.0, 1.0, 1.0]);
         // No EXIF requested: nothing embedded.
-        assert_eq!(decoded.metadata.exif.iso_speed, None);
+        assert_eq!(decoded.metadata.exif, None);
     }
 }

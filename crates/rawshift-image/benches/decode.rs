@@ -2,7 +2,7 @@
 //!
 //! Covers three layers:
 //! - RAW data-structure primitives (creation, pixel access),
-//! - the gamut-backed standard codecs (JPEG/PNG/WebP encode + decode round-trips
+//! - the gamut-backed standard codecs (JPEG/PNG/WebP/TIFF encode + decode round-trips
 //!   on a synthetic image — the going-forward per-format regression baseline
 //!   after the gamut migration),
 //! - hardware HEIC/AVIF still decode (`hw` feature). The hardware benches
@@ -20,10 +20,7 @@ fn bench_raw_image_creation(c: &mut Criterion) {
     for &(w, h) in &[(1000, 1000), (4000, 3000), (8000, 6000)] {
         group.bench_function(format!("{}x{}", w, h), |b| {
             b.iter(|| {
-                let size = Dimensions {
-                    width: w,
-                    height: h,
-                };
+                let size = Dimensions::new(w, h).unwrap();
                 let area = Rect::new(Point::ORIGIN, size);
                 RawImage::new(size, area, 14, CfaPattern::Rggb)
             });
@@ -35,10 +32,7 @@ fn bench_raw_image_creation(c: &mut Criterion) {
 
 /// Benchmark pixel access patterns.
 fn bench_pixel_access(c: &mut Criterion) {
-    let size = Dimensions {
-        width: 4000,
-        height: 3000,
-    };
+    let size = Dimensions::new(4000, 3000).unwrap();
     let area = Rect::new(Point::ORIGIN, size);
     let raw = RawImage::new(size, area, 14, CfaPattern::Rggb);
 
@@ -63,6 +57,7 @@ fn bench_pixel_access(c: &mut Criterion) {
     all(feature = "jpeg-decode", feature = "jpeg-encode"),
     all(feature = "png-decode", feature = "png-encode"),
     all(feature = "webp-decode", feature = "webp-encode"),
+    all(feature = "tiff-decode", feature = "tiff-encode"),
 ))]
 fn synthetic_rgb(width: u32, height: u32) -> rawshift_image::core::RgbImage {
     let mut data = Vec::with_capacity((width * height * 3) as usize);
@@ -145,6 +140,29 @@ fn bench_webp_codec(c: &mut Criterion) {
 
 #[cfg(not(all(feature = "webp-decode", feature = "webp-encode")))]
 fn bench_webp_codec(_c: &mut Criterion) {}
+
+#[cfg(all(feature = "tiff-decode", feature = "tiff-encode"))]
+fn bench_tiff_codec(c: &mut Criterion) {
+    use rawshift_image::core::metadata::ImageMetadata;
+    use rawshift_image::formats::export::EncodeOptions;
+    use rawshift_image::formats::{StandardFormat, decode_standard_image, encode_rgb_image_to_vec};
+
+    let image = synthetic_rgb(512, 512);
+    let metadata = ImageMetadata::default();
+    let opts = EncodeOptions::tiff();
+
+    c.bench_function("tiff_encode_512x512", |b| {
+        b.iter(|| encode_rgb_image_to_vec(&image, &metadata, &opts).expect("encode TIFF"));
+    });
+
+    let bytes = encode_rgb_image_to_vec(&image, &metadata, &opts).expect("encode TIFF");
+    c.bench_function("tiff_decode_512x512", |b| {
+        b.iter(|| decode_standard_image(&bytes, StandardFormat::Tiff).expect("decode TIFF"));
+    });
+}
+
+#[cfg(not(all(feature = "tiff-decode", feature = "tiff-encode")))]
+fn bench_tiff_codec(_c: &mut Criterion) {}
 
 // ── Hardware HEIC/AVIF decode (`hw` feature) ─────────────────────────────────
 
@@ -281,6 +299,7 @@ criterion_group!(
     bench_jpeg_codec,
     bench_png_codec,
     bench_webp_codec,
+    bench_tiff_codec,
     bench_heic_hw_decode,
     bench_avif_hw_decode
 );

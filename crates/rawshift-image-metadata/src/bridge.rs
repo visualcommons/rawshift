@@ -7,16 +7,18 @@
 //!
 //! # What does not survive `to_gamut`
 //!
-//! gamut's `Metadata` carries exactly the three container serializations
-//! (EXIF, XMP, ICC), so `ImageMetadata` fields with no gamut home are dropped
-//! by the projection and must be preserved on the rawshift side when needed
-//! (gamut#258 tracks typed camera/DNG structs upstream):
+//! gamut's `Metadata` embeds exactly the three container serializations
+//! (EXIF, XMP, ICC), so `ImageMetadata` fields that none of them carries are
+//! dropped by the projection and must be preserved on the rawshift side when
+//! needed. gamut's `Metadata::extensions` could hold them in memory, but it is
+//! never written to a file, and the bridge does not use it:
 //!
 //! - the DNG structs (`dng_color`, `dng_calibration`, `dng_profile`);
 //! - the sensor fields of `image` (`bit_depth`, `black_levels`,
 //!   `white_level`, `default_crop_*`) — only `orientation` is projected;
 //! - the generic `extra` table (including the `Heic` container facts);
 //! - the raw blobs `makernote_raw` and `iptc_raw`;
+//! - `c2pa`, which is only valid in the file it was read from;
 //! - `camera.unique_camera_model` and `camera.lens_info`;
 //! - `exif_raw` (the projection re-serializes from the typed fields rather
 //!   than passing the source blob through).
@@ -46,13 +48,13 @@ pub fn to_gamut(md: &ImageMetadata) -> Metadata {
     let xmp = md
         .xmp
         .as_deref()
-        .and_then(|blob| gamut_xmp::XmpMeta::from_packet(blob).ok());
+        .and_then(|blob| gamut_xmp::XmpMeta::parse(blob).ok());
     let icc = md
         .icc_profile
         .as_deref()
         .and_then(|blob| gamut_icc::IccProfile::parse(blob).ok());
 
-    Metadata { exif, xmp, icc }
+    Metadata::from_carriers(exif, xmp, icc)
 }
 
 /// Map a gamut [`Metadata`] model onto an [`ImageMetadata`].
@@ -70,10 +72,10 @@ pub fn from_gamut(metadata: &Metadata) -> ImageMetadata {
 
     if let Some(exif) = &metadata.exif {
         // A bare TIFF stream, matching what decode paths store in `exif_raw`.
-        md.exif_raw = ExifWriter::new().marker(false).write(exif).ok();
+        md.exif_raw = ExifWriter::new().with_marker(false).write(exif).ok();
     }
     if let Some(xmp) = &metadata.xmp {
-        md.xmp = Some(xmp.to_packet());
+        md.xmp = Some(xmp.to_bytes());
     }
     if let Some(icc) = &metadata.icc {
         md.icc_profile = icc.to_bytes().ok();
@@ -185,7 +187,7 @@ mod tests {
 
     #[test]
     fn xmp_and_icc_blobs_round_trip() {
-        let xmp_packet = gamut_xmp::XmpMeta::new().to_packet();
+        let xmp_packet = gamut_xmp::XmpMeta::new().to_bytes();
         let md = ImageMetadata {
             xmp: Some(xmp_packet),
             icc_profile: Some(crate::icc::IccProfile::srgb().as_bytes().to_vec()),

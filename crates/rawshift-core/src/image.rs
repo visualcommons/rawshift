@@ -3,14 +3,13 @@
 //! This module defines the fundamental structures for representing image
 //! dimensions, coordinates, and raw sensor data. Pixel dimensions are gamut's
 //! [`Dimensions`]; the sensor-specific vocabulary ([`RawImage`],
-//! [`CfaPattern`], [`XTransPattern`]) is rawshift's own — a Bayer/X-Trans
-//! mosaic has no gamut equivalent.
+//! [`CfaPattern`], [`XTransPattern`]) is rawshift's own, because gamut models a
+//! sensor mosaic only as the contents of a DNG (`gamut_dng::RawImage`).
 
 /// Image dimensions in pixels (re-exported from `gamut-core`).
 ///
-/// Fields are public `u32`s; [`Dimensions::new`] is fallible and rejects
-/// zero-sized images, while struct-literal construction is unvalidated for
-/// call sites that permit zero (e.g. probes of degenerate headers).
+/// Never empty: [`Dimensions::new`] is fallible and rejects a zero width or
+/// height, so every size read from a file is checked where it is parsed.
 pub use gamut_core::Dimensions;
 
 /// Compute the maximum pixel value (white level) for a given bit depth, clamped to `u16`.
@@ -29,7 +28,7 @@ pub fn white_level_from_bit_depth(bit_depth: u8) -> u16 {
 
 /// Number of pixels in `dims` as a `usize`, for buffer allocation.
 ///
-/// Zero-sized dimensions yield 0. Panics if the product overflows `usize`
+/// Panics if the product overflows `usize`
 /// (impossible on 64-bit targets; on 32-bit it means an allocation that could
 /// never succeed anyway).
 #[inline]
@@ -73,28 +72,26 @@ impl Rect {
         Self { origin, size }
     }
 
-    /// Create a rect from coordinates.
-    pub fn from_coords(x: u32, y: u32, width: u32, height: u32) -> Self {
-        Self {
-            origin: Point::new(x, y),
-            size: Dimensions { width, height },
-        }
+    /// Create a rect from coordinates, or `None` when it would be empty (a
+    /// zero width or height).
+    pub fn from_coords(x: u32, y: u32, width: u32, height: u32) -> Option<Self> {
+        let size = Dimensions::new(width, height).ok()?;
+        Some(Self::new(Point::new(x, y), size))
     }
 
     /// Right edge (x + width).
     pub fn right(&self) -> u32 {
-        self.origin.x.saturating_add(self.size.width)
+        self.origin.x.saturating_add(self.size.width())
     }
 
     /// Bottom edge (y + height).
     pub fn bottom(&self) -> u32 {
-        self.origin.y.saturating_add(self.size.height)
+        self.origin.y.saturating_add(self.size.height())
     }
 }
 
-// Manual serde: `Dimensions` is a gamut type without serde derives
-// (visualcommons/gamut#257), so `Rect` flattens to four integers on the wire —
-// which is also the more natural stable form.
+// Manual serde: `Rect` flattens to four integers on the wire instead of nesting
+// its origin and size.
 #[cfg(feature = "serde")]
 impl serde::Serialize for Rect {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -102,8 +99,8 @@ impl serde::Serialize for Rect {
         let mut s = serializer.serialize_struct("Rect", 4)?;
         s.serialize_field("x", &self.origin.x)?;
         s.serialize_field("y", &self.origin.y)?;
-        s.serialize_field("width", &self.size.width)?;
-        s.serialize_field("height", &self.size.height)?;
+        s.serialize_field("width", &self.size.width())?;
+        s.serialize_field("height", &self.size.height())?;
         s.end()
     }
 }
@@ -119,12 +116,13 @@ impl<'de> serde::Deserialize<'de> for Rect {
             height: u32,
         }
         let w = Wire::deserialize(deserializer)?;
-        Ok(Rect::from_coords(w.x, w.y, w.width, w.height))
+        Rect::from_coords(w.x, w.y, w.width, w.height)
+            .ok_or_else(|| serde::de::Error::custom("empty rect: zero width or height"))
     }
 }
 
-/// Serde adapter for the re-exported [`Dimensions`], which carries no serde
-/// derives upstream (visualcommons/gamut#257).
+/// Serde adapter for the re-exported [`Dimensions`], for builds that do not
+/// turn on gamut-core's own `serde` feature. The wire form is the same.
 ///
 /// Use on struct fields:
 /// `#[cfg_attr(feature = "serde", serde(with = "rawshift_core::image::dimensions_serde"))]`
@@ -137,13 +135,13 @@ pub mod dimensions_serde {
     pub fn serialize<S: serde::Serializer>(v: &Dimensions, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let mut st = s.serialize_struct("Dimensions", 2)?;
-        st.serialize_field("width", &v.width)?;
-        st.serialize_field("height", &v.height)?;
+        st.serialize_field("width", &v.width())?;
+        st.serialize_field("height", &v.height())?;
         st.end()
     }
 
-    /// Deserialize from `{ "width": u32, "height": u32 }` (zero permitted, as
-    /// with struct-literal construction).
+    /// Deserialize from `{ "width": u32, "height": u32 }` ; a zero width or
+    /// height is an error.
     pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Dimensions, D::Error> {
         #[derive(serde::Deserialize)]
         struct Wire {
@@ -151,10 +149,7 @@ pub mod dimensions_serde {
             height: u32,
         }
         let w = Wire::deserialize(d)?;
-        Ok(Dimensions {
-            width: w.width,
-            height: w.height,
-        })
+        Dimensions::new(w.width, w.height).map_err(serde::de::Error::custom)
     }
 }
 
@@ -221,16 +216,20 @@ pub struct XTransPattern {
 }
 
 impl XTransPattern {
-    /// Standard Fujifilm X-Trans I pattern (as used in RawTherapee/darktable).
+    /// The most common Fujifilm X-Trans layout, used by the X-T3 among others.
+    ///
+    /// Other bodies start the same tile at another row, or shift its transpose, so
+    /// prefer the layout a file states over this one. Source: the `CFA` elements in
+    /// [rawspeed's `cameras.xml`](https://github.com/darktable-org/rawspeed/blob/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/data/cameras.xml).
     pub fn standard() -> Self {
         Self {
             cells: [
-                [1, 2, 1, 1, 0, 1],
-                [0, 1, 0, 2, 1, 2],
-                [1, 2, 1, 1, 0, 1],
-                [1, 0, 1, 2, 1, 2],
-                [1, 2, 1, 1, 0, 1],
-                [0, 1, 0, 2, 1, 2],
+                [1, 1, 0, 1, 1, 2],
+                [1, 1, 2, 1, 1, 0],
+                [2, 0, 1, 0, 2, 1],
+                [1, 1, 2, 1, 1, 0],
+                [1, 1, 0, 1, 1, 2],
+                [0, 2, 1, 2, 0, 1],
             ],
         }
     }
@@ -316,12 +315,12 @@ impl RawImage {
 
     /// Sensor width in pixels.
     pub fn width(&self) -> u32 {
-        self.size.width
+        self.size.width()
     }
 
     /// Sensor height in pixels.
     pub fn height(&self) -> u32 {
-        self.size.height
+        self.size.height()
     }
 
     /// Active/crop area (usable image region).
@@ -400,8 +399,8 @@ impl RawImage {
 
     /// Get pixel value at (x, y).
     pub fn get_pixel(&self, x: u32, y: u32) -> Option<u16> {
-        if x < self.size.width && y < self.size.height {
-            let idx = (y as usize) * (self.size.width as usize) + (x as usize);
+        if x < self.size.width() && y < self.size.height() {
+            let idx = (y as usize) * (self.size.width() as usize) + (x as usize);
             Some(self.data[idx])
         } else {
             None
@@ -410,8 +409,8 @@ impl RawImage {
 
     /// Set pixel value at (x, y).
     pub fn set_pixel(&mut self, x: u32, y: u32, value: u16) {
-        if x < self.size.width && y < self.size.height {
-            let idx = (y as usize) * (self.size.width as usize) + (x as usize);
+        if x < self.size.width() && y < self.size.height() {
+            let idx = (y as usize) * (self.size.width() as usize) + (x as usize);
             self.data[idx] = value;
         }
     }
@@ -508,19 +507,8 @@ mod tests {
 
     #[test]
     fn test_dimensions() {
-        let size = Dimensions {
-            width: 100,
-            height: 200,
-        };
+        let size = Dimensions::new(100, 200).unwrap();
         assert_eq!(pixel_count(size), 20000);
-        assert!(!size.is_empty());
-
-        let empty = Dimensions {
-            width: 0,
-            height: 100,
-        };
-        assert!(empty.is_empty());
-        assert_eq!(pixel_count(empty), 0);
 
         // The validating constructor rejects zero sizes.
         assert!(Dimensions::new(0, 100).is_err());
@@ -536,11 +524,8 @@ mod tests {
 
     #[test]
     fn test_raw_image() {
-        let size = Dimensions {
-            width: 10,
-            height: 10,
-        };
-        let active = Rect::from_coords(0, 0, 10, 10);
+        let size = Dimensions::new(10, 10).unwrap();
+        let active = Rect::from_coords(0, 0, 10, 10).unwrap();
         let mut img = RawImage::new(size, active, 14, CfaPattern::Rggb);
 
         img.set_pixel(5, 5, 1000);
@@ -550,11 +535,8 @@ mod tests {
 
     #[test]
     fn test_raw_image_pixel_access() {
-        let size = Dimensions {
-            width: 4,
-            height: 4,
-        };
-        let active = Rect::from_coords(0, 0, 4, 4);
+        let size = Dimensions::new(4, 4).unwrap();
+        let active = Rect::from_coords(0, 0, 4, 4).unwrap();
         let mut img = RawImage::new(size, active, 14, CfaPattern::Rggb);
 
         // Set several pixels and verify get_pixel returns correct values
@@ -578,22 +560,22 @@ mod tests {
 
     #[test]
     fn test_rect_dimensions() {
-        let r = Rect::from_coords(10, 20, 100, 200);
+        let r = Rect::from_coords(10, 20, 100, 200).unwrap();
         assert_eq!(r.origin.x, 10);
         assert_eq!(r.origin.y, 20);
-        assert_eq!(r.size.width, 100);
-        assert_eq!(r.size.height, 200);
+        assert_eq!(r.size.width(), 100);
+        assert_eq!(r.size.height(), 200);
         assert_eq!(r.right(), 110);
         assert_eq!(r.bottom(), 220);
+        // An empty rect cannot be built.
+        assert_eq!(Rect::from_coords(10, 20, 0, 200), None);
+        assert_eq!(Rect::from_coords(10, 20, 100, 0), None);
     }
 
     #[test]
     fn test_raw_image_builder() {
-        let size = Dimensions {
-            width: 10,
-            height: 10,
-        };
-        let active = Rect::from_coords(0, 0, 10, 10);
+        let size = Dimensions::new(10, 10).unwrap();
+        let active = Rect::from_coords(0, 0, 10, 10).unwrap();
         let img = RawImage::builder(size, active, 14, CfaPattern::Rggb)
             .black_levels([100, 100, 100, 100])
             .white_level(16383)
@@ -610,11 +592,8 @@ mod tests {
 
     #[test]
     fn test_raw_image_builder_with_data() {
-        let size = Dimensions {
-            width: 2,
-            height: 2,
-        };
-        let active = Rect::from_coords(0, 0, 2, 2);
+        let size = Dimensions::new(2, 2).unwrap();
+        let active = Rect::from_coords(0, 0, 2, 2).unwrap();
         let img = RawImage::builder(size, active, 14, CfaPattern::Rggb)
             .data(vec![1000, 2000, 3000, 4000])
             .build();
@@ -624,11 +603,8 @@ mod tests {
 
     #[test]
     fn test_raw_image_setters() {
-        let size = Dimensions {
-            width: 4,
-            height: 4,
-        };
-        let active = Rect::from_coords(0, 0, 4, 4);
+        let size = Dimensions::new(4, 4).unwrap();
+        let active = Rect::from_coords(0, 0, 4, 4).unwrap();
         let mut img = RawImage::new(size, active, 14, CfaPattern::Rggb);
 
         img.set_black_levels([100, 100, 100, 100]);
@@ -640,7 +616,7 @@ mod tests {
         img.set_baseline_exposure(Some(-0.8));
         assert_eq!(img.baseline_exposure(), Some(-0.8));
 
-        let crop = Rect::from_coords(1, 1, 2, 2);
+        let crop = Rect::from_coords(1, 1, 2, 2).unwrap();
         img.set_default_crop(Some(crop));
         assert_eq!(img.default_crop(), Some(crop));
 
@@ -648,13 +624,30 @@ mod tests {
         assert!(img.xtrans_pattern().is_some());
     }
 
+    #[test]
+    fn standard_xtrans_pattern_is_a_real_layout() {
+        let cells = XTransPattern::standard().cells;
+        let count = |color| cells.as_flattened().iter().filter(|&&c| c == color).count();
+        assert_eq!([count(0), count(1), count(2)], [8, 20, 8]);
+
+        // The X-T3's rows, as rawspeed writes them.
+        let rows = cells.map(|row| row.map(|c| ['R', 'G', 'B'][usize::from(c)]));
+        assert_eq!(
+            rows.map(String::from_iter),
+            ["GGRGGB", "GGBGGR", "BRGRBG", "GGBGGR", "GGRGGB", "RBGBRG"]
+        );
+    }
+
     #[cfg(feature = "serde")]
     #[test]
     fn rect_serde_round_trip() {
-        let r = Rect::from_coords(10, 20, 100, 200);
+        let r = Rect::from_coords(10, 20, 100, 200).unwrap();
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(json, r#"{"x":10,"y":20,"width":100,"height":200}"#);
         let back: Rect = serde_json::from_str(&json).unwrap();
         assert_eq!(back, r);
+        // An empty rect is a deserialization error.
+        let empty = r#"{"x":10,"y":20,"width":0,"height":200}"#;
+        assert!(serde_json::from_str::<Rect>(empty).is_err());
     }
 }

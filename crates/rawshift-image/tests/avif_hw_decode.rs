@@ -10,18 +10,17 @@
 //! working VAAPI/VideoToolbox/MediaCodec driver asserts real pixels.
 //!
 //! Coverage per issue #33: 8-bit 4:2:0 (lossless → bit-exact), alpha
-//! auxiliary, `grid` derivation, 10-bit (hardware decode works; the RGBA
-//! presentation gates upstream — visualcommons/gamut#303 — so the specific
-//! error is asserted), Exif/XMP items, and the AV1-profile scope of
-//! rawshift's own gamut-encoded output.
+//! auxiliary, `grid` derivation, 10-bit, Exif/XMP items, and rawshift's own
+//! gamut-encoded output, whose AV1 profile the hardware does not take and
+//! which therefore decodes in software. Software decode at every depth and
+//! layout is covered without a GPU by `rawshift-image-avif`'s unit tests.
 
 #![cfg(all(feature = "hw", feature = "avif-decode"))]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gamut_color::{ColorRange, ycbcr_to_rgb};
-use rawshift_image::error::RawError;
+use gamut_color::{ColorRange, bt601_ycbcr_to_rgb};
 use rawshift_image::formats::{AvifAuxKind, AvifFile, avif_hw_decode_available};
 
 // ── fixture generation ───────────────────────────────────────────────────────
@@ -188,7 +187,7 @@ macro_rules! hw_or_skip {
 /// YCbCr plane set (the expectation source is gamut-color itself, so a
 /// lossless encode must match bit-exactly).
 fn expected_rgb16(y: u8, cb: u8, cr: u8) -> [u16; 3] {
-    let (r, g, b) = ycbcr_to_rgb(y, cb, cr, ColorRange::Limited);
+    let (r, g, b) = bt601_ycbcr_to_rgb(y, cb, cr, ColorRange::Limited);
     [u16::from(r) * 257, u16::from(g) * 257, u16::from(b) * 257]
 }
 
@@ -217,7 +216,7 @@ fn avif_8bit_420_hw_decodes_bit_exact_end_to_end() {
     assert_eq!((image.width(), image.height()), (64, 64));
 
     let expected = expected_rgb16(y, cb, cr);
-    for px in image.data().chunks_exact(3) {
+    for &px in image.data().as_chunks::<3>().0 {
         assert_eq!(px, expected, "lossless 4:2:0 decode must be bit-exact");
     }
 
@@ -301,19 +300,17 @@ fn avif_grid_hw_decodes_bit_exact() {
     let image = file.decode_primary().expect("hardware decode grid");
     assert_eq!((image.width(), image.height()), (128, 64));
     let expected = expected_rgb16(y, cb, cr);
-    for px in image.data().chunks_exact(3) {
+    for &px in image.data().as_chunks::<3>().0 {
         assert_eq!(px, expected, "lossless grid decode must be bit-exact");
     }
     eprintln!("AVIF grid 2x1: 128x64 assembled bit-exact from two hardware-decoded tiles");
 }
 
-/// 10-bit: the hardware decodes the P010 surface fine, but gamut-avif's RGBA
-/// presentation surface is 8-bit-only until high-bit-depth presentation
-/// lands upstream (the visualcommons/gamut#303 program). Assert the specific
-/// upstream gate — not a hardware failure — so this test starts failing the
-/// moment upstream unlocks it (then flip it to a pixel assertion).
+/// 10-bit: the hardware's P010 surface is presented over the full 16-bit
+/// range. The planes are the 8-bit test's scaled by 4, so the colour matches
+/// it to within the two depths' rounding.
 #[test]
-fn avif_10bit_hw_decode_gates_on_upstream_presentation() {
+fn avif_10bit_hw_decodes() {
     avifenc_or_skip!();
     hw_or_skip!();
     let dir = scratch_dir();
@@ -326,20 +323,18 @@ fn avif_10bit_hw_decode_gates_on_upstream_presentation() {
 
     let file = AvifFile::open(data).expect("open 10-bit AVIF");
     assert_eq!(file.metadata().image.bit_depth, 10);
-    let err = file
-        .decode_primary()
-        .expect_err("10-bit presentation gates upstream");
-    let text = err.to_string();
-    assert!(
-        matches!(err, RawError::Format(_)) && text.contains(">8-bit"),
-        "expected the gamut#303 presentation gate (a Format error mentioning \
-         >8-bit), got: {text}"
-    );
-    eprintln!("AVIF 10-bit: hardware P010 decode reaches the documented gamut#303 gate: {text}");
+    let image = file.decode_primary().expect("hardware decode 10-bit");
+    assert_eq!((image.width(), image.height()), (64, 64));
+    let expected = expected_rgb16(81, 90, 240);
+    for &px in image.data().as_chunks::<3>().0 {
+        for (got, want) in px.into_iter().zip(expected) {
+            assert!(got.abs_diff(want) <= 2 * 257, "{px:?} vs {expected:?}");
+        }
+    }
 }
 
 /// Exif and XMP **items** (a foreign, avifenc-authored file — rawshift's own
-/// encoder splices these too, covered by the standard.rs round-trip test):
+/// encoder writes these too, covered by the standard.rs round-trip test):
 /// the backend-less metadata path reads both. No hardware needed.
 #[test]
 fn avif_exif_xmp_items_read_backend_less() {
@@ -379,24 +374,20 @@ fn avif_exif_xmp_items_read_backend_less() {
     assert_eq!(md.xmp.as_deref(), Some(&xmp[..]));
 }
 
-/// rawshift's own gamut-avif encoder emits lossless identity 4:4:4 — AV1
-/// **Profile 1** — while today's hardware backends decode Profile 0 only
-/// (docs/SUPPORT.md; VAAPI advertises `VAProfileAV1Profile0`). Pin the honest
-/// behaviour on both kinds of machine: a Profile-0-only decoder must reject
-/// it with the backend's scope error (not a crash, not "unavailable"), and a
-/// decoder that does handle Profile 1 must round-trip the lossless pixels
-/// bit-exactly.
+/// rawshift's own lossless output is identity 4:4:4 — AV1 **Profile 1** —
+/// which the hardware backends (Profile 0 only, see docs/SUPPORT.md) do not
+/// take. It must decode bit-exactly in software on every machine, with or
+/// without a GPU.
 #[cfg(feature = "avif-encode")]
 #[test]
-fn avif_rawshift_encoded_profile1_is_honest_about_hw_scope() {
-    hw_or_skip!();
+fn avif_rawshift_encoded_profile1_decodes_in_software() {
     use rawshift_image::core::{ImageMetadata, RgbImage};
     use rawshift_image::formats::encode_rgb_image_to_vec;
     use rawshift_image::formats::export::{AvifEncodeConfig, EncodeOptions};
 
     // Solid red, values exact at both endpoints of the 8-bit scale.
     let data: Vec<u16> = [65535u16, 0, 0].repeat(64 * 64);
-    let rgb = RgbImage::new(64, 64, data).expect("valid RGB buffer");
+    let rgb = RgbImage::new(64, 64, data.clone()).expect("valid RGB buffer");
     let avif = encode_rgb_image_to_vec(
         &rgb,
         &ImageMetadata::default(),
@@ -404,26 +395,10 @@ fn avif_rawshift_encoded_profile1_is_honest_about_hw_scope() {
     )
     .expect("encode lossless AVIF with gamut-avif");
 
-    let file = AvifFile::open(avif).expect("open rawshift-encoded AVIF");
-    match file.decode_primary() {
-        Ok(image) => {
-            // Hardware with AV1 Profile 1 support: lossless identity 4:4:4
-            // must round-trip bit-exactly.
-            assert_eq!((image.width(), image.height()), (64, 64));
-            for px in image.data().chunks_exact(3) {
-                assert_eq!(px, [65535, 0, 0]);
-            }
-            eprintln!("AVIF Profile 1: hardware decoded rawshift's lossless output bit-exact");
-        }
-        Err(err) => {
-            let text = err.to_string();
-            assert!(
-                matches!(err, RawError::Format(_))
-                    && (text.contains("Profile 0") || text.contains("profile")),
-                "a Profile-0-only backend must reject Profile 1 with its scope \
-                 error, got: {text}"
-            );
-            eprintln!("AVIF Profile 1: hardware honestly reports its scope: {text}");
-        }
-    }
+    let image = AvifFile::open(avif)
+        .expect("open rawshift-encoded AVIF")
+        .decode_primary()
+        .expect("decode in software");
+    assert_eq!((image.width(), image.height()), (64, 64));
+    assert_eq!(image.data(), data);
 }
