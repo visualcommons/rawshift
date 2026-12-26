@@ -168,8 +168,14 @@ impl std::fmt::Display for StandardFormat {
 /// bytes and will be detected as `StandardFormat::Tiff`. Use `RawFile::open()`
 /// (available with any RAW format feature) to distinguish RAW formats first.
 ///
+/// AVIF and HEIC share a container. A file whose major brand is the generic `mif1`
+/// is told apart by its compatible brands, so `data` should hold the whole `ftyp`
+/// box. Such a file is AVIF if they name neither codec.
+///
 /// Returns `None` if the format is not recognised or if `data` is too short.
 pub fn detect_standard_format(data: &[u8]) -> Option<StandardFormat> {
+    use rawshift_image_core::FormatSniffer;
+
     if data.len() < 8 {
         return None;
     }
@@ -196,24 +202,9 @@ pub fn detect_standard_format(data: &[u8]) -> Option<StandardFormat> {
         {
             Some(StandardFormat::Tiff)
         }
-        // AVIF / HEIF: ftyp box with avif/avis/mif1 brand
-        d if d.len() >= 12
-            && &d[4..8] == b"ftyp"
-            && (&d[8..12] == b"avif" || &d[8..12] == b"avis" || &d[8..12] == b"mif1") =>
-        {
-            Some(StandardFormat::Avif)
-        }
-        // HEIC/HEIF: ftyp box with heic/heis/hevc/hevx brand
-        #[cfg(feature = "heic-decode")]
-        d if d.len() >= 12
-            && &d[4..8] == b"ftyp"
-            && (&d[8..12] == b"heic"
-                || &d[8..12] == b"heis"
-                || &d[8..12] == b"hevc"
-                || &d[8..12] == b"hevx") =>
-        {
-            Some(StandardFormat::Heic)
-        }
+        // AVIF and HEIC: ftyp box, told apart by its brands
+        d if rawshift_image_avif::Avif::matches(d) => Some(StandardFormat::Avif),
+        d if rawshift_image_heic::Heic::matches(d) => Some(StandardFormat::Heic),
         // APV: ftyp box with apv1/apvx brand
         d if d.len() >= 12
             && &d[4..8] == b"ftyp"
@@ -1991,40 +1982,58 @@ mod tests {
 
     // ── HEIC detection and decode ─────────────────────────────────────────
 
-    #[cfg(feature = "heic-decode")]
+    /// The facade and both sniffers agree, wherever the codec brand stands.
     #[test]
-    fn detect_heic_heic_brand() {
-        let mut magic = [0u8; 12];
-        magic[4..8].copy_from_slice(b"ftyp");
-        magic[8..12].copy_from_slice(b"heic");
-        assert_eq!(detect_standard_format(&magic), Some(StandardFormat::Heic));
+    fn detect_heif_by_brands() {
+        use rawshift_image_avif::Avif;
+        use rawshift_image_core::FormatSniffer;
+        use rawshift_image_heic::Heic;
+
+        const HEVC: [&[u8; 4]; 6] = [b"heic", b"heix", b"heim", b"heis", b"hevc", b"hevx"];
+        const AV1: [&[u8; 4]; 2] = [b"avif", b"avis"];
+        let check = |brands: &[&[u8; 4]], expected| {
+            let mut data = (12 + 4 * brands.len() as u32).to_be_bytes().to_vec();
+            data.extend_from_slice(b"ftyp");
+            data.extend_from_slice(brands[0]);
+            data.extend_from_slice(&[0; 4]);
+            data.extend(brands[1..].iter().copied().flatten());
+            assert_eq!(detect_standard_format(&data), Some(expected), "{brands:?}");
+            assert_eq!(Avif::matches(&data), expected == StandardFormat::Avif);
+            assert_eq!(Heic::matches(&data), expected == StandardFormat::Heic);
+        };
+        for (codec, format) in [
+            (&HEVC[..], StandardFormat::Heic),
+            (&AV1[..], StandardFormat::Avif),
+        ] {
+            for brand in codec {
+                check(&[brand], format);
+                check(&[brand, b"mif1", b"miaf"], format);
+                check(&[b"mif1", brand, b"miaf"], format);
+                check(&[b"mif1", b"miaf", brand], format);
+            }
+        }
+        check(&[b"mif1"], StandardFormat::Avif);
+        check(&[b"mif1", b"miaf"], StandardFormat::Avif);
+        check(&[b"mif1", b"heic", b"avif"], StandardFormat::Avif);
+        check(&[b"mif1", b"avif", b"heic"], StandardFormat::Avif);
     }
 
-    #[cfg(feature = "heic-decode")]
+    #[cfg(not(feature = "heic-decode"))]
     #[test]
-    fn detect_heic_heis_brand() {
-        let mut magic = [0u8; 12];
-        magic[4..8].copy_from_slice(b"ftyp");
-        magic[8..12].copy_from_slice(b"heis");
-        assert_eq!(detect_standard_format(&magic), Some(StandardFormat::Heic));
-    }
-
-    #[cfg(feature = "heic-decode")]
-    #[test]
-    fn detect_heic_hevc_brand() {
-        let mut magic = [0u8; 12];
-        magic[4..8].copy_from_slice(b"ftyp");
-        magic[8..12].copy_from_slice(b"hevc");
-        assert_eq!(detect_standard_format(&magic), Some(StandardFormat::Heic));
-    }
-
-    #[cfg(feature = "heic-decode")]
-    #[test]
-    fn detect_heic_hevx_brand() {
-        let mut magic = [0u8; 12];
-        magic[4..8].copy_from_slice(b"ftyp");
-        magic[8..12].copy_from_slice(b"hevx");
-        assert_eq!(detect_standard_format(&magic), Some(StandardFormat::Heic));
+    fn heic_returns_unsupported_without_feature() {
+        // An `ftyp` box, then an `ispe` box holding 640 x 480.
+        let data = b"\0\0\0\x10ftypheic\0\0\0\0\
+            \0\0\0\x14ispe\0\0\0\0\0\0\x02\x80\0\0\x01\xe0";
+        let format = detect_standard_format(data).unwrap();
+        assert_eq!(format, StandardFormat::Heic);
+        // The probe reads the header only, so it works without the feature.
+        let probe = probe_standard_image(data).unwrap();
+        assert_eq!(probe.format, StandardFormat::Heic);
+        assert_eq!(probe.size, Dimensions::new(640, 480).unwrap());
+        assert!(matches!(
+            decode_standard_image(data, format),
+            Err(RawError::Unsupported(_))
+        ));
     }
 
     #[test]
