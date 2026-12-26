@@ -67,9 +67,9 @@ pub struct RgbImage { buf: ImageBuf<Rgb16>, color: ColorDescription,
 - Decode: `decode_standard_image(_with)`; everything normalizes to `Rgb16`
   (u8×257, gray expanded, alpha dropped) and keeps the file's colour space: the
   image is tagged from its CICP code points or ICC profile, `UNSPECIFIED` where
-  CICP cannot express it, with the ICC preserved in metadata. JXL is also
-  `UNSPECIFIED` where it has no profile, because gamut-jxl does not report its
-  structured colour encodings (gamut#1388). GIF, SVG, and PPM are tagged sRGB.
+  CICP cannot express it or `ColorDescription` does not model its code points,
+  with the ICC preserved in metadata. A JXL without a profile is tagged from its
+  structured colour encoding. GIF, SVG, and PPM are tagged sRGB.
   `decode_jxl_partial` is gone: gamut-jxl 1.0 decodes truncated streams
   (`JxlDecoder::decode_partial`), but rawshift has no API for it yet.
 - Encode: `encode_rgb_image{,_to_vec,_to_writer}(image, metadata, …, options)`.
