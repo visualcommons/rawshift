@@ -15,9 +15,10 @@ returns `None`, and `available_codecs()` is empty; HEIC decode then surfaces
 `HwDecoderUnavailable`, while AVIF decodes in software.
 
 A `StillDecodeRequest` carries the caller's `gamut_core::DecodeLimits`, and a
-backend refuses a picture over them before allocating a surface. A backend
-that cannot take a stream at all answers `HwDecodeError::Unavailable`, which
-tells a caller with a software decoder to use it.
+backend refuses a picture over them with `HwDecodeError::LimitExceeded` before
+allocating a surface. A backend that cannot take a stream at all answers
+`HwDecodeError::Unavailable`, which tells a caller with a software decoder to
+use it.
 
 ## VAAPI backend (linux-gnu)
 

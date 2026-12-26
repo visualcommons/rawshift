@@ -17,7 +17,8 @@
 //!   P010.
 //!
 //! Streams outside this scope, and geometries the driver opens no session for,
-//! fail with a descriptive [`HwDecodeError::Unavailable`]. Malformed streams and
+//! fail with a descriptive [`HwDecodeError::Unavailable`]. A picture past the
+//! request's limits is [`HwDecodeError::LimitExceeded`]. Malformed streams and
 //! failures of an accepted job are [`HwDecodeError::Decode`]. Driver rejections
 //! surface the libva status string.
 //!
@@ -365,10 +366,10 @@ fn check_limits(
     if limits.admits_dimensions(width, height) {
         return Ok(());
     }
-    Err(decode_err(
+    Err(HwDecodeError::LimitExceeded {
         codec,
-        format!("the {width}x{height} picture exceeds the configured decode limits"),
-    ))
+        reason: format!("the {width}x{height} picture exceeds the configured decode limits"),
+    })
 }
 
 impl VaapiStillDecoder {
@@ -1029,7 +1030,10 @@ mod tests {
         assert!(check_limits(HwCodec::Av1, &limits, 64, 32).is_ok());
         for (width, height) in [(65, 1), (64, 33)] {
             let err = check_limits(HwCodec::Hevc, &limits, width, height).unwrap_err();
-            assert!(matches!(err, HwDecodeError::Decode { .. }), "got: {err}");
+            assert!(
+                matches!(err, HwDecodeError::LimitExceeded { .. }),
+                "got: {err}"
+            );
         }
     }
 

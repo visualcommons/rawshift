@@ -86,9 +86,8 @@ decode without a compiled-in, runtime-probed backend fails with the matchable
 
 AVIF and HEIC decode hold each picture to the caller's `DecodeLimits`, against
 the size its container declares and again against the size its codestream
-declares. A picture past them fails with `RawError::LimitExceeded`, except that a
-hardware decoder reports the refusal of a coded size as a failed decode
-(`RawError::Format`).
+declares. A picture past them fails with `RawError::LimitExceeded`, whether a
+software or a hardware decoder refuses it.
 
 `RawError::is_unsupported()` is true for a file this build or machine has no
 decoder for: `RawError::HwDecoderUnavailable`, which includes a HEIC whose
