@@ -21,8 +21,8 @@
 //! `CMVideoFormatDescriptionCreate` is used with the whole `av1C` record body
 //! carried in the standard `SampleDescriptionExtensionAtoms` dictionary. That
 //! call *does* require non-zero dimensions, which come from the AV1 sequence
-//! header (authoritative, and what VideoToolbox itself will parse) with the
-//! advisory request fields as a last resort.
+//! header (authoritative, and what VideoToolbox itself will parse), never from
+//! the advisory request fields.
 
 use std::ffi::c_int;
 use std::ptr::{self, NonNull};
@@ -295,22 +295,12 @@ pub(super) fn av1_format_description(
     let (seq, rebuilt) = av1_sequence_header(av1c.config_obus, request.payload, &request.limits)?;
 
     // The sequence header is authoritative for the coded size — and it is what
-    // VideoToolbox itself parses. The container's advisory `ispe` size is only
-    // a fallback, because it can legitimately disagree (rotation, cropping).
-    let (width, height) = match (seq.max_frame_width, seq.max_frame_height) {
-        (w, h) if w > 0 && h > 0 => (w, h),
-        _ if request.width > 0 && request.height > 0 => (request.width, request.height),
-        _ => {
-            return Err(decode_err(
-                codec,
-                "AV1 sequence header declares no picture size and the container \
-                 supplied none",
-            ));
-        }
-    };
-    let width = i32::try_from(width)
+    // VideoToolbox itself parses. It codes each dimension minus one, so neither
+    // is ever zero. The container's advisory `ispe` size is not used, because
+    // it can legitimately disagree (rotation, cropping).
+    let width = i32::try_from(seq.max_frame_width)
         .map_err(|_| decode_err(codec, "AV1 picture width does not fit in i32"))?;
-    let height = i32::try_from(height)
+    let height = i32::try_from(seq.max_frame_height)
         .map_err(|_| decode_err(codec, "AV1 picture height does not fit in i32"))?;
 
     // `SampleDescriptionExtensionAtoms = { "av1C": <record body> }` — the
@@ -360,7 +350,9 @@ pub(super) fn av1_format_description(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use objc2_core_media::CMVideoFormatDescriptionGetDimensions;
+
     use super::*;
     use crate::{ChromaSubsampling, CodecConfig};
 
@@ -378,7 +370,7 @@ mod tests {
 
     /// A 23-byte hvcC header plus one array per parameter set, built the way
     /// `tests/vaapi_device.rs` builds them from an Annex-B stream.
-    fn hvcc_with(sets: &[(u8, &[u8])]) -> Vec<u8> {
+    pub(in crate::videotoolbox) fn hvcc_with(sets: &[(u8, &[u8])]) -> Vec<u8> {
         let mut hvcc = vec![0u8; 23];
         hvcc[0] = 1; // configurationVersion
         hvcc[21] = 0x03; // lengthSizeMinusOne = 3 -> 4-byte prefixes
@@ -390,6 +382,37 @@ mod tests {
             hvcc.extend_from_slice(nal);
         }
         hvcc
+    }
+
+    /// The parameter sets of a 64x64 8-bit 4:2:0 all-intra x265 stream, encoded
+    /// with the arguments `tests/videotoolbox_device.rs` uses.
+    pub(in crate::videotoolbox) const VPS: &[u8] = &[
+        0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9f, 0xa8, 0x00,
+        0x00, 0x03, 0x00, 0x00, 0x1e, 0xba, 0x02, 0x40,
+    ];
+    pub(in crate::videotoolbox) const SPS: &[u8] = &[
+        0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9f, 0xa8, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0xea, 0x49, 0x32, 0xbc, 0x05, 0xa0, 0x20, 0x00,
+        0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x03, 0x00, 0x21,
+    ];
+    pub(in crate::videotoolbox) const PPS: &[u8] = &[0x44, 0x01, 0xc1, 0x72, 0xb0, 0x22, 0x40];
+
+    /// A payload of NAL units behind 4-byte length prefixes.
+    pub(in crate::videotoolbox) fn length_prefixed(nals: &[&[u8]]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for nal in nals {
+            payload.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            payload.extend_from_slice(nal);
+        }
+        payload
+    }
+
+    /// The coded size a format description carries.
+    fn dimensions(format: &CMFormatDescription) -> (i32, i32) {
+        // SAFETY: `format` is a live video format description, and the call only
+        // reads it.
+        let size = unsafe { CMVideoFormatDescriptionGetDimensions(format) };
+        (size.width, size.height)
     }
 
     /// A minimal NAL with the given type in its two-byte header.
@@ -409,6 +432,51 @@ mod tests {
             err.to_string().contains("VPS/SPS/PPS"),
             "message must say what is missing: {err}"
         );
+    }
+
+    #[test]
+    fn hevc_parameter_sets_are_completed_from_the_payload() {
+        let complete = hvcc_with(&[(32, VPS), (33, SPS), (34, PPS)]);
+        let expected =
+            hevc_format_description(&complete, &request(CodecConfig::Hvcc(&complete), &[]))
+                .expect("a complete record");
+        assert_eq!(dimensions(&expected), (64, 64));
+
+        let slice: &[u8] = &[0x26, 0x01, 0xAA, 0xBB];
+        for (record, in_band) in [
+            (hvcc_with(&[]), length_prefixed(&[VPS, SPS, PPS, slice])),
+            (
+                hvcc_with(&[(32, VPS), (33, SPS)]),
+                length_prefixed(&[PPS, slice]),
+            ),
+            // A set the record already has is not added a second time.
+            (
+                hvcc_with(&[(32, VPS), (33, SPS)]),
+                length_prefixed(&[VPS, SPS, PPS, slice]),
+            ),
+        ] {
+            let format =
+                hevc_format_description(&record, &request(CodecConfig::Hvcc(&record), &in_band))
+                    .expect("the payload completes the set");
+            assert!(format == expected, "same sets, so the same format");
+        }
+    }
+
+    /// The session cache compares descriptions, so two pictures whose size is
+    /// stated only in the payload must not compare equal.
+    #[test]
+    fn av1_formats_differ_when_only_the_payload_differs() {
+        let av1c = [0x81u8, 0x00, 0x0c, 0x00];
+        let describe = |payload| {
+            av1_format_description(&av1c, &request(CodecConfig::Av1c(&av1c), payload))
+                .expect("format description")
+        };
+        let small = describe(SEQUENCE_HEADER_64X64);
+        let large = describe(SEQUENCE_HEADER_128X96);
+        assert_eq!(dimensions(&small), (64, 64));
+        assert_eq!(dimensions(&large), (128, 96));
+        assert!(small != large);
+        assert!(small == describe(SEQUENCE_HEADER_64X64));
     }
 
     #[test]
@@ -443,6 +511,8 @@ mod tests {
     ];
     /// The sequence header OBU of a 64x64 libaom still.
     const SEQUENCE_HEADER_64X64: &[u8] = &[0x0a, 0x06, 0x18, 0x15, 0x7f, 0xfd, 0xb0, 0x08];
+    /// The same for a 128x96 still.
+    const SEQUENCE_HEADER_128X96: &[u8] = &[0x0a, 0x06, 0x18, 0x19, 0xbf, 0xdf, 0x6c, 0x02];
 
     #[test]
     fn hevc_pictures_past_the_limits_are_refused_wherever_the_sps_is() {
