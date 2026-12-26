@@ -128,7 +128,7 @@ whether the image is authentic. Use a C2PA implementation such as
 - **Read:** `ImageMetadata::c2pa`, from `read_standard_image_metadata`,
   `RawFile::metadata`, `AvifFile::metadata`, or `HeicFile::metadata`. A file with
   several stores gives the first. A reserved range that nobody filled reads as zero
-  bytes, except in AVIF, where it reads as no store.
+  bytes, except in AVIF and HEIC, where it reads as no store.
 - **Reserve:** set `CommonEncodeOptions::c2pa_reserve`, or
   `DngEncodeConfig::c2pa_reserve`, to the size the signer asks for, at least 8
   bytes. `encode_rgb_image_with_report` returns the byte range as a `C2paSlot`, with
