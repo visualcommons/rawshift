@@ -1103,7 +1103,7 @@ mod tests {
     #[test]
     fn test_amaze_uniform_produces_uniform() {
         let raw = create_test_raw(20, 20, CfaPattern::Rggb, 5000);
-        let rgb = Amaze.demosaic(&raw);
+        let rgb = Amaze.demosaic(&raw).unwrap();
 
         // Interior pixels should be close to 5000
         for y in 4..16 {
@@ -1133,7 +1133,7 @@ mod tests {
             CfaPattern::Bggr,
         ] {
             let raw = create_test_raw(20, 20, pattern, 3000);
-            let rgb = Amaze.demosaic(&raw);
+            let rgb = Amaze.demosaic(&raw).unwrap();
             assert_eq!(rgb.width(), 20);
             assert_eq!(rgb.height(), 20);
             assert_eq!(rgb.data().len(), 20 * 20 * 3);
@@ -1153,7 +1153,7 @@ mod tests {
     #[test]
     fn test_amaze_gradient_smooth() {
         let raw = create_gradient_raw(40, 40, CfaPattern::Rggb);
-        let rgb = Amaze.demosaic(&raw);
+        let rgb = Amaze.demosaic(&raw).unwrap();
 
         // Check that output is reasonably smooth (no huge jumps between neighbors)
         for y in 5..35 {
@@ -1194,7 +1194,7 @@ mod tests {
         let mut raw = create_test_raw(10, 10, CfaPattern::Rggb, 0);
         // Set known green pixel at (1,0) which is G in RGGB
         raw.data[1] = 7000;
-        let rgb = Amaze.demosaic(&raw);
+        let rgb = Amaze.demosaic(&raw).unwrap();
         // Green channel at (1,0) should be exactly 7000
         // pixel (1, 0): row=0, col=1, so index = 1 * 3 + 1 = 4
         let g = rgb.data()[3 + 1];
@@ -1213,7 +1213,7 @@ mod tests {
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])
             .build();
-        let rgb = Amaze.demosaic(&raw);
+        let rgb = Amaze.demosaic(&raw).unwrap();
         assert_eq!(rgb.width(), 20);
         assert_eq!(rgb.height(), 20);
         assert_eq!(rgb.data().len(), 20 * 20 * 3);
@@ -1269,7 +1269,7 @@ mod tests {
     #[test]
     fn test_lmmse_uniform_produces_uniform() {
         let raw = create_test_raw(20, 20, CfaPattern::Rggb, 5000);
-        let rgb = Lmmse.demosaic(&raw);
+        let rgb = Lmmse.demosaic(&raw).unwrap();
 
         for y in 4..16 {
             for x in 4..16 {
@@ -1298,7 +1298,7 @@ mod tests {
             CfaPattern::Bggr,
         ] {
             let raw = create_test_raw(20, 20, pattern, 3000);
-            let rgb = Lmmse.demosaic(&raw);
+            let rgb = Lmmse.demosaic(&raw).unwrap();
             assert_eq!(rgb.width(), 20);
             assert_eq!(rgb.height(), 20);
             assert_eq!(rgb.data().len(), 20 * 20 * 3);
@@ -1317,7 +1317,7 @@ mod tests {
     #[test]
     fn test_lmmse_gradient_smooth() {
         let raw = create_gradient_raw(40, 40, CfaPattern::Rggb);
-        let rgb = Lmmse.demosaic(&raw);
+        let rgb = Lmmse.demosaic(&raw).unwrap();
 
         for y in 5..35 {
             for x in 5..35 {
@@ -1359,7 +1359,7 @@ mod tests {
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])
             .build();
-        let rgb = Lmmse.demosaic(&raw);
+        let rgb = Lmmse.demosaic(&raw).unwrap();
         assert_eq!(rgb.width(), 20);
         assert_eq!(rgb.height(), 20);
         assert_eq!(rgb.data().len(), 20 * 20 * 3);
@@ -1397,7 +1397,7 @@ mod tests {
     #[test]
     fn test_rcd_uniform_produces_uniform() {
         let raw = create_test_raw(20, 20, CfaPattern::Rggb, 5000);
-        let rgb = Rcd.demosaic(&raw);
+        let rgb = Rcd.demosaic(&raw).unwrap();
 
         for y in 4..16 {
             for x in 4..16 {
@@ -1426,7 +1426,7 @@ mod tests {
             CfaPattern::Bggr,
         ] {
             let raw = create_test_raw(20, 20, pattern, 3000);
-            let rgb = Rcd.demosaic(&raw);
+            let rgb = Rcd.demosaic(&raw).unwrap();
             assert_eq!(rgb.width(), 20);
             assert_eq!(rgb.height(), 20);
             assert_eq!(rgb.data().len(), 20 * 20 * 3);
@@ -1445,7 +1445,7 @@ mod tests {
     #[test]
     fn test_rcd_gradient_smooth() {
         let raw = create_gradient_raw(40, 40, CfaPattern::Rggb);
-        let rgb = Rcd.demosaic(&raw);
+        let rgb = Rcd.demosaic(&raw).unwrap();
 
         for y in 5..35 {
             for x in 5..35 {
@@ -1487,7 +1487,7 @@ mod tests {
             .white_level(16383)
             .data(vec![4000u16; 30 * 30])
             .build();
-        let rgb = Rcd.demosaic(&raw);
+        let rgb = Rcd.demosaic(&raw).unwrap();
         assert_eq!(rgb.width(), 20);
         assert_eq!(rgb.height(), 20);
         assert_eq!(rgb.data().len(), 20 * 20 * 3);

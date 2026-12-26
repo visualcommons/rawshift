@@ -460,7 +460,7 @@ impl<R: Read + Seek> RawFile<R> {
             }
 
             let demosaic_impl = processing_options.demosaic.to_demosaic();
-            let mut rgb = demosaic_impl.demosaic(&raw_image);
+            let mut rgb = demosaic_impl.demosaic(&raw_image)?;
 
             rgb.set_baseline_exposure(raw_image.baseline_exposure());
             rgb.set_default_crop(raw_image.default_crop());
@@ -1074,6 +1074,93 @@ mod tests {
         assert_eq!(img.width(), original_w);
         assert_eq!(img.height(), original_h);
         assert_eq!(img.data(), original_data);
+    }
+
+    /// A RAF with a flat-colour sensor of `side` x `side`, and its X-Trans layout
+    /// if `state_layout`.
+    #[cfg(feature = "raf-decode")]
+    fn xtrans_raf(side: u16, state_layout: bool) -> RawFile<Cursor<Vec<u8>>> {
+        let layout = crate::core::image::XTransPattern::standard();
+        // Dark enough that no value reaches the white level.
+        let rgb = [500u16, 1000, 2000];
+
+        let mut directory = vec![0, 0, 0, 1 + u8::from(state_layout)];
+        directory.extend([0x01, 0x00, 0, 4]);
+        directory.extend([side.to_be_bytes(), side.to_be_bytes()].concat());
+        if state_layout {
+            // Stored from the last cell to the first.
+            directory.extend([0x01, 0x31, 0, 36]);
+            directory.extend(layout.cells.as_flattened().iter().rev());
+        }
+
+        let mut data = vec![0u8; 160];
+        data[..16].copy_from_slice(b"FUJIFILMCCD-RAW ");
+        data[0x1C..0x20].copy_from_slice(b"X-T3");
+        let sensor = (data.len() + directory.len()) as u32;
+        let sensor_size = u32::from(side) * u32::from(side) * 2;
+        data[0x5C..0x60].copy_from_slice(&160u32.to_be_bytes());
+        data[0x60..0x64].copy_from_slice(&(directory.len() as u32).to_be_bytes());
+        data[0x64..0x68].copy_from_slice(&sensor.to_be_bytes());
+        data[0x68..0x6C].copy_from_slice(&sensor_size.to_be_bytes());
+        data.extend(directory);
+        let side = usize::from(side);
+        for i in 0..side * side {
+            let color = layout.color_at(i % side, i / side);
+            data.extend(rgb[usize::from(color)].to_le_bytes());
+        }
+        RawFile::open(Cursor::new(data)).unwrap()
+    }
+
+    #[cfg(feature = "raf-decode")]
+    #[test]
+    fn process_demosaics_an_xtrans_raf_by_its_layout() {
+        use crate::processing::{DemosaicMethod, ProcessingOptions, XTransAlgorithm};
+
+        let process = |method| {
+            let options = ProcessingOptions::new().demosaic(method);
+            let rgb = xtrans_raf(12, true).process(&options).unwrap();
+            rgb.data().to_vec()
+        };
+        let auto = process(DemosaicMethod::Auto);
+        let xtrans = process(DemosaicMethod::XTrans(XTransAlgorithm::default()));
+        assert_eq!(auto, xtrans);
+
+        // Away from the edge, the flat colour comes back flat.
+        let pixel = |x: usize, y: usize| &auto[(y * 12 + x) * 3..][..3];
+        for y in 3..9 {
+            for x in 3..9 {
+                let close = pixel(x, y)
+                    .iter()
+                    .zip(pixel(3, 3))
+                    .all(|(a, &b)| a.abs_diff(b) <= 100);
+                assert!(close, "{:?} at ({x},{y})", pixel(x, y));
+            }
+        }
+    }
+
+    #[cfg(feature = "raf-decode")]
+    #[test]
+    fn process_returns_a_demosaic_failure() {
+        use crate::error::ProcessingError;
+        use crate::processing::{DemosaicMethod, ProcessingOptions, XTransAlgorithm};
+
+        let xtrans = DemosaicMethod::XTrans(XTransAlgorithm::default());
+        for (side, state_layout, method) in [
+            (12, false, xtrans),
+            (5, true, xtrans),
+            (5, true, DemosaicMethod::Auto),
+            (5, false, DemosaicMethod::Auto),
+        ] {
+            let options = ProcessingOptions::new().demosaic(method);
+            let result = xtrans_raf(side, state_layout).process(&options);
+            assert!(
+                matches!(
+                    result,
+                    Err(RawError::Processing(ProcessingError::Demosaic(_)))
+                ),
+                "{method} on {side}x{side}: {result:?}"
+            );
+        }
     }
 
     #[cfg(any_raw)]
