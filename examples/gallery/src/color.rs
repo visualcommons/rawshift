@@ -44,6 +44,9 @@ pub struct ColorReport {
 pub enum Transform {
     /// Already display sRGB; only bit-depth reduction ran.
     None,
+    /// The colour space is unknown or could not be converted, so the samples
+    /// are shown as if they were sRGB. [`ColorReport::warning`] says why.
+    AssumedSrgb,
     /// rawshift's own conversion from the tagged colour space to sRGB.
     Tagged,
     /// A full ICC transform through gamut-cmm, source profile → sRGB.
@@ -54,6 +57,7 @@ impl Transform {
     pub fn label(self) -> &'static str {
         match self {
             Transform::None => "none (already sRGB)",
+            Transform::AssumedSrgb => "none (assumed sRGB)",
             Transform::Tagged => "tagged colour space to sRGB (rawshift)",
             Transform::Icc => "ICC to sRGB (gamut-cmm)",
         }
@@ -98,16 +102,23 @@ pub fn to_display_rgba(image: &RgbImage, metadata: &ImageMetadata) -> (Vec<u8>, 
     // Every other source is described by its tag. `convert_to_srgb` refuses what
     // it cannot convert faithfully, such as PQ and HLG, and leaves the image as
     // it was.
-    let mut transform = Transform::None;
-    let rgba = if matches!(tag, ColorDescription::SRGB | ColorDescription::UNSPECIFIED) {
-        pack_rgba(image)
-    } else {
-        let mut converted = image.clone();
-        match convert_to_srgb(&mut converted) {
-            Ok(()) => transform = Transform::Tagged,
-            Err(e) => warning = Some(format!("{e}; shown as sRGB")),
+    let (rgba, transform) = match tag {
+        ColorDescription::SRGB => (pack_rgba(image), Transform::None),
+        ColorDescription::UNSPECIFIED => {
+            warning.get_or_insert_with(|| "unknown colour space; shown as sRGB".to_owned());
+            (pack_rgba(image), Transform::AssumedSrgb)
         }
-        pack_rgba(&converted)
+        _ => {
+            let mut converted = image.clone();
+            let transform = match convert_to_srgb(&mut converted) {
+                Ok(()) => Transform::Tagged,
+                Err(e) => {
+                    warning = Some(format!("{e}; shown as sRGB"));
+                    Transform::AssumedSrgb
+                }
+            };
+            (pack_rgba(&converted), transform)
+        }
     };
     (
         rgba,
@@ -305,7 +316,7 @@ mod tests {
     fn hdr_warns_rather_than_failing() {
         let (rgba, report) = to_display_rgba(&image(0x8000, pq()), &ImageMetadata::default());
         assert_eq!(rgba, [0x80, 0x80, 0x80, 0xFF].repeat(2 * 2), "still drawn");
-        assert_eq!(report.transform, Transform::None);
+        assert_eq!(report.transform, Transform::AssumedSrgb);
         assert!(report.warning.is_some(), "a caveat must be recorded");
     }
 
@@ -344,8 +355,28 @@ mod tests {
         let (rgba, report) =
             to_display_rgba(&image(0x8000, ColorDescription::UNSPECIFIED), &metadata);
         assert_eq!(rgba.len(), 2 * 2 * 4);
-        assert_eq!(report.transform, Transform::None);
+        assert_eq!(report.transform, Transform::AssumedSrgb);
         assert!(report.warning.is_some());
+    }
+
+    /// An AVIF whose code points rawshift does not model arrives like this.
+    #[test]
+    fn an_unknown_colour_space_is_not_reported_as_srgb() {
+        let (rgba, report) = to_display_rgba(
+            &image(0x8000, ColorDescription::UNSPECIFIED),
+            &ImageMetadata::default(),
+        );
+        assert_eq!(rgba, [0x80, 0x80, 0x80, 0xFF].repeat(2 * 2), "still drawn");
+        assert_eq!(report.transform, Transform::AssumedSrgb);
+        let rows = describe(&report);
+        assert!(
+            rows.contains(&(
+                "display transform".to_owned(),
+                "none (assumed sRGB)".to_owned()
+            )),
+            "got: {rows:?}"
+        );
+        assert!(rows.iter().any(|(key, _)| key == "warning"));
     }
 
     #[test]

@@ -82,5 +82,5 @@ Two layers, addressed separately:
   ICC-authoritative source (one tagged `UNSPECIFIED`, meaning its profile has
   no faithful CICP expression) goes through `gamut-cmm`. Any other tag goes
   through rawshift's `convert_to_srgb`. What neither can convert, such as a
-  LUT-based profile or PQ and HLG, is shown as sRGB with a visible warning rather
-  than refused.
+  LUT-based profile, PQ and HLG, or an unknown colour space with no profile, is
+  shown as sRGB with a visible warning rather than refused.
