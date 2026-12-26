@@ -164,10 +164,11 @@ fn pack_rgb8(image: &RgbImage) -> Vec<u8> {
     image.data().iter().map(|&p| (p >> 8) as u8).collect()
 }
 
-/// Validate a bit-depth request for a backend that only emits 8-bit output.
+/// Validate a bit-depth request for JPEG and WebP, which only code 8 bits.
 ///
-/// `Eight` and `Sixteen` are both accepted (`Sixteen` is down-converted, as
-/// before); deeper requests yield [`EncodeError::UnsupportedBitDepth`].
+/// `Eight` and `Sixteen` are both accepted (`Sixteen`, the default, is
+/// down-converted); `Ten` and `Twelve` yield
+/// [`EncodeError::UnsupportedBitDepth`].
 #[cfg(any_standard_encode)]
 #[allow(dead_code)] // unused when only `dng-encode` is enabled
 fn check_8bit_backend(bit_depth: BitDepth, format: &'static str) -> Result<(), EncodeError> {

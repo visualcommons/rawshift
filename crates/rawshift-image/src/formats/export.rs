@@ -471,7 +471,7 @@ pub enum EncodeOptions {
     /// TIFF via `gamut-tiff` (requires `tiff-encode`).
     #[cfg(feature = "tiff-encode")]
     Tiff(TiffEncodeConfig),
-    /// DNG via the in-repo encoder (requires `dng-encode`).
+    /// DNG via `gamut-dng` (requires `dng-encode`).
     #[cfg(feature = "dng-encode")]
     Dng(DngEncodeConfig),
 }

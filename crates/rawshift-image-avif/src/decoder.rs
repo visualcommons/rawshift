@@ -12,7 +12,9 @@
 //! metadata, auxiliary-image enumeration, and pixel decode
 //! ([`decode_primary`](AvifFile::decode_primary) /
 //! [`decode_aux`](AvifFile::decode_aux) / [`thumbnail`](AvifFile::thumbnail)).
-//! Neither path links a system AV1 library.
+//! Neither path links a system AV1 library. Two kinds of image do not decode:
+//! the software decoder refuses streams that use intra block copy or film grain,
+//! and gamut-avif 3.0 refuses an image whose only colour box is an ICC profile.
 //! [`avif_hw_decode_available`] tells whether a hardware decoder is tried
 //! first.
 //!

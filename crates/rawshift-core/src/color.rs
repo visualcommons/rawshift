@@ -13,9 +13,8 @@
 
 /// Bits per pixel sample of an encoded image (re-exported from `gamut-color`).
 ///
-/// `#[non_exhaustive]` upstream. `Ten` and `Twelve` are honoured by the
-/// HDR-capable encoder backends; the 8-bit/16-bit backends reject them as
-/// unsupported. Note the sensor-side depth on
+/// `#[non_exhaustive]` upstream. Of the encoders, only AVIF codes `Ten` and
+/// `Twelve`; the others reject them as unsupported. Note the sensor-side depth on
 /// [`RawImage`](crate::image::RawImage) stays a raw `u8` (12/14-bit sensors
 /// have no encode-side equivalent here).
 pub use gamut_color::BitDepth;

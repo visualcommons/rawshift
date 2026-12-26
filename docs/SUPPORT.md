@@ -114,6 +114,23 @@ only.
 `ArwFile`, `Cr2File`, `NefFile`, and `RafFile` hold `decode_raw` to a
 `DecodeLimits` budget, set through `with_limits`.
 
+## What v0.2.0 was tested on
+
+| Area | Evidence |
+| --- | --- |
+| ARW | Files from a Sony ILCE-6700 and ILCE-7M4. Lossless, uncompressed, and lossy sensor values match LibRaw |
+| DNG | One iPhone 12 Pro ProRAW, whose raw data is lossless JPEG. No camera file with JPEG XL raw data |
+| CR2, NEF, RAF | Synthetic files only |
+| CR3, CRW | Metadata, on synthetic files only |
+| JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with rawshift's own encoders. No corpus from other encoders |
+| HEIC | Container, metadata, and auxiliary images, on synthetic files. **Pixel decode was not run**, because it needs a GPU |
+| VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
+| VideoToolbox, MediaCodec | Not implemented yet ([#28](https://github.com/visualcommons/rawshift/issues/28), [#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |
+| C2PA | Placeholder stores. No store from a real signer |
+
+[#88](https://github.com/visualcommons/rawshift/issues/88) tracks camera files for the
+remaining RAW formats.
+
 ## C2PA manifest stores
 
 rawshift carries a C2PA manifest store (Content Credentials) as opaque bytes. It

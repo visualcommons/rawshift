@@ -8,9 +8,10 @@
 //! # What does not survive `to_gamut`
 //!
 //! gamut's `Metadata` embeds exactly the three container serializations
-//! (EXIF, XMP, ICC), so `ImageMetadata` fields with no gamut home are dropped
-//! by the projection and must be preserved on the rawshift side when needed
-//! (gamut#258 tracks typed camera/DNG structs upstream):
+//! (EXIF, XMP, ICC), so `ImageMetadata` fields that none of them carries are
+//! dropped by the projection and must be preserved on the rawshift side when
+//! needed. gamut's `Metadata::extensions` could hold them in memory, but it is
+//! never written to a file, and the bridge does not use it:
 //!
 //! - the DNG structs (`dng_color`, `dng_calibration`, `dng_profile`);
 //! - the sensor fields of `image` (`bit_depth`, `black_levels`,

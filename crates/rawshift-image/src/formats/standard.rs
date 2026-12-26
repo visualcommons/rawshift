@@ -1063,7 +1063,7 @@ mod probe_tests {
 /// | AVIF   | gamut-avif Exif + ICC + XMP items (requires `avif-decode`) |
 /// | PNG    | eXIf + iCCP + XMP iTXt chunks (requires `png`) |
 /// | HEIC   | HEIF Exif + ICC + XMP items (requires the `heic` feature) |
-/// | JXL    | ICC profile only, where it describes the decoded samples (requires `jxl-decode`) |
+/// | JXL    | ICC profile only, where it describes the decoded samples (requires `jxl-decode`); EXIF and XMP are not read yet |
 /// | GIF / SVG / APV | returns empty metadata |
 ///
 /// [`ImageMetadata::c2pa`](crate::core::metadata::ImageMetadata::c2pa) is read

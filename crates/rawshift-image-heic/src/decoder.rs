@@ -15,7 +15,8 @@
 //! [`decode_aux`](HeicFile::decode_aux) / [`thumbnail`](HeicFile::thumbnail))
 //! needs a hardware HEVC decoder; without one it fails with the matchable
 //! [`RawError::HwDecoderUnavailable`]. Probe up front with
-//! [`heic_hw_decode_available`].
+//! [`heic_hw_decode_available`]. gamut-heic 0.3 also refuses to decode an image
+//! whose only colour box is an ICC profile.
 //!
 //! HEIC is also reachable through the generic standard-format API
 //! ([`decode_standard_image`](crate::formats::decode_standard_image)); use
