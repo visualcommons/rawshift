@@ -13,6 +13,7 @@ use rawshift_image::formats::{
 use serde::Deserialize;
 use std::path::PathBuf;
 
+#[cfg(feature = "webp-decode")]
 #[path = "fixtures/libwebp_metadata.rs"]
 mod libwebp_metadata;
 
@@ -210,6 +211,7 @@ fn detect_heic_from_file() {
 // Decode Dimensions from File
 // ============================================================================
 
+#[allow(dead_code)] // unused when the formats that check it are compiled out
 fn assert_decode_dimensions(format_dir: &str, expected_format: StandardFormat) {
     let gt = match load_standard_ground_truth(format_dir) {
         Some(gt) => gt,
@@ -246,26 +248,31 @@ fn assert_decode_dimensions(format_dir: &str, expected_format: StandardFormat) {
     );
 }
 
+#[cfg(feature = "jpeg-decode")]
 #[test]
 fn decode_jpeg_dimensions_from_file() {
     assert_decode_dimensions("jpeg", StandardFormat::Jpeg);
 }
 
+#[cfg(feature = "png-decode")]
 #[test]
 fn decode_png_dimensions_from_file() {
     assert_decode_dimensions("png", StandardFormat::Png);
 }
 
+#[cfg(feature = "gif-decode")]
 #[test]
 fn decode_gif_dimensions_from_file() {
     assert_decode_dimensions("gif", StandardFormat::Gif);
 }
 
+#[cfg(feature = "tiff-decode")]
 #[test]
 fn decode_tiff_dimensions_from_file() {
     assert_decode_dimensions("tiff", StandardFormat::Tiff);
 }
 
+#[cfg(feature = "webp-decode")]
 #[test]
 fn decode_webp_dimensions_from_file() {
     assert_decode_dimensions("webp", StandardFormat::WebP);
@@ -293,6 +300,7 @@ fn decode_heic_dimensions_from_file() {
 // Full Detect + Decode Pipeline from File
 // ============================================================================
 
+#[allow(dead_code)] // unused when the formats that check it are compiled out
 fn assert_detect_then_decode(format_dir: &str, expected_format: StandardFormat) {
     let gt = match load_standard_ground_truth(format_dir) {
         Some(gt) => gt,
@@ -318,26 +326,31 @@ fn assert_detect_then_decode(format_dir: &str, expected_format: StandardFormat) 
     assert_eq!(img.height(), gt.height);
 }
 
+#[cfg(feature = "jpeg-decode")]
 #[test]
 fn detect_then_decode_jpeg_from_file() {
     assert_detect_then_decode("jpeg", StandardFormat::Jpeg);
 }
 
+#[cfg(feature = "png-decode")]
 #[test]
 fn detect_then_decode_png_from_file() {
     assert_detect_then_decode("png", StandardFormat::Png);
 }
 
+#[cfg(feature = "gif-decode")]
 #[test]
 fn detect_then_decode_gif_from_file() {
     assert_detect_then_decode("gif", StandardFormat::Gif);
 }
 
+#[cfg(feature = "tiff-decode")]
 #[test]
 fn detect_then_decode_tiff_from_file() {
     assert_detect_then_decode("tiff", StandardFormat::Tiff);
 }
 
+#[cfg(feature = "webp-decode")]
 #[test]
 fn detect_then_decode_webp_from_file() {
     assert_detect_then_decode("webp", StandardFormat::WebP);
@@ -365,6 +378,7 @@ fn detect_then_decode_heic_from_file() {
 // Pixel Value Verification
 // ============================================================================
 
+#[cfg(feature = "png-decode")]
 #[test]
 fn decode_png_pixel_values_from_file() {
     let gt = match load_standard_ground_truth("png") {
@@ -384,6 +398,7 @@ fn decode_png_pixel_values_from_file() {
     assert_eq!(img.data()[2], 0, "PNG first pixel B should be 0");
 }
 
+#[cfg(feature = "tiff-decode")]
 #[test]
 fn decode_tiff_pixel_values_from_file() {
     let gt = match load_standard_ground_truth("tiff") {
@@ -402,6 +417,7 @@ fn decode_tiff_pixel_values_from_file() {
     assert_eq!(img.data()[2], 0, "TIFF first pixel B should be 0");
 }
 
+#[cfg(feature = "gif-decode")]
 #[test]
 fn decode_gif_first_pixel_from_file() {
     let gt = match load_standard_ground_truth("gif") {
@@ -424,6 +440,7 @@ fn decode_gif_first_pixel_from_file() {
 // Metadata Round-Trip Verification
 // ============================================================================
 
+#[allow(dead_code)] // unused when the formats that check it are compiled out
 fn assert_metadata_extraction(format_dir: &str, expected_format: StandardFormat) {
     let gt = match load_standard_ground_truth(format_dir) {
         Some(gt) => gt,
@@ -486,16 +503,19 @@ fn assert_metadata_extraction(format_dir: &str, expected_format: StandardFormat)
     }
 }
 
+#[cfg(any(feature = "jpeg-decode", feature = "jpeg-encode"))]
 #[test]
 fn read_metadata_jpeg_from_file() {
     assert_metadata_extraction("jpeg", StandardFormat::Jpeg);
 }
 
+#[cfg(any(feature = "png-decode", feature = "png-encode"))]
 #[test]
 fn read_metadata_png_from_file() {
     assert_metadata_extraction("png", StandardFormat::Png);
 }
 
+#[cfg(any(feature = "webp-decode", feature = "webp-encode"))]
 #[test]
 fn read_metadata_webp_from_file() {
     assert_metadata_extraction("webp", StandardFormat::WebP);

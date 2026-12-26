@@ -5,6 +5,13 @@
 //! that the decode-side color/probe APIs behave as documented. They use a tiny
 //! synthetic RGB image to avoid the expensive full RAW decode pipeline.
 
+// Tests are gated on the codecs they use. The imports and helpers they share are
+// not, so some go unused in a build without all of these formats.
+#![cfg_attr(
+    not(all(feature = "jpeg", feature = "png", feature = "webp", feature = "tiff")),
+    allow(dead_code, unused_imports, unused_variables)
+)]
+
 use rawshift_image::core::RgbImage;
 use rawshift_image::core::metadata::ImageMetadata;
 use rawshift_image::formats::export::{
@@ -129,6 +136,7 @@ fn webp_has_xmp(data: &[u8]) -> bool {
 // JPEG Export Tests
 // ============================================================================
 
+#[cfg(feature = "jpeg-encode")]
 mod jpeg_tests {
     use super::*;
 
@@ -307,6 +315,7 @@ mod jpeg_tests {
 // WebP Export Tests
 // ============================================================================
 
+#[cfg(feature = "webp-encode")]
 mod webp_tests {
     use super::*;
 
@@ -548,6 +557,7 @@ mod webp_tests {
 // PNG Export Tests
 // ============================================================================
 
+#[cfg(feature = "png-encode")]
 mod png_tests {
     use super::*;
 
@@ -605,6 +615,7 @@ mod png_tests {
         data.windows(4).any(|w| w == name)
     }
 
+    #[cfg(feature = "png-decode")]
     #[test]
     fn test_png_export_metadata_roundtrip() {
         use rawshift_image::formats::{StandardFormat, decode_standard_image};
@@ -1137,7 +1148,7 @@ mod jxl_tests {
 // JPEG to JPEG XL recompression
 // ============================================================================
 
-#[cfg(feature = "jxl-encode")]
+#[cfg(all(feature = "jxl-encode", feature = "jpeg-encode"))]
 mod recompress_tests {
     use super::*;
     use rawshift_image::formats::export::{JpegRecompressConfig, JpegSubsampling, recompress_jpeg};
@@ -1209,7 +1220,7 @@ mod recompress_tests {
 
     /// The pixels are the JPEG's, turned upright: a JPEG XL decoder applies the
     /// EXIF orientation, and the JPEG decoder leaves it to the caller.
-    #[cfg(feature = "jxl-decode")]
+    #[cfg(all(feature = "jxl-decode", feature = "jpeg-decode"))]
     #[test]
     fn output_decodes_to_the_pixels_of_the_jpeg() {
         use rawshift_image::formats::{StandardFormat, decode_standard_image};
@@ -1280,9 +1291,13 @@ mod encode_options_tests {
 
     #[test]
     fn test_encode_options_constructors() {
+        #[cfg(feature = "png-encode")]
         let _ = EncodeOptions::png();
+        #[cfg(feature = "jpeg-encode")]
         let _ = EncodeOptions::jpeg();
+        #[cfg(feature = "webp-encode")]
         let _ = EncodeOptions::webp_lossy();
+        #[cfg(feature = "webp-encode")]
         let _ = EncodeOptions::webp_lossless();
         #[cfg(feature = "avif-encode")]
         let _ = EncodeOptions::avif();
@@ -1320,8 +1335,11 @@ mod encode_options_tests {
 
     #[test]
     fn test_format_and_codec_id() {
+        #[cfg(feature = "png-encode")]
         assert_eq!(EncodeOptions::png().format(), OutputFormat::Png);
+        #[cfg(feature = "jpeg-encode")]
         assert_eq!(EncodeOptions::jpeg().codec_id().id, "jpeg/gamut");
+        #[cfg(feature = "webp-encode")]
         assert_eq!(EncodeOptions::webp_lossy().codec_id().id, "webp/gamut");
     }
 }
@@ -1338,6 +1356,7 @@ mod in_memory_tests {
         probe_standard_image, read_standard_image_metadata,
     };
 
+    #[cfg(feature = "png-encode")]
     #[test]
     fn encode_to_vec_matches_path_for_png() {
         let img = synthetic_image();
@@ -1401,6 +1420,7 @@ mod in_memory_tests {
         assert_eq!(sink, bytes);
     }
 
+    #[cfg(all(feature = "webp-encode", feature = "webp-decode"))]
     #[test]
     fn registry_lists_compiled_codecs() {
         let encoders = available_encoders();
@@ -1428,6 +1448,7 @@ mod in_memory_tests {
         );
     }
 
+    #[cfg(all(feature = "png-encode", feature = "png-decode"))]
     #[test]
     fn decoded_png_is_tagged_srgb() {
         let bytes = encode_rgb_image_to_vec(
@@ -1444,6 +1465,7 @@ mod in_memory_tests {
     /// it back on decode, with ICC embedding on or off.
     fn colour_formats(embed_icc: bool) -> Vec<(StandardFormat, EncodeOptions)> {
         vec![
+            #[cfg(all(feature = "png-encode", feature = "png-decode"))]
             (
                 StandardFormat::Png,
                 EncodeOptions::Png(PngEncodeConfig {
@@ -1451,6 +1473,7 @@ mod in_memory_tests {
                     ..PngEncodeConfig::default()
                 }),
             ),
+            #[cfg(all(feature = "jpeg-encode", feature = "jpeg-decode"))]
             (
                 StandardFormat::Jpeg,
                 EncodeOptions::Jpeg(JpegEncodeConfig {
@@ -1458,6 +1481,7 @@ mod in_memory_tests {
                     ..JpegEncodeConfig::default()
                 }),
             ),
+            #[cfg(all(feature = "webp-encode", feature = "webp-decode"))]
             (
                 StandardFormat::WebP,
                 EncodeOptions::WebP(WebpEncodeConfig {
@@ -1670,8 +1694,11 @@ mod in_memory_tests {
             let embedded = read_standard_image_metadata(&bytes, format).icc_profile;
             assert!(embedded == source.icc_profile, "{format}: profile");
         }
+        #[cfg(all(feature = "png-encode", feature = "png-decode"))]
         check::<rawshift_image_png::Png>(StandardFormat::Png);
+        #[cfg(all(feature = "jpeg-encode", feature = "jpeg-decode"))]
         check::<rawshift_image_jpeg::Jpeg>(StandardFormat::Jpeg);
+        #[cfg(all(feature = "webp-encode", feature = "webp-decode"))]
         check::<rawshift_image_webp::WebP>(StandardFormat::WebP);
         #[cfg(all(feature = "avif-encode", feature = "avif-decode"))]
         check::<rawshift_image_avif::Avif>(StandardFormat::Avif);
@@ -1823,6 +1850,7 @@ mod in_memory_tests {
         }
     }
 
+    #[cfg(feature = "png-encode")]
     #[test]
     fn probe_reports_dimensions_without_decoding() {
         let bytes = encode_rgb_image_to_vec(
