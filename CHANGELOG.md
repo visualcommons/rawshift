@@ -417,6 +417,8 @@ hung off them:
 - White balance and bad pixel correction on RAW data follow the X-Trans pattern of an
   image that has one. They took the sites of a Bayer sensor, which put the gains on
   the wrong colours and compared sites of different colours.
+- Bilinear demosaicing keeps the colour of the outermost pixels of the sensor. It
+  darkened the last row and column and tinted the first ones.
 - **NEF** unpacked samples use the byte order of the file.
 - A lossless JPEG with a truncated header is an error and no longer a panic.
 - A lossless JPEG whose Huffman table holds a difference category above 16 is an
