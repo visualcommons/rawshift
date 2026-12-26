@@ -12,6 +12,9 @@ use crate::id::TrackId;
 /// For H.264 and HEVC in MP4 or Matroska this is a **length-prefixed** NAL
 /// stream, never Annex B; the prefix width comes from the track's
 /// [`CodecConfig`](crate::track::CodecConfig).
+///
+/// For uncompressed audio it is a run of adjacent audio frames. `pts` is the
+/// time of the first one, and `duration` covers them all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Packet {

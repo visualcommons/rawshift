@@ -130,7 +130,15 @@ impl Movie {
             let shift =
                 presentation_shift(trak.edts.as_ref(), moov.mvhd.timescale, mdia.mdhd.timescale);
             tracks.push(map_track(trak));
-            indices.push(SampleIndex::build(&mdia.minf.stbl, shift, end, &mut budget));
+            let audio_timescale =
+                (mdia.hdlr.handler.as_ref() == b"soun").then_some(mdia.mdhd.timescale);
+            indices.push(SampleIndex::build(
+                &mdia.minf.stbl,
+                audio_timescale,
+                shift,
+                end,
+                &mut budget,
+            ));
         }
 
         let metadata = build_metadata(&moov, ftyp.as_ref(), container);

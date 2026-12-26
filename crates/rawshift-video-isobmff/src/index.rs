@@ -11,12 +11,21 @@
 //! Every table is attacker-controlled, so the walk is total: an inconsistent
 //! table truncates the index rather than panicking or producing a byte range
 //! that points outside the file.
+//!
+//! Uncompressed audio states one sample per audio frame, 48 000 or so a second.
+//! Those are indexed in groups, so the index stays small next to the media.
 
 use std::iter::{repeat, repeat_n};
 
-use mp4_atom::{Edts, Stbl, StszSamples};
+use mp4_atom::{Edts, Stbl, StszSamples, Stts};
 
-/// One sample: where it is, when it decodes, and when it is shown.
+/// The most audio frames in one group: 85 ms at 48 kHz.
+const GROUP_FRAMES: usize = 4096;
+/// The most bytes in one group, unless a single audio frame is larger.
+const GROUP_BYTES: usize = 1 << 20;
+
+/// One sample, or one group of adjacent audio frames: where it is, when it
+/// decodes, and when it is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sample {
     /// Byte offset from the start of the file.
@@ -31,7 +40,7 @@ pub struct Sample {
     /// reordered streams say a picture is decoded before it is shown.
     pub pts: i64,
     /// How long the sample occupies, in the track's timescale.
-    pub duration: u32,
+    pub duration: u64,
     /// Whether the container marks this as a sync sample.
     ///
     /// Advisory only: rawshift derives random access from the bitstream, which
@@ -48,6 +57,12 @@ pub struct SampleIndex {
 impl SampleIndex {
     /// Reconstruct the index from a track's sample tables.
     ///
+    /// `audio_timescale` is the timescale of an audio track, and `None` for any
+    /// other track. In an audio track, neighbouring samples of one size that
+    /// each last less than a millisecond become one entry. No audio codec
+    /// has packets that short, so such a sample is one frame of uncompressed
+    /// audio, and any number of those are as good a packet as one.
+    ///
     /// `shift` is subtracted from every timestamp; see [`presentation_shift`].
     ///
     /// `file_len` and `budget` bound the tables against reality, because a few
@@ -63,7 +78,13 @@ impl SampleIndex {
     /// more useful than none and the caller cannot act on a parse error here
     /// anyway.
     #[must_use]
-    pub fn build(stbl: &Stbl, shift: i64, file_len: u64, budget: &mut u64) -> Self {
+    pub fn build(
+        stbl: &Stbl,
+        audio_timescale: Option<u32>,
+        shift: i64,
+        file_len: u64,
+        budget: &mut u64,
+    ) -> Self {
         let chunk_offsets: Vec<u64> = match (&stbl.stco, &stbl.co64) {
             // co64 wins when both are present: a file large enough to need
             // 64-bit offsets has a stco that cannot address it.
@@ -91,18 +112,19 @@ impl SampleIndex {
         // A track whose stts covers fewer samples than stsz claims is
         // malformed. The samples left over keep the last timestamp and take no
         // time, rather than being dropped: their bytes are still readable.
-        let mut durations = stbl
-            .stts
-            .entries
-            .iter()
-            .flat_map(|run| repeat_n(run.sample_delta, run.sample_count as usize))
-            .chain(repeat(0));
+        let mut durations = Durations::new(&stbl.stts);
         let mut composition = stbl
             .ctts
             .iter()
             .flat_map(|ctts| &ctts.entries)
             .flat_map(|run| repeat_n(run.sample_offset, run.sample_count as usize))
             .chain(repeat(0));
+
+        // Composition offsets and sync marks belong to single samples, and
+        // uncompressed audio has neither.
+        let audio_timescale =
+            audio_timescale.filter(|_| stbl.ctts.is_none() && stbl.stss.is_none());
+        let mut is_frame = false;
 
         let mut samples = Vec::new();
         let mut number = 0usize;
@@ -126,7 +148,8 @@ impl SampleIndex {
 
             for &chunk in &chunk_offsets[first - 1..end - 1] {
                 let mut offset = chunk;
-                for _ in 0..run.samples_per_chunk {
+                let mut left = run.samples_per_chunk as usize;
+                while left > 0 {
                     if number == count {
                         break 'walk;
                     }
@@ -134,29 +157,61 @@ impl SampleIndex {
                         StszSamples::Identical { size, .. } => *size,
                         StszSamples::Different { sizes } => sizes[number],
                     };
-                    let duration = durations.next().unwrap_or(0);
-                    let shown = dts.saturating_add(composition.next().unwrap_or(0));
-                    let sample_end = offset.checked_add(u64::from(size));
+                    let (delta, same_delta) = durations.current();
+                    // Samples that `stts` does not cover have no duration to
+                    // judge by, so they are what the ones before them were.
+                    if delta != 0 {
+                        is_frame = audio_timescale
+                            .is_some_and(|scale| u64::from(delta) * 1_000 < u64::from(scale));
+                    }
+
+                    let group = if is_frame {
+                        let most = (GROUP_BYTES / (size as usize).max(1))
+                            .clamp(1, GROUP_FRAMES)
+                            .min(left)
+                            .min(count - number)
+                            .min(same_delta);
+                        match &stbl.stsz.samples {
+                            StszSamples::Identical { .. } => most,
+                            StszSamples::Different { sizes } => sizes[number..number + most]
+                                .iter()
+                                .take_while(|&&s| s == size)
+                                .count(),
+                        }
+                    } else {
+                        1
+                    };
 
                     // A sample that runs past the end of the file is not
                     // readable, so indexing it would only produce a failing
                     // read later.
-                    if sample_end.is_some_and(|end| end <= file_len) {
+                    let readable =
+                        file_len
+                            .checked_sub(offset)
+                            .map_or(0, |rest| match u64::from(size) {
+                                0 => group as u64,
+                                size => (rest / size).min(group as u64),
+                            });
+                    let shown = dts.saturating_add(composition.next().unwrap_or(0));
+                    if readable > 0 {
                         samples.push(Sample {
                             offset,
-                            size,
+                            // More than one is at most GROUP_BYTES together.
+                            size: size * readable as u32,
                             dts: dts.saturating_sub(shift),
                             pts: shown.saturating_sub(shift),
-                            duration,
+                            duration: u64::from(delta) * readable,
                             is_sync: sync
                                 .as_ref()
                                 .is_none_or(|set| set.contains(&(number as u32 + 1))),
                         });
                     }
 
-                    offset = sample_end.unwrap_or(u64::MAX);
-                    dts = dts.saturating_add(i64::from(duration));
-                    number += 1;
+                    offset = offset.saturating_add(u64::from(size) * group as u64);
+                    dts = dts.saturating_add(i64::from(delta) * group as i64);
+                    number += group;
+                    left -= group;
+                    durations.advance(group);
                 }
             }
         }
@@ -192,6 +247,48 @@ impl SampleIndex {
         // Before the first sync sample there is nothing to resume from, so the
         // start of the track is the only honest answer.
         Some(landing.unwrap_or(0))
+    }
+}
+
+/// A walk over the runs of an `stts` table.
+struct Durations<'a> {
+    stts: &'a Stts,
+    run: usize,
+    /// How many samples of the current run are used up.
+    used: usize,
+}
+
+impl<'a> Durations<'a> {
+    fn new(stts: &'a Stts) -> Self {
+        let mut durations = Self {
+            stts,
+            run: 0,
+            used: 0,
+        };
+        durations.advance(0);
+        durations
+    }
+
+    /// The duration of the next sample, and how many samples from there on
+    /// share its run. Past the end of the table, samples take no time.
+    fn current(&self) -> (u32, usize) {
+        self.stts
+            .entries
+            .get(self.run)
+            .map_or((0, usize::MAX), |run| {
+                (run.sample_delta, run.sample_count as usize - self.used)
+            })
+    }
+
+    /// Step over `count` samples, no more than [`current`](Self::current) states.
+    fn advance(&mut self, count: usize) {
+        self.used += count;
+        while let Some(run) = self.stts.entries.get(self.run)
+            && self.used >= run.sample_count as usize
+        {
+            self.run += 1;
+            self.used = 0;
+        }
     }
 }
 
@@ -259,7 +356,7 @@ mod tests {
     /// are equal.
     fn build(stbl: &Stbl, edts: Option<&Edts>, file_len: u64) -> SampleIndex {
         let shift = presentation_shift(edts, 1_000, 1_000);
-        SampleIndex::build(stbl, shift, file_len, &mut file_len.clone())
+        SampleIndex::build(stbl, None, shift, file_len, &mut file_len.clone())
     }
 
     /// A minimal `stbl` from the parts a test cares about.
@@ -715,7 +812,7 @@ mod tests {
     fn a_track_claims_no_more_samples_than_fit_in_the_file() {
         for (size, expected) in [(1, 64), (10, 6), (65, 0)] {
             let mut budget = 64;
-            let index = SampleIndex::build(&one_chunk(u32::MAX, size), 0, 64, &mut budget);
+            let index = SampleIndex::build(&one_chunk(u32::MAX, size), None, 0, 64, &mut budget);
             assert_eq!(index.len(), expected, "samples of {size} bytes");
             assert_eq!(budget, 64 - expected as u64);
         }
@@ -728,7 +825,7 @@ mod tests {
         let tables = one_chunk(u32::MAX, 2);
         let mut budget = 100;
         let lengths: Vec<_> = (0..4)
-            .map(|_| SampleIndex::build(&tables, 0, 100, &mut budget).len())
+            .map(|_| SampleIndex::build(&tables, None, 0, 100, &mut budget).len())
             .collect();
         assert_eq!(lengths, [50, 50, 0, 0]);
     }
@@ -932,5 +1029,133 @@ mod tests {
 
         assert_eq!(index.len(), 3);
         assert!(index.samples().iter().all(|s| s.size == 1234));
+    }
+
+    /// The index of an audio track that counts in 48000ths of a second.
+    fn build_audio(stbl: &Stbl, file_len: u64) -> SampleIndex {
+        SampleIndex::build(stbl, Some(48_000), 0, file_len, &mut file_len.clone())
+    }
+
+    /// Uncompressed audio of `count` frames in chunks of `per_chunk`, laid out
+    /// back to back from the start of the file.
+    fn pcm(count: u32, size: u32, per_chunk: u32) -> Stbl {
+        stbl(
+            StszSamples::Identical { count, size },
+            vec![StscEntry {
+                first_chunk: 1,
+                samples_per_chunk: per_chunk,
+                sample_description_index: 1,
+            }],
+            (0..count.div_ceil(per_chunk))
+                .map(|chunk| chunk * per_chunk * size)
+                .collect(),
+            vec![run(count, 1)],
+            None,
+            None,
+        )
+    }
+
+    /// The offset, size, timestamp, and duration of every entry.
+    fn entries(index: &SampleIndex) -> Vec<(u64, u32, i64, u64)> {
+        index
+            .samples()
+            .iter()
+            .map(|s| (s.offset, s.size, s.pts, s.duration))
+            .collect()
+    }
+
+    #[test]
+    fn uncompressed_audio_is_indexed_in_groups_that_end_with_the_chunk() {
+        // Chunks of 5000 stereo 16-bit frames, and a last one of 2000.
+        let index = build_audio(&pcm(12_000, 4, 5_000), 48_000);
+        assert_eq!(
+            entries(&index),
+            [
+                (0, 16_384, 0, 4_096),
+                (16_384, 3_616, 4_096, 904),
+                (20_000, 16_384, 5_000, 4_096),
+                (36_384, 3_616, 9_096, 904),
+                (40_000, 8_000, 10_000, 2_000),
+            ]
+        );
+        assert!(index.samples().iter().all(|s| s.is_sync));
+        assert_eq!(index.sync_sample_at_or_before(9_999), Some(3));
+    }
+
+    #[test]
+    fn ten_minutes_of_uncompressed_audio_need_a_small_index() {
+        // One entry per audio frame would be 28.8 million of them.
+        let index = build_audio(&pcm(28_800_000, 4, 24_000), 28_800_000 * 4);
+        assert_eq!(index.len(), 1_200 * 6);
+        let bytes: u64 = index.samples().iter().map(|s| u64::from(s.size)).sum();
+        assert_eq!(bytes, 28_800_000 * 4, "every byte is still delivered");
+    }
+
+    #[test]
+    fn a_group_of_large_audio_frames_is_bounded_in_bytes() {
+        let index = build_audio(&pcm(1_000, 4_096, 1_000), 1 << 22);
+        assert_eq!(
+            index.samples().iter().map(|s| s.size).collect::<Vec<_>>(),
+            [1 << 20, 1 << 20, 1 << 20, (1_000 - 768) * 4_096]
+        );
+        // One frame larger than the bound is still one packet.
+        assert_eq!(build_audio(&pcm(2, 1 << 21, 2), 1 << 22).len(), 2);
+    }
+
+    #[test]
+    fn only_audio_samples_under_a_millisecond_are_grouped() {
+        // 48 ticks of 1/48000 s are a millisecond.
+        for (delta, expected) in [(1, 1), (47, 1), (48, 10), (1_536, 10)] {
+            let mut tables = pcm(10, 4, 10);
+            tables.stts.entries = vec![run(10, delta)];
+            assert_eq!(build_audio(&tables, 40).len(), expected, "{delta} ticks");
+        }
+        // The same tables on a track that is not audio.
+        assert_eq!(build(&pcm(10, 4, 10), None, 40).len(), 10);
+        // Sync marks and composition offsets are per sample.
+        let mut tables = pcm(10, 4, 10);
+        tables.stss = Some(Stss { entries: vec![1] });
+        assert_eq!(build_audio(&tables, 40).len(), 10);
+        let mut tables = pcm(10, 4, 10);
+        tables.ctts = Some(Ctts { entries: vec![] });
+        assert_eq!(build_audio(&tables, 40).len(), 10);
+    }
+
+    #[test]
+    fn a_group_ends_where_the_size_or_the_duration_changes() {
+        let mut tables = pcm(6, 4, 6);
+        tables.stsz.samples = StszSamples::Different {
+            sizes: vec![4, 4, 6, 6, 6, 6],
+        };
+        tables.stts.entries = vec![run(0, 9), run(3, 1), run(1, 2)];
+        assert_eq!(
+            entries(&build_audio(&tables, 100)),
+            [
+                (0, 8, 0, 2),
+                (8, 6, 2, 1),
+                (14, 6, 3, 2),
+                // Past the end of the durations, and still one group.
+                (20, 12, 5, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn samples_of_unknown_duration_are_not_taken_for_audio_frames() {
+        let mut tables = pcm(4, 4, 4);
+        tables.stts.entries = vec![];
+        assert_eq!(build_audio(&tables, 16).len(), 4);
+    }
+
+    #[test]
+    fn a_group_keeps_only_the_audio_frames_inside_the_file() {
+        let mut tables = pcm(8, 4, 4);
+        tables.stco = Some(Stco {
+            entries: vec![22, 100],
+        });
+        let mut budget = 32;
+        let index = SampleIndex::build(&tables, Some(48_000), 0, 32, &mut budget);
+        assert_eq!(entries(&index), [(22, 8, 0, 2)]);
+        assert_eq!(budget, 24, "the budget counts samples, not groups");
     }
 }

@@ -33,6 +33,9 @@ other tool.
 Samples are read on demand, so opening a file costs only its headers however
 large the media is.
 
+Uncompressed audio, which cameras often record, counts every audio frame as a
+sample. Those are indexed and delivered in packets of up to 4096 audio frames.
+
 ## Not covered
 
 Fragmented MP4 (`mvex`/`moof`) is rejected with a clear error rather than

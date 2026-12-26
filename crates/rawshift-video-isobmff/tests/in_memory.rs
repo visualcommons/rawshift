@@ -7,8 +7,8 @@ use std::io::Cursor;
 
 use mp4_atom::{
     Atom, Audio, Av01, Av1c, Avc1, Avcc, Codec, Dops, Edts, Elst, ElstEntry, Encode, FourCC, Ftyp,
-    Hdlr, Hvc1, Hvcc, Mdhd, Mdia, Minf, Moov, Mvhd, Opus, Stbl, Stco, Stsc, StscEntry, Stsd, Stss,
-    Stsz, StszSamples, Stts, SttsEntry, Tkhd, Trak, Visual,
+    Hdlr, Hvc1, Hvcc, Mdhd, Mdia, Minf, Moov, Mvhd, Opus, Sowt, Stbl, Stco, Stsc, StscEntry, Stsd,
+    Stss, Stsz, StszSamples, Stts, SttsEntry, Tkhd, Trak, Visual,
 };
 use rawshift_video_core::{
     ChromaSubsampling, Demuxer, SeekMode, SeekTo, Track, TrackId, VideoCodecId, VideoError,
@@ -25,15 +25,16 @@ fn visual() -> Visual {
     }
 }
 
-/// One track, with every sample in a chunk of its own.
+/// One track, in chunks of `per_chunk` samples.
 struct TestTrack {
     codec: Codec,
     handler: &'static [u8; 4],
     timescale: u32,
     /// Ticks per sample.
     delta: u32,
-    /// Where each sample starts, counted from the start of the media.
+    /// Where each chunk starts, counted from the start of the media.
     offsets: Vec<u32>,
+    per_chunk: u32,
     /// One-based numbers of the sync samples, or `None` for all of them.
     sync: Option<Vec<u32>>,
     edits: Vec<ElstEntry>,
@@ -53,13 +54,14 @@ impl TestTrack {
             timescale,
             delta: 1,
             offsets: vec![0],
+            per_chunk: 1,
             sync: None,
             edits: Vec::new(),
         }
     }
 
     fn trak(&self, id: u32) -> Trak {
-        let count = self.offsets.len() as u32;
+        let count = self.offsets.len() as u32 * self.per_chunk;
         let stbl = Stbl {
             stsd: Stsd {
                 codecs: vec![self.codec.clone()],
@@ -74,7 +76,7 @@ impl TestTrack {
             stsc: Stsc {
                 entries: vec![StscEntry {
                     first_chunk: 1,
-                    samples_per_chunk: 1,
+                    samples_per_chunk: self.per_chunk,
                     sample_description_index: 1,
                 }],
             },
@@ -209,6 +211,16 @@ fn opus() -> Opus {
     }
 }
 
+/// Uncompressed little-endian 16-bit audio, as QuickTime names it.
+fn sowt() -> Sowt {
+    Sowt {
+        audio: opus().audio,
+        pcmc: None,
+        chnl: None,
+        btrt: None,
+    }
+}
+
 #[test]
 fn an_atom_that_runs_past_the_end_of_the_file_ends_the_walk() {
     // The second atom states a 64-bit size of 2^64 - 8. Read as a signed
@@ -249,6 +261,36 @@ fn packets_follow_the_order_they_are_stored_in() {
         .map(|(track, offset, _)| (track, offset))
         .collect();
     assert_eq!(order, [(1, 0), (2, 4), (1, 8), (2, 12), (1, 16), (2, 20)]);
+}
+
+#[test]
+fn uncompressed_audio_comes_one_packet_per_chunk() {
+    // Two video frames, each followed by ten stereo 16-bit audio frames.
+    let mut video = TestTrack::new(av1(), b"vide", 4_800);
+    video.offsets = vec![0, 44];
+    let mut audio = TestTrack::new(sowt(), b"soun", 48_000);
+    audio.offsets = vec![4, 48];
+    audio.per_chunk = 10;
+
+    let mut demuxer = open(file(&[video, audio]));
+    let audio = TrackId::new(2);
+    let packets: Vec<_> = std::iter::from_fn(|| demuxer.next_packet().expect("packets read"))
+        .filter(|p| p.track == audio)
+        .map(|p| (p.data, p.pts, p.dts, p.duration))
+        .collect();
+    assert_eq!(
+        packets,
+        [
+            ((4..44).collect(), Some(0), Some(0), Some(10)),
+            ((48..88).collect(), Some(10), Some(10), Some(10)),
+        ]
+    );
+
+    // A seek lands on the packet that holds the requested audio frame.
+    let landed = demuxer
+        .seek(audio, SeekTo::Timestamp(15), SeekMode::Precise)
+        .expect("seeks");
+    assert_eq!(landed, 10);
 }
 
 #[test]

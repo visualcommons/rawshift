@@ -14,6 +14,9 @@ use crate::movie::{CONTAINER_NAME, Movie};
 ///
 /// Samples are read on demand from the source rather than held in memory, so
 /// opening a file costs only its headers however large the media is.
+///
+/// Uncompressed audio comes in packets of up to 4096 audio frames, and not in
+/// one packet per frame, which is how the file counts them.
 pub struct IsoBmffDemuxer<R> {
     source: R,
     tracks: Vec<Track>,
@@ -115,7 +118,7 @@ impl<R: Read + Seek + Send> Demuxer for IsoBmffDemuxer<R> {
         let mut packet = Packet::new(track, data);
         packet.pts = Some(sample.pts);
         packet.dts = Some(sample.dts);
-        packet.duration = Some(u64::from(sample.duration));
+        packet.duration = Some(sample.duration);
         packet.is_keyframe = is_keyframe;
         Ok(Some(packet))
     }
