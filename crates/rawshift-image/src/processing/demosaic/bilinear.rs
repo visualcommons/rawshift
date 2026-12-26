@@ -47,10 +47,13 @@ impl Demosaic for Bilinear {
             .enumerate()
             .for_each(|(y, row_output)| {
                 let abs_y = (y as u32) + y_offset;
+                let rows = neighbours(abs_y, raw_height);
 
                 for x in 0..width {
                     let abs_x = x + x_offset;
-                    let (r, g, b) = demosaic_pixel_bilinear(abs_x, abs_y, cfa_pattern, &get_raw);
+                    let columns = neighbours(abs_x, raw_width);
+                    let (r, g, b) =
+                        demosaic_pixel_bilinear(abs_x, abs_y, columns, rows, cfa_pattern, &get_raw);
 
                     let idx = (x as usize) * 3;
                     row_output[idx] = r;
@@ -63,9 +66,32 @@ impl Demosaic for Bilinear {
     }
 }
 
+/// The positions before and after `pos` along a sensor axis of `len` sites.
+///
+/// At an edge, the one inside the sensor stands in for the one outside. Both have the
+/// same colour, because a Bayer pattern repeats every two sites. On an axis of one site
+/// neither exists, and `pos` stands in for both.
+#[inline(always)]
+fn neighbours(pos: u32, len: u32) -> (u32, u32) {
+    let before = pos.checked_sub(1);
+    let after = Some(pos + 1).filter(|&after| after < len);
+    (
+        before.or(after).unwrap_or(pos),
+        after.or(before).unwrap_or(pos),
+    )
+}
+
 /// Interpolates a single pixel using bilinear interpolation.
+/// `(left, right)` and `(up, down)`: the [`neighbours`] of `x` and `y`
 /// `get_raw`: (x: u32, y: u32) -> <raw pixel value>: u16
-fn demosaic_pixel_bilinear<F>(x: u32, y: u32, pattern: CfaPattern, get_raw: &F) -> (u16, u16, u16)
+fn demosaic_pixel_bilinear<F>(
+    x: u32,
+    y: u32,
+    (left, right): (u32, u32),
+    (up, down): (u32, u32),
+    pattern: CfaPattern,
+    get_raw: &F,
+) -> (u16, u16, u16)
 where
     F: Fn(u32, u32) -> u16,
 {
@@ -114,15 +140,15 @@ where
                     if matches!(pattern, CfaPattern::Rggb) {
                         // Row 0: R G R G. We are at G. Neighbors (left/right) are R. Vertical are B.
                         (
-                            avg2(get_raw(x.saturating_sub(1), y), get_raw(x + 1, y)),
-                            avg2(get_raw(x, y.saturating_sub(1)), get_raw(x, y + 1)),
+                            avg2(get_raw(left, y), get_raw(right, y)),
+                            avg2(get_raw(x, up), get_raw(x, down)),
                         )
                     } else {
                         // BGGR
                         // Row 0: B G B G. We are at G. Neighbors (left/right) are B. Vertical are R.
                         (
-                            avg2(get_raw(x, y.saturating_sub(1)), get_raw(x, y + 1)),
-                            avg2(get_raw(x.saturating_sub(1), y), get_raw(x + 1, y)),
+                            avg2(get_raw(x, up), get_raw(x, down)),
+                            avg2(get_raw(left, y), get_raw(right, y)),
                         )
                     }
                 } else {
@@ -131,13 +157,13 @@ where
                     // G R G R (BGGR case). We are at G. Left/Right R, Vert B.
                     if matches!(pattern, CfaPattern::Rggb) {
                         (
-                            avg2(get_raw(x, y.saturating_sub(1)), get_raw(x, y + 1)),
-                            avg2(get_raw(x.saturating_sub(1), y), get_raw(x + 1, y)),
+                            avg2(get_raw(x, up), get_raw(x, down)),
+                            avg2(get_raw(left, y), get_raw(right, y)),
                         )
                     } else {
                         (
-                            avg2(get_raw(x.saturating_sub(1), y), get_raw(x + 1, y)),
-                            avg2(get_raw(x, y.saturating_sub(1)), get_raw(x, y + 1)),
+                            avg2(get_raw(left, y), get_raw(right, y)),
+                            avg2(get_raw(x, up), get_raw(x, down)),
                         )
                     }
                 }
@@ -151,14 +177,14 @@ where
                     // Even row G R G R. At G. Horizontal R, Vert B.
                     if matches!(pattern, CfaPattern::Grbg) {
                         (
-                            avg2(get_raw(x.saturating_sub(1), y), get_raw(x + 1, y)),
-                            avg2(get_raw(x, y.saturating_sub(1)), get_raw(x, y + 1)),
+                            avg2(get_raw(left, y), get_raw(right, y)),
+                            avg2(get_raw(x, up), get_raw(x, down)),
                         )
                     } else {
                         // GBRG: G B G B. At G. Horizontal B, Vert R.
                         (
-                            avg2(get_raw(x, y.saturating_sub(1)), get_raw(x, y + 1)),
-                            avg2(get_raw(x.saturating_sub(1), y), get_raw(x + 1, y)),
+                            avg2(get_raw(x, up), get_raw(x, down)),
+                            avg2(get_raw(left, y), get_raw(right, y)),
                         )
                     }
                 } else {
@@ -166,14 +192,14 @@ where
                     // GRBG: B G B G. At G. Horizontal B, Vert R.
                     if matches!(pattern, CfaPattern::Grbg) {
                         (
-                            avg2(get_raw(x, y.saturating_sub(1)), get_raw(x, y + 1)),
-                            avg2(get_raw(x.saturating_sub(1), y), get_raw(x + 1, y)),
+                            avg2(get_raw(x, up), get_raw(x, down)),
+                            avg2(get_raw(left, y), get_raw(right, y)),
                         )
                     } else {
                         // GBRG: R G R G. At G. Horizontal R, Vert B.
                         (
-                            avg2(get_raw(x.saturating_sub(1), y), get_raw(x + 1, y)),
-                            avg2(get_raw(x, y.saturating_sub(1)), get_raw(x, y + 1)),
+                            avg2(get_raw(left, y), get_raw(right, y)),
+                            avg2(get_raw(x, up), get_raw(x, down)),
                         )
                     }
                 }
@@ -185,17 +211,17 @@ where
         let r = get_raw(x, y);
         // Green is average of 4 cross neighbors (up, down, left, right)
         let g = avg4(
-            get_raw(x, y.saturating_sub(1)),
-            get_raw(x, y + 1),
-            get_raw(x.saturating_sub(1), y),
-            get_raw(x + 1, y),
+            get_raw(x, up),
+            get_raw(x, down),
+            get_raw(left, y),
+            get_raw(right, y),
         );
         // Blue is average of 4 diagonal neighbors
         let b = avg4(
-            get_raw(x.saturating_sub(1), y.saturating_sub(1)),
-            get_raw(x + 1, y.saturating_sub(1)),
-            get_raw(x.saturating_sub(1), y + 1),
-            get_raw(x + 1, y + 1),
+            get_raw(left, up),
+            get_raw(right, up),
+            get_raw(left, down),
+            get_raw(right, down),
         );
         (r, g, b)
     } else {
@@ -203,17 +229,17 @@ where
         let b = get_raw(x, y);
         // Green is average of 4 cross neighbors
         let g = avg4(
-            get_raw(x, y.saturating_sub(1)),
-            get_raw(x, y + 1),
-            get_raw(x.saturating_sub(1), y),
-            get_raw(x + 1, y),
+            get_raw(x, up),
+            get_raw(x, down),
+            get_raw(left, y),
+            get_raw(right, y),
         );
         // Red is average of 4 diagonal neighbors
         let r = avg4(
-            get_raw(x.saturating_sub(1), y.saturating_sub(1)),
-            get_raw(x + 1, y.saturating_sub(1)),
-            get_raw(x.saturating_sub(1), y + 1),
-            get_raw(x + 1, y + 1),
+            get_raw(left, up),
+            get_raw(right, up),
+            get_raw(left, down),
+            get_raw(right, down),
         );
         (r, g, b)
     }
@@ -280,32 +306,49 @@ mod tests {
 
     #[test]
     fn test_demosaic_solid_color() {
-        // A uniform input should produce roughly uniform output
-        let raw = create_test_raw(10, 10, CfaPattern::Rggb, 5000);
-        let demosaic = Bilinear;
-        let rgb = demosaic.demosaic(&raw).unwrap();
+        // Every pixel keeps the colour, up to each edge of the sensor, whether the
+        // sensor ends on an even or an odd site.
+        for pattern in [
+            CfaPattern::Rggb,
+            CfaPattern::Grbg,
+            CfaPattern::Gbrg,
+            CfaPattern::Bggr,
+        ] {
+            for (width, height) in [(2, 2), (2, 5), (5, 2), (6, 6), (7, 7)] {
+                for colour in [[32001; 3], [1000, 20000, 65535]] {
+                    let mut raw = create_test_raw(width, height, pattern, 0);
+                    for y in 0..height {
+                        for x in 0..width {
+                            let channel = match (pattern, x % 2, y % 2) {
+                                (CfaPattern::Rggb, 0, 0)
+                                | (CfaPattern::Grbg, 1, 0)
+                                | (CfaPattern::Gbrg, 0, 1)
+                                | (CfaPattern::Bggr, 1, 1) => 0,
+                                (CfaPattern::Rggb, 1, 1)
+                                | (CfaPattern::Grbg, 0, 1)
+                                | (CfaPattern::Gbrg, 1, 0)
+                                | (CfaPattern::Bggr, 0, 0) => 2,
+                                _ => 1,
+                            };
+                            raw.data[(y * width + x) as usize] = colour[channel];
+                        }
+                    }
 
-        assert_eq!(rgb.width(), 10);
-        assert_eq!(rgb.height(), 10);
-        assert_eq!(rgb.data().len(), 10 * 10 * 3);
-
-        // Interior pixels (not on edge) should be close to input value
-        // Edge pixels may have lower values due to boundary handling
-        for y in 1..9 {
-            for x in 1..9 {
-                let idx = ((y * 10 + x) * 3) as usize;
-                for c in 0..3 {
-                    let pixel = rgb.data()[idx + c];
-                    assert!(
-                        (4000..=5500).contains(&pixel),
-                        "Interior pixel at ({},{}) channel {} value {} out of range",
-                        x,
-                        y,
-                        c,
-                        pixel
-                    );
+                    let rgb = Bilinear.demosaic(&raw).unwrap();
+                    let (pixels, _) = rgb.data().as_chunks::<3>();
+                    let kept = pixels.iter().all(|&pixel| pixel == colour);
+                    assert!(kept, "{pattern:?} {width}x{height}: {:?}", rgb.data());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_flat_grey_survives_a_sensor_one_site_wide() {
+        for (width, height) in [(1, 1), (1, 4), (4, 1)] {
+            let raw = create_test_raw(width, height, CfaPattern::Rggb, 5000);
+            let rgb = Bilinear.demosaic(&raw).unwrap();
+            assert!(rgb.data().iter().all(|&v| v == 5000), "{width}x{height}");
         }
     }
 

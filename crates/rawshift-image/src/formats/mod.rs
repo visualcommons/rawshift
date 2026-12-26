@@ -1186,10 +1186,8 @@ mod tests {
                 DemosaicMethod::XTrans(XTransAlgorithm::Fast),
             ] {
                 let rgb = method.to_demosaic().demosaic(&raw).unwrap();
-                // Bilinear reads sites past the sensor as zero, so skip the border.
                 // Interpolation in f32 may land one below the exact value.
-                for y in 1..11 {
-                    let row = &rgb.data()[(y * 12 + 1) * 3..(y * 12 + 11) * 3];
+                for row in rgb.data().as_chunks::<36>().0 {
                     let kept = row.iter().all(|v| v.abs_diff(expected) <= 1);
                     assert!(kept, "{method} on {sample} of {white}: {row:?}");
                 }
