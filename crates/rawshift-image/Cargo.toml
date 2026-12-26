@@ -317,8 +317,16 @@ name = "develop_image"
 required-features = ["experimental"]
 
 [[example]]
+name = "encode_in_memory"
+required-features = ["jpeg-encode", "png-encode", "webp-encode"]
+
+[[example]]
 name = "export_image"
 required-features = ["experimental"]
+
+[[example]]
+name = "generate_test_fixtures"
+required-features = ["gif-decode", "jpeg-encode", "png-encode", "webp-encode"]
 
 [[example]]
 name = "metadata_dump"
