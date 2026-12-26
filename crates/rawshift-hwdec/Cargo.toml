@@ -92,7 +92,7 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 # the no-backend stub.
 #
 # Backends implemented: VideoToolbox (macOS/iOS; linked system frameworks,
-# hardware-only via VTIsHardwareDecodeSupported) and VAAPI (linux-gnu;
+# hardware first, probed with VTIsHardwareDecodeSupported) and VAAPI (linux-gnu;
 # dlopen'd libva), both for HEVC Main/Main10 + AV1 Profile 0 still pictures.
 # MediaCodec lands as a separate issue; builds without a selected backend
 # compile the no-backend stub — `decoder()` returns `None`, `backend()`

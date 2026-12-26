@@ -125,7 +125,7 @@ only.
 | JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with rawshift's own encoders. No corpus from other encoders |
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. **Pixel decode was not run**, because it needs a GPU |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
-| VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits and error kinds added since were **not run on a device** |
+| VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits, error kinds, and session handling changed since were **not run on a device** |
 | MediaCodec | Not implemented yet ([#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |
 | C2PA | Placeholder stores. No store from a real signer |
 

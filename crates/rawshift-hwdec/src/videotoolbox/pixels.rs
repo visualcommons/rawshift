@@ -1,8 +1,8 @@
 //! `CVPixelBuffer` → [`DecodedFrame`].
 //!
-//! VideoToolbox hands back the decoder's native surface (this backend passes
-//! no destination pixel-buffer attributes, so no conversion is imposed). The
-//! surface's `OSType` is therefore the ground truth for pixel layout, colour
+//! Every session is created with [`destination_attributes`], which offers the
+//! four documented 4:2:0 surfaces, and VideoToolbox picks the one that matches
+//! the stream. The surface's `OSType` is therefore the ground truth for pixel layout, colour
 //! range and bit depth, and [`describe_format`] is the single table that
 //! interprets it.
 //!

@@ -64,7 +64,8 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
   containers, metadata, and the code around the decoders are tested. MediaCodec has no
   implementation yet.
 - The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
-  on an M3 Pro; the size limits and error kinds added since were not run on a Mac.
+  on an M3 Pro; the size limits, error kinds, and session handling changed since were not
+  run on a Mac.
 - CR2, CR3, CRW, NEF, and RAF: tested on synthetic files only
   ([#88](https://github.com/visualcommons/rawshift/issues/88)).
 - C2PA stores written by a real signer.
@@ -425,7 +426,8 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   `Av1` on hardware without an AV1 decode block (before M3 / A17 Pro) while
   HEVC keeps working. Sessions are hardware-pinned on macOS and retried once
   without that requirement, because Apple's HEVC block refuses pictures below
-  roughly 64x64 and HEIF thumbnails are routinely 32x32. HEIC and AVIF pixel
+  roughly 64x64 and HEIF thumbnails are routinely 32x32; the retry follows any
+  failure and may decode in software. HEIC and AVIF pixel
   decode in `rawshift-image` work end-to-end on Apple hardware through this
   backend. A picture outside that scope, or one VideoToolbox opens no session
   for, is `HwDecodeError::Unavailable`, so AVIF falls back to software; one past

@@ -11,7 +11,7 @@
 //! crate and nowhere else: `#![deny(unsafe_op_in_unsafe_fn)]`, every public
 //! item is safe, and every `unsafe` block documents its invariants inside the
 //! platform backend module that owns it. The **VideoToolbox backend**
-//! (macOS/iOS, linked system frameworks, hardware-only) and the **VAAPI
+//! (macOS/iOS, linked system frameworks, hardware first) and the **VAAPI
 //! backend** (linux-gnu, dlopen'd libva) are implemented; MediaCodec lands as
 //! a separate issue. On targets/builds with no backend every entry point
 //! reports "no decoder" — [`decoder`] returns `None`, [`backend`] returns
