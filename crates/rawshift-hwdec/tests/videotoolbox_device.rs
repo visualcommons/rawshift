@@ -18,8 +18,8 @@
 #![cfg(hwdec_backend = "videotoolbox")]
 
 use rawshift_hwdec::{
-    ChromaSubsampling, CodecConfig, DecodeLimits, DecodedFrame, HwBackend, HwCodec, HwStillDecoder,
-    PixelFormat, StillDecodeRequest, available_codecs, backend, decoder,
+    ChromaSubsampling, CodecConfig, ColorRange, DecodeLimits, DecodedFrame, HwBackend, HwCodec,
+    HwStillDecoder, PixelFormat, StillDecodeRequest, available_codecs, backend, decoder,
 };
 use std::process::Command;
 
@@ -339,83 +339,63 @@ fn videotoolbox_crops_to_the_conformance_window() {
 
 // ── (e) AV1 Profile 0 ───────────────────────────────────────────────────────
 
-#[test]
-fn videotoolbox_decodes_real_av1_profile0_to_nv12() {
-    let path = std::env::temp_dir().join("rawshift_vt_test_av1.ivf");
+/// Generate one AV1 keyframe with ffmpeg and return its OBU temporal unit;
+/// `None` when no encoder is available (→ skip).
+fn generate_av1(size: &str, pix_fmt: &str, tag: &str) -> Option<Vec<u8>> {
+    let path = std::env::temp_dir().join(format!("rawshift_vt_test_{tag}.ivf"));
     let path_str = path.to_str().expect("temp path is UTF-8");
+    let filter = format!("testsrc2=size={size}:duration=1:rate=1");
+    let mut args: Vec<&str> = vec!["-f", "lavfi", "-i", &filter, "-pix_fmt", pix_fmt];
 
     // libaom's `-still-picture` is the closest match to an AVIF item; SVT-AV1
     // is the fallback because the common Homebrew ffmpeg ships only that one.
     // A single keyframe from either decodes as a still.
-    let generated = if has_encoder("libaom-av1") {
-        ffmpeg(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=64x64:duration=1:rate=1",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libaom-av1",
-            "-still-picture",
-            "1",
-            "-crf",
-            "40",
-            "-b:v",
-            "0",
-            "-frames:v",
-            "1",
-            "-f",
-            "ivf",
-            path_str,
-        ])
-    } else if has_encoder("libsvtav1") {
-        ffmpeg(&[
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc2=size=64x64:duration=1:rate=1",
-            "-pix_fmt",
-            "yuv420p",
-            "-c:v",
-            "libsvtav1",
-            "-crf",
-            "40",
-            "-frames:v",
-            "1",
-            "-f",
-            "ivf",
-            path_str,
-        ])
+    if has_encoder("libaom-av1") {
+        args.extend_from_slice(&["-c:v", "libaom-av1", "-still-picture", "1", "-b:v", "0"]);
     } else {
-        false
-    };
-    if !generated {
-        eprintln!("Skipping VideoToolbox AV1 decode test: ffmpeg/libaom-av1/libsvtav1 unavailable");
-        return;
+        args.extend_from_slice(&["-c:v", "libsvtav1"]);
     }
-
+    args.extend_from_slice(&["-crf", "40", "-frames:v", "1", "-f", "ivf", path_str]);
+    if !ffmpeg(&args) {
+        eprintln!("Skipping VideoToolbox AV1 decode test: ffmpeg/libaom-av1/libsvtav1 unavailable");
+        return None;
+    }
     let ivf = std::fs::read(&path).expect("read generated IVF");
     let _ = std::fs::remove_file(&path);
-    let payload = first_ivf_frame(&ivf).expect("IVF frame");
+    Some(first_ivf_frame(&ivf).expect("IVF frame"))
+}
 
-    // Minimal av1C: marker/version, profile 0 + level, flags byte, reserved;
-    // the sequence header travels in the payload's OBU stream.
-    let av1c = [0x81u8, 0x00, 0x0c, 0x00];
+/// Decode one generated AV1 still. The `av1C` is the bare four-byte header, so
+/// the sequence header travels only in the payload.
+fn decode_av1(
+    decoder: &mut Box<dyn HwStillDecoder>,
+    payload: &[u8],
+    bit_depth: u8,
+) -> DecodedFrame {
+    // Marker/version, profile 0 + level, flags (high_bitdepth is 0x40), reserved.
+    let flags = if bit_depth == 10 { 0x4c } else { 0x0c };
+    decoder
+        .decode_still(&StillDecodeRequest {
+            config: CodecConfig::Av1c(&[0x81, 0x00, flags, 0x00]),
+            payload,
+            width: 0,
+            height: 0,
+            bit_depth,
+            chroma: ChromaSubsampling::Cs420,
+            limits: DecodeLimits::new(),
+        })
+        .expect("hardware AV1 decode")
+}
 
+#[test]
+fn videotoolbox_decodes_real_av1_profile0_to_nv12() {
+    let Some(payload) = generate_av1("64x64", "yuv420p", "av1_8bit") else {
+        return;
+    };
     let Some(mut decoder) = device_or_skip(HwCodec::Av1) else {
         return;
     };
-    let request = StillDecodeRequest {
-        config: CodecConfig::Av1c(&av1c),
-        payload: &payload,
-        width: 64,
-        height: 64,
-        bit_depth: 8,
-        chroma: ChromaSubsampling::Cs420,
-        limits: DecodeLimits::new(),
-    };
-    let frame = decoder.decode_still(&request).expect("hardware AV1 decode");
+    let frame = decode_av1(&mut decoder, &payload, 8);
     assert_eq!((frame.width(), frame.height()), (64, 64));
     assert_eq!(frame.format(), PixelFormat::Nv12);
     assert_eq!(frame.bit_depth(), 8);
@@ -425,6 +405,52 @@ fn videotoolbox_decodes_real_av1_profile0_to_nv12() {
         "decoded AV1 pattern must have real content (variance {variance})"
     );
     eprintln!("VideoToolbox AV1 Profile0: 64x64 NV12 decoded, luma variance {variance:.1}");
+}
+
+/// Samples in the low bits could not reach this variance: a 10-bit value spans at
+/// most 0..=1023, whose variance is at most about 262,000.
+#[test]
+fn videotoolbox_decodes_real_10_bit_av1_to_p010() {
+    let Some(payload) = generate_av1("64x64", "yuv420p10le", "av1_10bit") else {
+        return;
+    };
+    let Some(mut decoder) = device_or_skip(HwCodec::Av1) else {
+        return;
+    };
+    let frame = decode_av1(&mut decoder, &payload, 10);
+    assert_eq!((frame.width(), frame.height()), (64, 64));
+    assert_eq!(frame.format(), PixelFormat::P010);
+    assert_eq!(frame.bit_depth(), 10);
+    let variance = luma_variance(&frame);
+    assert!(
+        variance > 1_000_000.0,
+        "decoded 10-bit AV1 pattern must have real content in the high bits \
+         (variance {variance})"
+    );
+    eprintln!("VideoToolbox AV1 10-bit: 64x64 P010 decoded, luma variance {variance:.1}");
+}
+
+/// The two pictures carry the same `av1C` bytes and differ only in the payload's
+/// sequence header, so a cache keyed on the record would hand the second picture
+/// the first one's session.
+#[test]
+fn videotoolbox_decodes_av1_sizes_that_share_one_av1c() {
+    let Some(big) = generate_av1("128x96", "yuv420p", "av1_big") else {
+        return;
+    };
+    let Some(small) = generate_av1("64x64", "yuv420p", "av1_small") else {
+        return;
+    };
+    let Some(mut decoder) = device_or_skip(HwCodec::Av1) else {
+        return;
+    };
+    for round in 0..3 {
+        let frame = decode_av1(&mut decoder, &big, 8);
+        assert_eq!((frame.width(), frame.height()), (128, 96), "round {round}");
+        let frame = decode_av1(&mut decoder, &small, 8);
+        assert_eq!((frame.width(), frame.height()), (64, 64), "round {round}");
+    }
+    eprintln!("VideoToolbox AV1 mixed geometry: 128x96 and 64x64 alternated with one av1C");
 }
 
 // ── (f) session reuse across tiles ──────────────────────────────────────────
@@ -472,7 +498,7 @@ fn videotoolbox_reuses_one_session_across_many_decodes() {
 /// A decoder is opened per codec, not per picture, so one can be handed
 /// pictures of different sizes — a HEIF file's primary image and its thumbnail
 /// are exactly that. This drives the session cache's second path, where the
-/// configuration record differs and the decoder is asked whether it can accept
+/// format description differs and the decoder is asked whether it can accept
 /// the new format description before the session is rebuilt.
 #[test]
 fn videotoolbox_decodes_mixed_geometry_through_one_decoder() {
@@ -547,6 +573,8 @@ fn videotoolbox_reports_a_colour_range() {
     let tv = decode(&mut decoder, &tv_hvcc, &tv_payload);
     let pc = decode(&mut decoder, &pc_hvcc, &pc_payload);
     eprintln!("VideoToolbox colour range: tv -> {tv:?}, pc -> {pc:?}");
+    assert_eq!(tv, ColorRange::Limited);
+    assert_eq!(pc, ColorRange::Full);
 }
 
 // ── (i) error path on real hardware ─────────────────────────────────────────
