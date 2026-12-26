@@ -1,5 +1,5 @@
-//! AV1 still-picture parsing for the VAAPI backend — **safe Rust only**
-//! (no `unsafe`; FFI stays in `sys.rs`/`mod.rs`).
+//! AV1 still-picture parsing shared by hardware backends — **safe Rust only**
+//! (no `unsafe`; platform FFI stays in backend modules).
 //!
 //! ## Scope
 //!
@@ -16,7 +16,8 @@
 //! `VASliceParameterBufferAV1` per tile.
 
 use super::bits::{BitReader, OutOfScope, PResult, ParseError, clip3};
-use super::sys;
+#[cfg(hwdec_backend = "vaapi")]
+use crate::vaapi::sys;
 
 // ── OBU framing (§5.3) ──────────────────────────────────────────────────────
 
@@ -159,7 +160,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> PResult<SequenceHeader> {
     s.seq_profile = r.bits(3)? as u8;
     if s.seq_profile != 0 {
         return Err(OutOfScope(
-            "AV1 profile 1/2 is outside the VAAPI backend scope (Profile 0 only)",
+            "AV1 profile 1/2 is outside the still-picture scope (Profile 0 only)",
         ));
     }
     s.still_picture = r.flag()?;
@@ -1143,6 +1144,7 @@ pub fn parse_still_picture(config_obus: &[u8], payload: &[u8]) -> PResult<StillP
 
 /// Fill `VADecPictureParameterBufferAV1` for `pic` decoded into `surface`
 /// (and, when film grain is applied, displayed into `display_surface`).
+#[cfg(hwdec_backend = "vaapi")]
 pub fn build_pic_param(
     pic: &StillPicture,
     surface: sys::VASurfaceID,
@@ -1410,6 +1412,7 @@ pub fn build_pic_param(
 
 /// Fill `VASliceParameterBufferAV1` for one tile placed at offset 0 of its
 /// own data buffer.
+#[cfg(hwdec_backend = "vaapi")]
 pub fn build_tile_param(tile: &Tile) -> sys::VASliceParameterBufferAV1 {
     sys::VASliceParameterBufferAV1 {
         slice_data_size: tile.data.len() as u32,
@@ -1482,6 +1485,17 @@ mod tests {
         assert!(parse_av1c(&[0x81, 0]).is_err(), "short");
     }
 
+    /// Every backend shares this parser, so its message must not name one.
+    #[test]
+    fn other_profiles_are_out_of_scope_for_every_backend() {
+        // seq_profile = 1 in the top three bits.
+        let err = parse_sequence_header(&[0x20]).unwrap_err();
+        assert!(
+            matches!(err, OutOfScope(m) if m.contains("profile") && !m.contains("VAAPI")),
+            "{err:?}"
+        );
+    }
+
     #[test]
     fn libaom_sequence_header_parses() {
         let obus = split_obus(AV1_64X64_LIBAOM).unwrap();
@@ -1515,6 +1529,9 @@ mod tests {
         );
     }
 
+    // Exercises the VAAPI parameter-buffer builders, which only exist in a
+    // VAAPI build (the parsers above are shared by every backend).
+    #[cfg(hwdec_backend = "vaapi")]
     #[test]
     fn pic_param_maps_seq_and_frame_fields() {
         let pic = parse_still_picture(&[], AV1_64X64_LIBAOM).unwrap();

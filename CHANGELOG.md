@@ -60,9 +60,12 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 
 **Not verified**
 
-- HEIC pixel decode and every hardware decoder (VAAPI): no GPU was available. The
-  containers, metadata, and the code around the decoders are tested.
-  VideoToolbox and MediaCodec have no implementation yet.
+- HEIC pixel decode on Linux and the VAAPI decoder: no GPU was available. The
+  containers, metadata, and the code around the decoders are tested. MediaCodec has no
+  implementation yet.
+- The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
+  on an M3 Pro; the size limits, error kinds, and session handling changed since were not
+  run on a Mac.
 - CR2, CR3, CRW, NEF, and RAF: tested on synthetic files only
   ([#88](https://github.com/visualcommons/rawshift/issues/88)).
 - C2PA stores written by a real signer.
@@ -414,6 +417,24 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   `HwStillDecoder`, `decoder()`/`backend()`/`available_codecs()`), verified
   feature flags (`hw` portable; `videotoolbox`/`vaapi`/`mediacodec`
   `compile_error!` on foreign targets), and all platform FFI confined to it.
+- *(hwdec)* VideoToolbox hardware decode backend (macOS/iOS): HEVC
+  Main/Main10 and AV1 Profile 0 still pictures to NV12/P010 through
+  `VTDecompressionSession`, over the linked system frameworks. HEVC takes its
+  `hvcC` parameter sets with the length-prefixed payload passed through
+  unchanged; AV1 takes its `av1C` config atom. Availability is probed per
+  codec with `VTIsHardwareDecodeSupported`, so `available_codecs()` omits
+  `Av1` on hardware without an AV1 decode block (before M3 / A17 Pro) while
+  HEVC keeps working. Sessions are hardware-pinned on macOS and retried once
+  without that requirement, because Apple's HEVC block refuses pictures below
+  roughly 64x64 and HEIF thumbnails are routinely 32x32; the retry follows any
+  failure and may decode in software. HEIC and AVIF pixel
+  decode in `rawshift-image` work end-to-end on Apple hardware through this
+  backend. A picture outside that scope, or one VideoToolbox opens no session
+  for, is `HwDecodeError::Unavailable`, so AVIF falls back to software; one past
+  the request's `DecodeLimits` is `HwDecodeError::LimitExceeded`. Bindings are
+  the `objc2-*` framework crates
+  (`default-features = false`); the rationale for generated bindings here and
+  a hand-written `sys.rs` for VAAPI is recorded in the crate README.
 - *(hwdec)* VAAPI hardware decode backend (linux-gnu): HEVC Main/Main10 and
   AV1 Profile 0 still pictures to NV12/P010, libva dlopen'd at runtime —
   absence of libva or a render node degrades to `decoder() == None`, never a

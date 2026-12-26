@@ -99,6 +99,41 @@ builds each one from its package. The release job therefore publishes without bu
 (`publish_no_verify`). That keeps 25 publishes inside the 30-minute life of the one
 trusted-publishing token they share.
 
+### Pre-release hardware verification
+
+**CI does not test hardware decode, and cannot.** Hosted runners have no
+dependable hardware decode block, and every hardware test in this repo skips
+gracefully when no decoder is present — so a CI job would report green without
+having decoded anything. CI covers the compile boundaries only (`mise run
+check:boundaries`).
+
+That makes hardware decode the one part of `rawshift` whose regressions are
+invisible on `master`. The backstop is a manual gate:
+
+> **Before merging a Release PR, a maintainer must run `mise run test:hw` on at
+> least one machine per hardware backend that changed since the last release,
+> and record the result in the Release PR.** A change to `rawshift-hwdec` that
+> has not been run against real hardware is not releasable.
+
+```sh
+mise run test:hw
+```
+
+Read the output rather than trusting the exit code: tests that skip say so on
+stderr, and a run where everything skipped verifies nothing. A good run names
+the backend and the codecs it exercised, e.g. `VideoToolbox probe: available
+codecs: [Hevc, Av1]`.
+
+| Backend | Platform | What a run needs |
+| --- | --- | --- |
+| VideoToolbox | macOS (Apple silicon; AV1 needs M3 / A17 Pro or later) | `brew install ffmpeg libheif libavif` |
+| VAAPI | Linux (gnu) with an Intel/AMD GPU, or NVIDIA via `nvidia-vaapi-driver` | `ffmpeg`, a `/dev/dri/renderD*` node |
+| MediaCodec | Android device or emulator, API 29+ | see the backend's own harness |
+
+Codecs the machine cannot decode skip rather than fail — an Apple machine
+older than M3 has no AV1 block, and that is expected, not a regression. What
+must not happen is a *listed* codec failing to decode.
+
 ## One-time setup
 
 In the repository, under Settings → Actions → General → *Workflow permissions*, check

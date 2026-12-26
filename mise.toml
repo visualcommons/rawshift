@@ -123,6 +123,18 @@ run = [
   "cargo test --workspace",
 ]
 
+# CI cannot run this: hosted runners have no dependable hardware decoder, and
+# every hardware test skips without one. It is the maintainer's pre-release gate
+# instead; see "Pre-release hardware verification" in DEVELOPMENT.md. Tests that
+# skip say so on stderr, so read the output, not only the exit code.
+[tasks."test:hw"]
+description = "Test hardware decode on this machine's real decoder (pre-release gate)"
+env = { CMAKE_GENERATOR = "Ninja" }
+run = [
+  "cargo test -p rawshift-hwdec --features hw -- --nocapture --test-threads=1",
+  "cargo test -p rawshift-image --features full --test heic_hw_decode --test avif_hw_decode -- --nocapture",
+]
+
 [tasks."coverage-report"]
 description = "Show which decoders have fixtures and tests"
 run = "python3 scripts/test_coverage_report.py"
@@ -183,7 +195,7 @@ description = "Check that each hw feature x target combination compiles, or fail
 run = """
 #!/usr/bin/env bash
 set -euo pipefail
-rustup target add aarch64-apple-darwin x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
+rustup target add aarch64-apple-darwin aarch64-apple-ios x86_64-unknown-linux-gnu x86_64-unknown-linux-musl
 
 check_fails() {
   local features="$1" target="$2" expect="$3" out
@@ -210,6 +222,8 @@ cargo check -p rawshift-image --no-default-features --features hw-vaapi --target
 # The portable `hw` is valid everywhere: it selects the native backend where one
 # exists and compiles the no-backend stub (with a build-script warning) on musl.
 cargo check -p rawshift-image --no-default-features --features hw --target aarch64-apple-darwin
+# The VideoToolbox backend must not reference the macOS-only decoder keys on iOS.
+cargo check -p rawshift-image --no-default-features --features hw --target aarch64-apple-ios
 cargo check -p rawshift-image --no-default-features --features hw --target x86_64-unknown-linux-musl
 """
 
