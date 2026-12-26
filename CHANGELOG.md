@@ -420,6 +420,8 @@ hung off them:
 - `BitPump::peek` and `get_bits` return the bits left, padded with zeros, for a read
   past the end of the data. They could return consumed bits above the ones asked for,
   and a 32-bit read with none left panicked in a build with overflow checks.
+- `BitPump` stops at an EOI marker for good. A later read took the marker's second
+  byte, and the bytes after it, as data.
 - The synthesised sRGB ICC profile's `desc` element was a malformed
   `textDescriptionType`; the gamut-icc-built profile is spec-valid (pinned by
   a test parsing back colorants and TRC).
