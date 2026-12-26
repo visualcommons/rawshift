@@ -19,6 +19,9 @@ rawshift-video-isobmff = { workspace = true, optional = true }
 rawshift-video-matroska = { workspace = true, optional = true }
 rawshift-video-hwdec = { workspace = true, optional = true }
 
+[dev-dependencies]
+mp4-atom = { workspace = true }
+
 [features]
 default = []
 

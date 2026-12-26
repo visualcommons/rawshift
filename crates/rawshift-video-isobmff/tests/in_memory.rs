@@ -1,0 +1,435 @@
+//! Demuxing files built in memory, box by box.
+//!
+//! These reach what `demux_fixtures.rs` cannot: files no encoder writes, and
+//! codecs an installed ffmpeg may lack. Nothing here skips.
+
+use std::io::Cursor;
+
+use mp4_atom::{
+    Atom, Audio, Av01, Av1c, Avc1, Avcc, Codec, Dops, Edts, Elst, ElstEntry, Encode, FourCC, Ftyp,
+    Hdlr, Hvc1, Hvcc, Mdhd, Mdia, Minf, Moov, Mvhd, Opus, Stbl, Stco, Stsc, StscEntry, Stsd, Stss,
+    Stsz, StszSamples, Stts, SttsEntry, Tkhd, Trak, Visual,
+};
+use rawshift_video_core::{
+    ChromaSubsampling, Demuxer, SeekMode, SeekTo, Track, TrackId, VideoCodecId, VideoError,
+};
+use rawshift_video_isobmff::IsoBmffDemuxer;
+
+const VISUAL: (u16, u16) = (64, 48);
+
+fn visual() -> Visual {
+    Visual {
+        width: VISUAL.0,
+        height: VISUAL.1,
+        ..Default::default()
+    }
+}
+
+/// One track, with every sample in a chunk of its own.
+struct TestTrack {
+    codec: Codec,
+    handler: &'static [u8; 4],
+    timescale: u32,
+    /// Ticks per sample.
+    delta: u32,
+    /// Where each sample starts, counted from the start of the media.
+    offsets: Vec<u32>,
+    /// One-based numbers of the sync samples, or `None` for all of them.
+    sync: Option<Vec<u32>>,
+    edits: Vec<ElstEntry>,
+}
+
+/// Every sample is this long, and holds its own offset byte.
+const SAMPLE_BYTES: u32 = 4;
+const FTYP_BYTES: u32 = 16;
+/// The media starts after `ftyp` and the header of `mdat`.
+const MEDIA_START: u32 = FTYP_BYTES + 8;
+
+impl TestTrack {
+    fn new(codec: impl Into<Codec>, handler: &'static [u8; 4], timescale: u32) -> Self {
+        Self {
+            codec: codec.into(),
+            handler,
+            timescale,
+            delta: 1,
+            offsets: vec![0],
+            sync: None,
+            edits: Vec::new(),
+        }
+    }
+
+    fn trak(&self, id: u32) -> Trak {
+        let count = self.offsets.len() as u32;
+        let stbl = Stbl {
+            stsd: Stsd {
+                codecs: vec![self.codec.clone()],
+            },
+            stts: Stts {
+                entries: vec![SttsEntry {
+                    sample_count: count,
+                    sample_delta: self.delta,
+                }],
+            },
+            stss: self.sync.clone().map(|entries| Stss { entries }),
+            stsc: Stsc {
+                entries: vec![StscEntry {
+                    first_chunk: 1,
+                    samples_per_chunk: 1,
+                    sample_description_index: 1,
+                }],
+            },
+            stsz: Stsz {
+                samples: StszSamples::Identical {
+                    count,
+                    size: SAMPLE_BYTES,
+                },
+            },
+            stco: Some(Stco {
+                entries: self.offsets.iter().map(|o| MEDIA_START + o).collect(),
+            }),
+            ..Default::default()
+        };
+        Trak {
+            tkhd: Tkhd {
+                track_id: id,
+                width: VISUAL.0.into(),
+                height: VISUAL.1.into(),
+                ..Default::default()
+            },
+            edts: (!self.edits.is_empty()).then(|| Edts {
+                elst: Some(Elst {
+                    entries: self.edits.clone(),
+                }),
+            }),
+            mdia: Mdia {
+                mdhd: Mdhd {
+                    timescale: self.timescale,
+                    duration: u64::from(count * self.delta),
+                    language: "und".to_owned(),
+                    ..Default::default()
+                },
+                hdlr: Hdlr {
+                    handler: FourCC::new(self.handler),
+                    name: String::new(),
+                },
+                minf: Minf {
+                    stbl,
+                    ..Default::default()
+                },
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// A file of 256 media bytes and `tracks`, numbered from 1.
+fn file(tracks: &[TestTrack]) -> Vec<u8> {
+    let mut out = Vec::new();
+    Ftyp {
+        major_brand: FourCC::new(b"isom"),
+        minor_version: 0,
+        compatible_brands: vec![],
+    }
+    .encode(&mut out)
+    .expect("ftyp");
+    assert_eq!(out.len(), FTYP_BYTES as usize);
+    out.extend_from_slice(&(8u32 + 256).to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    out.extend(0..=255u8);
+
+    Moov {
+        mvhd: Mvhd {
+            timescale: 1_000,
+            ..Default::default()
+        },
+        trak: tracks
+            .iter()
+            .zip(1..)
+            .map(|(track, id)| track.trak(id))
+            .collect(),
+        ..Default::default()
+    }
+    .encode(&mut out)
+    .expect("moov");
+    out
+}
+
+fn open(bytes: Vec<u8>) -> IsoBmffDemuxer<Cursor<Vec<u8>>> {
+    IsoBmffDemuxer::open(Cursor::new(bytes)).expect("the file opens")
+}
+
+/// The track, first byte, and keyframe flag of every packet left.
+fn drain(demuxer: &mut IsoBmffDemuxer<Cursor<Vec<u8>>>) -> Vec<(u32, u8, bool)> {
+    std::iter::from_fn(|| demuxer.next_packet().expect("packets read"))
+        .map(|p| (p.track.get(), p.data[0], p.is_keyframe))
+        .collect()
+}
+
+fn hevc(chroma_format_idc: u8, depth_minus8: u8) -> Hvc1 {
+    Hvc1 {
+        visual: visual(),
+        hvcc: Hvcc {
+            chroma_format_idc,
+            bit_depth_luma_minus8: depth_minus8,
+            bit_depth_chroma_minus8: depth_minus8,
+            length_size_minus_one: 3,
+            ..Hvcc::new()
+        },
+        ..Default::default()
+    }
+}
+
+fn av1() -> Av01 {
+    Av01 {
+        visual: visual(),
+        av1c: Av1c {
+            chroma_subsampling_x: true,
+            chroma_subsampling_y: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn opus() -> Opus {
+    Opus {
+        audio: Audio {
+            data_reference_index: 1,
+            channel_count: 2,
+            sample_size: 16,
+            sample_rate: 48_000.into(),
+        },
+        dops: Dops {
+            output_channel_count: 2,
+            pre_skip: 0,
+            input_sample_rate: 48_000,
+            output_gain: 0,
+        },
+        btrt: None,
+    }
+}
+
+#[test]
+fn an_atom_that_runs_past_the_end_of_the_file_ends_the_walk() {
+    // The second atom states a 64-bit size of 2^64 - 8. Read as a signed
+    // distance that is a step backwards, onto the same atom, forever.
+    let mut backwards = b"\0\0\0\x08free\0\0\0\x01free".to_vec();
+    backwards.extend_from_slice(&(u64::MAX - 7).to_be_bytes());
+    let err = IsoBmffDemuxer::open(Cursor::new(backwards))
+        .err()
+        .expect("there is no moov");
+    assert!(err.to_string().contains("no moov"), "{err}");
+
+    // A moov cut short says so.
+    let whole = file(&[TestTrack::new(av1(), b"vide", 600)]);
+    let err = IsoBmffDemuxer::open(Cursor::new(whole[..whole.len() - 1].to_vec()))
+        .err()
+        .expect("the moov is incomplete");
+    assert!(err.to_string().contains("moov atom runs past"), "{err}");
+
+    // A damaged atom after the moov does not take the file with it.
+    let mut trailing = whole;
+    trailing.extend_from_slice(b"\xff\xff\xff\xfffree");
+    assert_eq!(open(trailing).tracks().len(), 1);
+}
+
+#[test]
+fn packets_follow_the_order_they_are_stored_in() {
+    // Video counts in 600ths of a second and audio in 48000ths, so audio ticks
+    // run far ahead of video ticks for the same moment.
+    let mut video = TestTrack::new(av1(), b"vide", 600);
+    video.delta = 20;
+    video.offsets = vec![0, 8, 16];
+    let mut audio = TestTrack::new(opus(), b"soun", 48_000);
+    audio.delta = 1_600;
+    audio.offsets = vec![4, 12, 20];
+
+    let order: Vec<_> = drain(&mut open(file(&[video, audio])))
+        .into_iter()
+        .map(|(track, offset, _)| (track, offset))
+        .collect();
+    assert_eq!(order, [(1, 0), (2, 4), (1, 8), (2, 12), (1, 16), (2, 20)]);
+}
+
+#[test]
+fn seeking_moves_every_track_to_the_same_moment() {
+    // Four video samples a second apart, sync at 0 s and 2 s, and audio at
+    // half-second steps.
+    let mut video = TestTrack::new(av1(), b"vide", 600);
+    video.delta = 600;
+    video.offsets = vec![0, 12, 24, 36];
+    video.sync = Some(vec![1, 3]);
+    let mut audio = TestTrack::new(opus(), b"soun", 48_000);
+    audio.delta = 24_000;
+    audio.offsets = vec![4, 8, 16, 20, 28, 32, 40, 44];
+
+    let mut demuxer = open(file(&[video, audio]));
+    let landed = demuxer
+        .seek(
+            TrackId::new(1),
+            SeekTo::Time(std::time::Duration::from_millis(3_500)),
+            SeekMode::Precise,
+        )
+        .expect("seek succeeds");
+    assert_eq!(landed, 1_200);
+    assert_eq!(
+        drain(&mut demuxer),
+        [
+            (1, 24, true),
+            (2, 28, true),
+            (2, 32, true),
+            (1, 36, false),
+            (2, 40, true),
+            (2, 44, true),
+        ]
+    );
+}
+
+#[test]
+fn a_codec_without_nal_units_takes_keyframes_from_the_sync_table() {
+    let mut video = TestTrack::new(av1(), b"vide", 600);
+    video.offsets = vec![0, 4, 8];
+    video.sync = Some(vec![1, 3]);
+    let flags: Vec<_> = drain(&mut open(file(&[video])))
+        .into_iter()
+        .map(|(.., key)| key)
+        .collect();
+    assert_eq!(flags, [true, false, true]);
+}
+
+#[test]
+fn hevc_takes_keyframes_from_the_bitstream() {
+    // Each sample is the length prefix 0x00010203 or the like, so no sample
+    // holds a NAL unit, whatever the table says.
+    let mut video = TestTrack::new(hevc(1, 0), b"vide", 600);
+    video.sync = Some(vec![1]);
+    assert_eq!(drain(&mut open(file(&[video]))), [(1, 0, false)]);
+}
+
+#[test]
+fn the_sample_format_comes_from_the_configuration_record() {
+    let format = |codec: Codec| {
+        let demuxer = open(file(&[TestTrack::new(codec, b"vide", 600)]));
+        let video = demuxer.tracks()[0].as_video().expect("a video track");
+        (video.bit_depth.map(|d| d.bits()), video.chroma)
+    };
+    assert_eq!(
+        format(hevc(2, 2).into()),
+        (Some(10), Some(ChromaSubsampling::Cs422))
+    );
+    assert_eq!(
+        format(av1().into()),
+        (Some(8), Some(ChromaSubsampling::Cs420))
+    );
+    let vp9 = mp4_atom::Vp09 {
+        visual: visual(),
+        vpcc: mp4_atom::VpcC {
+            bit_depth: 12,
+            chroma_subsampling: 3,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        format(vp9.into()),
+        (Some(12), Some(ChromaSubsampling::Cs444))
+    );
+}
+
+/// `bytes` with the one sample entry of type `from` renamed to `to`.
+fn retag(mut bytes: Vec<u8>, from: FourCC, to: &[u8; 4]) -> Vec<u8> {
+    let at = bytes
+        .windows(4)
+        .position(|w| w == from.as_ref())
+        .expect("the sample entry is there");
+    bytes[at..at + 4].copy_from_slice(to);
+    bytes
+}
+
+#[test]
+fn a_video_track_of_an_unread_codec_is_still_a_video_track() {
+    let avc1 = Avc1 {
+        visual: visual(),
+        avcc: Avcc {
+            length_size: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let codec_of = |kind: &[u8; 4], handler| {
+        let bytes = file(&[TestTrack::new(avc1.clone(), handler, 600)]);
+        let mut demuxer = open(retag(bytes, Avc1::KIND, kind));
+        // Its packets are delivered, with the sync table's keyframe flags.
+        let track = demuxer.tracks()[0].clone();
+        assert_eq!(drain(&mut demuxer), [(1, 0, true)]);
+        track
+    };
+
+    for kind in [b"apch", b"apcn", b"apcs", b"apco", b"ap4h", b"ap4x"] {
+        let track = codec_of(kind, b"vide");
+        let video = track.as_video().expect("ProRes is video");
+        assert_eq!(video.codec, VideoCodecId::ProRes);
+        assert_eq!(
+            video.dimensions.map(|d| (d.width(), d.height())),
+            Some((64, 48))
+        );
+        // The sample entry is not read, so these are unknown and not guessed.
+        assert_eq!((video.bit_depth, video.chroma), (None, None));
+    }
+    assert_eq!(
+        codec_of(b"zzzz", b"vide").as_video().map(|v| v.codec),
+        Some(VideoCodecId::Other)
+    );
+    assert!(matches!(codec_of(b"tmcd", b"tmcd"), Track::Other(_)));
+}
+
+#[test]
+fn an_empty_edit_delays_only_its_own_track() {
+    let edit = |segment_duration, media_time| ElstEntry {
+        segment_duration,
+        media_time,
+        media_rate: 1.into(),
+    };
+    let video = TestTrack::new(av1(), b"vide", 600);
+    let mut audio = TestTrack::new(opus(), b"soun", 48_000);
+    audio.offsets = vec![4];
+    // Half a second late, in the movie's 1000ths.
+    audio.edits = vec![edit(500, None), edit(1_000, Some(0))];
+
+    let mut demuxer = open(file(&[video, audio]));
+    let mut pts = || demuxer.next_packet().expect("reads").and_then(|p| p.pts);
+    assert_eq!((pts(), pts()), (Some(0), Some(24_000)));
+}
+
+#[test]
+fn a_seek_on_an_unknown_track_is_an_error() {
+    let mut demuxer = open(file(&[TestTrack::new(av1(), b"vide", 600)]));
+    let err = demuxer
+        .seek(TrackId::new(9), SeekTo::Timestamp(0), SeekMode::Precise)
+        .expect_err("there is no track 9");
+    assert!(matches!(err, VideoError::NoSuchTrack { .. }), "{err}");
+}
+
+#[test]
+fn many_tracks_claiming_the_whole_file_share_one_budget() {
+    // Each track claims four billion one-byte samples in one chunk. The packet
+    // count is what the index holds, so it bounds the memory too.
+    let mut bytes = file(
+        &(0..50)
+            .map(|_| TestTrack::new(av1(), b"vide", 600))
+            .collect::<Vec<_>>(),
+    );
+    for at in 0..bytes.len() - 20 {
+        match &bytes[at..at + 4] {
+            // Version and flags, sample size, sample count.
+            b"stsz" => bytes[at + 8..at + 16].copy_from_slice(&[0, 0, 0, 1, 255, 255, 255, 255]),
+            // Version and flags, entry count, first chunk, samples per chunk.
+            b"stsc" => bytes[at + 16..at + 20].copy_from_slice(&[255; 4]),
+            _ => {}
+        }
+    }
+    let length = bytes.len();
+    let packets = drain(&mut open(bytes)).len();
+    assert!(packets > 1_000, "{packets}");
+    assert!(packets <= length, "{packets} samples in {length} bytes");
+}

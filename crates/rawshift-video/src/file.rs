@@ -4,7 +4,7 @@ use std::io::{Read, Seek};
 
 use rawshift_video_core::{
     ContainerId, Demuxer, Packet, SeekMode, SeekTo, Track, TrackId, VideoDecoder, VideoError,
-    VideoFrame, VideoMetadata, VideoResult, VideoTrack,
+    VideoFrame, VideoMetadata, VideoResult, VideoTrack, sniff,
 };
 
 /// A source [`VideoFile`] can read.
@@ -36,21 +36,12 @@ const SNIFF_BYTES: usize = 64;
 
 /// Identify the container from a prefix of a file.
 ///
-/// Returns `None` when nothing matches, and may name a container this build
-/// cannot open — [`ContainerId`] is a vocabulary of what rawshift can
-/// *recognise*, which is deliberately wider than what it can demux.
+/// Returns `None` when nothing matches. The answer does not depend on the
+/// features of this build: it names an MP4 with `mp4` off, and an AVI or MXF,
+/// which rawshift never opens.
 #[must_use]
 pub fn detect_container(data: &[u8]) -> Option<ContainerId> {
-    #[cfg(feature = "mp4")]
-    if let Some(container) = rawshift_video_isobmff::detect(data) {
-        return Some(container);
-    }
-    #[cfg(feature = "mkv")]
-    if let Some(container) = rawshift_video_matroska::detect(data) {
-        return Some(container);
-    }
-    let _ = data;
-    None
+    sniff::detect(data)
 }
 
 /// What [`VideoFile::probe`] reports without committing to a full open.
@@ -211,13 +202,18 @@ impl VideoFile {
         crate::registry().open(video)
     }
 
-    /// Decode the file's first frame.
+    /// Decode the next keyframe of the primary video track.
     ///
     /// The video analogue of a still's embedded thumbnail: the cheapest
-    /// representative image, decoded from the first random access point rather
-    /// than read from a preview the container may not carry.
+    /// representative image, decoded from a random access point rather than
+    /// read from a preview the container may not carry.
     ///
-    /// `Ok(None)` when the file has no video track or no decodable frame.
+    /// It reads on from the current position and uses up the packets on the
+    /// way. Call it on a file just opened for the first frame, or after a
+    /// [`seek`](Self::seek) for a frame near that time.
+    ///
+    /// `Ok(None)` when the file has no video track, or no keyframe from here
+    /// on.
     ///
     /// # Errors
     ///
@@ -227,24 +223,32 @@ impl VideoFile {
             return Ok(None);
         };
         let mut decoder = self.decoder(track)?;
-
-        while let Some(packet) = self.demuxer.next_packet()? {
-            if packet.track != track || !packet.is_keyframe {
-                continue;
-            }
-            decoder.send_packet(&packet)?;
-            if let Some(frame) = decoder.receive_frame()? {
-                return Ok(Some(frame));
-            }
-            // A decoder that buffered the first picture has nothing more
-            // coming without an end-of-stream signal.
-            decoder.flush()?;
-            if let Some(frame) = decoder.receive_frame()? {
-                return Ok(Some(frame));
-            }
-        }
-        Ok(None)
+        next_keyframe(self.demuxer.as_mut(), track, decoder.as_mut())
     }
+}
+
+/// Decode the next keyframe of `track`, or `None` when the file has no more.
+fn next_keyframe(
+    demuxer: &mut dyn Demuxer,
+    track: TrackId,
+    decoder: &mut dyn VideoDecoder,
+) -> VideoResult<Option<VideoFrame>> {
+    while let Some(packet) = demuxer.next_packet()? {
+        if packet.track != track || !packet.is_keyframe {
+            continue;
+        }
+        decoder.send_packet(&packet)?;
+        if let Some(frame) = decoder.receive_frame()? {
+            return Ok(Some(frame));
+        }
+        // A decoder that buffered the picture has nothing more coming without
+        // an end-of-stream signal.
+        decoder.flush()?;
+        if let Some(frame) = decoder.receive_frame()? {
+            return Ok(Some(frame));
+        }
+    }
+    Ok(None)
 }
 
 /// Read up to `buf.len()` bytes, then rewind.
@@ -292,12 +296,39 @@ mod tests {
     }
 
     #[test]
-    fn a_recognised_but_unimplemented_container_names_itself() {
+    fn a_recognised_container_without_a_demuxer_names_itself() {
         // The distinction a caller acts on: "rebuild with the feature" or
         // "rawshift will never read this", versus "not a video file".
-        let err = VideoFile::open(Cursor::new(b"RIFF\x00\x00\x00\x00AVI LIST".to_vec()))
-            .expect_err("AVI is named but not implemented");
-        assert!(matches!(err, VideoError::UnsupportedContainer { .. }));
+        let mxf = b"\x06\x0e\x2b\x34\x02\x05\x01\x01\x0d\x01\x02\x01\x01\x02\x04\x00";
+        let mut files = vec![
+            (ContainerId::Avi, &b"RIFF\x00\x00\x00\x00AVI LIST"[..]),
+            (ContainerId::Mxf, &mxf[..]),
+        ];
+        if cfg!(not(feature = "mp4")) {
+            files.push((
+                ContainerId::Mp4,
+                b"\x00\x00\x00\x10ftypisom\x00\x00\x00\x00",
+            ));
+            files.push((
+                ContainerId::Mov,
+                b"\x00\x00\x00\x10ftypqt  \x00\x00\x00\x00",
+            ));
+        }
+        if cfg!(not(feature = "mkv")) {
+            files.push((ContainerId::Matroska, b"\x1a\x45\xdf\xa3"));
+            files.push((ContainerId::WebM, b"\x1a\x45\xdf\xa3\x87\x42\x82\x84webm"));
+        }
+        for (container, bytes) in files {
+            let err = VideoFile::open(Cursor::new(bytes.to_vec()))
+                .expect_err("this build has no demuxer for it");
+            assert!(err.is_capability_gap());
+            match err {
+                VideoError::UnsupportedContainer { detected } => {
+                    assert_eq!(detected, Some(container));
+                }
+                other => panic!("expected UnsupportedContainer, got {other}"),
+            }
+        }
     }
 
     #[test]
@@ -334,9 +365,6 @@ mod tests {
             "and fill it with the right bytes"
         );
 
-        // Detection itself is feature-gated; the point above is that the
-        // prefix reaches it intact however the source dribbles it out.
-        #[cfg(feature = "mp4")]
         assert_eq!(detect_container(&buf[..read]), Some(ContainerId::Mp4));
     }
 
@@ -367,5 +395,249 @@ mod tests {
             assert_eq!(info.direction, rawshift_core::CodecDirection::Decode);
             assert!(info.id.id.contains('/'), "ids are \"format/impl\"");
         }
+    }
+
+    /// A 2-second HEVC file of four samples, with keyframes at 0 s and 1 s.
+    #[cfg(feature = "mp4")]
+    fn hevc_mp4() -> Cursor<Vec<u8>> {
+        use mp4_atom::{
+            Encode, FourCC, Ftyp, Hdlr, Hvc1, Hvcc, Mdhd, Mdia, Minf, Moov, Mvhd, Stbl, Stco, Stsc,
+            StscEntry, Stsd, Stsz, StszSamples, Stts, SttsEntry, Tkhd, Trak, Visual,
+        };
+
+        let mut out = Vec::new();
+        Ftyp {
+            major_brand: FourCC::new(b"isom"),
+            minor_version: 0,
+            compatible_brands: vec![],
+        }
+        .encode(&mut out)
+        .expect("ftyp");
+
+        // One NAL unit per sample, of type 19 (IDR_W_RADL) or 1 (TRAIL_R), and
+        // a last byte that tells the samples apart.
+        let samples: Vec<u8> = [(19u8, 0), (1, 1), (19, 2), (1, 3)]
+            .into_iter()
+            .flat_map(|(kind, tag)| [0, 0, 0, 3, kind << 1, 1, tag])
+            .collect();
+        out.extend_from_slice(&(8 + samples.len() as u32).to_be_bytes());
+        out.extend_from_slice(b"mdat");
+        let media = out.len() as u32;
+        out.extend_from_slice(&samples);
+
+        let hvc1 = Hvc1 {
+            visual: Visual {
+                width: 1920,
+                height: 1080,
+                ..Default::default()
+            },
+            hvcc: Hvcc {
+                chroma_format_idc: 1,
+                length_size_minus_one: 3,
+                ..Hvcc::new()
+            },
+            ..Default::default()
+        };
+        let stbl = Stbl {
+            stsd: Stsd {
+                codecs: vec![hvc1.into()],
+            },
+            stts: Stts {
+                entries: vec![SttsEntry {
+                    sample_count: 4,
+                    sample_delta: 300,
+                }],
+            },
+            stsc: Stsc {
+                entries: vec![StscEntry {
+                    first_chunk: 1,
+                    samples_per_chunk: 4,
+                    sample_description_index: 1,
+                }],
+            },
+            stss: Some(mp4_atom::Stss {
+                entries: vec![1, 3],
+            }),
+            stsz: Stsz {
+                samples: StszSamples::Identical { count: 4, size: 7 },
+            },
+            stco: Some(Stco {
+                entries: vec![media],
+            }),
+            ..Default::default()
+        };
+        Moov {
+            mvhd: Mvhd {
+                timescale: 600,
+                duration: 1_200,
+                ..Default::default()
+            },
+            trak: vec![Trak {
+                tkhd: Tkhd {
+                    track_id: 7,
+                    ..Default::default()
+                },
+                mdia: Mdia {
+                    mdhd: Mdhd {
+                        timescale: 600,
+                        duration: 1_200,
+                        language: "und".to_owned(),
+                        ..Default::default()
+                    },
+                    hdlr: Hdlr {
+                        handler: FourCC::new(b"vide"),
+                        name: String::new(),
+                    },
+                    minf: Minf {
+                        stbl,
+                        ..Default::default()
+                    },
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+        .encode(&mut out)
+        .expect("moov");
+        Cursor::new(out)
+    }
+
+    #[test]
+    #[cfg(feature = "mp4")]
+    fn a_file_opens_and_probes_with_no_decoder() {
+        let probe = VideoFile::probe(hevc_mp4()).expect("probes");
+        assert_eq!(probe.container, ContainerId::Mp4);
+        assert_eq!(probe.tracks.len(), 1);
+        assert_eq!(
+            probe.metadata.container.duration,
+            Some(std::time::Duration::from_secs(2))
+        );
+
+        let video = VideoFile::open(hevc_mp4()).expect("opens");
+        assert_eq!(video.container(), probe.container);
+        assert_eq!(video.tracks(), probe.tracks);
+        assert_eq!(video.metadata(), &probe.metadata);
+        let track = video.primary_video_track().expect("a video track");
+        assert_eq!(
+            (track.id, track.codec),
+            (TrackId::new(7), VideoCodecId::Hevc)
+        );
+        assert_eq!(
+            track.dimensions.map(|d| (d.width(), d.height())),
+            Some((1920, 1080))
+        );
+        assert!(format!("{video:?}").contains("Mp4"));
+    }
+
+    #[test]
+    #[cfg(feature = "mp4")]
+    fn packets_read_in_order_and_again_after_a_seek() {
+        let mut video = VideoFile::open(hevc_mp4()).expect("opens");
+        let rest = |video: &mut VideoFile| {
+            std::iter::from_fn(|| video.next_packet().expect("reads"))
+                .map(|p| (p.pts, p.is_keyframe, p.data[6]))
+                .collect::<Vec<_>>()
+        };
+        let all = [
+            (Some(0), true, 0),
+            (Some(300), false, 1),
+            (Some(600), true, 2),
+            (Some(900), false, 3),
+        ];
+        assert_eq!(rest(&mut video), all);
+
+        let landed = video
+            .seek(TrackId::new(7), SeekTo::Timestamp(900), SeekMode::Precise)
+            .expect("seeks");
+        assert_eq!(landed, 600);
+        assert_eq!(rest(&mut video), all[2..]);
+    }
+
+    #[test]
+    #[cfg(feature = "mp4")]
+    fn a_decoder_is_opened_for_a_video_track_only() {
+        let mut video = VideoFile::open(hevc_mp4()).expect("opens");
+        let missing = video.decoder(TrackId::new(1)).err();
+        assert!(matches!(missing, Some(VideoError::NoSuchTrack { .. })));
+
+        if crate::hw_decode_available(VideoCodecId::Hevc) {
+            eprintln!("skipping: this machine has an HEVC decoder");
+            return;
+        }
+        // No feature, or no hardware: both are gaps of this build or machine,
+        // and neither says anything against the file.
+        let error = video.decoder(TrackId::new(7)).err().expect("no decoder");
+        assert!(error.is_capability_gap(), "{error}");
+        let error = video.thumbnail().expect_err("no decoder");
+        assert!(error.is_capability_gap(), "{error}");
+    }
+
+    /// Turns every packet into a one-colour frame holding the packet's last
+    /// byte, and hands it out only after a flush.
+    #[cfg(feature = "mp4")]
+    #[derive(Default)]
+    struct StubDecoder {
+        held: Option<VideoFrame>,
+        ready: Option<VideoFrame>,
+    }
+
+    #[cfg(feature = "mp4")]
+    impl VideoDecoder for StubDecoder {
+        fn codec(&self) -> VideoCodecId {
+            VideoCodecId::Hevc
+        }
+        fn send_packet(&mut self, packet: &Packet) -> VideoResult<()> {
+            use rawshift_video_core::{
+                ColorRange, FrameDesc, FramePixelFormat, MatrixCoefficients, Plane,
+            };
+            assert!(packet.is_keyframe, "only keyframes are decoded");
+            let size = rawshift_core::Dimensions::new(2, 2).expect("not zero");
+            let desc = FrameDesc::new(
+                FramePixelFormat::Nv12,
+                size,
+                8,
+                ColorRange::Limited,
+                MatrixCoefficients::Bt709,
+            )
+            .with_timing(packet.pts, 0);
+            let plane = |len| Plane {
+                data: vec![packet.data[6]; len],
+                stride: 2,
+            };
+            self.held = Some(VideoFrame::new(
+                VideoCodecId::Hevc,
+                desc,
+                vec![plane(4), plane(2)],
+            )?);
+            Ok(())
+        }
+        fn receive_frame(&mut self) -> VideoResult<Option<VideoFrame>> {
+            Ok(self.ready.take())
+        }
+        fn flush(&mut self) -> VideoResult<()> {
+            self.ready = self.held.take();
+            Ok(())
+        }
+        fn reset(&mut self) {
+            *self = Self::default();
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "mp4")]
+    fn a_thumbnail_is_the_next_keyframe_from_the_current_position() {
+        let mut video = VideoFile::open(hevc_mp4()).expect("opens");
+        let mut next = || {
+            next_keyframe(
+                video.demuxer.as_mut(),
+                TrackId::new(7),
+                &mut StubDecoder::default(),
+            )
+            .expect("decodes")
+            .and_then(|frame| frame.pts())
+        };
+        assert_eq!(next(), Some(0));
+        assert_eq!(next(), Some(600), "it reads on, past the inter frame");
+        assert_eq!(next(), None);
     }
 }

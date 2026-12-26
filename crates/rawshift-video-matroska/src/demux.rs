@@ -9,10 +9,11 @@ use symphonia_format_mkv::MkvReader;
 use rawshift_core::MetadataNamespace;
 use rawshift_core::MetadataValue;
 use rawshift_video_core::{
-    CodecConfig, ContainerId, Demuxer, Packet, Rotation, SeekMode, SeekTo, Track, TrackId,
-    VideoCodecId, VideoError, VideoMetadata, VideoResult,
+    CodecConfig, ContainerId, Demuxer, Packet, SeekMode, SeekTo, Track, TrackId, VideoCodecId,
+    VideoError, VideoMetadata, VideoResult,
 };
-use rawshift_video_symphonia as bridge;
+
+use crate::bridge;
 
 /// The name that appears in [`VideoError::Container`] messages.
 const CONTAINER_NAME: &str = "Matroska";
@@ -46,13 +47,7 @@ impl MatroskaDemuxer {
         let reader = MkvReader::try_new(stream, FormatOptions::default())
             .map_err(|e| VideoError::container(CONTAINER_NAME, e))?;
 
-        // Matroska states rotation in Video/Projection, which the backend does
-        // not surface; see the crate docs for why that costs nothing here.
-        let tracks = reader
-            .tracks()
-            .iter()
-            .map(|t| bridge::map_track(t, Rotation::None))
-            .collect();
+        let tracks = reader.tracks().iter().map(bridge::map_track).collect();
 
         let mut metadata = VideoMetadata::default();
         metadata.container.container = Some(container);

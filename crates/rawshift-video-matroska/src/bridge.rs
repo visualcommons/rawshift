@@ -1,16 +1,9 @@
-//! Internal bridge between symphonia and rawshift's video model.
+//! Translation of symphonia's tracks, packets, timestamps, and seek vocabulary
+//! into rawshift's video model.
 //!
-//! Not a container crate and not a public API: it exists so
-//! `rawshift-video-isobmff` and `rawshift-video-matroska` share one translation
-//! instead of two copies that drift apart.
-//!
-//! The translation is one-directional and total — **no symphonia type leaves
-//! this crate**. That is what lets the container crates make the same promise,
-//! and it is the property to preserve when editing here: every function takes
-//! symphonia types and returns rawshift ones.
-
-#![forbid(unsafe_code)]
-#![warn(missing_docs)]
+//! One-directional and total: every function takes symphonia types and returns
+//! rawshift ones, and this module is private, so no symphonia type leaves the
+//! crate.
 
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Duration;
@@ -31,6 +24,8 @@ use rawshift_video_core::{
     AudioCodecId, AudioTrack, CodecConfig, OtherTrack, Packet, SeekMode, SeekTo, Track, TrackId,
     TrackKind, VideoCodecId, VideoError, VideoResult, VideoTrack, nal,
 };
+
+use crate::keyframe::is_keyframe;
 
 /// The time base rawshift assumes when a track states none: milliseconds.
 const DEFAULT_TIME_BASE: URational = URational {
@@ -75,13 +70,12 @@ impl<R: Read + Seek + Send + Sync> MediaSource for SeekableSource<R> {
     }
 }
 
-/// Translate a symphonia track, using `rotation` for video tracks.
+/// Translate a symphonia track.
 ///
-/// Rotation is a parameter because no container surfaces it through
-/// symphonia; each container crate recovers it its own way, or passes the
-/// default.
+/// A video track keeps the default rotation and colour, because the backend
+/// surfaces neither; see the crate documentation.
 #[must_use]
-pub fn map_track(track: &SymTrack, rotation: rawshift_video_core::Rotation) -> Track {
+pub fn map_track(track: &SymTrack) -> Track {
     let id = TrackId::new(track.id);
     let time_base = map_time_base(track.time_base);
     let duration = track
@@ -93,7 +87,6 @@ pub fn map_track(track: &SymTrack, rotation: rawshift_video_core::Rotation) -> T
             let mut out = map_video_track(id, v, time_base);
             out.duration = duration;
             out.frame_count = track.num_frames;
-            out.rotation = rotation;
             Track::Video(out)
         }
         Some(CodecParameters::Audio(a)) => {
@@ -121,9 +114,8 @@ fn map_video_track(id: TrackId, params: &VideoCodecParameters, time_base: URatio
     )
     .ok();
 
-    let mut track = VideoTrack::new(id, codec, dimensions, time_base);
-    track.codec_config = CodecConfig::new(config_record(codec, &params.extra_data));
-    track
+    VideoTrack::new(id, codec, dimensions, time_base)
+        .with_codec_config(CodecConfig::new(config_record(codec, &params.extra_data)))
 }
 
 /// Pick the decoder configuration record matching `codec`.
@@ -191,8 +183,10 @@ pub fn ticks_to_duration(ticks: u64, time_base: URational) -> Option<Duration> {
 #[must_use]
 pub fn map_packet(packet: SymPacket, video: Option<(VideoCodecId, &CodecConfig)>) -> Packet {
     let data = packet.data.into_vec();
-    let is_keyframe =
-        video.is_some_and(|(codec, config)| nal::is_random_access_point(codec, config, &data));
+    let is_keyframe = video.is_some_and(|(codec, config)| {
+        nal::is_random_access_point(codec, config, &data)
+            .unwrap_or_else(|| is_keyframe(codec, &data))
+    });
 
     let mut out = Packet::new(TrackId::new(packet.track_id), data);
     out.pts = Some(packet.pts.get());
@@ -204,10 +198,9 @@ pub fn map_packet(packet: SymPacket, video: Option<(VideoCodecId, &CodecConfig)>
 
 /// Translate a `next_packet` result into rawshift's end-of-stream convention.
 ///
-/// The two demuxers disagree about how a stream ends: the ISOBMFF reader
-/// returns `Ok(None)`, while the Matroska reader surfaces an
-/// `UnexpectedEof` I/O error. Both mean the same thing, and a caller looping
-/// until `Ok(None)` must not see one of them as a failure.
+/// The backend ends a stream with `Ok(None)` or with an `UnexpectedEof` I/O
+/// error. Both mean the same thing, and a caller looping until `Ok(None)` must
+/// not see the second as a failure.
 ///
 /// # Errors
 ///
@@ -353,9 +346,6 @@ mod tests {
 
     #[test]
     fn end_of_stream_is_ok_none_however_the_reader_spells_it() {
-        // The ISOBMFF reader says Ok(None); the Matroska reader raises
-        // UnexpectedEof. A caller looping until Ok(None) must not see the
-        // second as a failure.
         let explicit: Result<Option<SymPacket>, SymError> = Ok(None);
         assert!(matches!(map_packet_result("MP4", explicit, None), Ok(None)));
 

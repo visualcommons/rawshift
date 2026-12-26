@@ -43,6 +43,68 @@ impl CodecConfig {
         &self.0
     }
 
+    /// The bit depth and chroma subsampling the record states for `codec`.
+    ///
+    /// Read from fixed fields of the `hvcC`, `avcC`, and `av1C` records; no
+    /// parameter set is parsed. `None` when the record is short, states a
+    /// depth rawshift does not name, belongs to another codec, or is an
+    /// `avcC` of a High profile without the extension that carries these
+    /// fields.
+    #[must_use]
+    pub fn sample_format(&self, codec: VideoCodecId) -> Option<(BitDepth, ChromaSubsampling)> {
+        // `chroma_format_idc`, as both H.264 and HEVC number it.
+        let chroma = |idc: u8| match idc & 0b11 {
+            0 => ChromaSubsampling::Cs400,
+            1 => ChromaSubsampling::Cs420,
+            2 => ChromaSubsampling::Cs422,
+            _ => ChromaSubsampling::Cs444,
+        };
+        let depth = |minus8: u8| BitDepth::from_bits(u32::from(minus8 & 0b111) + 8);
+        let record = &self.0;
+
+        match codec {
+            // ISO/IEC 14496-15 §8.3.3.1.2.
+            VideoCodecId::Hevc => Some((depth(*record.get(17)?)?, chroma(*record.get(16)?))),
+            // ISO/IEC 14496-15 §5.3.3.1.2.
+            VideoCodecId::H264 => {
+                // Baseline, Main, and Extended allow only this format, and
+                // their records state none.
+                if matches!(record.get(1)?, 66 | 77 | 88) {
+                    return Some((BitDepth::Eight, ChromaSubsampling::Cs420));
+                }
+                // The extension follows the SPS and PPS lists.
+                let mut at = 5;
+                for count_mask in [0x1f, 0xff] {
+                    let count = record.get(at)? & count_mask;
+                    at += 1;
+                    for _ in 0..count {
+                        let length = record.get(at..at + 2)?;
+                        at += 2 + usize::from(u16::from_be_bytes([length[0], length[1]]));
+                    }
+                }
+                Some((depth(*record.get(at + 1)?)?, chroma(*record.get(at)?)))
+            }
+            // AV1 Codec ISO Media File Format Binding §2.3.3.
+            VideoCodecId::Av1 => {
+                let flags = *record.get(2)?;
+                let set = |bit: u8| flags & bit != 0;
+                let depth = match (set(0x40), set(0x20)) {
+                    (false, _) => BitDepth::Eight,
+                    (true, false) => BitDepth::Ten,
+                    (true, true) => BitDepth::Twelve,
+                };
+                let chroma = match (set(0x10), set(0x08), set(0x04)) {
+                    (true, ..) => ChromaSubsampling::Cs400,
+                    (_, true, true) => ChromaSubsampling::Cs420,
+                    (_, true, false) => ChromaSubsampling::Cs422,
+                    (_, false, _) => ChromaSubsampling::Cs444,
+                };
+                Some((depth, chroma))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether the track carried no configuration record.
     ///
     /// Legal in some containers and for some codecs, but H.264 and HEVC
@@ -172,10 +234,12 @@ pub struct VideoTrack {
     pub dimensions: Option<Dimensions>,
     /// The track's colour signalling.
     pub color: CicpColor,
-    /// Bits per sample.
-    pub bit_depth: BitDepth,
-    /// Chroma subsampling.
-    pub chroma: ChromaSubsampling,
+    /// Bits per luma sample, when the container states it.
+    ///
+    /// See [`CodecConfig::sample_format`] for where it comes from.
+    pub bit_depth: Option<BitDepth>,
+    /// Chroma subsampling, when the container states it.
+    pub chroma: Option<ChromaSubsampling>,
     /// Average frame rate, when the container states or implies one.
     ///
     /// Absent for variable-frame-rate recordings that state no average. Not a
@@ -216,8 +280,8 @@ impl VideoTrack {
             codec,
             dimensions,
             color: CicpColor::UNSPECIFIED,
-            bit_depth: BitDepth::Eight,
-            chroma: ChromaSubsampling::Cs420,
+            bit_depth: None,
+            chroma: None,
             frame_rate: None,
             time_base,
             duration: None,
@@ -225,6 +289,16 @@ impl VideoTrack {
             rotation: Rotation::None,
             codec_config: CodecConfig::default(),
         }
+    }
+
+    /// The same track with its configuration record, and with the
+    /// [`bit_depth`](Self::bit_depth) and [`chroma`](Self::chroma) that record
+    /// states.
+    #[must_use]
+    pub fn with_codec_config(mut self, config: CodecConfig) -> Self {
+        (self.bit_depth, self.chroma) = config.sample_format(self.codec).unzip();
+        self.codec_config = config;
+        self
     }
 }
 
@@ -631,6 +705,54 @@ mod tests {
         assert_eq!(rec709.primaries(), Some(ColorPrimaries::Bt709));
         assert_eq!(rec709.matrix(), Some(MatrixCoefficients::Bt709));
         assert_eq!(rec709.description().primaries, ColorPrimaries::Bt709);
+    }
+
+    #[test]
+    fn a_track_takes_its_sample_format_from_its_configuration_record() {
+        let format = |codec, record: &[u8]| {
+            let track = VideoTrack::new(TrackId::new(1), codec, None, URational::new(1, 1))
+                .with_codec_config(CodecConfig::new(record.to_vec()));
+            assert_eq!(track.codec_config.as_bytes(), record);
+            (track.bit_depth.map(BitDepth::bits), track.chroma)
+        };
+
+        // HEVC 4:2:2 10-bit, with the reserved bits set as real records do.
+        let mut hvcc = [0u8; 23];
+        hvcc[16..19].copy_from_slice(&[0xfc | 2, 0xf8 | 2, 0xf8 | 2]);
+        assert_eq!(
+            format(VideoCodecId::Hevc, &hvcc),
+            (Some(10), Some(ChromaSubsampling::Cs422))
+        );
+        assert_eq!(format(VideoCodecId::Hevc, &hvcc[..17]), (None, None));
+        // The same bytes on a codec with no such record say nothing.
+        assert_eq!(format(VideoCodecId::ProRes, &hvcc), (None, None));
+
+        // H.264: one 2-byte SPS and one 1-byte PPS, then the extension.
+        let high422 = [
+            1, 122, 0, 40, 0xff, 0xe1, 0, 2, 9, 9, 1, 0, 1, 9, 0xfe, 0xfa, 0xfa, 0,
+        ];
+        assert_eq!(
+            format(VideoCodecId::H264, &high422),
+            (Some(10), Some(ChromaSubsampling::Cs422))
+        );
+        // A High record whose writer left the extension out.
+        assert_eq!(format(VideoCodecId::H264, &high422[..14]), (None, None));
+        assert_eq!(
+            format(VideoCodecId::H264, &[1, 77, 0, 40, 0xff]),
+            (Some(8), Some(ChromaSubsampling::Cs420))
+        );
+
+        // AV1: 10-bit 4:2:0, 12-bit 4:4:4, and 8-bit monochrome.
+        for (flags, bits, chroma) in [
+            (0x4c, 10, ChromaSubsampling::Cs420),
+            (0x60, 12, ChromaSubsampling::Cs444),
+            (0x1c, 8, ChromaSubsampling::Cs400),
+        ] {
+            assert_eq!(
+                format(VideoCodecId::Av1, &[0x81, 0, flags, 0]),
+                (Some(bits), Some(chroma))
+            );
+        }
     }
 
     #[test]

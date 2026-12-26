@@ -1,9 +1,6 @@
 //! Signature detection for Matroska and WebM.
 
-use rawshift_video_core::{ContainerId, ContainerSniffer};
-
-/// The EBML magic every Matroska and WebM file starts with.
-const EBML_MAGIC: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3];
+use rawshift_video_core::{ContainerId, ContainerSniffer, sniff};
 
 /// Marker for Matroska / WebM detection and demuxing.
 pub struct Matroska;
@@ -18,29 +15,18 @@ impl ContainerSniffer for Matroska {
 
 /// Which Matroska flavour `data` looks like, if any.
 ///
-/// WebM is Matroska restricted to royalty-free codecs and declares itself in
-/// the `DocType` string of the EBML header. That header is small and sits at
-/// the very start, so scanning a short prefix for the string is enough and
-/// avoids pulling in an EBML parser just to name the flavour.
+/// WebM declares itself in the `DocType` string of the EBML header, which is
+/// looked for in the first 64 bytes only.
 #[must_use]
 pub fn detect(data: &[u8]) -> Option<ContainerId> {
-    if data.len() < 4 || data[..4] != EBML_MAGIC {
-        return None;
-    }
-
-    // The DocType lives within the first few dozen bytes; bound the scan so a
-    // crafted file cannot make this walk the whole buffer.
-    let horizon = &data[..data.len().min(64)];
-    if horizon.windows(4).any(|w| w == b"webm") {
-        Some(ContainerId::WebM)
-    } else {
-        Some(ContainerId::Matroska)
-    }
+    sniff::detect(data).filter(|container| container.is_matroska())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EBML_MAGIC: [u8; 4] = [0x1a, 0x45, 0xdf, 0xa3];
 
     fn ebml(doctype: &[u8]) -> Vec<u8> {
         let mut out = EBML_MAGIC.to_vec();

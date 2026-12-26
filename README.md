@@ -32,8 +32,7 @@ The key priorities in order are:
 ## Format Support
 
 Rawshift targets both still image and video formats. Image decoding is the
-current focus; video support is planned but not yet implemented (see
-[Video](#video)).
+current focus; video support covers less so far (see [Video](#video)).
 
 > Features and performance are constantly improving. Most functionality is
 > implemented from scratch to meet project goals, so expect progressive
@@ -75,7 +74,7 @@ rawshift is a Cargo workspace:
 | `rawshift-image-*` format crates                     | Independently usable format leaves (`jpeg`, `png`, `dng`, `arw`, and others) behind shared `rawshift-image-core` contracts. |
 | `rawshift-image-{metadata,ifd,ljpeg}`                 | Focused support crates shared by format leaves; applications normally use them transitively.                    |
 | [`rawshift-video`](./crates/rawshift-video/README.md) | Video containers, tracks, timelines, metadata, and hardware frame decode (see [Video](#video)).                  |
-| `rawshift-video-{core,isobmff,matroska,symphonia,hwdec}` | Focused crates behind `rawshift-video`; applications normally use them transitively.                          |
+| `rawshift-video-{core,isobmff,matroska,hwdec}` | Focused crates behind `rawshift-video`; applications normally use them transitively.                          |
 | [`rawshift-core`](./crates/rawshift-core/README.md)   | Shared types — geometry, codec descriptors, the metadata model. Charter is documented on the crate.              |
 
 ## Feature Flags

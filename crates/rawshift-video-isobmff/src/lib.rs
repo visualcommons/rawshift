@@ -3,7 +3,7 @@
 //! The box layer is [`mp4_atom`] — MIT, pure Rust, no build script, so it
 //! compiles on every target in `docs/SUPPORT.md`. It performs no
 //! interpretation, so rawshift owns the parts that give a container meaning:
-//! the [sample index](index) reconstructed from the `stbl` tables, the track
+//! the sample index reconstructed from the `stbl` tables, the track
 //! model, and the demux and seek semantics.
 //!
 //! gamut's charter excludes video, so this is a direct dependency rather than
@@ -29,12 +29,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-pub mod index;
-
 mod demux;
+mod index;
 mod movie;
 mod sniff;
 
 pub use demux::IsoBmffDemuxer;
-pub use index::{Sample, SampleIndex};
 pub use sniff::{IsoBmff, detect};

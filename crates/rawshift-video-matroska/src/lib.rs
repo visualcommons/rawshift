@@ -6,22 +6,33 @@
 //! same `avcC`/`hvcC` records MP4 carries, so decoders take the same input
 //! from either container.
 //!
-//! As in `rawshift-video-isobmff`, random access points are read from the
-//! bitstream rather than from a container flag, and no symphonia type appears
-//! in the public API.
+//! Random access points are read from the bitstream, for H.264, HEVC, AV1, and
+//! VP9, because the backend drops the container's keyframe mark. No symphonia
+//! type appears in the public API.
 //!
 //! # Not covered
 //!
-//! Matroska expresses display rotation through `Video/Projection`, which the
-//! backend does not surface; tracks therefore report
-//! [`Rotation::None`](rawshift_video_core::Rotation::None). This costs nothing
-//! in practice — rotation is a phone-capture concern, and phones write MP4 or
-//! QuickTime, not Matroska.
+//! Matroska states display rotation in `Video/Projection` and colour in
+//! `Video/Colour`. The backend surfaces neither, so every track reports
+//! [`Rotation::None`](rawshift_video_core::Rotation::None) and
+//! [`CicpColor::UNSPECIFIED`](rawshift_video_core::CicpColor::UNSPECIFIED),
+//! whatever the file says. Decoded HEVC frames take their range and matrix from
+//! the bitstream where it states them.
+//!
+//! Seeking follows the backend, which differs from
+//! [`Demuxer::seek`](rawshift_video_core::Demuxer::seek) in two ways. It lands
+//! on the packet that covers the requested time, which need not be a random
+//! access point, and it fails once the end of the file has been read.
+//!
+//! The backend does not name ProRes either, so such a track is listed as a data
+//! track.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod bridge;
 mod demux;
+mod keyframe;
 mod sniff;
 
 pub use demux::MatroskaDemuxer;

@@ -1,6 +1,6 @@
 //! Signature detection for the ISOBMFF family.
 
-use rawshift_video_core::{ContainerId, ContainerSniffer};
+use rawshift_video_core::{ContainerId, ContainerSniffer, sniff};
 
 /// Marker for MP4 / M4V / QuickTime detection and demuxing.
 ///
@@ -22,27 +22,10 @@ impl ContainerSniffer for IsoBmff {
 /// Which ISOBMFF flavour `data` looks like, if any.
 ///
 /// Recognises a leading `ftyp` box, and the legacy QuickTime layout that
-/// leads with `moov`, `mdat`, `wide`, `free`, or `skip` instead — old `.mov`
-/// files have no `ftyp` at all.
+/// leads with `moov`, `mdat`, `wide`, `free`, or `skip` instead.
 #[must_use]
 pub fn detect(data: &[u8]) -> Option<ContainerId> {
-    let kind = data.get(4..8)?;
-
-    match kind {
-        b"ftyp" => {
-            // The major brand follows the box header. QuickTime's is `qt  `;
-            // every other brand in practice means MP4.
-            let brand = data.get(8..12);
-            if brand == Some(b"qt  ") {
-                Some(ContainerId::Mov)
-            } else {
-                Some(ContainerId::Mp4)
-            }
-        }
-        // No ftyp: legacy QuickTime.
-        b"moov" | b"mdat" | b"wide" | b"skip" | b"free" => Some(ContainerId::Mov),
-        _ => None,
-    }
+    sniff::detect(data).filter(|container| container.is_isobmff())
 }
 
 #[cfg(test)]

@@ -54,26 +54,22 @@ impl<R: Read + Seek + Send> IsoBmffDemuxer<R> {
         self.tracks.iter().position(|t| t.id() == id)
     }
 
-    /// The track whose next unread sample decodes earliest.
+    /// The track whose next unread sample comes first in the file.
     ///
-    /// Packets are delivered in the file's own interleaving so that a caller
-    /// reading every track streams the file in one forward pass. Ordering by
-    /// decode timestamp reproduces that interleaving from the per-track
-    /// indices.
+    /// Following file offsets gives back the interleaving the file was written
+    /// with, so a caller reading every track streams the file in one forward
+    /// pass. Timestamps cannot be compared directly here: each track counts in
+    /// its own timescale.
     fn next_slot(&self) -> Option<usize> {
         self.cursors
             .iter()
+            .zip(&self.indices)
             .enumerate()
-            .filter_map(|(slot, &cursor)| {
-                self.indices[slot]
-                    .samples()
-                    .get(cursor)
-                    .map(|sample| (slot, sample.dts, sample.offset))
+            .filter_map(|(slot, (&cursor, index))| {
+                Some((slot, index.samples().get(cursor)?.offset))
             })
-            // Ties break on file offset, which keeps the order stable and
-            // matches how the samples are actually laid out.
-            .min_by_key(|&(_, dts, offset)| (dts, offset))
-            .map(|(slot, _, _)| slot)
+            .min_by_key(|&(_, offset)| offset)
+            .map(|(slot, _)| slot)
     }
 
     /// Read one sample's bytes.
@@ -108,15 +104,13 @@ impl<R: Read + Seek + Send> Demuxer for IsoBmffDemuxer<R> {
         let data = self.read_sample(sample.offset, sample.size)?;
         let track = self.tracks[slot].id();
 
-        // The container's sync table is advisory; for the codecs rawshift
-        // decodes, the bitstream is authoritative and disagrees often enough
-        // to matter. Fall back to the table for anything else.
-        let is_keyframe = match self.tracks[slot].as_video() {
-            Some(video) if !video.codec_config.is_empty() => {
-                nal::is_random_access_point(video.codec, &video.codec_config, &data)
-            }
-            _ => sample.is_sync,
-        };
+        // The container's sync table is advisory; for H.264 and HEVC the
+        // bitstream is authoritative and disagrees often enough to matter.
+        // Every other codec takes the table's answer.
+        let is_keyframe = self.tracks[slot]
+            .as_video()
+            .and_then(|video| nal::is_random_access_point(video.codec, &video.codec_config, &data))
+            .unwrap_or(sample.is_sync);
 
         let mut packet = Packet::new(track, data);
         packet.pts = Some(sample.pts);
@@ -166,7 +160,20 @@ impl<R: Read + Seek + Send> Demuxer for IsoBmffDemuxer<R> {
             ));
         };
 
+        let landed = index.samples()[landing].pts;
+
+        // The other tracks go to the same moment, or the packets that follow
+        // would be everything they hold from the start of the file. Each one
+        // starts where it can be decoded from, so at or before that moment.
+        let ticks = |slot: usize| i128::from(self.tracks[slot].time_base().denominator);
+        for other in 0..self.tracks.len() {
+            let there = (i128::from(landed) * ticks(other)).div_euclid(ticks(slot));
+            let there = i64::try_from(there).unwrap_or(landed);
+            self.cursors[other] = self.indices[other]
+                .sync_sample_at_or_before(there)
+                .unwrap_or(0);
+        }
         self.cursors[slot] = landing;
-        Ok(index.samples()[landing].pts)
+        Ok(landed)
     }
 }

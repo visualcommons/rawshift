@@ -42,7 +42,11 @@ pub trait VideoDecoder: Send {
     /// # Errors
     ///
     /// [`VideoError::Decode`] when the access unit is malformed or the backend
-    /// fails.
+    /// fails, and [`VideoError::HwDecoderUnavailable`] when it is intact but
+    /// needs something the backend does not do. Today that includes every
+    /// packet that refers to other pictures. The decoder stays usable after
+    /// the second one, so a caller that wants only keyframes can skip the
+    /// packet and go on.
     fn send_packet(&mut self, packet: &Packet) -> VideoResult<()>;
 
     /// Take the next frame in display order, or `None` when none is ready.
@@ -225,9 +229,8 @@ impl std::fmt::Debug for DecoderRegistry {
 mod tests {
     use super::*;
     use crate::track::{CicpColor, CodecConfig, Rotation};
-    use gamut_color::ChromaSubsampling;
+    use rawshift_core::Dimensions;
     use rawshift_core::metadata::URational;
-    use rawshift_core::{BitDepth, Dimensions};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn track(codec: VideoCodecId) -> VideoTrack {
@@ -236,8 +239,8 @@ mod tests {
             codec,
             dimensions: Dimensions::new(1920, 1080).ok(),
             color: CicpColor::UNSPECIFIED,
-            bit_depth: BitDepth::Eight,
-            chroma: ChromaSubsampling::Cs420,
+            bit_depth: None,
+            chroma: None,
             frame_rate: None,
             time_base: URational::new(1, 1000),
             duration: None,

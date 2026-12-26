@@ -1,6 +1,6 @@
-//! Print what the ISOBMFF demuxer sees in a file.
+//! Print what the Matroska demuxer sees in a file.
 //!
-//! `cargo run -p rawshift-video-isobmff --example probe -- FILE`
+//! `cargo run -p rawshift-video-matroska --example probe_matroska -- FILE`
 
 use std::fs::File;
 
@@ -8,7 +8,9 @@ use rawshift_video_core::{Demuxer, Track};
 use rawshift_video_matroska::MatroskaDemuxer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args().nth(1).ok_or("usage: probe FILE")?;
+    let path = std::env::args()
+        .nth(1)
+        .ok_or("usage: probe_matroska FILE")?;
     let mut demuxer = MatroskaDemuxer::open(
         File::open(&path)?,
         rawshift_video_matroska::detect(

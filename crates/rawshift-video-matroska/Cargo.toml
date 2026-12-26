@@ -15,7 +15,6 @@ readme = "README.md"
 [dependencies]
 rawshift-core = { workspace = true }
 rawshift-video-core = { workspace = true }
-rawshift-video-symphonia = { workspace = true }
 symphonia-core = { workspace = true }
 symphonia-format-mkv = { workspace = true }
 

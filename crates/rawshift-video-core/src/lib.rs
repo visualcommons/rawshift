@@ -46,6 +46,7 @@ pub mod id;
 pub mod metadata;
 pub mod nal;
 pub mod packet;
+pub mod sniff;
 pub mod track;
 
 pub use decode::{DecoderRegistry, VideoDecoder, VideoDecoderFactory, VideoEncoder};

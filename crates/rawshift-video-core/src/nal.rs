@@ -110,33 +110,33 @@ impl<'a> Iterator for NalUnits<'a> {
 ///
 /// Read from the bitstream rather than from the container's sync-sample table,
 /// because the bitstream is authoritative and container indices are a
-/// well-known source of wrong keyframe flags. The chosen demux backend also
-/// exposes no sync-sample flag at all, so this is the only source available.
+/// well-known source of wrong keyframe flags.
 ///
-/// Returns `false` for codecs whose NAL framing this module does not model,
-/// and for a malformed or empty access unit.
+/// `None` when this function cannot tell: the codec has no NAL framing (AV1,
+/// VP9, ProRes), or `config` states no legal prefix width. A demuxer then uses
+/// what its container says. `Some(false)` for a malformed or empty access unit.
 #[must_use]
 pub fn is_random_access_point(
     codec: VideoCodecId,
     config: &CodecConfig,
     access_unit: &[u8],
-) -> bool {
-    let Some(length_size) = NalLengthSize::from_config(codec, config) else {
-        return false;
-    };
+) -> Option<bool> {
+    let length_size = NalLengthSize::from_config(codec, config)?;
 
-    split_length_prefixed(access_unit, length_size).any(|nal| match codec {
-        // H.264 (ITU-T H.264 Table 7-1): the type is the low 5 bits of the
-        // one-byte header, and type 5 is an IDR slice.
-        VideoCodecId::H264 => nal.first().is_some_and(|h| h & 0x1f == 5),
-        // HEVC (ITU-T H.265 Table 7-1): the type is bits 1..6 of the
-        // two-byte header. Types 16..=23 are the IRAP range — BLA, IDR and
-        // CRA — every one of which is a random access point.
-        VideoCodecId::Hevc => nal
-            .first()
-            .is_some_and(|h| matches!((h >> 1) & 0x3f, 16..=23)),
-        _ => false,
-    })
+    Some(split_length_prefixed(access_unit, length_size).any(|nal| {
+        match codec {
+            // H.264 (ITU-T H.264 Table 7-1): the type is the low 5 bits of the
+            // one-byte header, and type 5 is an IDR slice.
+            VideoCodecId::H264 => nal.first().is_some_and(|h| h & 0x1f == 5),
+            // HEVC (ITU-T H.265 Table 7-1): the type is bits 1..6 of the
+            // two-byte header. Types 16..=23 are the IRAP range — BLA, IDR and
+            // CRA — every one of which is a random access point.
+            VideoCodecId::Hevc => nal
+                .first()
+                .is_some_and(|h| matches!((h >> 1) & 0x3f, 16..=23)),
+            _ => false,
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -293,18 +293,22 @@ mod tests {
     fn h264_idr_slices_are_random_access_points() {
         // NAL type 5 = IDR.
         let idr = framed(&[&[0x65, 0x88]]);
-        assert!(is_random_access_point(VideoCodecId::H264, &avcc(), &idr));
+        let is_rap = |au: &[u8]| is_random_access_point(VideoCodecId::H264, &avcc(), au);
+        assert_eq!(is_rap(&idr), Some(true));
 
         // NAL type 1 = a non-IDR slice.
         let inter = framed(&[&[0x41, 0x9a]]);
-        assert!(!is_random_access_point(VideoCodecId::H264, &avcc(), &inter));
+        assert_eq!(is_rap(&inter), Some(false));
     }
 
     #[test]
     fn h264_parameter_sets_before_the_idr_do_not_hide_it() {
         // Real keyframe access units lead with SPS (7) and PPS (8).
         let au = framed(&[&[0x67, 0x64], &[0x68, 0xee], &[0x65, 0x88]]);
-        assert!(is_random_access_point(VideoCodecId::H264, &avcc(), &au));
+        assert_eq!(
+            is_random_access_point(VideoCodecId::H264, &avcc(), &au),
+            Some(true)
+        );
     }
 
     #[test]
@@ -312,8 +316,9 @@ mod tests {
         // Types 16..=23 are the IRAP range; check the edges and the middle.
         for nal_type in [16u8, 19, 20, 21, 23] {
             let au = framed(&[&[nal_type << 1, 0x01]]);
-            assert!(
+            assert_eq!(
                 is_random_access_point(VideoCodecId::Hevc, &hvcc(), &au),
+                Some(true),
                 "type {nal_type} should be IRAP"
             );
         }
@@ -325,26 +330,36 @@ mod tests {
         // reserved or non-VCL.
         for nal_type in [0u8, 1, 15, 24, 32] {
             let au = framed(&[&[nal_type << 1, 0x01]]);
-            assert!(
-                !is_random_access_point(VideoCodecId::Hevc, &hvcc(), &au),
+            assert_eq!(
+                is_random_access_point(VideoCodecId::Hevc, &hvcc(), &au),
+                Some(false),
                 "type {nal_type} should not be IRAP"
             );
         }
     }
 
     #[test]
-    fn a_codec_without_framing_is_never_a_random_access_point() {
+    fn without_framing_the_answer_is_unknown_rather_than_no() {
+        // A demuxer falls back to its container on None, so "no" here would
+        // hide every keyframe of an AV1, VP9, or ProRes track.
         let au = framed(&[&[0x65, 0x88]]);
-        assert!(!is_random_access_point(VideoCodecId::ProRes, &avcc(), &au));
+        for codec in [VideoCodecId::Av1, VideoCodecId::Vp9, VideoCodecId::ProRes] {
+            assert_eq!(is_random_access_point(codec, &avcc(), &au), None);
+        }
+        // Nor can an H.264 track without a usable record be read.
+        assert_eq!(
+            is_random_access_point(VideoCodecId::H264, &CodecConfig::default(), &au),
+            None
+        );
     }
 
     #[test]
     fn a_malformed_access_unit_is_not_a_random_access_point() {
-        assert!(!is_random_access_point(VideoCodecId::H264, &avcc(), &[]));
-        assert!(!is_random_access_point(
-            VideoCodecId::H264,
-            &avcc(),
-            &[0x00, 0x00]
-        ));
+        for au in [&[][..], &[0x00, 0x00]] {
+            assert_eq!(
+                is_random_access_point(VideoCodecId::H264, &avcc(), au),
+                Some(false)
+            );
+        }
     }
 }

@@ -13,7 +13,7 @@
 #   rawshift-core -> rawshift-hwdec
 #     -> rawshift-image-core -> the image format crates
 #        (rawshift-image-{ifd,ljpeg,metadata,arw,…}) -> rawshift-image
-#     -> rawshift-video-core -> rawshift-video-{symphonia,isobmff,matroska,hwdec}
+#     -> rawshift-video-core -> rawshift-video-{isobmff,matroska,hwdec}
 #        -> rawshift-video
 #     -> rawshift
 
@@ -26,7 +26,7 @@ release_always = false
 pr_branch_prefix = "release-plz-"
 # Don't build each crate again while publishing it. CI's `package` job
 # (`mise run check:publish`) builds every crate from its package, on master and on
-# the release PR, and all 31 publishes share one trusted-publishing token that
+# the release PR, and all 30 publishes share one trusted-publishing token that
 # crates.io expires after 30 minutes.
 publish_no_verify = true
 # The lockstep defaults, applied to *every* member so a newly added crate is
@@ -71,7 +71,6 @@ changelog_include = [
     "rawshift-video-hwdec",
     "rawshift-video-isobmff",
     "rawshift-video-matroska",
-    "rawshift-video-symphonia",
 ]
 changelog_update = true
 git_tag_enable = true
