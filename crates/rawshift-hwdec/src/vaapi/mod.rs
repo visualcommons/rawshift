@@ -306,26 +306,19 @@ impl HwStillDecoder for VaapiStillDecoder {
 
 /// The VA profile, surface format, and fourcc that decode `sps`.
 fn hevc_surface(sps: &hevc::Sps) -> bits::PResult<(sys::VAProfile, u32, u32)> {
-    if sps.chroma_format_idc > 1 {
-        return Err(bits::OutOfScope(
-            "HEVC 4:2:2/4:4:4 chroma is outside the still-picture scope (Main/Main10)",
-        ));
-    }
-    match sps.bit_depth_luma.max(sps.bit_depth_chroma) {
-        8 => Ok((
+    sps.require_main10()?;
+    Ok(match sps.bit_depth_luma.max(sps.bit_depth_chroma) {
+        8 => (
             sys::VA_PROFILE_HEVC_MAIN,
             sys::VA_RT_FORMAT_YUV420,
             sys::VA_FOURCC_NV12,
-        )),
-        9 | 10 => Ok((
+        ),
+        _ => (
             sys::VA_PROFILE_HEVC_MAIN10,
             sys::VA_RT_FORMAT_YUV420_10,
             sys::VA_FOURCC_P010,
-        )),
-        _ => Err(bits::OutOfScope(
-            "HEVC bit depth above 10 is outside the Main/Main10 scope",
-        )),
-    }
+        ),
+    })
 }
 
 impl VaapiStillDecoder {

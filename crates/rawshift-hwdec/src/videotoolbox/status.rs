@@ -9,6 +9,7 @@
 //! locally is a readability convenience, not a redefinition of the ABI.
 
 pub(super) use crate::bitstream::decode_err;
+use crate::bitstream::unavailable;
 use crate::{HwCodec, HwDecodeError};
 
 /// `MacTypes.h` `OSStatus` — the return type of every VideoToolbox and
@@ -211,16 +212,23 @@ pub(super) fn describe(status: OSStatus) -> String {
 /// backend's `format!("vaCreateConfig: {}", ...)` convention.
 pub(super) fn map_status(codec: HwCodec, operation: &str, status: OSStatus) -> HwDecodeError {
     if UNAVAILABLE.contains(&status) {
-        HwDecodeError::Unavailable {
-            codec,
-            reason: format!("{operation}: {}", describe(status)),
-        }
+        unavailable(codec, format!("{operation}: {}", describe(status)))
     } else {
-        HwDecodeError::Decode {
-            codec,
-            message: format!("{operation}: {}", describe(status)),
-        }
+        decode_err(codec, format!("{operation}: {}", describe(status)))
     }
+}
+
+/// Map a failed `VTDecompressionSessionCreate`, whatever its status.
+///
+/// A decoder that opens no session has not taken the stream, so this is always
+/// [`HwDecodeError::Unavailable`]: a caller with a software decoder uses it.
+/// Apple reports an unsupported picture size as `kVTVideoDecoderMalfunctionErr`,
+/// which [`map_status`] would read as a failed decode.
+pub(super) fn session_err(codec: HwCodec, status: OSStatus) -> HwDecodeError {
+    unavailable(
+        codec,
+        format!("VTDecompressionSessionCreate: {}", describe(status)),
+    )
 }
 
 #[cfg(test)]
@@ -257,6 +265,18 @@ mod tests {
                 matches!(err, HwDecodeError::Decode { .. }),
                 "{status} must be Decode, got {err:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_session_that_does_not_open_is_unavailable() {
+        for status in [
+            K_VT_VIDEO_DECODER_MALFUNCTION_ERR,
+            K_VT_PARAMETER_ERR,
+            -99_999,
+        ] {
+            let err = session_err(HwCodec::Av1, status);
+            assert!(matches!(err, HwDecodeError::Unavailable { .. }), "{err}");
         }
     }
 

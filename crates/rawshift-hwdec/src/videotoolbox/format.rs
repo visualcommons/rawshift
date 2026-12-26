@@ -9,7 +9,9 @@
 //!
 //! - VideoToolbox parses the SPS itself, so the coded dimensions never have to
 //!   come from [`StillDecodeRequest::width`]/`height` — which the HEIC adapter
-//!   passes as `0` precisely because `hvcC` carries no picture size.
+//!   passes as `0` precisely because `hvcC` carries no picture size. The SPS is
+//!   read here only for its picture format, to hold it to the request's limits
+//!   and to Main / Main 10 before a session exists.
 //! - `nal_unit_header_length` *is* the "length-prefixed samples, no Annex-B
 //!   conversion" contract: the payload is handed to the decoder byte for byte.
 //!
@@ -33,8 +35,8 @@ use objc2_core_media::{
 };
 
 use super::status::{NO_ERR, decode_err, map_status};
-use crate::bitstream::{av1, header_err, hevc};
-use crate::{HwCodec, HwDecodeError, StillDecodeRequest};
+use crate::bitstream::{av1, check_limits, header_err, hevc, unavailable};
+use crate::{DecodeLimits, HwCodec, HwDecodeError, StillDecodeRequest};
 
 /// The NAL unit types `CMVideoFormatDescriptionCreateFromHEVCParameterSets`
 /// accepts: VPS (32), SPS (33), PPS (34), prefix SEI (39), suffix SEI (40).
@@ -69,6 +71,22 @@ fn adopt(
     Ok(unsafe { CFRetained::from_raw(ptr) })
 }
 
+/// Refuses an HEVC picture outside Main / Main 10 or past the caller's limits.
+///
+/// The destination attributes offer 4:2:0 surfaces of up to 10 bits only, so
+/// VideoToolbox would silently convert a picture outside that scope.
+fn check_sps(nal: &[u8], limits: &DecodeLimits) -> Result<(), HwDecodeError> {
+    let codec = HwCodec::Hevc;
+    let sps = hevc::parse_sps_picture_format(nal).map_err(|e| header_err(codec, e))?;
+    sps.require_main10().map_err(|e| header_err(codec, e))?;
+    check_limits(
+        codec,
+        limits,
+        sps.pic_width_in_luma_samples,
+        sps.pic_height_in_luma_samples,
+    )
+}
+
 /// Build the format description for an HEVC still from its `hvcC` record.
 pub(super) fn hevc_format_description(
     hvcc_bytes: &[u8],
@@ -88,19 +106,30 @@ pub(super) fn hevc_format_description(
         }
         match nal_type {
             32 => has_vps = true,
-            33 => has_sps = true,
+            33 => {
+                check_sps(nal, &request.limits)?;
+                has_sps = true;
+            }
             34 => has_pps = true,
             _ => {}
         }
         sets.push(nal.as_slice());
     }
 
+    // The payload can carry an SPS of its own, which must not get a larger
+    // picture past the limits than the record declares.
+    let payload_nals =
+        hevc::split_length_prefixed(request.payload, hvcc.nal_length_size).map_err(to_err)?;
+    for nal in &payload_nals {
+        if hevc::nal_type(nal).map_err(to_err)? == hevc::NAL_SPS {
+            check_sps(nal, &request.limits)?;
+        }
+    }
+
     // Some encoders leave one or more parameter sets out of the hvcC arrays
     // and send them in band instead; the VAAPI backend accepts either source,
     // so this one does too.
     if !(has_vps && has_sps && has_pps) {
-        let payload_nals =
-            hevc::split_length_prefixed(request.payload, hvcc.nal_length_size).map_err(to_err)?;
         for nal in payload_nals {
             let nal_type = hevc::nal_type(nal).map_err(to_err)?;
             let wanted = match nal_type {
@@ -207,32 +236,41 @@ fn sequence_header_obu(payload: &[u8]) -> Vec<u8> {
 /// are empty it fails `VTDecompressionSessionCreate` outright with
 /// `kVTVideoDecoderMalfunctionErr`, at every picture size. So when the sample
 /// is carrying it, the record is rebuilt with it (see [`av1_format_description`]).
+///
+/// Every sequence header in either place is held to `limits`, so the sample
+/// cannot get a larger picture past them than the record declares. A frame may
+/// not exceed the maximum size of its sequence header (AV1 §6.8.4).
 fn av1_sequence_header(
     config_obus: &[u8],
     payload: &[u8],
+    limits: &DecodeLimits,
 ) -> Result<(av1::SequenceHeader, Option<Vec<u8>>), HwDecodeError> {
     let codec = HwCodec::Av1;
     let to_err = |e| header_err(codec, e);
     // `parse_sequence_header` takes an OBU *payload*, so the stream has to be
     // split first — handing it the raw stream would parse the OBU header bytes
     // as sequence-header fields and yield nonsense dimensions.
+    let mut found = None;
     for (source, from_config) in [(config_obus, true), (payload, false)] {
-        if source.is_empty() {
-            continue;
+        for obu in av1::split_obus(source).map_err(to_err)? {
+            if obu.obu_type != OBU_SEQUENCE_HEADER {
+                continue;
+            }
+            let seq = av1::parse_sequence_header(obu.payload).map_err(to_err)?;
+            check_limits(codec, limits, seq.max_frame_width, seq.max_frame_height)?;
+            if found.is_none() {
+                let rebuilt = (!from_config).then(|| sequence_header_obu(obu.payload));
+                found = Some((seq, rebuilt));
+            }
         }
-        let obus = av1::split_obus(source).map_err(to_err)?;
-        let Some(obu) = obus.iter().find(|obu| obu.obu_type == OBU_SEQUENCE_HEADER) else {
-            continue;
-        };
-        let seq = av1::parse_sequence_header(obu.payload).map_err(to_err)?;
-        let rebuilt = (!from_config).then(|| sequence_header_obu(obu.payload));
-        return Ok((seq, rebuilt));
     }
-    Err(decode_err(
-        codec,
-        "AV1 stream carries no sequence header in either the av1C record or \
-         the sample; VideoToolbox cannot be configured without one",
-    ))
+    found.ok_or_else(|| {
+        decode_err(
+            codec,
+            "AV1 stream carries no sequence header in either the av1C record or \
+             the sample; VideoToolbox cannot be configured without one",
+        )
+    })
 }
 
 /// Build the format description for an AV1 still from its `av1C` record.
@@ -244,7 +282,7 @@ pub(super) fn av1_format_description(
     let to_err = |e| header_err(codec, e);
     let av1c = av1::parse_av1c(av1c_bytes).map_err(to_err)?;
     if av1c.seq_profile != 0 {
-        return Err(decode_err(
+        return Err(unavailable(
             codec,
             format!(
                 "AV1 profile {} is outside the still-picture scope \
@@ -254,7 +292,7 @@ pub(super) fn av1_format_description(
         ));
     }
 
-    let (seq, rebuilt) = av1_sequence_header(av1c.config_obus, request.payload)?;
+    let (seq, rebuilt) = av1_sequence_header(av1c.config_obus, request.payload, &request.limits)?;
 
     // The sequence header is authoritative for the coded size — and it is what
     // VideoToolbox itself parses. The container's advisory `ispe` size is only
@@ -324,7 +362,7 @@ pub(super) fn av1_format_description(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChromaSubsampling, CodecConfig, DecodeLimits};
+    use crate::{ChromaSubsampling, CodecConfig};
 
     fn request<'a>(config: CodecConfig<'a>, payload: &'a [u8]) -> StillDecodeRequest<'a> {
         StillDecodeRequest {
@@ -379,6 +417,7 @@ mod tests {
         let av1c = [0x81u8, 0x20, 0x0c, 0x00];
         let err = av1_format_description(&av1c, &request(CodecConfig::Av1c(&av1c), &[]))
             .expect_err("profile 1 must be rejected");
+        assert!(matches!(err, HwDecodeError::Unavailable { .. }), "{err}");
         assert!(
             err.to_string().contains("profile 1"),
             "message must name the profile: {err}"
@@ -394,6 +433,53 @@ mod tests {
             err.to_string().contains("no sequence header"),
             "message must say what is missing: {err}"
         );
+    }
+
+    /// Main 4:2:0 8-bit 64x64, from x265.
+    const SPS_64X64: &[u8] = &[
+        0x42, 0x01, 0x01, 0x03, 0x70, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0xea, 0x49, 0x29, 0xae, 0x6e, 0x02, 0x1a,
+        0x0c, 0x08, 0x00, 0x00, 0x03, 0x00, 0xc8, 0x00, 0x00, 0x03, 0x00, 0x08, 0x40,
+    ];
+    /// The sequence header OBU of a 64x64 libaom still.
+    const SEQUENCE_HEADER_64X64: &[u8] = &[0x0a, 0x06, 0x18, 0x15, 0x7f, 0xfd, 0xb0, 0x08];
+
+    #[test]
+    fn hevc_pictures_past_the_limits_are_refused_wherever_the_sps_is() {
+        let in_record = hvcc_with(&[(33, SPS_64X64)]);
+        let empty = hvcc_with(&[]);
+        let mut in_band = (SPS_64X64.len() as u32).to_be_bytes().to_vec();
+        in_band.extend_from_slice(SPS_64X64);
+        for (hvcc, payload) in [(&in_record, &[][..]), (&empty, &in_band[..])] {
+            let describe = |max_pixels| {
+                let mut request = request(CodecConfig::Hvcc(hvcc), payload);
+                request.limits = DecodeLimits::new().with_max_pixels(max_pixels);
+                hevc_format_description(hvcc, &request).unwrap_err()
+            };
+            let err = describe(64 * 64 - 1);
+            assert!(matches!(err, HwDecodeError::LimitExceeded { .. }), "{err}");
+            // At the limit it gets as far as the missing VPS and PPS.
+            let err = describe(64 * 64);
+            assert!(matches!(err, HwDecodeError::Decode { .. }), "{err}");
+        }
+    }
+
+    #[test]
+    fn av1_pictures_past_the_limits_are_refused_wherever_the_header_is() {
+        for (config_obus, payload) in [
+            (SEQUENCE_HEADER_64X64, &[][..]),
+            (&[][..], SEQUENCE_HEADER_64X64),
+        ] {
+            let limits = DecodeLimits::new();
+            let (seq, rebuilt) =
+                av1_sequence_header(config_obus, payload, &limits.with_max_width(64)).unwrap();
+            assert_eq!((seq.max_frame_width, seq.max_frame_height), (64, 64));
+            assert_eq!(rebuilt.is_some(), config_obus.is_empty());
+
+            let err =
+                av1_sequence_header(config_obus, payload, &limits.with_max_width(63)).unwrap_err();
+            assert!(matches!(err, HwDecodeError::LimitExceeded { .. }), "{err}");
+        }
     }
 
     #[test]

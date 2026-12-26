@@ -60,9 +60,11 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 
 **Not verified**
 
-- HEIC pixel decode and every hardware decoder (VAAPI): no GPU was available. The
-  containers, metadata, and the code around the decoders are tested.
-  VideoToolbox and MediaCodec have no implementation yet.
+- HEIC pixel decode on Linux and the VAAPI decoder: no GPU was available. The
+  containers, metadata, and the code around the decoders are tested. MediaCodec has no
+  implementation yet.
+- The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
+  on an M3 Pro; the size limits and error kinds added since were not run on a Mac.
 - CR2, CR3, CRW, NEF, and RAF: tested on synthetic files only
   ([#88](https://github.com/visualcommons/rawshift/issues/88)).
 - C2PA stores written by a real signer.
@@ -425,7 +427,10 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   without that requirement, because Apple's HEVC block refuses pictures below
   roughly 64x64 and HEIF thumbnails are routinely 32x32. HEIC and AVIF pixel
   decode in `rawshift-image` work end-to-end on Apple hardware through this
-  backend. Bindings are the `objc2-*` framework crates
+  backend. A picture outside that scope, or one VideoToolbox opens no session
+  for, is `HwDecodeError::Unavailable`, so AVIF falls back to software; one past
+  the request's `DecodeLimits` is `HwDecodeError::LimitExceeded`. Bindings are
+  the `objc2-*` framework crates
   (`default-features = false`); the rationale for generated bindings here and
   a hand-written `sys.rs` for VAAPI is recorded in the crate README.
 - *(hwdec)* VAAPI hardware decode backend (linux-gnu): HEVC Main/Main10 and
