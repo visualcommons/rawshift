@@ -22,13 +22,11 @@ impl IccProfile {
     }
 
     /// Create an ICC profile from raw bytes.
-    #[allow(dead_code)]
     pub fn from_bytes(data: Vec<u8>) -> Self {
         Self { data }
     }
 
     /// Get the ICC profile bytes.
-    #[allow(dead_code)]
     pub fn as_bytes(&self) -> &[u8] {
         &self.data
     }
@@ -37,7 +35,6 @@ impl IccProfile {
     ///
     /// Validates by parsing the profile with `gamut-icc` (header, tag table,
     /// and every tag's element data).
-    #[allow(dead_code)]
     pub fn is_valid(&self) -> bool {
         gamut_icc::IccProfile::parse(&self.data).is_ok()
     }

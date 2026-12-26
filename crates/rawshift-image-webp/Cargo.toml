@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "WebP decoding and encoding for rawshift"
+readme = "README.md"
 
 [dependencies]
 rawshift-image-core = { workspace = true }

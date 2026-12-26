@@ -12,12 +12,7 @@
 //!   deliberately stay rawshift-side as data over the gamut-ifd engine.
 //! - Value coercions and metadata extractors mirroring the legacy
 //!   `tiff::metadata_helper` results exactly.
-
-// Which subset of this module (tag constants, tree walking, metadata
-// extractors) is live depends on the enabled format-feature combination
-// (e.g. a `cr3`-only build uses just the lazy-reader helpers), so dead-code
-// analysis is allowed to miss per-combination.
-#![allow(dead_code)]
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};

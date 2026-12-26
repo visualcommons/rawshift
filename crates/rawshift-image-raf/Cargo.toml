@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Fujifilm RAF decoding for rawshift"
+readme = "README.md"
 
 [dependencies]
 rawshift-image-core = { workspace = true, features = ["raf-decode"] }
