@@ -38,13 +38,14 @@ omits `Av1` while HEVC keeps working.
 
 Two behaviours are worth knowing about:
 
-- **Hardware first, with a narrow fallback.** Sessions are created on macOS
-  with `RequireHardwareAcceleratedVideoDecoder`, so the decode does not
-  silently drop to VideoToolbox's software decoder. Apple's hardware HEVC
-  block, however, refuses pictures below roughly 64x64 — and HEIF thumbnails
-  are routinely 32x32 — so a failed hardware-pinned create is retried once
-  without the requirement. Availability is still gated on the hardware probe,
-  so this only widens the accepted picture *sizes*, never the codec list.
+- **Hardware first, not hardware only.** Sessions are first created on macOS
+  with `RequireHardwareAcceleratedVideoDecoder`. Apple's hardware HEVC block
+  refuses pictures below roughly 64x64, and HEIF thumbnails are routinely
+  32x32, so a failed create is retried once without the requirement, and
+  VideoToolbox may then decode in software. The retry follows any failure, busy
+  hardware included, and the caller is not told which decoder ran.
+  Availability is still gated on the hardware probe, so the retry never adds a
+  codec.
 - **An explicit destination pixel format is requested.** Left to itself, a
   10-bit decode natively emits `'p420'`, which appears in no public CoreVideo
   header and whose plane contents do not match the documented `x420` samples

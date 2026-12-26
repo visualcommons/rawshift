@@ -7,13 +7,16 @@
 //! device node to find: availability is a pure capability question, answered
 //! once per process by [`VTIsHardwareDecodeSupported`] for each codec.
 //!
-//! **Hardware only.** On macOS the session is created with
-//! `kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder`, so a
-//! machine without a decode block for the codec fails session creation instead
-//! of silently falling back to VideoToolbox's *software* decoder — which would
-//! make a crate called `rawshift-hwdec` quietly lie about what it did. That
-//! key is macOS-only (see the `decoder_specification` docs); on iOS every
-//! VideoToolbox decoder is hardware anyway.
+//! **Hardware first, not hardware only.** A codec without a decode block on
+//! this machine is never offered, because the probe gates it. For an offered
+//! codec, macOS first creates the session with
+//! `kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder`. If
+//! that fails for any reason, creation is retried once without the
+//! requirement, and VideoToolbox may then use its *software* decoder. Pictures
+//! too small for the hardware block are the usual case, but busy hardware
+//! takes the same path. The caller is not told which decoder ran. The key is
+//! macOS-only (see the `decoder_specification` docs); iOS makes one attempt
+//! with no requirement.
 //!
 //! ## Codec scope
 //!
@@ -156,19 +159,17 @@ fn probe() -> Caps {
 
 /// The decoder specification handed to `VTDecompressionSessionCreate`.
 ///
-/// On macOS this pins the session to a hardware decoder: Apple documents
+/// On macOS this pins the first attempt to a hardware decoder: Apple documents
 /// `RequireHardwareAcceleratedVideoDecoder` as making session creation *fail*
-/// when hardware acceleration is not possible, which is what this crate wants
-/// — a clean [`HwDecodeError::Unavailable`] instead of a silent software
-/// decode. Because [`probe`] already gates on `VTIsHardwareDecodeSupported`,
-/// it should never fire spuriously.
+/// when hardware acceleration is not possible. `session_for` then retries once
+/// without this specification, so the failure alone does not reach the caller.
 ///
 /// On iOS it returns `None`, and that is **not** cosmetic: the
 /// `kVTVideoDecoderSpecification_*` symbols are annotated `ios(17.0)` and the
 /// binding is a plain non-weak `extern` static, so merely referencing one in a
 /// build targeting iOS 14–16 would be a dyld "symbol not found" *launch*
-/// failure for the whole app. iOS has no software VideoToolbox decoder to
-/// guard against in any case.
+/// failure for the whole app. Session creation on iOS therefore carries no
+/// hardware requirement.
 #[cfg(target_os = "macos")]
 fn decoder_specification() -> Option<
     CFRetained<
@@ -270,10 +271,11 @@ unsafe extern "C-unwind" fn output_callback(
 /// A live decompression session and the format description it was created
 /// from.
 struct Session {
-    /// The configuration record bytes this session was built for. Grid HEICs
-    /// decode hundreds of tiles that share one `hvcC`, so a byte compare here
-    /// skips both session *and* format-description construction.
-    config: Vec<u8>,
+    /// The description of the last picture this session took. It is rebuilt for
+    /// every picture, and comparing it is what lets the hundreds of tiles in a
+    /// grid HEIC share one session. The raw `hvcC`/`av1C` record cannot stand in
+    /// for it: parameter sets and sequence headers may sit in the payload, so
+    /// pictures of different sizes can carry identical records.
     format: CFRetained<CMFormatDescription>,
     session: CFRetained<VTDecompressionSession>,
 }
@@ -325,15 +327,14 @@ impl VideoToolboxStillDecoder {
     /// can accept the picture.
     fn session_for(
         &mut self,
-        config_bytes: &[u8],
         format: CFRetained<CMFormatDescription>,
     ) -> Result<&Session, HwDecodeError> {
         let reusable = match self.session.as_ref() {
-            // Same configuration record: the fast path a grid HEIC or an AVIF
-            // batch takes on every tile after the first.
-            Some(existing) if existing.config == config_bytes => true,
-            // Different record, but some decoders accommodate minor format
-            // changes without a new session.
+            // Same format (`CFEqual`, so by value): the path a grid HEIC or an
+            // AVIF batch takes on every tile after the first.
+            Some(existing) if existing.format == format => true,
+            // Different format, but some decoders accommodate minor changes
+            // without a new session.
             Some(existing) => {
                 // SAFETY: `existing.session` is a live session created by this
                 // decoder and `format` a live description; the call only
@@ -345,7 +346,6 @@ impl VideoToolboxStillDecoder {
 
         if reusable {
             let existing = self.session.as_mut().expect("checked above");
-            existing.config = config_bytes.to_vec();
             existing.format = format;
             return Ok(self.session.as_ref().expect("just set"));
         }
@@ -397,12 +397,12 @@ impl VideoToolboxStillDecoder {
         // A failed hardware-pinned create is therefore retried once without
         // the requirement.
         //
-        // This never manufactures support for a codec the machine cannot
-        // decode: availability is still gated on `VTIsHardwareDecodeSupported`,
-        // so the retry only widens the picture *sizes* an already-available
-        // codec accepts. If it fails too, the original hardware status is what
-        // gets reported, because that is the one that describes the real
-        // problem.
+        // The retry is general: it follows any failure, not only a small
+        // picture, so busy hardware can also end in a software decode. It never
+        // adds a codec, because availability is still gated on
+        // `VTIsHardwareDecodeSupported`. If it fails too, the original hardware
+        // status is what gets reported, because that is the one that describes
+        // the real problem.
         if status != NO_ERR && specification.is_some() {
             let (retry_status, retry_raw) = create_session(None);
             if retry_status == NO_ERR {
@@ -424,18 +424,31 @@ impl VideoToolboxStillDecoder {
         // `Drop` impl invalidates then releases it exactly once.
         let session = unsafe { CFRetained::from_raw(session_ptr) };
 
-        self.session = Some(Session {
-            config: config_bytes.to_vec(),
-            format,
-            session,
-        });
+        self.session = Some(Session { format, session });
         Ok(self.session.as_ref().expect("just set"))
     }
 
-    /// Submit one coded picture and copy the decoded surface out.
+    /// Decode one coded picture, keeping the session for the next one only if
+    /// this one succeeded.
+    ///
+    /// After an error such as `kVTInvalidSessionErr` or
+    /// `kVTVideoDecoderMalfunctionErr` the session may be dead, and reusing it
+    /// would fail every later picture of the same format.
     fn decode(
         &mut self,
-        config_bytes: &[u8],
+        format: CFRetained<CMFormatDescription>,
+        payload: &[u8],
+    ) -> Result<DecodedFrame, HwDecodeError> {
+        let result = self.submit(format, payload);
+        if result.is_err() {
+            self.session = None;
+        }
+        result
+    }
+
+    /// Submit one coded picture and copy the decoded surface out.
+    fn submit(
+        &mut self,
         format: CFRetained<CMFormatDescription>,
         payload: &[u8],
     ) -> Result<DecodedFrame, HwDecodeError> {
@@ -446,7 +459,7 @@ impl VideoToolboxStillDecoder {
         // SAFETY: `&mut self` is exclusive and the callback has not run yet.
         unsafe { *self.slot.get() = DecodeSlot::default() };
 
-        let session = self.session_for(config_bytes, format)?;
+        let session = self.session_for(format)?;
         let sample = sample::wrap(codec, &session.format, payload)?;
 
         // SAFETY: `session` was created with this decoder's callback record,
@@ -531,11 +544,11 @@ impl HwStillDecoder for VideoToolboxStillDecoder {
         match request.config {
             CodecConfig::Hvcc(hvcc) => {
                 let format = format::hevc_format_description(hvcc, request)?;
-                self.decode(hvcc, format, request.payload)
+                self.decode(format, request.payload)
             }
             CodecConfig::Av1c(av1c) => {
                 let format = format::av1_format_description(av1c, request)?;
-                self.decode(av1c, format, request.payload)
+                self.decode(format, request.payload)
             }
         }
     }
@@ -587,6 +600,42 @@ mod tests {
             .decode_still(&request)
             .expect_err("codec mismatch must be rejected");
         assert!(err.to_string().contains("opened for HEVC"), "{err}");
+    }
+
+    /// A session that failed must not be handed the next picture. Invalidating
+    /// the cached one makes the failure deterministic.
+    #[test]
+    fn a_failed_decode_drops_the_session() {
+        use super::format::tests::{PPS, SPS, VPS, hvcc_with, length_prefixed};
+
+        if !probe().hevc {
+            eprintln!("Skipping session-drop test: no hardware HEVC decoder");
+            return;
+        }
+        let hvcc = hvcc_with(&[(32, VPS), (33, SPS), (34, PPS)]);
+        // An IDR slice NAL with no real content: the dead session is refused
+        // before the payload is read.
+        let payload = length_prefixed(&[&[0x26, 0x01, 0xAA, 0xBB]]);
+        let request = StillDecodeRequest {
+            config: CodecConfig::Hvcc(&hvcc),
+            payload: &payload,
+            width: 0,
+            height: 0,
+            bit_depth: 8,
+            chroma: crate::ChromaSubsampling::Cs420,
+            limits: crate::DecodeLimits::new(),
+        };
+        let mut decoder = VideoToolboxStillDecoder::new(HwCodec::Hevc);
+        let format = format::hevc_format_description(&hvcc, &request).expect("format");
+        let session = decoder.session_for(format).expect("session");
+        // SAFETY: the session is live. Invalidating it again when it is dropped
+        // is harmless.
+        unsafe { session.session.invalidate() };
+
+        decoder
+            .decode_still(&request)
+            .expect_err("an invalidated session cannot decode");
+        assert!(decoder.session.is_none(), "the dead session was kept");
     }
 
     /// An empty payload must be refused before any framework call.
