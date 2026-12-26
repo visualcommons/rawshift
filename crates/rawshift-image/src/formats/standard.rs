@@ -2021,9 +2021,15 @@ mod tests {
     #[cfg(not(feature = "heic-decode"))]
     #[test]
     fn heic_returns_unsupported_without_feature() {
-        let data = b"\0\0\0\x10ftypheic\0\0\0\0";
+        // An `ftyp` box, then an `ispe` box holding 640 x 480.
+        let data = b"\0\0\0\x10ftypheic\0\0\0\0\
+            \0\0\0\x14ispe\0\0\0\0\0\0\x02\x80\0\0\x01\xe0";
         let format = detect_standard_format(data).unwrap();
         assert_eq!(format, StandardFormat::Heic);
+        // The probe reads the header only, so it works without the feature.
+        let probe = probe_standard_image(data).unwrap();
+        assert_eq!(probe.format, StandardFormat::Heic);
+        assert_eq!(probe.size, Dimensions::new(640, 480).unwrap());
         assert!(matches!(
             decode_standard_image(data, format),
             Err(RawError::Unsupported(_))
