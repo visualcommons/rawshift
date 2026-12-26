@@ -168,9 +168,17 @@ fn an_inter_access_unit_is_refused_rather_than_decoded_wrongly() {
         return;
     };
     let nals = split_annex_b(&stream);
-    let (hvcc, _) = build_hvcc_and_payload(&nals);
+    let (hvcc, payload) = build_hvcc_and_payload(&nals);
 
     let mut decoder = decoder_or_skip!(VideoConfig::Hvcc(&hvcc));
+    decoder
+        .send_packet(&VideoPacket {
+            data: &payload,
+            pts: Some(0),
+            dts: Some(0),
+            is_sync: true,
+        })
+        .expect("decodes");
 
     // NAL type 1 (TRAIL_R) is a non-IRAP coded slice.
     let mut inter = Vec::new();
@@ -181,14 +189,15 @@ fn an_inter_access_unit_is_refused_rather_than_decoded_wrongly() {
     let err = decoder
         .send_packet(&VideoPacket {
             data: &inter,
-            pts: Some(0),
-            dts: Some(0),
+            pts: Some(1),
+            dts: Some(1),
             is_sync: false,
         })
         .expect_err("an inter picture must be refused");
     assert!(
-        err.to_string().contains("random access"),
-        "the error must say why: {err}"
+        matches!(err, rawshift_hwdec::HwDecodeError::Unavailable { .. })
+            && err.to_string().contains("random access"),
+        "the error must be a capability gap and say why: {err}"
     );
 }
 

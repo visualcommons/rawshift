@@ -6,14 +6,14 @@
 //!
 //! # Current scope
 //!
-//! **Random access points only.** Every IRAP (HEVC) and IDR (H.264) access
-//! unit decodes; an access unit that references other pictures is reported as
-//! [`HwDecodeError::Decode`] rather than decoded incorrectly.
+//! **HEVC random access points only.** Every IRAP access unit decodes; one that
+//! references other pictures is reported as [`HwDecodeError::Unavailable`]
+//! rather than decoded incorrectly. H.264 is refused at [`open`].
 //!
 //! That is a real capability, not a stub: it covers keyframe extraction,
-//! poster frames, timeline thumbnails and scrubbing, and it decodes All-Intra
-//! camera modes (Sony XAVC S-I and XAVC HS All-I) completely, since every
-//! access unit in those is a random access point.
+//! poster frames, timeline thumbnails and scrubbing, and it decodes an
+//! All-Intra HEVC recording completely, since every access unit in one is a
+//! random access point.
 //!
 //! Inter-frame decoding is a purely internal change behind this unchanged
 //! API: it adds a decoded picture buffer, picture order counts, reference
@@ -22,7 +22,7 @@
 
 use crate::{
     CodecConfig, DecodeLimits, DecodedFrame, HwCodec, HwDecodeError, HwVideoDecoder,
-    StillDecodeRequest, VideoConfig, VideoFrame, VideoPacket,
+    StillDecodeRequest, VideoConfig, VideoFrame, VideoPacket, VideoSignal,
 };
 
 use super::hevc;
@@ -83,6 +83,7 @@ pub fn open(config: VideoConfig<'_>) -> Result<Box<dyn HwVideoDecoder>, HwDecode
         still,
         ready: Vec::new(),
         next_poc: 0,
+        started: false,
     }))
 }
 
@@ -106,6 +107,20 @@ fn avcc_nal_length_size(record: &[u8]) -> Option<usize> {
     }
 }
 
+/// What the parameter sets of an HEVC access unit state about its samples.
+///
+/// In-band sets win over the configuration record, as they do for decoding.
+fn video_signal(record: &[u8], access_unit: &[&[u8]]) -> Option<VideoSignal> {
+    let record = hevc::parse_hvcc(record).ok()?;
+    let sps = record
+        .nal_units
+        .iter()
+        .map(Vec::as_slice)
+        .chain(access_unit.iter().copied())
+        .rfind(|nal| hevc::nal_type(nal) == Ok(hevc::NAL_SPS))?;
+    hevc::parse_sps(sps).ok()?.video_signal
+}
+
 struct VaapiVideoDecoder {
     codec: HwCodec,
     /// The configuration record, kept because every decode submits it and it
@@ -121,14 +136,14 @@ struct VaapiVideoDecoder {
     /// is submission order and a monotonic counter is the correct picture
     /// order. Real picture order counts arrive with inter-frame support.
     next_poc: i32,
+    /// Whether a random access point has arrived since the session was opened,
+    /// flushed, or reset. Until then, other access units are dropped.
+    started: bool,
 }
 
 impl VaapiVideoDecoder {
-    /// Whether `access_unit` is a random access point this build can decode.
-    fn is_random_access_point(&self, access_unit: &[u8]) -> bool {
-        let Ok(nals) = hevc::split_length_prefixed(access_unit, self.nal_length_size) else {
-            return false;
-        };
+    /// Whether `nals`, one access unit, are a random access point.
+    fn is_random_access_point(&self, nals: &[&[u8]]) -> bool {
         nals.iter().any(|nal| match self.codec {
             // HEVC: types 16..=23 are the IRAP range (BLA, IDR, CRA).
             HwCodec::Hevc => hevc::nal_type(nal).is_ok_and(hevc::is_irap),
@@ -145,19 +160,27 @@ impl HwVideoDecoder for VaapiVideoDecoder {
     }
 
     fn send_packet(&mut self, packet: &VideoPacket<'_>) -> Result<(), HwDecodeError> {
-        if !self.is_random_access_point(packet.data) {
-            return Err(HwDecodeError::Decode {
+        let nals = hevc::split_length_prefixed(packet.data, self.nal_length_size)
+            .map_err(|e| super::header_err(self.codec, e))?;
+        if !self.is_random_access_point(&nals) {
+            if !self.started {
+                return Ok(());
+            }
+            return Err(HwDecodeError::Unavailable {
                 codec: self.codec,
-                message: "this build decodes random access points only; inter-frame decoding \
-                          needs the decoded picture buffer that is not implemented yet"
+                reason: "this build decodes random access points only; inter-frame decoding \
+                         needs the decoded picture buffer that is not implemented yet"
                     .to_string(),
             });
         }
+        self.started = true;
 
+        let signal = video_signal(&self.record, &nals);
         let frame = self.decode_random_access_point(packet.data)?;
         let poc = self.next_poc;
         self.next_poc = self.next_poc.saturating_add(1);
-        self.ready.push(VideoFrame::new(frame, packet.pts, poc));
+        self.ready
+            .push(VideoFrame::new(frame, packet.pts, poc).with_signal(signal));
         Ok(())
     }
 
@@ -172,12 +195,14 @@ impl HwVideoDecoder for VaapiVideoDecoder {
         // Nothing is held back: with no reordering every decoded picture is
         // already in `ready`. Inter-frame support drains the picture buffer
         // here instead.
+        self.started = false;
         Ok(())
     }
 
     fn reset(&mut self) {
         self.ready.clear();
         self.next_poc = 0;
+        self.started = false;
     }
 }
 
@@ -206,5 +231,125 @@ impl VaapiVideoDecoder {
             limits: DecodeLimits::new(),
         };
         self.still.decode_still(&request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ColorRange, HwStillDecoder, PixelFormat, Plane};
+
+    /// Stands in for the driver: every request gives the same small frame.
+    struct StubStill;
+
+    impl HwStillDecoder for StubStill {
+        fn decode_still(
+            &mut self,
+            _request: &StillDecodeRequest<'_>,
+        ) -> Result<DecodedFrame, HwDecodeError> {
+            let plane = |rows: usize| Plane {
+                data: vec![0; 2 * rows],
+                stride: 2,
+            };
+            DecodedFrame::new(
+                PixelFormat::Nv12,
+                2,
+                2,
+                8,
+                ColorRange::Limited,
+                vec![plane(2), plane(1)],
+            )
+        }
+    }
+
+    fn decoder() -> VaapiVideoDecoder {
+        // An hvcC with 4-byte prefixes and no parameter sets.
+        let mut record = vec![0u8; 23];
+        record[0] = 1;
+        record[21] = 3;
+        VaapiVideoDecoder {
+            codec: HwCodec::Hevc,
+            record,
+            nal_length_size: 4,
+            still: Box::new(StubStill),
+            ready: Vec::new(),
+            next_poc: 0,
+            started: false,
+        }
+    }
+
+    fn send(decoder: &mut VaapiVideoDecoder, nals: &[&[u8]]) -> Result<(), HwDecodeError> {
+        let mut data = Vec::new();
+        for nal in nals {
+            data.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            data.extend_from_slice(nal);
+        }
+        decoder.send_packet(&VideoPacket {
+            data: &data,
+            pts: None,
+            dts: None,
+            is_sync: false,
+        })
+    }
+
+    /// IDR_W_RADL and TRAIL_R slices.
+    const KEY: &[u8] = &[19 << 1, 1, 0];
+    const INTER: &[u8] = &[1 << 1, 1, 0];
+
+    #[test]
+    fn packets_before_a_random_access_point_are_dropped() {
+        let mut decoder = decoder();
+        let frames = |decoder: &mut VaapiVideoDecoder| {
+            std::iter::from_fn(|| decoder.receive_frame().expect("receives")).count()
+        };
+
+        // Joining a stream in the middle of a group of pictures.
+        send(&mut decoder, &[INTER]).expect("dropped");
+        assert_eq!(frames(&mut decoder), 0);
+        send(&mut decoder, &[KEY]).expect("decodes");
+        assert_eq!(frames(&mut decoder), 1);
+
+        // Now the picture it refers to exists, and dropping it would lose a
+        // frame without a word. The file is fine, so it is not `Decode`.
+        let error = send(&mut decoder, &[INTER]).expect_err("not implemented");
+        assert!(
+            matches!(error, HwDecodeError::Unavailable { .. }),
+            "{error}"
+        );
+        send(&mut decoder, &[KEY]).expect("the session stays usable");
+
+        decoder.reset();
+        send(&mut decoder, &[INTER]).expect("dropped after a reset");
+        assert_eq!(frames(&mut decoder), 0);
+        send(&mut decoder, &[KEY]).expect("decodes");
+        decoder.flush().expect("flushes");
+        send(&mut decoder, &[INTER]).expect("dropped after a flush");
+        assert_eq!(frames(&mut decoder), 1);
+    }
+
+    #[test]
+    fn a_malformed_access_unit_is_a_decode_error() {
+        let error = decoder()
+            .send_packet(&VideoPacket {
+                data: &[0, 0, 0, 9, 1],
+                pts: None,
+                dts: None,
+                is_sync: true,
+            })
+            .expect_err("the NAL unit is cut short");
+        assert!(matches!(error, HwDecodeError::Decode { .. }), "{error}");
+    }
+
+    #[test]
+    fn a_frame_carries_what_its_parameter_sets_state() {
+        let mut decoder = decoder();
+        send(&mut decoder, &[KEY]).expect("decodes");
+        send(&mut decoder, &[hevc::SPS_64X64_X265, KEY]).expect("decodes");
+        let mut signal = || {
+            let frame = decoder.receive_frame().expect("receives");
+            frame.expect("a frame").signal()
+        };
+        assert_eq!(signal(), None, "nothing states it");
+        assert_eq!(signal().map(|s| s.full_range), Some(true));
     }
 }

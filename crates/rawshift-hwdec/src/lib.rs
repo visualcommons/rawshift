@@ -590,13 +590,47 @@ pub struct VideoFrame {
     frame: DecodedFrame,
     pts: Option<i64>,
     poc: i32,
+    signal: Option<VideoSignal>,
+}
+
+/// What a coded stream itself states about how its samples are to be read.
+///
+/// Kept apart from [`DecodedFrame::range`], which has to pick a value: here a
+/// caller can tell a stream that states studio range from one that states
+/// nothing, and use what the container says for the second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoSignal {
+    /// Whether samples use the full code range.
+    pub full_range: bool,
+    /// The CICP matrix coefficients (ITU-T H.273), when stated. 2 means
+    /// unspecified.
+    pub matrix_coefficients: Option<u8>,
 }
 
 impl VideoFrame {
     /// Wrap a decoded picture with its timing.
     #[must_use]
     pub fn new(frame: DecodedFrame, pts: Option<i64>, poc: i32) -> Self {
-        Self { frame, pts, poc }
+        Self {
+            frame,
+            pts,
+            poc,
+            signal: None,
+        }
+    }
+
+    /// The same picture with what its stream states about the samples.
+    #[must_use]
+    pub fn with_signal(mut self, signal: Option<VideoSignal>) -> Self {
+        self.signal = signal;
+        self
+    }
+
+    /// What the stream states about the samples, or `None` when it states
+    /// nothing or the backend does not report it.
+    #[must_use]
+    pub fn signal(&self) -> Option<VideoSignal> {
+        self.signal
     }
 
     /// The decoded picture.
@@ -663,10 +697,12 @@ pub trait HwVideoDecoder: Send {
     ///
     /// # Errors
     ///
-    /// [`HwDecodeError::Decode`] when the access unit is malformed or uses a
-    /// coding tool outside the backend's scope, and
-    /// [`HwDecodeError::Unavailable`] when in-band parameter sets change the
-    /// stream to something the driver cannot decode.
+    /// [`HwDecodeError::Decode`] when the access unit is malformed, and
+    /// [`HwDecodeError::Unavailable`] when it is intact but outside what the
+    /// backend decodes. That covers an access unit that refers to other
+    /// pictures, on a backend that decodes random access points only, and
+    /// in-band parameter sets that change the stream to something the driver
+    /// cannot decode. The session stays usable after `Unavailable`.
     fn send_packet(&mut self, packet: &VideoPacket<'_>) -> Result<(), HwDecodeError>;
 
     /// Take the next frame in output order, or `None` when none is ready.

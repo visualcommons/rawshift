@@ -23,8 +23,9 @@
 use rawshift_core::CodecId;
 use rawshift_hwdec as hw;
 use rawshift_video_core::{
-    ColorRange, FrameDesc, FramePixelFormat, MatrixCoefficients, Packet, Plane, VideoCodecId,
-    VideoDecoder, VideoDecoderFactory, VideoError, VideoFrame, VideoResult, VideoTrack,
+    CicpColor, ColorRange, FrameDesc, FramePixelFormat, MatrixCoefficients, Packet, Plane,
+    VideoCodecId, VideoDecoder, VideoDecoderFactory, VideoError, VideoFrame, VideoResult,
+    VideoTrack,
 };
 
 /// Register every hardware-backed decoder compiled into this build.
@@ -114,12 +115,7 @@ impl VideoDecoderFactory for HwDecoderFactory {
         Ok(Box::new(HwVideoDecoder {
             codec: self.codec,
             inner,
-            // Resolved once: the matrix a frame is decoded with cannot depend
-            // on which frame it is.
-            matrix: track
-                .color
-                .resolved_matrix(track.dimensions.map_or(0, |d| d.height())),
-            range: track.color.range(),
+            color: track.color,
         }))
     }
 }
@@ -138,8 +134,30 @@ fn video_error(codec: VideoCodecId, error: hw::HwDecodeError) -> VideoError {
 struct HwVideoDecoder {
     codec: VideoCodecId,
     inner: Box<dyn hw::HwVideoDecoder>,
-    matrix: MatrixCoefficients,
-    range: ColorRange,
+    /// What the container states.
+    color: CicpColor,
+}
+
+/// The range and matrix to read a decoded frame with.
+///
+/// What the bitstream states wins: it is what the samples were coded against,
+/// and a container that disagrees is mistagged. The container answers where the
+/// bitstream states nothing, and the picture height where neither names a
+/// matrix.
+fn resolve_color(
+    signal: Option<hw::VideoSignal>,
+    container: CicpColor,
+    height: u32,
+) -> (ColorRange, MatrixCoefficients) {
+    let mut color = container;
+    if let Some(signal) = signal {
+        color.full_range = signal.full_range;
+        let matrix = signal.matrix_coefficients.map(u16::from);
+        if let Some(matrix) = matrix.filter(|&m| m != CicpColor::UNSPECIFIED.matrix) {
+            color.matrix = matrix;
+        }
+    }
+    (color.range(), color.resolved_matrix(height))
 }
 
 impl VideoDecoder for HwVideoDecoder {
@@ -182,7 +200,7 @@ impl HwVideoDecoder {
     /// Translate a hardware frame into rawshift's own, so no backend type
     /// crosses the boundary.
     fn lift(&self, frame: hw::VideoFrame) -> VideoResult<VideoFrame> {
-        let (pts, poc) = (frame.pts(), frame.poc());
+        let (pts, poc, signal) = (frame.pts(), frame.poc(), frame.signal());
         let decoded = frame.into_frame();
 
         let format = match decoded.format() {
@@ -194,13 +212,7 @@ impl HwVideoDecoder {
 
         let dimensions = rawshift_core::Dimensions::new(decoded.width(), decoded.height())
             .map_err(|e| VideoError::decode(self.codec, e))?;
-        // The decoded frame's own range wins over the container's: the
-        // bitstream's VUI is what the samples were actually coded against,
-        // and a container that disagrees is mistagged.
-        let range = match decoded.range() {
-            hw::ColorRange::Full => ColorRange::Full,
-            _ => self.range,
-        };
+        let (range, matrix) = resolve_color(signal, self.color, decoded.height());
 
         let planes = decoded
             .planes()
@@ -211,7 +223,7 @@ impl HwVideoDecoder {
             })
             .collect();
 
-        let desc = FrameDesc::new(format, dimensions, decoded.bit_depth(), range, self.matrix)
+        let desc = FrameDesc::new(format, dimensions, decoded.bit_depth(), range, matrix)
             .with_timing(pts, poc);
 
         VideoFrame::new(self.codec, desc, planes)
@@ -221,7 +233,7 @@ impl HwVideoDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rawshift_video_core::{CicpColor, CodecConfig, DecoderRegistry, TrackId};
+    use rawshift_video_core::{CodecConfig, DecoderRegistry, TrackId};
 
     fn track(codec: VideoCodecId, config: Vec<u8>) -> VideoTrack {
         let mut t = VideoTrack::new(
@@ -233,6 +245,110 @@ mod tests {
         t.codec_config = CodecConfig::new(config);
         t.color = CicpColor::UNSPECIFIED;
         t
+    }
+
+    #[test]
+    fn the_bitstream_wins_over_the_container_where_it_states_something() {
+        use {ColorRange::*, MatrixCoefficients::*};
+        let color = |full_range, matrix: MatrixCoefficients| CicpColor {
+            full_range,
+            matrix: matrix.code_point(),
+            ..CicpColor::UNSPECIFIED
+        };
+        let signal = |full_range, matrix_coefficients| {
+            Some(hw::VideoSignal {
+                full_range,
+                matrix_coefficients,
+            })
+        };
+        let nothing = CicpColor::UNSPECIFIED;
+
+        for (stream, container, expected) in [
+            // Studio range in a container tagged full range.
+            (signal(false, None), color(true, Bt709), (Limited, Bt709)),
+            (signal(true, None), nothing, (Full, Bt709)),
+            // BT.2020 in Matroska, where the container's colour is not read.
+            (signal(false, Some(9)), nothing, (Limited, Bt2020Ncl)),
+            (
+                signal(false, Some(9)),
+                color(false, Bt709),
+                (Limited, Bt2020Ncl),
+            ),
+            // A stream that says "unspecified" states no matrix.
+            (
+                signal(false, Some(2)),
+                color(false, Bt2020Ncl),
+                (Limited, Bt2020Ncl),
+            ),
+            (None, color(true, Bt2020Ncl), (Full, Bt2020Ncl)),
+            (None, nothing, (Limited, Bt709)),
+        ] {
+            assert_eq!(
+                resolve_color(stream, container, 1080),
+                expected,
+                "{stream:?} in {container:?}"
+            );
+        }
+        assert_eq!(resolve_color(None, nothing, 480), (Limited, Bt601));
+    }
+
+    /// Hands out one frame, as a hardware session does.
+    struct StubSession(Option<hw::VideoFrame>);
+
+    impl hw::HwVideoDecoder for StubSession {
+        fn codec(&self) -> hw::HwCodec {
+            hw::HwCodec::Hevc
+        }
+        fn send_packet(&mut self, _: &hw::VideoPacket<'_>) -> Result<(), hw::HwDecodeError> {
+            Ok(())
+        }
+        fn receive_frame(&mut self) -> Result<Option<hw::VideoFrame>, hw::HwDecodeError> {
+            Ok(self.0.take())
+        }
+        fn flush(&mut self) -> Result<(), hw::HwDecodeError> {
+            Ok(())
+        }
+        fn reset(&mut self) {
+            self.0 = None;
+        }
+    }
+
+    #[test]
+    fn a_decoded_frame_keeps_its_timing_and_stated_colour() {
+        let plane = |rows: usize| hw::Plane {
+            data: vec![0; 2 * rows],
+            stride: 2,
+        };
+        let decoded = hw::DecodedFrame::new(
+            hw::PixelFormat::Nv12,
+            2,
+            2,
+            8,
+            hw::ColorRange::Limited,
+            vec![plane(2), plane(1)],
+        )
+        .expect("a consistent frame");
+        let frame = hw::VideoFrame::new(decoded, Some(42), 7).with_signal(Some(hw::VideoSignal {
+            full_range: false,
+            matrix_coefficients: Some(9),
+        }));
+        let mut decoder = HwVideoDecoder {
+            codec: VideoCodecId::Hevc,
+            inner: Box::new(StubSession(Some(frame))),
+            color: CicpColor {
+                full_range: true,
+                ..CicpColor::UNSPECIFIED
+            },
+        };
+
+        let frame = decoder.receive_frame().expect("receives").expect("a frame");
+        assert_eq!(
+            (frame.pts(), frame.width(), frame.height()),
+            (Some(42), 2, 2)
+        );
+        assert_eq!(frame.range(), ColorRange::Limited);
+        assert_eq!(frame.matrix(), MatrixCoefficients::Bt2020Ncl);
+        assert!(decoder.receive_frame().expect("receives").is_none());
     }
 
     #[test]

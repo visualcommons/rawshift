@@ -848,7 +848,7 @@ impl VaapiStillDecoder {
         if out_w == 0 || out_h == 0 {
             return Err(decode_err(codec, "conformance window crops away the frame"));
         }
-        let range = if sps.video_full_range {
+        let range = if sps.video_signal.is_some_and(|signal| signal.full_range) {
             ColorRange::Full
         } else {
             ColorRange::Limited
