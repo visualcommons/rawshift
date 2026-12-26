@@ -75,8 +75,6 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 - Lossy WebP encode can fail on a large, detailed image when
   `WebpEncodeConfig::effort` is raised above its default of 0. Two 26-megapixel
   photographs failed this way; three of 12 to 14 megapixels did not.
-- An AVIF or HEIC whose only colour box is an ICC profile does not decode
-  ([#93](https://github.com/visualcommons/rawshift/issues/93)).
 - A JPEG XL without an ICC profile is tagged `UNSPECIFIED`
   ([#111](https://github.com/visualcommons/rawshift/issues/111)).
 
@@ -545,6 +543,11 @@ hung off them:
 
 ### Fixed
 
+- **AVIF** and **HEIC** images whose only colour box is an ICC profile decode. They
+  were `Unsupported`. The YCbCr matrix and range of an AVIF come from its AV1 stream.
+  A HEIC takes the range of the decoded surface and the BT.601 matrix.
+- A full-range **HEIC** without an `nclx` box keeps its contrast. Its samples were
+  read as limited range.
 - **CR2** lays components out along the row and puts slices side by side. Files
   with two components decode, a missing `ImageWidth` no longer makes the preview
   the raw image, and the size and bit depth come from the JPEG frame.

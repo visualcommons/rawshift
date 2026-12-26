@@ -15,8 +15,11 @@
 //! [`decode_aux`](HeicFile::decode_aux) / [`thumbnail`](HeicFile::thumbnail))
 //! needs a hardware HEVC decoder; without one it fails with the matchable
 //! [`RawError::HwDecoderUnavailable`]. Probe up front with
-//! [`heic_hw_decode_available`]. gamut-heic 0.3 also refuses to decode an image
-//! whose only colour box is an ICC profile.
+//! [`heic_hw_decode_available`].
+//!
+//! An image with no `nclx` colour box, such as one whose only colour box is an ICC
+//! profile, is converted to RGB with the range the decoder reports and the BT.601
+//! matrix.
 //!
 //! HEIC is also reachable through the generic standard-format API
 //! ([`decode_standard_image`](crate::formats::decode_standard_image)); use
@@ -497,15 +500,15 @@ mod hw {
 
     use gamut_codec_abi::Registry;
     use gamut_core::convert::{AlphaPolicy, ConvertPolicy, convert};
-    use gamut_core::{Error as GamutError, ImageBuf, Result as GamutResult, Rgb16};
+    use gamut_core::{Cicp, Error as GamutError, ImageBuf, Result as GamutResult, Rgb16};
     use gamut_heic::{
         ChromaSubsampling, ChromaUpsampling, DecodeLimits, DecodeOptions,
         DecodedFrame as PlanarFrame, Dimensions, HeifImage, Hevc, HevcCodestreamDecoder,
         HevcConfig,
     };
     use rawshift_hwdec::{
-        CodecConfig, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder, PixelFormat,
-        StillDecodeRequest,
+        CodecConfig, ColorRange, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder,
+        PixelFormat, StillDecodeRequest,
     };
 
     use rawshift_image_core::hw_planes::{
@@ -593,7 +596,8 @@ mod hw {
                 limits,
             };
             match self.inner.decode_still(&request) {
-                Ok(frame) => hw_frame_to_planar(&frame, config.chroma_subsampling()),
+                Ok(frame) => Ok(hw_frame_to_planar(&frame, config.chroma_subsampling())?
+                    .with_colour(reported_colour(&frame))),
                 Err(HwDecodeError::Unavailable { reason, .. }) => Err(GamutError::unsupported(
                     env!("CARGO_PKG_NAME"),
                     HW_UNAVAILABLE,
@@ -609,6 +613,20 @@ mod hw {
                 )
                 .with_detail(error.to_string())),
             }
+        }
+    }
+
+    /// The colour `frame` reports, which gamut-heic converts with when the item has
+    /// no `nclx` box. Without it, gamut-heic assumes limited range.
+    ///
+    /// A hardware frame states its range only. The rest is unspecified (2), and
+    /// gamut-heic reads an unspecified matrix as BT.601.
+    fn reported_colour(frame: &HwFrame) -> Cicp {
+        Cicp {
+            color_primaries: 2,
+            transfer_characteristics: 2,
+            matrix_coefficients: 2,
+            full_range: frame.range() == ColorRange::Full,
         }
     }
 
@@ -990,6 +1008,7 @@ mod tests {
         let icc = || ColourInformation::UnrestrictedIcc(b"unclassifiable".to_vec());
         assert_eq!(probe(vec![nclx(p3), icc()]), ColorDescription::UNSPECIFIED);
         assert_eq!(probe(vec![icc(), nclx(p3)]), ColorDescription::UNSPECIFIED);
+        assert_eq!(probe(vec![icc()]), ColorDescription::UNSPECIFIED);
         assert_eq!(
             probe_heic_color(b"not a container"),
             ColorDescription::UNSPECIFIED
@@ -1291,6 +1310,48 @@ mod tests {
             for &px in rgb.data().as_chunks::<3>().0 {
                 assert_eq!(px, expected);
             }
+        }
+
+        /// An ICC profile states neither matrix nor range, so an image without an
+        /// `nclx` box is converted with the range of the decoded surface.
+        #[test]
+        fn image_without_nclx_decodes_with_the_range_of_the_surface() {
+            struct Ranged(ColorRange);
+            impl HwStillDecoder for Ranged {
+                fn decode_still(
+                    &mut self,
+                    _: &StillDecodeRequest<'_>,
+                ) -> Result<HwFrame, HwDecodeError> {
+                    let limited = hw_frame_i420(2, 2, 81, 90, 240);
+                    HwFrame::new(limited.format(), 2, 2, 8, self.0, limited.planes().to_vec())
+                }
+            }
+            let decode = |boxes, surface| {
+                let file = HeicFile::open(with_colr(&synthetic_heic(), 1, boxes)).unwrap();
+                let decoder = Box::new(Ranged(surface));
+                hw::decode_item(&file.image, 1, decoder, DecodeLimits::new())
+                    .expect("decode")
+                    .data()[..3]
+                    .to_vec()
+            };
+            let expected = |range| {
+                let (r, g, b) = bt601_ycbcr_to_rgb(81, 90, 240, range);
+                [r, g, b].map(|sample| u16::from(sample) * 257)
+            };
+            let (full, limited) = (ColorRange::Full, ColorRange::Limited);
+            assert_ne!(expected(full), expected(limited));
+
+            let prof = || ColourInformation::UnrestrictedIcc(b"icc".to_vec());
+            let ricc = || ColourInformation::RestrictedIcc(b"icc".to_vec());
+            for range in [full, limited] {
+                assert_eq!(decode(vec![prof()], range), expected(range));
+                assert_eq!(decode(vec![ricc()], range), expected(range));
+                assert_eq!(decode(vec![], range), expected(range));
+            }
+
+            // An `nclx` box, here a full-range one, outranks the surface.
+            let nclx = nclx(ColorDescription::SRGB);
+            assert_eq!(decode(vec![prof(), nclx], limited), expected(full));
         }
 
         /// A decoder that fails every request with a fixed error.

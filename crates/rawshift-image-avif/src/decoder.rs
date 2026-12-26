@@ -12,9 +12,8 @@
 //! metadata, auxiliary-image enumeration, and pixel decode
 //! ([`decode_primary`](AvifFile::decode_primary) /
 //! [`decode_aux`](AvifFile::decode_aux) / [`thumbnail`](AvifFile::thumbnail)).
-//! Neither path links a system AV1 library. Two kinds of image do not decode:
-//! the software decoder refuses streams that use intra block copy or film grain,
-//! and gamut-avif 3.0 refuses an image whose only colour box is an ICC profile.
+//! Neither path links a system AV1 library. The software decoder refuses streams
+//! that use intra block copy or film grain.
 //! [`avif_hw_decode_available`] tells whether a hardware decoder is tried
 //! first.
 //!
@@ -1190,6 +1189,40 @@ mod tests {
                     worst <= 2_000,
                     "{}-bit {chroma:?}: worst error {worst}",
                     depth.bits()
+                );
+            }
+        }
+    }
+
+    /// An ICC profile states neither the YCbCr matrix nor the range, so both come
+    /// from the AV1 sequence header when there is no `nclx` box.
+    #[test]
+    fn image_with_only_an_icc_profile_decodes_with_the_colour_of_its_codestream() {
+        use gamut_avif::{ColorRange, MatrixCoefficients};
+        let icc = b"unclassifiable".to_vec();
+        for (matrix, range) in [
+            (MatrixCoefficients::Bt709, ColorRange::Limited),
+            (MatrixCoefficients::Bt709, ColorRange::Full),
+            (MatrixCoefficients::Bt601, ColorRange::Limited),
+        ] {
+            let encoder = AvifEncoder::lossy(100)
+                .with_matrix(matrix)
+                .with_range(range);
+            let data = encode_gradient(encoder, BitDepth::Eight);
+            let expected = decode_in_software(&data);
+            let primary = IsoBmffImage::parse(&data).unwrap().primary_item_id;
+            for colr in [
+                ColourInformation::UnrestrictedIcc(icc.clone()),
+                ColourInformation::RestrictedIcc(icc.clone()),
+            ] {
+                let icc_only = with_colr(&data, primary, vec![colr]);
+                assert_eq!(decode_in_software(&icc_only).data(), expected.data());
+
+                let file = AvifFile::open(icc_only).unwrap();
+                assert_eq!(file.metadata().icc_profile.as_deref(), Some(&icc[..]));
+                assert_eq!(
+                    file.decode_primary().unwrap().color(),
+                    ColorDescription::UNSPECIFIED
                 );
             }
         }
