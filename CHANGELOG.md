@@ -464,6 +464,12 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   tools or a GPU (`docs/BENCHMARKS.md` records the results).
 - *(examples)* `avif_inspect` example; all examples verified against the
   migrated backends with `--features full`.
+- *(examples)* `examples/gallery`, a cross-platform GUI (iced) that shows the decode
+  and encode paths end to end: each source is re-encoded through every selected
+  format, written to the temp directory, decoded back, and shown beside the
+  original with PSNR / max-delta / bit-exact verdicts. Run it with
+  `mise run gallery`, or `mise run gallery:headless` for the same matrix without a
+  window. It is a standalone package outside the workspace and is never published.
 - *(ci)* Compile-boundary jobs: invalid feature × target combinations must
   fail with the exact `compile_error!` text; `--features full` builds on the
   hosted tier-1 targets.

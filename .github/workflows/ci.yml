@@ -3,8 +3,11 @@ name: CI
 on:
   push:
     branches: [master]
+  # No branch filter: a pull request targeting any branch runs CI. Stacked PRs
+  # (one feature branch based on another, retargeted to master once the parent
+  # lands) would otherwise get no checks at all — not pending ones, none — and
+  # sit unverified for as long as the parent is open.
   pull_request:
-    branches: [master]
   # release-plz.yml starts these checks on the release PR: a pull request pushed
   # with the default token does not start them itself. Also works by hand.
   workflow_dispatch:
@@ -218,6 +221,44 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: mise run check:publish
+
+  # The demonstration GUI (examples/gallery). A standalone package outside the
+  # workspace, so no other job builds it.
+  #
+  # Builds and unit-tests only. The window needs a display server, but the
+  # round-trip logic it drives does not — `--headless` runs the same matrix, and
+  # the unit tests cover decode/encode/compare and the colour transform.
+  gallery:
+    name: Gallery (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+        with:
+          version: 2026.12.16
+          install: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/gallery
+      # libjxl (via gamut-jxl, pulled by rawshift-image/full) builds from
+      # source, hence cmake/clang. Nothing is installed for windowing: the
+      # gallery selects iced's `x11` + `wayland` features, and the latter
+      # brings `winit/wayland-dlopen`, so libwayland is loaded at runtime
+      # rather than linked. Dropping those features sends the build into
+      # `wayland-sys`, which needs libwayland-dev via pkg-config.
+      - name: Install system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev
+      - run: mise run gallery:check
 
   # The dev toolchain floats on stable (rust-toolchain.toml); this job proves
   # the declared `rust-version` still builds, with the committed lockfile and with a

@@ -28,6 +28,11 @@ members = [
     "crates/rawshift-image-webp",
     "crates/rawshift-video",
 ]
+# `examples/gallery` is deliberately NOT a member. It is a `publish = false`
+# demonstration GUI, and a member would put iced, wgpu, and winit into the
+# workspace's lockfile and into every `--workspace` build. Standalone, it is
+# built only by the `gallery*` tasks in mise.toml and the `gallery` CI job.
+exclude = ["examples/gallery"]
 
 [workspace.package]
 version = "0.1.1"

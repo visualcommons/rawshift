@@ -21,6 +21,8 @@ one pinned gamut `master` commit. Until that block is removed:
   gamut `master`. Update the pinned commit instead of the version requirements, on
   every line at once. Every other rule still holds.
 - Add a line for each gamut crate that newly enters `Cargo.lock`.
+- `examples/gallery` is outside the workspace, so its `Cargo.toml` repeats the block.
+  Change both together, and run `mise run gallery:check`.
 - rawshift cannot be released, so leave the release pull request unmerged.
 
 - If a rawshift change needs any change in gamut (new API, bug fix, missing

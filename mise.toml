@@ -139,6 +139,29 @@ run = [
 description = "Show which decoders have fixtures and tests"
 run = "python3 scripts/test_coverage_report.py"
 
+# ── Gallery ──────────────────────────────────────────────────────────────────
+# examples/gallery is a standalone package outside the workspace, so nothing above
+# covers it. `gallery:check` is its gate, and CI runs it on three systems.
+# `gallery:check` keeps cmake's default generator, as `check:full` does.
+
+[tasks.gallery]
+description = "Open the round-trip gallery, e.g. `mise run gallery photo.jpg`"
+env = { CMAKE_GENERATOR = "Ninja" }
+run = "cargo run --release --manifest-path examples/gallery/Cargo.toml --"
+
+[tasks."gallery:headless"]
+description = "Print the gallery's round-trip matrix without a window, e.g. `mise run gallery:headless photo.jpg`"
+env = { CMAKE_GENERATOR = "Ninja" }
+run = "cargo run --manifest-path examples/gallery/Cargo.toml -- --headless --all-formats"
+
+[tasks."gallery:check"]
+description = "Format check, Clippy, and tests for the gallery"
+run = [
+  "cargo fmt --manifest-path examples/gallery/Cargo.toml -- --check",
+  "cargo clippy --locked --manifest-path examples/gallery/Cargo.toml --all-targets -- -D warnings",
+  "cargo test --locked --manifest-path examples/gallery/Cargo.toml",
+]
+
 # ── Builds and compile boundaries ────────────────────────────────────────────
 
 # The facade with only the `image` feature, and the image crate standalone.
