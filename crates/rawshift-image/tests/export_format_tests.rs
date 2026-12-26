@@ -1821,47 +1821,76 @@ mod in_memory_tests {
         }
     }
 
-    /// libjxl keeps a Display P3 profile in a lossless file, and gamut-jxl has no
-    /// constant for the structured encoding other encoders write. So the header of a
-    /// PQ file is rewritten to name Display P3.
+    /// libjxl keeps a profile as it is in a lossless file, and gamut-jxl has no
+    /// constant for these structured encodings, which other encoders can write. So the
+    /// header of a PQ file is rewritten to name each of them.
+    ///
+    /// `ColorDescription` models neither the DCI-P3 primaries nor the DCI transfer.
     #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]
     #[test]
-    fn a_lossless_jxl_with_a_structured_display_p3_encoding_is_display_p3() {
+    fn a_lossless_jxl_with_a_structured_p3_encoding_is_tagged_if_modelled() {
         let pq = ColorDescription::from_code_points(9, 16).unwrap();
         let image = RgbImage::with_color(4, 4, [40_000, 25_000, 20_000].repeat(16), pq).unwrap();
         let options = EncodeOptions::Jxl(rawshift_image::formats::export::JxlEncodeConfig {
             common: common(false, false, false),
             ..Default::default()
         });
-        let mut bytes =
+        let pq_bytes =
             encode_rgb_image_to_vec(&image, &ImageMetadata::default(), &options).unwrap();
 
         // The colour encoding bundle, least significant bit first: not the default, no
-        // ICC profile, RGB, D65, the primaries, no gamma, the transfer. An enumerated
-        // value from 2 to 17 is the selector 2, then the value less 2 in four bits.
-        let bundle = |primaries: u32, transfer: u32| {
-            let value = |v: u32| 2 | (v - 2) << 2;
-            1 << 4 | value(primaries) << 6 | value(transfer) << 13
-        };
+        // ICC profile, RGB, the white point, the primaries, no gamma, the transfer. An
+        // enumerated value of 1 is the selector 1 in two bits. One from 2 to 17 is the
+        // selector 2, then the value less 2 in four bits.
         const BITS: usize = 19;
+        let bundle = |white: u32, primaries: u32, transfer: u32| {
+            let value = |v: u32| {
+                if v == 1 {
+                    (1, 2)
+                } else {
+                    (2 | (v - 2) << 2, 6)
+                }
+            };
+            let (mut bits, mut at) = (0, 4);
+            for (field, width) in [value(white), value(primaries), (0, 1), value(transfer)] {
+                bits |= field << at;
+                at += width;
+            }
+            assert_eq!(at, BITS, "the bundle must keep its length");
+            bits
+        };
+        let pq_bundle = bundle(1, 9, 16);
         let bit = |bytes: &[u8], at: usize| u32::from(bytes[at / 8] >> (at % 8) & 1);
         let is_pq =
-            |&start: &usize| (0..BITS).all(|i| bit(&bytes, start + i) == bundle(9, 16) >> i & 1);
+            |&start: &usize| (0..BITS).all(|i| bit(&pq_bytes, start + i) == pq_bundle >> i & 1);
         // The bundle is in the image header, which starts the codestream. 16-bit
         // samples put that in the container's `jxlc` box.
-        let codestream = 8 * (4 + bytes.windows(4).position(|w| w == b"jxlc").unwrap());
+        let codestream = 8 * (4 + pq_bytes.windows(4).position(|w| w == b"jxlc").unwrap());
         let mut candidates = (codestream + 16..codestream + 128).filter(is_pq);
         let start = candidates.next().expect("a PQ colour encoding");
         assert_eq!(candidates.next(), None, "ambiguous colour encoding");
-        for i in 0..BITS {
-            let at = start + i;
-            bytes[at / 8] &= !(1 << (at % 8));
-            bytes[at / 8] |= ((bundle(11, 13) >> i & 1) as u8) << (at % 8);
-        }
 
-        let (tag, samples) = decode_jxl_colour(&bytes);
-        assert_eq!(tag, ColorDescription::DISPLAY_P3);
-        assert_eq!(samples, image.data());
+        // White point 1 is D65 and 11 is DCI. Primaries 11 are P3 with either.
+        for (encoding, code_points, expected) in [
+            (bundle(1, 11, 13), (12, 13), ColorDescription::DISPLAY_P3),
+            (bundle(1, 11, 17), (12, 17), ColorDescription::UNSPECIFIED),
+            (bundle(11, 11, 1), (11, 1), ColorDescription::UNSPECIFIED),
+        ] {
+            let mut bytes = pq_bytes.clone();
+            for i in 0..BITS {
+                let at = start + i;
+                bytes[at / 8] &= !(1 << (at % 8));
+                bytes[at / 8] |= ((encoding >> i & 1) as u8) << (at % 8);
+            }
+
+            let info = gamut_jxl::JxlDecoder::new().info(&bytes).unwrap();
+            let cicp = info.color_encoding.cicp().expect("code points");
+            let reported = (cicp.color_primaries, cicp.transfer_characteristics);
+            assert_eq!(reported, code_points);
+            let (tag, samples) = decode_jxl_colour(&bytes);
+            assert_eq!(tag, expected, "{code_points:?}");
+            assert_eq!(samples, image.data(), "{code_points:?}");
+        }
     }
 
     #[cfg(all(feature = "jxl-encode", feature = "jxl-decode"))]

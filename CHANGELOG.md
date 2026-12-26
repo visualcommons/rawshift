@@ -245,8 +245,10 @@ All entries below are **breaking**, grouped by area.
   `SRGB`.
 - A lossy (XYB) JXL with an ICC profile decodes to sRGB and is tagged so. A JXL
   without a profile is tagged with the structured encoding that names its colour
-  space, such as Display P3 or PQ, or `UNSPECIFIED` where code points cannot
-  express it. Most lossy files are of that kind, because libjxl replaces a profile
+  space, such as Display P3 or PQ. It is `UNSPECIFIED` where code points cannot
+  express that space, as with custom primaries, or where `ColorDescription` does
+  not model them, as with the DCI-P3 primaries (11) and the DCI transfer (17).
+  Most lossy files have a structured encoding, because libjxl replaces a profile
   such as sRGB's with one. `convert_to_srgb` therefore refuses a PQ or HLG JXL,
   where it used to pass the samples through as sRGB.
 - `read_standard_image_metadata` returns the ICC profile of a JXL, where that

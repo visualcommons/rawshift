@@ -53,8 +53,11 @@ impl rawshift_image_core::ImageDecoder for Jxl {
 /// - An XYB (lossy) stream with a profile is sRGB: the decoder renders it to sRGB,
 ///   and the profile describes the image before it was encoded.
 ///
-/// A space that CICP code points cannot express, such as one with custom primaries,
-/// is [`UNSPECIFIED`](rawshift_image_core::ColorDescription::UNSPECIFIED).
+/// A space that [`ColorDescription`](rawshift_image_core::ColorDescription) cannot
+/// hold is [`UNSPECIFIED`](rawshift_image_core::ColorDescription::UNSPECIFIED).
+/// CICP code points cannot express some, such as custom primaries or a pure gamma.
+/// Others have code points that `ColorDescription` does not model: the DCI-P3
+/// primaries with the DCI white (11), and the DCI transfer (17).
 ///
 /// Reads the image headers; no pixels are decoded. Headers that cannot be read
 /// give `UNSPECIFIED` too.
