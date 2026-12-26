@@ -52,6 +52,8 @@ impl rawshift_image_core::ImageDecoder for Jxl {
 /// - A stream without a profile names its colour space in a structured encoding,
 ///   which `gamut-jxl` 1.0 does not report. It may be sRGB, Display P3, or PQ, so
 ///   it is [`UNSPECIFIED`](rawshift_image_core::ColorDescription::UNSPECIFIED).
+///   That includes most lossy files, because libjxl replaces a profile that a
+///   structured encoding expresses, such as an sRGB one.
 ///
 /// Reads the image headers; no pixels are decoded. Headers that cannot be read
 /// give `UNSPECIFIED` too.

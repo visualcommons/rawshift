@@ -1115,8 +1115,8 @@ pub fn read_standard_image_metadata(
         return rawshift_image_tiff::read_metadata(data);
     }
 
-    // EXIF and XMP are not read. Its profile is, because the colour tag of a
-    // decoded JXL defers to it.
+    // JXL: only the profile is read, because the colour tag of a decoded image
+    // defers to it.
     #[cfg(feature = "jxl-decode")]
     if format == StandardFormat::Jxl {
         return crate::core::metadata::ImageMetadata {

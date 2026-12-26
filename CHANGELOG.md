@@ -105,7 +105,8 @@ All entries below are **breaking**, grouped by area.
   `SRGB`.
 - A lossy (XYB) JXL with an ICC profile decodes to sRGB and is tagged so. A JXL
   without a profile is tagged `UNSPECIFIED`: it names its colour space in a
-  structured encoding, which gamut-jxl does not report.
+  structured encoding, which gamut-jxl does not report. Most lossy files are of
+  that kind, because libjxl replaces a profile such as sRGB's with one.
 - `read_standard_image_metadata` returns the ICC profile of a JXL, where that
   profile describes the decoded samples. It used to return nothing for JXL.
 - PNG, JPEG, WebP, AVIF, JXL, and TIFF encode declares the image's own colour
