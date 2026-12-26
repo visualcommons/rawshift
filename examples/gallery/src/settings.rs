@@ -282,6 +282,36 @@ mod tests {
     }
 
     #[test]
+    fn coded_bits_follow_the_requested_depth() {
+        use BitDepth::{Eight, Sixteen, Ten, Twelve};
+
+        let coded = |mut config: FormatConfig| {
+            [Eight, Ten, Twelve, Sixteen].map(|depth| {
+                config.common_mut().bit_depth = depth;
+                config.coded_bits()
+            })
+        };
+        assert_eq!(
+            coded(FormatConfig::Avif(Default::default())),
+            [8, 10, 12, 8]
+        );
+        assert_eq!(
+            coded(FormatConfig::WebP(WebpEncodeConfig::lossless())),
+            [8; 4]
+        );
+        assert_eq!(coded(FormatConfig::Jpeg(Default::default())), [8; 4]);
+        // The library refuses 10 and 12 bits for these three.
+        for config in [
+            FormatConfig::Png(Default::default()),
+            FormatConfig::Jxl(Default::default()),
+            FormatConfig::Tiff(Default::default()),
+        ] {
+            let [eight, _, _, sixteen] = coded(config);
+            assert_eq!((eight, sixteen), (8, 16));
+        }
+    }
+
+    #[test]
     fn summary_omits_parameters_the_mode_ignores() {
         let lossless = FormatConfig::Jxl(JxlEncodeConfig::default());
         assert!(lossless.summary().contains("lossless"));

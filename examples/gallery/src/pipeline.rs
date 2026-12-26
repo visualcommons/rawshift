@@ -10,6 +10,7 @@
 //! the same way.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use rawshift_image::core::RgbImage;
@@ -21,6 +22,8 @@ use rawshift_image::formats::{
 };
 
 use crate::settings::FormatConfig;
+#[cfg(test)]
+use rawshift_image::formats::export::EncodeOptions;
 
 /// How a source file was decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,14 +108,18 @@ pub fn load_source(path: &Path, raw: RawSettings) -> Result<Source, String> {
 /// Attempt a RAW decode.
 ///
 /// `None` means "not a RAW file, try the standard path"; `Some(Err(..))` means
-/// it *was* RAW and developing it failed, which must surface rather than be
-/// retried as a standard image.
+/// it *was* RAW and parsing or developing it failed, which must surface rather
+/// than be retried as a standard image.
 fn try_load_raw(path: &Path, raw: RawSettings, file_bytes: u64) -> Option<Result<Source, String>> {
     use rawshift_image::formats::RawFile;
     use rawshift_image::processing::ProcessingOptions;
 
     let file = std::fs::File::open(path).ok()?;
-    let mut raw_file = RawFile::open(std::io::BufReader::new(file)).ok()?;
+    let mut raw_file = match RawFile::open(std::io::BufReader::new(file)) {
+        Ok(raw_file) => raw_file,
+        Err(e) if is_raw(path) => return Some(Err(format!("RAW parsing failed: {e}"))),
+        Err(_) => return None,
+    };
 
     let options = ProcessingOptions::new().gamma(raw.gamma);
     let metadata = raw_file.metadata();
@@ -128,6 +135,27 @@ fn try_load_raw(path: &Path, raw: RawSettings, file_bytes: u64) -> Option<Result
             })
             .map_err(|e| format!("RAW development failed: {e}")),
     )
+}
+
+/// Whether rawshift detects the file as some RAW family, even one it then fails
+/// to parse.
+///
+/// `RawFile::open` does not say which of the two steps failed. `open_as` does
+/// for a file of any family but the one it is given: it reports a mismatch
+/// before parsing. A file cannot be of both families asked for here, so a
+/// detected one mismatches at least once, and an undetected one never does.
+fn is_raw(path: &Path) -> bool {
+    use rawshift_image::error::RawError;
+    use rawshift_image::formats::{RawFile, RawFormat};
+
+    [RawFormat::Dng, RawFormat::Arw].into_iter().any(|family| {
+        std::fs::File::open(path).is_ok_and(|file| {
+            matches!(
+                RawFile::open_as(std::io::BufReader::new(file), family),
+                Err(RawError::FormatMismatch { .. })
+            )
+        })
+    })
 }
 
 /// How a round-tripped image compares to its source.
@@ -213,7 +241,10 @@ fn run_round_trip(source: &Source, config: &FormatConfig) -> Result<VariantOk, S
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "image".to_owned());
-    let temp_path = dir.join(format!("{stem}.{}", format.extension()));
+    // Two sources can share a stem, so a number keeps each file its own.
+    static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
+    let number = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+    let temp_path = dir.join(format!("{stem}-{number}.{}", format.extension()));
     std::fs::write(&temp_path, &encoded)
         .map_err(|e| format!("cannot write {}: {e}", temp_path.display()))?;
 
@@ -224,12 +255,7 @@ fn run_round_trip(source: &Source, config: &FormatConfig) -> Result<VariantOk, S
     let image = decode_encoded(&read_back, format)?;
     let decode_ms = started.elapsed().as_secs_f64() * 1000.0;
 
-    let comparison = compare(&source.image, &image);
-    // A lossless configuration that changed a bit it codes is the one result
-    // worth flagging as a defect rather than as expected loss.
-    let lossless_violated = config.is_lossless()
-        && comparison.is_some()
-        && !exact_at_depth(&source.image, &image, config.coded_bits());
+    let (comparison, lossless_violated) = judge(config, &source.image, &image);
 
     Ok(VariantOk {
         encoded_bytes: encoded.len(),
@@ -270,6 +296,23 @@ fn decode_encoded(bytes: &[u8], format: OutputFormat) -> Result<RgbImage, String
         None => return Err(format!("{} output was not recognised", standard.name())),
     }
     decode_standard_image(bytes, standard).map_err(|e| format!("decode failed: {e}"))
+}
+
+/// Compare a round-tripped image against its source, and say whether it broke
+/// the configuration's lossless promise.
+///
+/// A lossless configuration that changed a bit it codes is the one result worth
+/// flagging as a defect rather than as expected loss.
+fn judge(
+    config: &FormatConfig,
+    source: &RgbImage,
+    actual: &RgbImage,
+) -> (Option<Comparison>, bool) {
+    let comparison = compare(source, actual);
+    let lossless_violated = config.is_lossless()
+        && comparison.is_some()
+        && !exact_at_depth(source, actual, config.coded_bits());
+    (comparison, lossless_violated)
 }
 
 /// Compare a round-tripped image against its source.
@@ -335,6 +378,51 @@ pub fn lock_scratch() -> std::sync::MutexGuard<'static, ()> {
     LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// A directory of input files for one test, removed when dropped.
+#[cfg(test)]
+pub struct TestDir(PathBuf);
+
+#[cfg(test)]
+impl TestDir {
+    /// `name` must be unique among the tests of this process.
+    pub fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "rawshift-gallery-test-{}-{name}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp directory is writable");
+        Self(dir)
+    }
+
+    pub fn write(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(path.parent().expect("inside the directory"))
+            .expect("temp directory is writable");
+        std::fs::write(&path, bytes).expect("temp directory is writable");
+        path
+    }
+
+    /// Writes a 4x4 grey PNG.
+    pub fn write_png(&self, name: &str) -> PathBuf {
+        self.write(name, &encoded_grey(&EncodeOptions::Png(Default::default())))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A 4x4 grey image, encoded.
+#[cfg(test)]
+fn encoded_grey(options: &EncodeOptions) -> Vec<u8> {
+    let image = RgbImage::new(4, 4, vec![0x8080; 4 * 4 * 3]).expect("valid buffer");
+    encode_rgb_image_to_vec(&image, &ImageMetadata::default(), options)
+        .expect("a grey image encodes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,6 +430,159 @@ mod tests {
     fn image(width: u32, height: u32, fill: u16) -> RgbImage {
         RgbImage::new(width, height, vec![fill; (width * height * 3) as usize])
             .expect("valid buffer")
+    }
+
+    #[test]
+    fn a_standard_file_loads_from_disk() {
+        let dir = TestDir::new("standard");
+        let path = dir.write_png("grey.png");
+        let source = load_source(&path, RawSettings::default()).expect("a PNG loads");
+        assert_eq!(source.kind, SourceKind::Standard(StandardFormat::Png));
+        assert_eq!((source.image.width(), source.image.height()), (4, 4));
+        assert!(source.image.data().iter().all(|&v| v == 0x8080));
+        assert_eq!(source.path, path);
+        assert_eq!(
+            source.file_bytes,
+            std::fs::metadata(&path).expect("exists").len()
+        );
+    }
+
+    #[test]
+    fn unrecognised_and_missing_files_are_errors() {
+        let dir = TestDir::new("unrecognised");
+        let path = dir.write("notes.txt", b"definitely not an image, but long enough");
+        let err = load_source(&path, RawSettings::default()).expect_err("text is no image");
+        assert!(err.contains("unrecognised image format"), "got: {err}");
+
+        let missing = path.with_file_name("missing.png");
+        let err = load_source(&missing, RawSettings::default()).expect_err("no such file");
+        assert!(err.contains("read failed"), "got: {err}");
+    }
+
+    /// A DNG is a TIFF as far as `detect_standard_format` can tell, so only
+    /// trying RAW first develops it.
+    #[test]
+    fn a_dng_is_developed_rather_than_read_as_tiff() {
+        let dir = TestDir::new("dng");
+        let bytes = encoded_grey(&EncodeOptions::Dng(Default::default()));
+        assert_eq!(detect_standard_format(&bytes), Some(StandardFormat::Tiff));
+        let path = dir.write("grey.dng", &bytes);
+        let source = load_source(&path, RawSettings::default()).expect("a DNG loads");
+        assert_eq!(source.kind, SourceKind::Raw);
+        assert_eq!((source.image.width(), source.image.height()), (4, 4));
+    }
+
+    /// A one-pixel grey TIFF whose first directory also holds `extra`, a tag that
+    /// makes rawshift detect it as RAW, but none of the data that RAW needs.
+    fn tiff_with(extra: [u8; 12], tail: &[u8]) -> Vec<u8> {
+        fn short(tag: u16, value: u16) -> [u8; 12] {
+            let mut entry = [0; 12];
+            entry[..2].copy_from_slice(&tag.to_le_bytes());
+            entry[2..4].copy_from_slice(&3u16.to_le_bytes());
+            entry[4..8].copy_from_slice(&1u32.to_le_bytes());
+            entry[8..10].copy_from_slice(&value.to_le_bytes());
+            entry
+        }
+        // One grey pixel at offset 8, `tail` at 12, and the directory after it.
+        let directory = 12 + tail.len() as u32;
+        let mut entries = [
+            short(256, 1),
+            short(257, 1),
+            short(258, 8),
+            short(259, 1),
+            short(262, 1),
+            short(273, 8),
+            short(277, 1),
+            short(278, 1),
+            short(279, 1),
+            extra,
+        ];
+        entries.sort_by_key(|entry| u16::from_le_bytes([entry[0], entry[1]]));
+
+        let mut bytes = b"II\x2a\x00".to_vec();
+        bytes.extend(directory.to_le_bytes());
+        bytes.extend([0x80, 0, 0, 0]);
+        bytes.extend(tail);
+        bytes.extend((entries.len() as u16).to_le_bytes());
+        bytes.extend(entries.concat());
+        bytes.extend([0; 4]);
+        bytes
+    }
+
+    /// Both files are intact TIFFs, so falling back would show them as a success.
+    #[test]
+    fn a_raw_file_that_fails_to_parse_is_not_shown_as_tiff() {
+        let dir = TestDir::new("broken-raw");
+        // DNGVersion 1.4.0.0, stored inline.
+        let dng = tiff_with([0x12, 0xC6, 1, 0, 4, 0, 0, 0, 1, 4, 0, 0], &[]);
+        // Make "SONY", stored at offset 12.
+        let arw = tiff_with([0x0F, 0x01, 2, 0, 5, 0, 0, 0, 12, 0, 0, 0], b"SONY\0\0");
+        for (name, bytes) in [("broken.dng", dng), ("broken.arw", arw)] {
+            assert_eq!(detect_standard_format(&bytes), Some(StandardFormat::Tiff));
+            decode_standard_image(&bytes, StandardFormat::Tiff).expect("an intact TIFF");
+            let path = dir.write(name, &bytes);
+            let err = load_source(&path, RawSettings::default()).expect_err(name);
+            assert!(err.starts_with("RAW "), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_plain_tiff_is_not_taken_for_raw() {
+        let dir = TestDir::new("tiff");
+        let path = dir.write(
+            "grey.tiff",
+            &encoded_grey(&EncodeOptions::Tiff(Default::default())),
+        );
+        let source = load_source(&path, RawSettings::default()).expect("a TIFF loads");
+        assert_eq!(source.kind, SourceKind::Standard(StandardFormat::Tiff));
+    }
+
+    /// `a.jpg` beside `a.png`, or one name in two folders.
+    #[test]
+    fn sources_with_one_stem_keep_separate_intermediates() {
+        let _scratch = lock_scratch();
+        let config = FormatConfig::Png(Default::default());
+        let written = |path: &str, fill| {
+            let source = Source {
+                path: PathBuf::from(path),
+                kind: SourceKind::Standard(StandardFormat::Png),
+                image: image(2, 2, fill),
+                metadata: ImageMetadata::default(),
+                file_bytes: 0,
+            };
+            let ok = round_trip(&source, &config).outcome.expect("PNG encodes");
+            (ok.temp_path, source.image)
+        };
+        let files = [
+            written("one/a.jpg", 1000),
+            written("one/a.png", 2000),
+            written("two/a.png", 3000),
+        ];
+        for (path, expected) in &files {
+            let bytes = std::fs::read(path).expect("still there");
+            let actual = decode_encoded(&bytes, OutputFormat::Png).expect("decodes");
+            assert_eq!(actual.data(), expected.data(), "{}", path.display());
+        }
+        clean_scratch();
+    }
+
+    /// Every configuration here is lossless except the last, and the change is
+    /// in a bit that all of them code.
+    #[test]
+    fn a_changed_bit_breaks_only_a_lossless_promise() {
+        use rawshift_image::formats::export::{JpegEncodeConfig, WebpEncodeConfig};
+
+        let (source, changed) = (image(2, 2, 0x1000), image(2, 2, 0x1100));
+        for config in [
+            FormatConfig::Png(Default::default()),
+            FormatConfig::WebP(WebpEncodeConfig::lossless()),
+            FormatConfig::Avif(Default::default()),
+        ] {
+            assert!(judge(&config, &source, &changed).1, "{config:?}");
+            assert!(!judge(&config, &source, &source).1, "{config:?}");
+        }
+        let lossy = FormatConfig::Jpeg(JpegEncodeConfig::default());
+        assert!(!judge(&lossy, &source, &changed).1);
     }
 
     #[test]
@@ -470,6 +711,73 @@ mod tests {
             assert!(ok.comparison.is_some(), "{}", variant.format.name());
             assert!(!ok.lossless_violated, "{}", variant.format.name());
         }
+        clean_scratch();
+    }
+
+    /// `coded_bits` against the real encoders: a lossless encode keeps exactly
+    /// that many bits, no fewer and no more, or is refused.
+    #[test]
+    fn coded_bits_match_what_each_encoder_keeps() {
+        use rawshift_image::formats::export::{BitDepth, WebpEncodeConfig};
+
+        let _scratch = lock_scratch();
+        // Neighbouring samples differ below 12 bits, so any depth loses detail.
+        let samples = (0..16 * 16 * 3).map(|i: u32| (i * 83) as u16).collect();
+        let source = Source {
+            path: PathBuf::from("depths.png"),
+            kind: SourceKind::Standard(StandardFormat::Png),
+            image: RgbImage::new(16, 16, samples).expect("valid buffer"),
+            metadata: ImageMetadata::default(),
+            file_bytes: 0,
+        };
+        let mut encoded = Vec::new();
+        for mut config in [
+            FormatConfig::Png(Default::default()),
+            FormatConfig::WebP(WebpEncodeConfig::lossless()),
+            FormatConfig::Avif(Default::default()),
+            FormatConfig::Jxl(Default::default()),
+            FormatConfig::Tiff(Default::default()),
+        ] {
+            for depth in [
+                BitDepth::Eight,
+                BitDepth::Ten,
+                BitDepth::Twelve,
+                BitDepth::Sixteen,
+            ] {
+                config.common_mut().bit_depth = depth;
+                let name = config.format().name();
+                let bits = config.coded_bits();
+                match round_trip(&source, &config).outcome {
+                    Ok(ok) => {
+                        assert!(!ok.lossless_violated, "{name} at {depth:?}");
+                        assert!(
+                            bits == 16 || !exact_at_depth(&source.image, &ok.image, bits + 1),
+                            "{name} at {depth:?} keeps more than {bits} bits"
+                        );
+                        encoded.push((name, bits));
+                    }
+                    Err(e) => assert!(e.starts_with("encode failed"), "{name}: {e}"),
+                }
+            }
+        }
+        // Which depths are refused is part of the claim: a refusal checks nothing.
+        assert_eq!(
+            encoded,
+            [
+                ("PNG", 8),
+                ("PNG", 16),
+                ("WebP", 8),
+                ("WebP", 8),
+                ("AVIF", 8),
+                ("AVIF", 10),
+                ("AVIF", 12),
+                ("AVIF", 8),
+                ("JPEG XL", 8),
+                ("JPEG XL", 16),
+                ("TIFF", 8),
+                ("TIFF", 16),
+            ]
+        );
         clean_scratch();
     }
 
