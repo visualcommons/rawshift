@@ -42,8 +42,8 @@ a goal.
 - `RawError` has the new variants `Gamut`, `HwDecoderUnavailable`,
   `LimitExceeded`, and `FormatMismatch`. A file this build cannot decode is
   `Unsupported`, where several cases used to read as a malformed file.
-- 2-, 4-, and 32-bit, floating-point, planar, YCbCr, and JPEG-compressed TIFFs are
-  `Unsupported`.
+- 2- and 32-bit and floating-point TIFFs, 4-bit ones other than grey, and YCbCr ones
+  that are not JPEG-compressed are `Unsupported`.
 - `ImageMetadata`, `ArwMetadata`, `CommonEncodeOptions`, `WebpEncodeConfig`, and
   `DngEncodeConfig` have new public fields. Code that lists every field has to add them.
 - HEIC pixels need a hardware HEVC decoder. libheif is gone.
@@ -80,6 +80,17 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 ### Changed
 
 All entries below are **breaking**, grouped by area.
+
+#### Dependencies
+
+- gamut is temporarily taken from git, at commit `e470288e`, through
+  `[patch.crates-io]`. rawshift cannot be released until that is undone. What changes
+  for callers:
+  - A DNG whose raw image is lossy JPEG (compression 34892) decodes. It was
+    `Unsupported`.
+  - TIFF decode gains JPEG (compression 7), separate planes, and 4-bit grey.
+  - A baseline JPEG preview in a DNG is now decoded, so `DngContainer::decode` counts it
+    against `DecodeLimits`. A limit that only just fitted such a file can refuse it.
 
 #### Package boundaries
 
@@ -125,8 +136,7 @@ All entries below are **breaking**, grouped by area.
 - `DngFile::parse` and `RawFile::open` now hold a DNG's images **together** to
   the default 2^28 pixels, where the raw image and the previews each had that
   much. A larger file needs `DngContainer::decode` with a larger budget. An image
-  with no decoder, such as a baseline JPEG preview, stays compressed and is not
-  counted.
+  with no decoder stays compressed and is not counted.
 - `RawFile::open_as` opens a file as one named RAW family and refuses any other
   with `RawError::FormatMismatch`.
 - `AvifDecodeConfig` and `HeicDecodeConfig` carry `DecodeLimits`, and
@@ -304,10 +314,11 @@ All entries below are **breaking**, grouped by area.
     `OutputFormat::Tiff` behind `tiff-encode` (on by default), with
     `compression` one of `Deflate` (default), `Lzw`, `PackBits`, and `None`, at
     16 bits (default) or 8. EXIF, XMP, and an ICC profile are embedded.
-  - Decode covers 1-, 8-, and 16-bit grey, RGB, palette, and CMYK pages.
-    Palette pages are newly supported. 2-, 4-, and 32-bit, floating-point,
-    planar, YCbCr, and JPEG-compressed pages, some of which the `tiff` crate
-    read, are now `RawError::Unsupported`.
+  - Decode covers 1-, 8-, and 16-bit grey, RGB, palette, and CMYK pages, 4-bit
+    grey, separate planes, and JPEG (compression 7). Palette pages are newly
+    supported. 2- and 32-bit and floating-point pages, and YCbCr ones that are not
+    JPEG-compressed, some of which the `tiff` crate read, are now
+    `RawError::Unsupported`.
   - Associated alpha is divided out of the colour before it is dropped. So is the
     fourth sample of an RGB page whose `ExtraSamples` is 0 (unspecified) or
     absent, such as an infrared channel: gamut-tiff, like libtiff, takes it for

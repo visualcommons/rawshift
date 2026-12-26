@@ -93,7 +93,7 @@ software or a hardware decoder refuses it.
 decoder for: `RawError::HwDecoderUnavailable`, which includes a HEIC whose
 stream the hardware does not take (4:2:2, 4:4:4, over 10 bits, scaling lists),
 and `RawError::Unsupported` for a codec, compression, or coding tool nothing
-here decodes, such as lossy JPEG in a DNG. It is false for a malformed file and
+here decodes, such as LZW in a DNG. It is false for a malformed file and
 for a refused budget.
 
 Of the camera RAW formats with no sample files yet, `decode_raw` reads these

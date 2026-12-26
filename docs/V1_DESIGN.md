@@ -7,7 +7,8 @@ hardware codestream decode for HEVC/AV1, and no video. **v1 is the clean
 final state: 0.x source compatibility is a non-goal.**
 
 gamut is consumed as versioned crates.io dependencies managed in the workspace
-`Cargo.toml` (see README "Updating gamut dependencies" for the procedure).
+`Cargo.toml` (see README "Updating gamut dependencies" for the procedure). For now a
+`[patch.crates-io]` block replaces them with one pinned git commit.
 
 ## Workspace layout
 
@@ -120,7 +121,7 @@ BitDepth (Sixteen where supported), c2pa_reserve: Option<usize> (None) }`.
 | PNG | ✅ | ✅ | gamut-png |
 | WebP | ✅ | ✅ | gamut-webp (pure Rust VP8/VP8L) |
 | JXL | ✅ (pure Rust) | ✅ (libjxl via gamut-jxl-sys) | gamut-jxl |
-| TIFF | ✅ (1/8/16-bit) | ✅ (8/16-bit RGB) | gamut-tiff |
+| TIFF | ✅ (1/8/16-bit, 4-bit grey, JPEG) | ✅ (8/16-bit RGB) | gamut-tiff |
 | AVIF | ✅ software, hardware first under `hw` | ✅ (8/10/12-bit RGB, lossless or lossy) | gamut-avif, plus rawshift-hwdec AV1 under `hw` |
 | HEIC | ✅ hardware | — | gamut-heic container + rawshift-hwdec HEVC |
 | DNG | ✅ | ✅ | gamut-dng |
@@ -211,4 +212,5 @@ Permanent exceptions that stay: `gif`, `resvg`, `zune-ppm` (+ its `zune-core` ru
 ## Release
 
 All gamut dependencies are published on crates.io, so the rawshift workspace
-can be packaged and published in dependency order by release-plz.
+can be packaged and published in dependency order by release-plz. This is on hold while
+`[patch.crates-io]` takes gamut from git.

@@ -502,12 +502,12 @@ mod tests {
         let malformed = Tiff::decode(&data[..data.len() - 1], &TiffDecodeConfig::default());
         assert!(matches!(malformed, Err(RawError::Format(_))));
 
-        // JPEG-in-TIFF (compression 7) has no decoder. The entry is
+        // Old-style JPEG (compression 6) has no decoder. The entry is
         // tag, type SHORT, count 1, value.
         let entry = |value: u8| [[3, 1, 3, 0], [1, 0, 0, 0], [value, 0, 0, 0]].concat();
         let at = data.windows(12).position(|w| w == entry(1)).unwrap();
         let mut jpeg = data.clone();
-        jpeg[at..at + 12].copy_from_slice(&entry(7));
+        jpeg[at..at + 12].copy_from_slice(&entry(6));
         let err = Tiff::decode(&jpeg, &TiffDecodeConfig::default()).unwrap_err();
         assert!(err.is_unsupported(), "{err}");
     }
