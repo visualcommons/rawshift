@@ -176,6 +176,9 @@ impl VideoFile {
 
     /// Seek `track` to `to`, returning the timestamp landed on.
     ///
+    /// The landing point is the last random access point at or before `to`,
+    /// with the exceptions that [`Demuxer::seek`] names.
+    ///
     /// # Errors
     ///
     /// [`VideoError::NoSuchTrack`] for an unknown track, plus container and

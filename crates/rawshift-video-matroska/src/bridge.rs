@@ -6,6 +6,7 @@
 //! crate.
 
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use symphonia_core::codecs::CodecParameters;
@@ -13,16 +14,16 @@ use symphonia_core::codecs::video::well_known as vwk;
 use symphonia_core::codecs::video::well_known::extra_data as vxd;
 use symphonia_core::codecs::video::{VideoCodecParameters, VideoExtraData};
 use symphonia_core::errors::Error as SymError;
-use symphonia_core::formats::{SeekMode as SymSeekMode, SeekTo as SymSeekTo, Track as SymTrack};
+use symphonia_core::formats::Track as SymTrack;
 use symphonia_core::io::MediaSource;
 use symphonia_core::packet::Packet as SymPacket;
-use symphonia_core::units::{Time, TimeBase, Timestamp};
+use symphonia_core::units::TimeBase;
 
 use rawshift_core::Dimensions;
 use rawshift_core::metadata::URational;
 use rawshift_video_core::{
-    AudioCodecId, AudioTrack, CodecConfig, OtherTrack, Packet, SeekMode, SeekTo, Track, TrackId,
-    TrackKind, VideoCodecId, VideoError, VideoResult, VideoTrack, nal,
+    AudioCodecId, AudioTrack, CodecConfig, OtherTrack, Packet, SeekTo, Track, TrackId, TrackKind,
+    VideoCodecId, VideoError, VideoResult, VideoTrack, nal,
 };
 
 use crate::keyframe::is_keyframe;
@@ -33,34 +34,82 @@ const DEFAULT_TIME_BASE: URational = URational {
     denominator: 1000,
 };
 
-/// Adapts any `Read + Seek` source to symphonia's `MediaSource`.
+/// Any source rawshift can read a Matroska file from.
+trait Source: Read + Seek + Send + Sync {}
+impl<T: Read + Seek + Send + Sync> Source for T {}
+
+struct Shared {
+    source: Box<dyn Source>,
+    /// Where `source` stands, or `None` when an error left that unknown.
+    position: Option<u64>,
+}
+
+/// A view of a file, for symphonia to read.
+///
+/// Clones share the file, and each has a position of its own. That lets a seek
+/// look for its landing point with a second reader while the first one stays
+/// where it is.
 ///
 /// rawshift's public API requires `Seek`, so `is_seekable` is unconditionally
 /// true. `byte_len` returns `None` rather than seeking to the end on every
 /// call: symphonia treats an unknown length as "find out by reading", which is
 /// correct, and probing it here would be a hidden syscall on a hot path.
-pub struct SeekableSource<R>(R);
+#[derive(Clone)]
+pub struct SharedSource {
+    shared: Arc<Mutex<Shared>>,
+    position: u64,
+}
 
-impl<R> SeekableSource<R> {
-    /// Wrap a source.
-    pub const fn new(source: R) -> Self {
-        Self(source)
+impl SharedSource {
+    /// A view of `source` that starts at its first byte.
+    pub fn new<R: Read + Seek + Send + Sync + 'static>(source: R) -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(Shared {
+                source: Box::new(source),
+                position: None,
+            })),
+            position: 0,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        // A panic in the caller's reader leaves nothing half-done here.
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl<R: Read> Read for SeekableSource<R> {
+impl Read for SharedSource {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
+        let mut shared = self.lock();
+        if shared.position.take() != Some(self.position) {
+            shared.source.seek(SeekFrom::Start(self.position))?;
+        }
+        let count = shared.source.read(buf)?;
+        let position = self.position + count as u64;
+        shared.position = Some(position);
+        drop(shared);
+        self.position = position;
+        Ok(count)
     }
 }
 
-impl<R: Seek> Seek for SeekableSource<R> {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        self.0.seek(pos)
+impl Seek for SharedSource {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let position = match to {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(distance) => self.position.checked_add_signed(distance),
+            SeekFrom::End(_) => {
+                let mut shared = self.lock();
+                shared.position = None;
+                Some(shared.source.seek(to)?)
+            }
+        };
+        self.position = position.ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.position)
     }
 }
 
-impl<R: Read + Seek + Send + Sync> MediaSource for SeekableSource<R> {
+impl MediaSource for SharedSource {
     fn is_seekable(&self) -> bool {
         true
     }
@@ -219,47 +268,34 @@ pub fn map_packet_result(
     }
 }
 
-/// Translate a seek request.
+/// A seek target as a timestamp in `time_base` units, rounded down.
 ///
 /// # Errors
 ///
 /// [`VideoError::Container`] for a `#[non_exhaustive]` target this bridge does
 /// not know how to express, which is reported rather than silently
 /// approximated to a different position.
-pub fn map_seek(
+pub fn seek_timestamp(
     container: &'static str,
-    track: TrackId,
+    time_base: URational,
     to: SeekTo,
-    mode: SeekMode,
-) -> VideoResult<(SymSeekMode, SymSeekTo)> {
-    let target = match to {
-        SeekTo::Timestamp(ts) => SymSeekTo::Timestamp {
-            ts: Timestamp::new(ts),
-            track_id: track.get(),
-        },
-        SeekTo::Time(time) => SymSeekTo::Time {
-            time: Time::try_from_nanos_u128(time.as_nanos()).unwrap_or(Time::ZERO),
-            track_id: Some(track.get()),
-        },
-        other => {
-            return Err(VideoError::container(
-                container,
-                format!("unsupported seek target: {other:?}"),
-            ));
-        }
-    };
+) -> VideoResult<i64> {
+    match to {
+        SeekTo::Timestamp(timestamp) => Ok(timestamp),
+        SeekTo::Time(time) => Ok(duration_to_ticks(time, time_base)),
+        other => Err(VideoError::container(
+            container,
+            format!("unsupported seek target: {other:?}"),
+        )),
+    }
+}
 
-    let sym_mode = match mode {
-        // symphonia's "Accurate" means "at or before the request", which is
-        // what rawshift calls Precise.
-        SeekMode::Precise => SymSeekMode::Accurate,
-        SeekMode::Coarse => SymSeekMode::Coarse,
-        // SeekMode is #[non_exhaustive]; an unknown mode takes the
-        // conservative option, which is always safe to resume decoding from.
-        _ => SymSeekMode::Accurate,
-    };
-
-    Ok((sym_mode, target))
+/// Convert a [`Duration`] to ticks in `time_base` units, rounded down.
+#[must_use]
+pub fn duration_to_ticks(time: Duration, time_base: URational) -> i64 {
+    let ticks = time.as_nanos() * u128::from(time_base.denominator)
+        / (u128::from(time_base.numerator.max(1)) * 1_000_000_000);
+    i64::try_from(ticks).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
@@ -372,62 +408,37 @@ mod tests {
     }
 
     #[test]
-    fn seek_modes_translate_with_precise_meaning_at_or_before() {
-        let (mode, _) = map_seek(
-            "MP4",
-            TrackId::new(1),
-            SeekTo::Timestamp(0),
-            SeekMode::Precise,
-        )
-        .expect("precise");
-        assert_eq!(mode, SymSeekMode::Accurate);
-
-        let (mode, _) = map_seek(
-            "MP4",
-            TrackId::new(1),
-            SeekTo::Timestamp(0),
-            SeekMode::Coarse,
-        )
-        .expect("coarse");
-        assert_eq!(mode, SymSeekMode::Coarse);
+    fn a_seek_time_becomes_ticks_of_the_track() {
+        let ticks = |to, time_base| seek_timestamp("Matroska", time_base, to).expect("a target");
+        let time = SeekTo::Time(Duration::from_millis(1_500));
+        assert_eq!(ticks(time, DEFAULT_TIME_BASE), 1_500);
+        assert_eq!(ticks(time, URational::new(1, 90_000)), 135_000);
+        // 1.5 s is 37.5 frames of 1/25 s.
+        assert_eq!(ticks(time, URational::new(1, 25)), 37);
+        assert_eq!(ticks(SeekTo::Timestamp(-4), DEFAULT_TIME_BASE), -4);
+        // Nothing overflows.
+        let far = SeekTo::Time(Duration::MAX);
+        assert_eq!(ticks(far, URational::new(1, u32::MAX)), i64::MAX);
+        assert_eq!(ticks(time, URational::new(0, 1_000)), 1_500);
     }
 
     #[test]
-    fn a_time_seek_carries_sub_second_precision() {
-        let (_, target) = map_seek(
-            "MP4",
-            TrackId::new(3),
-            SeekTo::Time(Duration::from_millis(1_500)),
-            SeekMode::Precise,
-        )
-        .expect("time seek");
+    fn views_of_one_source_keep_positions_of_their_own() {
+        let mut first = SharedSource::new(std::io::Cursor::new((0..=9u8).collect::<Vec<_>>()));
+        let mut second = first.clone();
+        let read = |source: &mut SharedSource| {
+            let mut byte = [0];
+            source.read_exact(&mut byte).map(|()| byte[0]).ok()
+        };
 
-        match target {
-            SymSeekTo::Time { time, track_id } => {
-                assert_eq!(track_id, Some(3));
-                // 1.5 s must survive as 1.5 s, not truncate to 1 s.
-                assert!((time.as_secs_f64() - 1.5).abs() < 1e-9, "{time:?}");
-            }
-            _ => panic!("expected a time seek"),
-        }
-    }
-
-    #[test]
-    fn a_timestamp_seek_is_relative_to_the_named_track() {
-        let (_, target) = map_seek(
-            "MKV",
-            TrackId::new(7),
-            SeekTo::Timestamp(4_242),
-            SeekMode::Precise,
-        )
-        .expect("timestamp seek");
-
-        match target {
-            SymSeekTo::Timestamp { ts, track_id } => {
-                assert_eq!(ts.get(), 4_242);
-                assert_eq!(track_id, 7);
-            }
-            _ => panic!("expected a timestamp seek"),
-        }
+        assert_eq!((read(&mut first), read(&mut first)), (Some(0), Some(1)));
+        assert_eq!(read(&mut second), Some(0));
+        assert_eq!(second.seek(SeekFrom::End(-1)).ok(), Some(9));
+        assert_eq!(read(&mut first), Some(2));
+        assert_eq!((read(&mut second), read(&mut second)), (Some(9), None));
+        assert_eq!(first.seek(SeekFrom::Current(-2)).ok(), Some(1));
+        assert_eq!(read(&mut first), Some(1));
+        assert!(first.seek(SeekFrom::Current(-9)).is_err());
+        assert_eq!(read(&mut first), Some(2), "a refused seek moves nothing");
     }
 }

@@ -240,6 +240,116 @@ fn seeking_moves_the_whole_file_forwards_and_back() {
     assert!(matches!(err, VideoError::NoSuchTrack { .. }), "{err}");
 }
 
+/// Seek the video track to `to`, and return where that lands and the first
+/// packet after it.
+fn seek(demuxer: &mut MatroskaDemuxer, to: i64) -> (i64, u8, bool) {
+    let landed = demuxer
+        .seek(
+            TrackId::new(VIDEO.into()),
+            SeekTo::Timestamp(to),
+            SeekMode::Precise,
+        )
+        .expect("seeks");
+    let packet = demuxer.next_packet().expect("reads").expect("a packet");
+    assert_eq!(packet.pts, Some(landed));
+    assert_eq!(packet.track, TrackId::new(VIDEO.into()));
+    (
+        landed,
+        packet.data[packet.data.len() - 1],
+        packet.is_keyframe,
+    )
+}
+
+#[test]
+fn a_seek_between_keyframes_lands_on_the_one_before() {
+    let mut demuxer = open(av1_file());
+    for (to, landed) in [
+        (3_000, (2_000, 4, true)),
+        (3_999, (2_000, 4, true)),
+        (2_000, (2_000, 4, true)),
+        (1_999, (0, 0, true)),
+        (1_000, (0, 0, true)),
+        (-5, (0, 0, true)),
+    ] {
+        assert_eq!(seek(&mut demuxer, to), landed, "to {to}");
+    }
+}
+
+#[test]
+fn a_seek_works_after_and_past_the_end_of_the_file() {
+    let mut demuxer = open(av1_file());
+    assert_eq!(drain(&mut demuxer).len(), 7);
+    assert_eq!(seek(&mut demuxer, 1_500), (0, 0, true));
+    drain(&mut demuxer);
+    for past in [4_000, 1 << 40, i64::MAX] {
+        assert_eq!(seek(&mut demuxer, past), (2_000, 4, true), "to {past}");
+        assert_eq!(drain(&mut demuxer).len(), 2);
+    }
+}
+
+#[test]
+fn a_seek_steps_back_over_cues_that_are_not_keyframes() {
+    // A cluster with a cue every two seconds, and one keyframe at 4 s.
+    let clusters: Vec<_> = (0..20)
+        .map(|n| {
+            let frame = if n == 2 { av1(true, n) } else { av1(false, n) };
+            (u64::from(n) * 2_000, vec![block(VIDEO, 0, &frame)])
+        })
+        .collect();
+    let tracks = [track(VIDEO, "V_AV1", Some((64, 48)), &[])];
+    let mut demuxer = open(file("matroska", &tracks, &clusters));
+    assert_eq!(seek(&mut demuxer, 37_000), (4_000, 2, true));
+    assert_eq!(demuxer.next_packet().unwrap().unwrap().pts, Some(6_000));
+    // Nothing before it can be decoded, so the start of the track it is.
+    assert_eq!(seek(&mut demuxer, 3_000), (0, 0, false));
+}
+
+#[test]
+fn a_seek_on_a_track_without_keyframe_marks_lands_on_its_last_packet_in_time() {
+    let mut demuxer = open(av1_file());
+    let landed = demuxer
+        .seek(
+            TrackId::new(AUDIO.into()),
+            SeekTo::Timestamp(1_700),
+            SeekMode::Coarse,
+        )
+        .expect("seeks");
+    assert_eq!(landed, 1_000);
+    assert_eq!(drain(&mut demuxer)[0], (AUDIO, 1_000, 3, false));
+
+    // The backend names VP8, and its frames do not say what they are.
+    let tracks = [track(VIDEO, "V_VP8", Some((64, 48)), &[])];
+    let blocks = vec![
+        block(VIDEO, 0, &[0]),
+        block(VIDEO, 40, &[1]),
+        block(VIDEO, 80, &[2]),
+    ];
+    let mut demuxer = open(file("webm", &tracks, &[(0, blocks)]));
+    assert_eq!(seek(&mut demuxer, 79), (40, 1, false));
+}
+
+#[test]
+fn a_seek_on_a_track_without_packets_moves_nothing() {
+    let tracks = [
+        track(VIDEO, "V_AV1", Some((64, 48)), &[]),
+        track(AUDIO, "A_OPUS", None, &[]),
+    ];
+    let blocks = vec![
+        block(VIDEO, 0, &av1(true, 0)),
+        block(VIDEO, 40, &av1(false, 1)),
+    ];
+    let mut demuxer = open(file("matroska", &tracks, &[(0, blocks)]));
+    demuxer.next_packet().expect("reads").expect("a packet");
+    demuxer
+        .seek(
+            TrackId::new(AUDIO.into()),
+            SeekTo::Timestamp(40),
+            SeekMode::Precise,
+        )
+        .expect_err("there is nowhere to land");
+    assert_eq!(drain(&mut demuxer), [(VIDEO, 40, 1, false)]);
+}
+
 #[test]
 fn webm_vp9_keyframes_come_from_the_bitstream() {
     let bytes = file(

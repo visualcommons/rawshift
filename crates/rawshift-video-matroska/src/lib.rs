@@ -10,6 +10,12 @@
 //! VP9, because the backend drops the container's keyframe mark. No symphonia
 //! type appears in the public API.
 //!
+//! A seek lands on the last random access point at or before the request, as in
+//! MP4. The backend lands on any packet, so rawshift reads from there or from
+//! further back to find it, and a seek costs a read of about the distance to
+//! that point, a few times over. A video codec other than those four has no
+//! recognisable keyframes, so a seek lands on its last packet in time.
+//!
 //! # Not covered
 //!
 //! Matroska states display rotation in `Video/Projection` and colour in
@@ -18,11 +24,6 @@
 //! [`CicpColor::UNSPECIFIED`](rawshift_video_core::CicpColor::UNSPECIFIED),
 //! whatever the file says. Decoded HEVC frames take their range and matrix from
 //! the bitstream where it states them.
-//!
-//! Seeking follows the backend, which differs from
-//! [`Demuxer::seek`](rawshift_video_core::Demuxer::seek) in two ways. It lands
-//! on the packet that covers the requested time, which need not be a random
-//! access point, and it fails once the end of the file has been read.
 //!
 //! The backend does not name ProRes either, so such a track is listed as a data
 //! track.

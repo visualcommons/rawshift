@@ -99,6 +99,7 @@ pub enum SeekTo {
 #[non_exhaustive]
 pub enum SeekMode {
     /// Land at or before the request, on a random access point.
+    /// [`Demuxer::seek`](crate::demux::Demuxer::seek) names the two exceptions.
     ///
     /// The default, and the only mode that lets decoding resume: a decoder
     /// cannot start mid-GOP. Reaching the exact frame means decoding forward
