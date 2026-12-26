@@ -410,6 +410,9 @@ hung off them:
   error, and a scan that ends inside a difference reads zeros. Both could panic,
   from an ARW or CR2, in a build with overflow checks. `LjpegDecoder::decode` reads
   category 16 as T.81 defines it, with no further bits.
+- `BitPump::peek` and `get_bits` return the bits left, padded with zeros, for a read
+  past the end of the data. They could return consumed bits above the ones asked for,
+  and a 32-bit read with none left panicked in a build with overflow checks.
 - The synthesised sRGB ICC profile's `desc` element was a malformed
   `textDescriptionType`; the gamut-icc-built profile is spec-valid (pinned by
   a test parsing back colorants and TRC).
