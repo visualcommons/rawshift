@@ -6,7 +6,8 @@
 /// Bit reader for entropy-coded data.
 ///
 /// Reads bits from a byte stream, handling JPEG byte stuffing (0xFF 0x00 → 0xFF)
-/// and restart markers automatically.
+/// and restart markers automatically. The data ends at an EOI marker (0xFF 0xD9),
+/// or at the end of the slice.
 ///
 /// # Example
 ///
@@ -97,7 +98,8 @@ impl<'a> BitPump<'a> {
                     self.pos += 1;
                     continue;
                 } else if next == 0xD9 {
-                    // EOI - stop
+                    // EOI - stay at the marker, so that later fills stop here too
+                    self.pos -= 1;
                     break;
                 }
             }
@@ -245,6 +247,36 @@ mod tests {
     fn test_bit_pump_empty_data_reads_zeros() {
         for n in 0..=32 {
             assert_eq!(BitPump::new(&[]).get_bits(n), 0, "{n} bits");
+        }
+    }
+
+    /// The marker after each count of data bytes, so that both fill paths meet it,
+    /// read in steps of every size. Data follows it, long enough for the fast path.
+    #[test]
+    fn test_bit_pump_stops_at_eoi() {
+        for len in 0..=16 {
+            let mut data = vec![0xAB; len];
+            data.extend([0xFF, 0xD9]);
+            data.extend([0xCD; 16]);
+            let data_bits = 8 * len as u32;
+            for n in 1..=32 {
+                let mut pump = BitPump::new(&data);
+                let mut read = 0;
+                while read < data_bits + 128 {
+                    let expected = (read..read + n).fold(0, |bits, i| {
+                        let bit = i < data_bits && (0xAB >> (7 - i % 8)) & 1 == 1;
+                        (bits << 1) | u32::from(bit)
+                    });
+                    assert_eq!(
+                        pump.get_bits(n),
+                        expected,
+                        "{n} bits at {read} of {len} bytes"
+                    );
+                    read += n;
+                    assert_eq!(pump.overrun(), read > data_bits);
+                }
+                assert_eq!(pump.position(), len);
+            }
         }
     }
 
