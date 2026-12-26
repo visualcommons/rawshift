@@ -400,9 +400,9 @@ impl VideoToolboxStillDecoder {
         // The retry is general: it follows any failure, not only a small
         // picture, so busy hardware can also end in a software decode. It never
         // adds a codec, because availability is still gated on
-        // `VTIsHardwareDecodeSupported`. If it fails too, the original hardware status is what
-        // gets reported, because that is the one that describes the real
-        // problem.
+        // `VTIsHardwareDecodeSupported`. If it fails too, the original hardware
+        // status is what gets reported, because that is the one that describes
+        // the real problem.
         if status != NO_ERR && specification.is_some() {
             let (retry_status, retry_raw) = create_session(None);
             if retry_status == NO_ERR {
