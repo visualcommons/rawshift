@@ -287,8 +287,9 @@ impl LjpegDecoder {
     ///
     /// # Errors
     /// [`RawError::Unsupported`] for a component count other than one and four,
-    /// and [`RawError::Format`] for malformed headers. A stream too short for the
-    /// output size is refused before memory is reserved for it.
+    /// and [`RawError::Format`] for malformed headers or a scan that uses a
+    /// difference category above 16. A stream too short for the output size is
+    /// refused before memory is reserved for it.
     pub fn decode(&mut self, data: &[u8]) -> RawResult<Vec<u16>> {
         let scan = self.parse_headers(data)?;
         self.decode_scan(scan)
@@ -1176,5 +1177,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Codes longer than the eight-bit lookup are read one bit at a time, and
+    /// this scan ends inside one.
+    #[test]
+    fn a_scan_that_ends_inside_a_long_code_does_not_panic() {
+        // 255 codes of nine bits and 255 of ten, all for category 0.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xC4, 0x02, 0x11, 0];
+        jpeg.extend((1..=16).map(|length| if matches!(length, 9 | 10) { 255 } else { 0 }));
+        jpeg.extend([0; 510]);
+        // 40 x 1 samples of 14 bits, one component, predictor 1.
+        jpeg.extend([0xFF, 0xC3, 0, 11, 14, 0, 1, 0, 40, 1, 1, 0x11, 0]);
+        jpeg.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 1, 0, 0]);
+        jpeg.extend([0x00, 0x40, 0x00, 0x00, 0x00]);
+        let [sony, samples, _] = read_all(&jpeg);
+        assert!(sony.is_ok(), "{sony:?}");
+        assert!(matches!(samples, Err(RawError::Format(_))), "{samples:?}");
     }
 }
