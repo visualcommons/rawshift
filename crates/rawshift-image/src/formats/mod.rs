@@ -1161,6 +1161,9 @@ mod tests {
             (0, 16383, 8000, 32001),
             (512, 16383, 8000, 33033),
             (0, 65535, 32000, 32000),
+            // A white level not above the black level leaves the samples as they are.
+            (512, 512, 8000, 8000),
+            (1024, 512, 8000, 8000),
         ] {
             let mut raw = RawImage::builder(size, area, 14, CfaPattern::Rggb)
                 .black_levels([black; 4])
