@@ -135,9 +135,10 @@ As of [rawshift#88], in `decoder.rs` and `compressed.rs` of `crates/rawshift-ima
 - Decodes one sample per 16 bits, when the data has that size. The byte order is
   that of the TIFF structure, and little-endian without one, as in [rawspeed].
 - Decodes packed 12-bit samples of the X-A1, and lossless and lossy compressed data of
-  X-Trans sensors.
+  X-Trans sensors at 14 bits, the depth of every compressed sample file.
 - Returns `Unsupported` for compressed data of Bayer sensors and packed samples of other
-  models ([rawshift#177]), data of two frames, and Super CCD sensors.
+  models ([rawshift#177]), compressed data of 12 or 16 bits, data of two frames, and
+  Super CCD sensors.
 - Is X-Trans if tag `0x0131` is present, and uses the layout from that tag.
   Other sensors are RGGB, or BGGR on the models that [rawspeed] lists as such.
 - Refuses a file whose block has a TIFF signature but does not give the offset and

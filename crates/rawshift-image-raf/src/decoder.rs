@@ -425,12 +425,13 @@ impl<R: Read + Seek> RafFile<R> {
     /// Decode the raw image data into a [`RawImage`].
     ///
     /// Reads samples of 16 bits, packed samples of 12 bits on models whose bit order is
-    /// known, and lossless and lossy compressed data of X-Trans sensors.
+    /// known, and lossless and lossy compressed data of X-Trans sensors at 14 bits.
     ///
     /// # Errors
     /// [`RawError::Unsupported`] for other packed samples, compressed data of Bayer
-    /// sensors, sensor data of two frames, and Super CCD sensors, and
-    /// [`RawError::LimitExceeded`] for an image past the [limits](Self::with_limits).
+    /// sensors or of 12 or 16 bits, sensor data of two frames, and Super CCD sensors,
+    /// and [`RawError::LimitExceeded`] for an image past the
+    /// [limits](Self::with_limits).
     #[instrument(skip(self))]
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
         let metadata = self

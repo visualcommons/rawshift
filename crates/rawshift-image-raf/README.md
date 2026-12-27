@@ -3,8 +3,8 @@
 Fujifilm RAF decoding for [rawshift](https://github.com/visualcommons/rawshift).
 
 `RafFile` reads the metadata, the embedded thumbnail, and the sensor data of a
-RAF. Uncompressed data and compressed data of X-Trans sensors decode. Compressed data
-of Bayer sensors and Super CCD do not.
+RAF. Uncompressed data and 14-bit compressed data of X-Trans sensors decode. Other
+compressed data and Super CCD do not.
 [`docs/SUPPORT.md`](../../docs/SUPPORT.md#camera-raw) lists the exact variants.
 `with_limits` holds a decode to a memory budget.
 

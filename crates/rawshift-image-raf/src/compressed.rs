@@ -438,6 +438,12 @@ impl Header {
                 "compressed data does not describe {width}x{height} samples of {bit_depth} bits"
             )));
         }
+        // Every camera file that proves this decoder has 14 bits.
+        if header.bit_depth != 14 {
+            return Err(RawError::Unsupported(format!(
+                "RAF compressed data of {bit_depth} bits"
+            )));
+        }
         Ok(header)
     }
 }
@@ -451,9 +457,9 @@ fn take<'a>(data: &mut &'a [u8], length: usize) -> RawResult<&'a [u8]> {
 /// Decodes compressed data of an X-Trans sensor.
 ///
 /// # Errors
-/// [`RawError::Unsupported`] for data of a Bayer sensor, and [`RawError::Format`] for
-/// data that is malformed, truncated, or of another size. Strips too short for their
-/// size are refused before memory is reserved.
+/// [`RawError::Unsupported`] for data of a Bayer sensor or of 12 or 16 bits, and
+/// [`RawError::Format`] for data that is malformed, truncated, or of another size.
+/// Strips too short for their size are refused before memory is reserved.
 pub(crate) fn decode(
     mut data: &[u8],
     size: Dimensions,
@@ -668,6 +674,21 @@ pub(crate) mod tests {
             let mut data = data.clone();
             data[offset] = value;
             assert!(decode_14(&data, 1000).unwrap_err().is_unsupported());
+        }
+    }
+
+    /// The format has data of 12 and 16 bits, but no sample file proves them.
+    #[test]
+    fn bit_depths_without_a_sample_are_unsupported() {
+        let size = Dimensions::new(1000, 12).unwrap();
+        for lossy in [None, Some(1)] {
+            let mut data = build(1000, lossy, &noise(20_000));
+            for (bit_depth, unsupported) in [(12, true), (16, true), (13, false)] {
+                data[4] = bit_depth;
+                let pattern = Some(&XTransPattern::standard());
+                let error = decode(&data, size, bit_depth, pattern).unwrap_err();
+                assert_eq!(error.is_unsupported(), unsupported, "{bit_depth}: {error}");
+            }
         }
     }
 

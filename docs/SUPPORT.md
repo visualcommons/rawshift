@@ -189,8 +189,8 @@ LibRaw 0.22.3 unless the table names another one.
 | NEF | Lossy compressed, 12 and 14 bits, with one Huffman table | Nikon D300 `D300_12bit_lossy.NEF`, `D300_14bit_lossy.NEF` |
 | RAF | Unpacked, one sample per 16 bits | Fujifilm X-T2 `X-T2_uncompressed.RAF` (X-Trans) |
 | RAF | Packed 12 bits, on the X-A1 | Fujifilm X-A1 `X-A1_12bit_uncompressed.RAF` (Bayer) |
-| RAF | Lossless compressed, X-Trans | Fujifilm X-T2 `X-T2_lossless.RAF`; Fujifilm X-T4 `X-T4_lossless.RAF` |
-| RAF | Lossy compressed, X-Trans | Fujifilm X-T4 `X-T4_lossy.RAF` |
+| RAF | Lossless compressed, X-Trans, 14 bits | Fujifilm X-T2 `X-T2_lossless.RAF`; Fujifilm X-T4 `X-T4_lossless.RAF` |
+| RAF | Lossy compressed, X-Trans, 14 bits | Fujifilm X-T4 `X-T4_lossy.RAF` |
 
 These variants decode, but no camera file compares them with another decoder, so they
 are not claimed as supported:
@@ -209,7 +209,8 @@ Everything else is refused, and the metadata stays readable:
 - **NEF:** sNEF, High Efficiency, lossy files that switch to a second Huffman table,
   other versions of the compression, and other packed layouts ([#177]).
 - **RAF:** compressed data of Bayer sensors, packed samples on models other than the X-A1
-  ([#177]), sensor data of two frames, and Super CCD sensors.
+  ([#177]), compressed data of 12 or 16 bits, sensor data of two frames, and Super CCD
+  sensors.
 
 The error is `RawError::Unsupported`, except for CR3, where it reads as a malformed file
 ([#165]). A CR2 of another compression whose IFD3 states no size fails to open with

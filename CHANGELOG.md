@@ -500,8 +500,9 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   Sony ARW files decode, to the same sensor values as LibRaw.
 - *(image)* Nikon NEF files with lossless and lossy compression, and with packed 12- and
   14-bit samples, decode to the same sensor values as LibRaw.
-- *(image)* Fujifilm RAF files with lossless and lossy compression from X-Trans sensors
-  decode to the same sensor values as LibRaw, and so do packed 12-bit files of the X-A1.
+- *(image)* Fujifilm RAF files with lossless and lossy compression from X-Trans sensors,
+  at 14 bits, decode to the same sensor values as LibRaw, and so do packed 12-bit files
+  of the X-A1.
 - *(image)* `BitPump::plain` reads data without JPEG byte stuffing. `HuffmanTable::new`
   and `HuffmanTable::symbol` build and read a table outside a JPEG stream.
 - *(image)* `ImageMetadata::sony_lens_correction` holds the vignetting, chromatic
