@@ -26,6 +26,8 @@
 //!   its start, or join essence of several files.
 //! - Timecode tracks, which have no packets, and encrypted essence.
 //! - Files with bytes before the first partition, which the standard allows.
+//! - Several tracks in one essence container that are stored in one piece each.
+//!   Opening such a file is an error.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

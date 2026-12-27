@@ -46,6 +46,8 @@ struct Container {
     position: u64,
     span: usize,
     clip: Option<Clip>,
+    /// Whether elements are read in parts, once the first one has told.
+    in_parts: Option<bool>,
     /// How many PCM samples the clips before this one hold.
     samples_before: u64,
 }
@@ -66,7 +68,8 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
     /// # Errors
     ///
     /// [`VideoError::Container`] for a file that does not start with a partition
-    /// pack or describes no essence, and [`VideoError::Io`] for a reader failure.
+    /// pack, describes no essence, or stores several tracks of one essence
+    /// container in one piece each, and [`VideoError::Io`] for a reader failure.
     pub fn open(source: R) -> VideoResult<Self> {
         let mut source = Source::new(source)?;
         let parts = partition::read(&mut source)?;
@@ -81,6 +84,16 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             .ok_or_else(|| malformed("no track with essence in this file"))?;
 
         let containers = containers(&essence, sets, parts.spans, parts.index);
+        // The index has one unit for all the tracks of a container, so it does
+        // not say where the frames of each are.
+        if containers.iter().any(|container| {
+            let mut slots = container.slots.iter();
+            container.slots.len() > 1 && slots.any(|&at| essence[at].clip_wrapped == Some(true))
+        }) {
+            return Err(malformed(
+                "several tracks share an essence container, and not frame by frame",
+            ));
+        }
         let mut essence = essence;
         for container in &containers {
             for &slot in &container.slots {
@@ -123,6 +136,7 @@ fn containers(
             position: 0,
             span: 0,
             clip: None,
+            in_parts: None,
             samples_before: 0,
         };
         out.push((track.body_sid, container));
@@ -213,9 +227,21 @@ impl Container {
         }
     }
 
-    /// Whether `klv` is read in parts, because it is more than one frame of its
-    /// track, or can be.
-    fn is_clip(&self, klv: &Klv, track: &EssenceTrack) -> bool {
+    /// Whether the elements of this container are read in parts, because one is
+    /// more than one frame of its track, or can be.
+    ///
+    /// `first` is the first element. Later ones are not asked, because frames
+    /// differ in size.
+    fn is_clip(&mut self, first: &Klv, track: &EssenceTrack) -> bool {
+        if let Some(known) = self.in_parts {
+            return known;
+        }
+        let in_parts = self.is_first_a_clip(first, track);
+        self.in_parts = Some(in_parts);
+        in_parts
+    }
+
+    fn is_first_a_clip(&self, klv: &Klv, track: &EssenceTrack) -> bool {
         if track.clip_wrapped == Some(true) {
             return true;
         }
@@ -608,6 +634,7 @@ mod tests {
             position: 0,
             span: 0,
             clip: None,
+            in_parts: None,
             samples_before: 0,
         }
     }

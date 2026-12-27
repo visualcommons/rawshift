@@ -476,3 +476,85 @@ fn sound(audio: &mut AudioTrack, set: &Set) -> Option<u32> {
     audio.time_base = seconds(rate?);
     Some(size)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CDCI_DESCRIPTOR: u8 = 0x28;
+
+    fn described(kind: u8, items: &[(u16, u32)]) -> VideoTrack {
+        let mut set = Set {
+            kind,
+            items: HashMap::new(),
+        };
+        for &(tag, value) in items {
+            // The frame layout is one byte, and the rest here are four.
+            let value = match tag {
+                tag::FRAME_LAYOUT => vec![value as u8],
+                _ => value.to_be_bytes().to_vec(),
+            };
+            set.items.insert(tag, value);
+        }
+        let codec = rawshift_video_core::VideoCodecId::Other;
+        let mut video = VideoTrack::new(TrackId::new(1), codec, None, seconds(DEFAULT_RATE));
+        picture(&mut video, &set);
+        video
+    }
+
+    #[test]
+    fn separate_fields_make_a_frame_of_twice_their_height() {
+        let height = |layout| {
+            let size = [
+                (tag::STORED_WIDTH, 1920),
+                (tag::STORED_HEIGHT, 540),
+                (tag::FRAME_LAYOUT, layout),
+            ];
+            let video = described(CDCI_DESCRIPTOR, &size);
+            video.dimensions.unwrap().height()
+        };
+        assert_eq!(height(u32::from(SEPARATE_FIELDS)), 1080);
+        assert_eq!(height(0), 540);
+        assert_eq!(height(3), 540);
+    }
+
+    #[test]
+    fn chroma_comes_from_the_descriptor_and_its_factors() {
+        let chroma = |horizontal, vertical: Option<u32>| {
+            let mut items = vec![(tag::HORIZONTAL_SUBSAMPLING, horizontal)];
+            items.extend(vertical.map(|factor| (tag::VERTICAL_SUBSAMPLING, factor)));
+            described(CDCI_DESCRIPTOR, &items).chroma
+        };
+        assert_eq!(chroma(2, Some(2)), Some(ChromaSubsampling::Cs420));
+        assert_eq!(chroma(2, Some(1)), Some(ChromaSubsampling::Cs422));
+        assert_eq!(chroma(2, None), Some(ChromaSubsampling::Cs422));
+        assert_eq!(chroma(1, None), Some(ChromaSubsampling::Cs444));
+        assert_eq!(chroma(4, None), None);
+        // RGB has no factors.
+        let rgb = described(kind::RGBA_DESCRIPTOR, &[]);
+        assert_eq!(rgb.chroma, Some(ChromaSubsampling::Cs444));
+        assert_eq!(described(CDCI_DESCRIPTOR, &[]).chroma, None);
+    }
+
+    #[test]
+    fn data_definitions_of_the_register_and_of_avid_are_known() {
+        let registered = |kind| {
+            let label = [6, 0x0e, 0x2b, 0x34, 4, 1, 1, 1, 1, 3, 2, 2, kind, 0, 0, 0];
+            track_kind(label)
+        };
+        assert_eq!(registered(1), Some(TrackKind::Video));
+        assert_eq!(registered(2), Some(TrackKind::Audio));
+        assert_eq!(registered(3), Some(TrackKind::Data));
+        assert_eq!(registered(9), None);
+
+        let mut avid = [
+            0x80, 0x7d, 0x00, 0x60, 0x08, 0x14, 0x3e, 0x6f, 0x6f, 0x3c, 0x8c, 0xe1, 0x6c, 0xef,
+            0x11, 0xd2,
+        ];
+        assert_eq!(track_kind(avid), Some(TrackKind::Video));
+        avid[8..11].copy_from_slice(&[0x78, 0xe1, 0xeb]);
+        assert_eq!(track_kind(avid), Some(TrackKind::Audio));
+        avid[0] = 6;
+        assert_eq!(track_kind(avid), None);
+    }
+}

@@ -44,8 +44,9 @@ without one it reports `VideoError::HwDecoderUnavailable`, and
 | MXF | ✅ one element per frame (OP1a) or per track (OP-Atom) | `rawshift-video-mxf`, written for rawshift |
 
 AVI has no display times, so a packet of a codec that reorders frames has a `dts`
-and no `pts` there. H.264 and HEVC come out of AVI and MXF with start codes and
-without a configuration record, as they are stored. See the READMEs of
+and no `pts` there. H.264 comes out of AVI and MXF, and HEVC out of AVI, with start
+codes and without a configuration record, as they are stored. HEVC in MXF is listed
+as `VideoCodecId::Other`. See the READMEs of
 [`rawshift-video-avi`](../rawshift-video-avi/README.md) and
 [`rawshift-video-mxf`](../rawshift-video-mxf/README.md) for the rest.
 
