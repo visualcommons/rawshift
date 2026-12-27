@@ -148,7 +148,7 @@ struct LevelLayout {
 
 impl LevelLayout {
     /// Finds the layout by the number of 16-bit values and the version, which is the first value
-    /// except in the two oldest layouts. `None` if it is unknown or has no levels.
+    /// except in the two oldest layouts. `None` if it is unknown.
     ///
     /// See `references/canon-cr2/README.md` for the sources.
     fn find(count: usize, version: i16) -> Option<Self> {
@@ -163,7 +163,7 @@ impl LevelLayout {
             white,
         };
         Some(match (count, version) {
-            (582, _) => return None,
+            (582, _) => at_sample_depth(0xA6, None),
             (653, _) => at_sample_depth(0x11E, None),
             (_, 1) => at_sample_depth(0xC4, None),
             (_, 2 | 3) => at_14_bits(0xE7, None),
@@ -1186,6 +1186,8 @@ mod tests {
         // These state black at the depth of the samples.
         let at_sample_depth = [128, 129, 130, 131];
         for (count, version, at, white) in [
+            // The first value of the two oldest layouts is no version. 1164 is from an EOS 20D.
+            (582, 1164, 0xA6, 4095),
             (653, 7, 0x11E, 4095),
             (796, 1, 0xC4, 4095),
             (STORED_AS_BYTES, -3, 0x108, 3000),
@@ -1215,7 +1217,6 @@ mod tests {
             (metadata.black_levels, metadata.white_level)
         };
         let none = ([0; 4], 16383);
-        assert_eq!(levels(&color_data(582, 1, &[(0xC4, &[1024; 6])])), none);
         assert_eq!(levels(&color_data(1250, 99, &[(0x2CB, &[1024; 6])])), none);
         assert_eq!(levels(&color_data(0x2CC, 6, &[(0x2CB, &[1024])])), none);
         assert_eq!(levels(&color_data(1250, 6, &[(0x2CB, &[16384; 6])])), none);

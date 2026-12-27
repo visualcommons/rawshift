@@ -284,7 +284,7 @@ states. No model table fills in for a file that states none:
 
 | Format | Image area | Black | White |
 | --- | --- | --- | --- |
-| CR2 | Stated | Stated, or 0 (EOS 20D, 350D, PowerShot G9) | Stated, or the highest value of the bit depth (EOS 40D, PowerShot G9, and older) |
+| CR2 | Stated | Stated, or 0 (PowerShot G9) | Stated, or the highest value of the bit depth (EOS 40D, PowerShot G9, and older) |
 | NEF | Stated by the Z 6, or the full sensor. The D300 keeps 32 masked columns on the right | Stated by the Z 6, or 0 | Highest value of the bit depth |
 | RAF | Stated | Stated | Highest value of the bit depth |
 

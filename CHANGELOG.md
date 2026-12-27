@@ -69,7 +69,7 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
   on an M3 Pro; the size limits, error kinds, and session handling changed since were not
   run on a Mac.
 - CR2 and NEF pictures of cameras that state no black level or image area, such as the
-  EOS 20D and the D300. They keep a black level of 0 or the full sensor
+  PowerShot G9 and the D300. They keep a black level of 0 or the full sensor
   ([#191](https://github.com/visualcommons/rawshift/issues/191)).
 - C2PA stores written by a real signer.
 
