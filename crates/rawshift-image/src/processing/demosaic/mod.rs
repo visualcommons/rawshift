@@ -369,6 +369,74 @@ mod tests {
         assert_ne!(auto, output(bayer, &raw));
     }
 
+    /// A scene of one colour inside a masked border develops to that colour, up to each
+    /// edge of the active area and wherever the area starts in the colour pattern.
+    #[test]
+    fn the_active_area_keeps_its_colours_and_leaves_out_the_border() {
+        use crate::core::image::{CfaPattern, Dimensions, Rect, XTransPattern};
+
+        const COLOUR: [u16; 3] = [9000, 5000, 3000];
+        let check = |method, pattern: CfaPattern, xtrans: Option<XTransPattern>, x, y| {
+            let area = Rect::from_coords(x, y, 13, 12).unwrap();
+            let size = Dimensions::new(24, 23).unwrap();
+            let mut raw = RawImage::builder(size, area, 14, pattern)
+                .data(vec![0; 24 * 23])
+                .build();
+            raw.set_xtrans_pattern(xtrans);
+            for row in y..area.bottom() {
+                for column in x..area.right() {
+                    let channel = match &xtrans {
+                        Some(xtrans) => xtrans.color_at(column as usize, row as usize),
+                        None => pattern.to_array()[(row % 2 * 2 + column % 2) as usize],
+                    };
+                    raw.data[(row * 24 + column) as usize] = COLOUR[usize::from(channel)];
+                }
+            }
+            let rgb = DemosaicMethod::to_demosaic(&method).demosaic(&raw).unwrap();
+            assert_eq!((rgb.width(), rgb.height()), (13, 12));
+            for (i, pixel) in rgb.data().as_chunks::<3>().0.iter().enumerate() {
+                assert!(
+                    pixel.iter().zip(COLOUR).all(|(&a, b)| a.abs_diff(b) <= 1),
+                    "{method} {pattern:?} at {x},{y}: pixel {i} is {pixel:?}"
+                );
+            }
+        };
+
+        for algorithm in [
+            BayerAlgorithm::Amaze,
+            BayerAlgorithm::Lmmse,
+            BayerAlgorithm::Rcd,
+            BayerAlgorithm::Bilinear,
+        ] {
+            for pattern in [
+                CfaPattern::Rggb,
+                CfaPattern::Grbg,
+                CfaPattern::Gbrg,
+                CfaPattern::Bggr,
+            ] {
+                for (x, y) in [(4, 4), (5, 4), (4, 5), (5, 5)] {
+                    check(DemosaicMethod::Bayer(algorithm), pattern, None, x, y);
+                }
+            }
+        }
+        for algorithm in [
+            XTransAlgorithm::Markesteijn,
+            XTransAlgorithm::Markesteijn3Pass,
+            XTransAlgorithm::Fast,
+        ] {
+            for (x, y) in (0..36).map(|i| (4 + i % 6, 4 + i / 6)) {
+                let xtrans = Some(XTransPattern::standard());
+                check(
+                    DemosaicMethod::XTrans(algorithm),
+                    CfaPattern::Rggb,
+                    xtrans,
+                    x,
+                    y,
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_demosaic_method_variants() {
         // Just ensure all variants can be created

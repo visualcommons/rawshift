@@ -1,6 +1,7 @@
 use super::{Demosaic, DemosaicError};
 use crate::core::image::{CfaPattern, RawImage};
 use rayon::prelude::*;
+use std::ops::Range;
 
 /// Bilinear interpolation demosaicing algorithm.
 ///
@@ -47,11 +48,11 @@ impl Demosaic for Bilinear {
             .enumerate()
             .for_each(|(y, row_output)| {
                 let abs_y = (y as u32) + y_offset;
-                let rows = neighbours(abs_y, raw_height);
+                let rows = neighbours(abs_y, y_offset..raw.active_area().bottom());
 
                 for x in 0..width {
                     let abs_x = x + x_offset;
-                    let columns = neighbours(abs_x, raw_width);
+                    let columns = neighbours(abs_x, x_offset..raw.active_area().right());
                     let (r, g, b) =
                         demosaic_pixel_bilinear(abs_x, abs_y, columns, rows, cfa_pattern, &get_raw);
 
@@ -66,15 +67,15 @@ impl Demosaic for Bilinear {
     }
 }
 
-/// The positions before and after `pos` along a sensor axis of `len` sites.
+/// The positions before and after `pos` in `area`, one axis of the active area.
 ///
-/// At an edge, the one inside the sensor stands in for the one outside. Both have the
-/// same colour, because a Bayer pattern repeats every two sites. On an axis of one site
-/// neither exists, and `pos` stands in for both.
+/// At an edge, the one inside the area stands in for the one outside, which may be masked.
+/// Both have the same colour, because a Bayer pattern repeats every two sites. On an axis
+/// of one site neither exists, and `pos` stands in for both.
 #[inline(always)]
-fn neighbours(pos: u32, len: u32) -> (u32, u32) {
-    let before = pos.checked_sub(1);
-    let after = Some(pos + 1).filter(|&after| after < len);
+fn neighbours(pos: u32, area: Range<u32>) -> (u32, u32) {
+    let before = pos.checked_sub(1).filter(|before| area.contains(before));
+    let after = Some(pos + 1).filter(|after| area.contains(after));
     (
         before.or(after).unwrap_or(pos),
         after.or(before).unwrap_or(pos),
