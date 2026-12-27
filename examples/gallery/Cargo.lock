@@ -3344,6 +3344,7 @@ dependencies = [
  "rawshift-hwdec",
  "rawshift-image-core",
  "rawshift-image-metadata",
+ "rawshift-libav",
  "serde",
 ]
 
@@ -3477,6 +3478,16 @@ dependencies = [
  "rawshift-image-core",
  "rawshift-image-metadata",
  "serde",
+]
+
+[[package]]
+name = "rawshift-libav"
+version = "0.1.1"
+dependencies = [
+ "gamut-color",
+ "gamut-core",
+ "libloading",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
