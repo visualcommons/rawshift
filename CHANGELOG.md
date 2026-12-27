@@ -80,16 +80,19 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 
 `rawshift-video` is no longer a parked placeholder: it ships containers,
 tracks, timelines, metadata, and hardware-backed frame decode, and is wired
-into the `rawshift` facade behind a new `video` feature. Five crates make it up
-— `rawshift-video-core` (the shared vocabulary), `-isobmff`, `-matroska`,
-`-hwdec`, and the `rawshift-video` facade.
+into the `rawshift` facade behind a new `video` feature. Seven crates make it up
+— `rawshift-video-core` (the shared vocabulary), `-isobmff`, `-matroska`, `-avi`,
+`-mxf`, `-hwdec`, and the `rawshift-video` facade.
 
 - **Containers** — MP4, M4V and QuickTime on `mp4-atom` with a rawshift-owned
   sample index; Matroska and WebM on `symphonia-format-mkv`. Both read tracks,
   timelines and metadata. Fragmented MP4 is read too, with every fragment in one
   timeline, and a recording cut short keeps the samples that are complete.
-  Rotation and colour signalling are read from MP4 and QuickTime only. AVI and MXF
-  files are recognised and return a matchable `UnsupportedContainer`.
+  AVI, behind the `avi` feature, and MXF, behind `mxf`, are read by demuxers of our
+  own. They cover OpenDML files over 2 GB, OP1a and OP-Atom, and recordings that were
+  cut short. H.264 packets come out of both with start codes, as they are stored.
+  Rotation is read from MP4 and QuickTime only, and colour signalling from those and
+  MXF.
 - **Decode** — HEVC random access points through `rawshift-hwdec`, which
   covers keyframe extraction, thumbnails, scrubbing, and All-Intra HEVC
   recordings. H.264's seam is final and its backend path is a follow-up. Every

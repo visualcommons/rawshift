@@ -1716,10 +1716,20 @@ version = "0.1.1"
 dependencies = [
  "mp4-atom",
  "rawshift-core",
+ "rawshift-video-avi",
  "rawshift-video-core",
  "rawshift-video-hwdec",
  "rawshift-video-isobmff",
  "rawshift-video-matroska",
+ "rawshift-video-mxf",
+]
+
+[[package]]
+name = "rawshift-video-avi"
+version = "0.1.1"
+dependencies = [
+ "rawshift-core",
+ "rawshift-video-core",
 ]
 
 [[package]]
@@ -1758,6 +1768,14 @@ dependencies = [
  "rawshift-video-core",
  "symphonia-core",
  "symphonia-format-mkv",
+]
+
+[[package]]
+name = "rawshift-video-mxf"
+version = "0.1.1"
+dependencies = [
+ "rawshift-core",
+ "rawshift-video-core",
 ]
 
 [[package]]

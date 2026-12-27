@@ -185,7 +185,7 @@ run = """
 #!/usr/bin/env bash
 set -euo pipefail
 cargo build -p rawshift-video --features full
-cargo build -p rawshift-video --no-default-features --features mp4,mkv
+cargo build -p rawshift-video --no-default-features --features mp4,mkv,avi,mxf
 # The workspace tests build these two crates without their features.
 cargo test -p rawshift-video --features video
 cargo test -p rawshift-video-hwdec --features h264,hevc
@@ -206,6 +206,7 @@ docs=target/video-api
 rm -rf "$docs/doc"
 cargo doc --target-dir "$docs" --features rawshift-video/full -p rawshift-video \
   -p rawshift-video-core -p rawshift-video-isobmff -p rawshift-video-matroska \
+  -p rawshift-video-avi -p rawshift-video-mxf \
   -p rawshift-video-hwdec
 for backend in mp4_atom symphonia_core symphonia_format_mkv rawshift_hwdec; do
   if [ ! -d "$docs/doc/$backend" ]; then

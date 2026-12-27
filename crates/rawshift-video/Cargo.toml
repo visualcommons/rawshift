@@ -17,6 +17,8 @@ rawshift-core = { workspace = true }
 rawshift-video-core = { workspace = true }
 rawshift-video-isobmff = { workspace = true, optional = true }
 rawshift-video-matroska = { workspace = true, optional = true }
+rawshift-video-avi = { workspace = true, optional = true }
+rawshift-video-mxf = { workspace = true, optional = true }
 rawshift-video-hwdec = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -28,13 +30,17 @@ default = []
 # ── Tier 1: bundles ──────────────────────────────────────────────────────────
 full = ["video", "hw"]
 # Every container and codec rawshift implements.
-video = ["mp4", "mkv", "h264", "hevc"]
+video = ["mp4", "mkv", "avi", "mxf", "h264", "hevc"]
 
 # ── Tier 2: containers ───────────────────────────────────────────────────────
 # MP4 / M4V / QuickTime. One feature: they share a box grammar and a demuxer.
 mp4 = ["dep:rawshift-video-isobmff"]
 # Matroska / WebM.
 mkv = ["dep:rawshift-video-matroska"]
+# AVI, OpenDML included.
+avi = ["dep:rawshift-video-avi"]
+# MXF: OP1a, OP-Atom, and the like.
+mxf = ["dep:rawshift-video-mxf"]
 
 # ── Tier 2: codecs ───────────────────────────────────────────────────────────
 h264 = ["h264-decode"]

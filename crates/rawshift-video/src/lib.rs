@@ -35,7 +35,8 @@
 //! # Features
 //!
 //! - **Bundles** — `video` (every container and codec), `full` (adds `hw`).
-//! - **Containers** — `mp4` (MP4/M4V/QuickTime), `mkv` (Matroska/WebM).
+//! - **Containers** — `mp4` (MP4/M4V/QuickTime), `mkv` (Matroska/WebM), `avi`,
+//!   `mxf`.
 //! - **Codecs** — `h264`, `hevc`.
 //! - **Backends** — `hw` (portable), `hw-vaapi` / `hw-videotoolbox` /
 //!   `hw-mediacodec` (pinned; these fail to compile off-target by design).

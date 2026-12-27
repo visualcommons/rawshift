@@ -40,16 +40,23 @@ without one it reports `VideoError::HwDecoderUnavailable`, and
 | MP4 / M4V | ✅ | `mp4-atom` boxes, rawshift sample index |
 | QuickTime (MOV) | ✅ | the same |
 | Matroska / WebM | ✅ without rotation and colour | `symphonia-format-mkv`, which surfaces neither |
-| AVI | named, not implemented | no viable Rust crate |
-| MXF | named, not implemented | the only `mxf` crate dates from 2017 |
+| AVI | ✅ OpenDML and unfinished files included | `rawshift-video-avi`, written for rawshift |
+| MXF | ✅ one element per frame (OP1a) or per track (OP-Atom) | `rawshift-video-mxf`, written for rawshift |
+
+AVI has no display times, so a packet of a codec that reorders frames has a `dts`
+and no `pts` there. H.264 comes out of AVI and MXF, and HEVC out of AVI, with start
+codes and without a configuration record, as they are stored. HEVC in MXF is listed
+as `VideoCodecId::Other`. See the READMEs of
+[`rawshift-video-avi`](../rawshift-video-avi/README.md) and
+[`rawshift-video-mxf`](../rawshift-video-mxf/README.md) for the rest.
 
 | Codec | Decode | Notes |
 | --- | --- | --- |
 | HEVC / H.265 | ✅ random access points | via `rawshift-hwdec`; see below |
 | H.264 / AVC | seam ready, no backend path yet | the API is final; the VAAPI picture-parameter path is a follow-up |
-| ProRes | named, not implemented | MP4 and MOV list the track; Matroska lists it as a data track |
+| ProRes | named, not implemented | MP4, MOV, AVI, and MXF list the track; Matroska lists it as a data track |
 | AV1, VP9 | named, not implemented | AV1 stills decode through `rawshift-image` |
-| Any other | not implemented | MP4 and MOV list the track as `VideoCodecId::Other`, with its code in `VideoTrack::fourcc`; Matroska does so without a code for a codec its backend names, such as VP8, and lists the rest as data tracks |
+| Any other | not implemented | MP4, MOV, and AVI list the track as `VideoCodecId::Other`, with its code in `VideoTrack::fourcc`; MXF does so without a code; Matroska does so without a code for a codec its backend names, such as VP8, and lists the rest as data tracks |
 
 **Decode scope.** Every HEVC random access point decodes, which covers keyframe
 extraction, poster frames, thumbnails and scrubbing, and decodes an All-Intra
@@ -68,7 +75,7 @@ licence.
 ## Feature Flags
 
 - **Bundles** — `video` (every container and codec), `full` (adds `hw`).
-- **Containers** — `mp4`, `mkv`.
+- **Containers** — `mp4`, `mkv`, `avi`, `mxf`.
 - **Codecs** — `h264`, `hevc`.
 - **Directions** — `h264-decode`, `hevc-decode`. Encode is a finished trait
   seam with no implementations, so no `-encode` flag gates anything yet.

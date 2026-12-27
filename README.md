@@ -81,8 +81,8 @@ an SDR screen is an explicit call; see
 ### Video
 
 With the `video` feature, rawshift reads the tracks, timeline, and metadata of
-MP4, M4V, QuickTime, Matroska, and WebM files on every target, and decodes HEVC
-keyframes where a VAAPI decoder is available. H.264, ProRes, and frames between
+MP4, M4V, QuickTime, Matroska, WebM, AVI, and MXF files on every target, and decodes
+HEVC keyframes where a VAAPI decoder is available. H.264, ProRes, and frames between
 keyframes do not decode yet, and there is no encoder. The full support table is in
 the [`rawshift-video` README](./crates/rawshift-video/README.md#support).
 
@@ -97,7 +97,7 @@ rawshift is a Cargo workspace:
 | `rawshift-image-*` format crates                     | Independently usable format leaves (`jpeg`, `png`, `dng`, `arw`, and others) behind shared `rawshift-image-core` contracts. |
 | `rawshift-image-{metadata,ifd,ljpeg}`                 | Focused support crates shared by format leaves; applications normally use them transitively.                    |
 | [`rawshift-video`](./crates/rawshift-video/README.md) | Video containers, tracks, timelines, metadata, and hardware frame decode (see [Video](#video)).                  |
-| `rawshift-video-{core,isobmff,matroska,hwdec}` | Focused crates behind `rawshift-video`; applications normally use them transitively.                          |
+| `rawshift-video-{core,isobmff,matroska,avi,mxf,hwdec}` | Focused crates behind `rawshift-video`; applications normally use them transitively.                          |
 | [`rawshift-core`](./crates/rawshift-core/README.md)   | Shared types — geometry, codec descriptors, the metadata model. Charter is documented on the crate.              |
 
 ## Feature Flags

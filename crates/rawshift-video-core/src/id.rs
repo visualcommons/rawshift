@@ -25,9 +25,9 @@ pub enum ContainerId {
     Matroska,
     /// WebM, the Matroska subset restricted to royalty-free codecs.
     WebM,
-    /// Audio Video Interleave (RIFF). Named, not implemented.
+    /// Audio Video Interleave (RIFF), OpenDML included.
     Avi,
-    /// Material Exchange Format, SMPTE 377M. Named, not implemented.
+    /// Material Exchange Format, SMPTE ST 377-1.
     Mxf,
 }
 

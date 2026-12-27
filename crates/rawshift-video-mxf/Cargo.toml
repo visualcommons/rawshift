@@ -1,0 +1,20 @@
+[package]
+name = "rawshift-video-mxf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "MXF demuxing and metadata for rawshift"
+documentation = "https://docs.rs/rawshift-video-mxf"
+keywords = ["video", "mxf", "smpte", "klv", "demux"]
+categories = ["multimedia::video"]
+readme = "README.md"
+
+[dependencies]
+rawshift-core = { workspace = true }
+rawshift-video-core = { workspace = true }
+
+[features]
+default = []

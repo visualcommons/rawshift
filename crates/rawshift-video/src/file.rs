@@ -37,8 +37,7 @@ const SNIFF_BYTES: usize = 64;
 /// Identify the container from a prefix of a file.
 ///
 /// Returns `None` when nothing matches. The answer does not depend on the
-/// features of this build: it names an MP4 with `mp4` off, and an AVI or MXF,
-/// which rawshift never opens.
+/// features of this build: it names an MP4 with `mp4` off.
 #[must_use]
 pub fn detect_container(data: &[u8]) -> Option<ContainerId> {
     sniff::detect(data)
@@ -115,8 +114,21 @@ impl VideoFile {
                     demuxer: Box::new(demuxer),
                 })
             }
-            // Recognised, but this build has no demuxer for it — or rawshift
-            // names it and implements nothing, as with AVI and MXF.
+            #[cfg(feature = "avi")]
+            Some(ContainerId::Avi) => {
+                let demuxer = rawshift_video_avi::AviDemuxer::open(source)?;
+                Ok(Self {
+                    demuxer: Box::new(demuxer),
+                })
+            }
+            #[cfg(feature = "mxf")]
+            Some(ContainerId::Mxf) => {
+                let demuxer = rawshift_video_mxf::MxfDemuxer::open(source)?;
+                Ok(Self {
+                    demuxer: Box::new(demuxer),
+                })
+            }
+            // Recognised, but this build has no demuxer for it.
             other => Err(VideoError::UnsupportedContainer { detected: other }),
         }
     }
@@ -298,15 +310,32 @@ mod tests {
         }
     }
 
+    const AVI_START: &[u8] = b"RIFF\x00\x00\x00\x00AVI LIST";
+    const MXF_START: &[u8] = b"\x06\x0e\x2b\x34\x02\x05\x01\x01\x0d\x01\x02\x01\x01\x02\x04\x00";
+
+    #[test]
+    #[cfg(all(feature = "avi", feature = "mxf"))]
+    fn avi_and_mxf_reach_their_demuxers() {
+        for (file, name) in [(AVI_START, "AVI"), (MXF_START, "MXF")] {
+            let error = VideoFile::open(Cursor::new(file.to_vec())).expect_err("nothing in it");
+            assert!(
+                matches!(error, VideoError::Container { container, .. } if container == name),
+                "{error}"
+            );
+        }
+    }
+
     #[test]
     fn a_recognised_container_without_a_demuxer_names_itself() {
-        // The distinction a caller acts on: "rebuild with the feature" or
-        // "rawshift will never read this", versus "not a video file".
-        let mxf = b"\x06\x0e\x2b\x34\x02\x05\x01\x01\x0d\x01\x02\x01\x01\x02\x04\x00";
-        let mut files = vec![
-            (ContainerId::Avi, &b"RIFF\x00\x00\x00\x00AVI LIST"[..]),
-            (ContainerId::Mxf, &mxf[..]),
-        ];
+        // The distinction a caller acts on: "rebuild with the feature", versus
+        // "not a video file".
+        let mut files: Vec<(ContainerId, &[u8])> = Vec::new();
+        if cfg!(not(feature = "avi")) {
+            files.push((ContainerId::Avi, AVI_START));
+        }
+        if cfg!(not(feature = "mxf")) {
+            files.push((ContainerId::Mxf, MXF_START));
+        }
         if cfg!(not(feature = "mp4")) {
             files.push((
                 ContainerId::Mp4,
