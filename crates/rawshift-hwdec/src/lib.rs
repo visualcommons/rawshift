@@ -49,12 +49,6 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-#[cfg(any(
-    hwdec_backend = "vaapi",
-    hwdec_backend = "videotoolbox",
-    hwdec_backend = "mediacodec",
-    test
-))]
 mod bitstream;
 
 // The VideoToolbox platform backend: compiled only when build.rs selected it
@@ -861,6 +855,24 @@ pub fn available_codecs() -> &'static [HwCodec] {
     {
         &[]
     }
+}
+
+/// Whether HEVC `nal_units` hold a sequence parameter set that enables scaling
+/// lists.
+///
+/// The VAAPI backend decodes such a stream, but that has not been checked on a
+/// device. A caller with a software decoder can use this to ask that one first.
+///
+/// Each unit is a whole NAL unit, without a start code or length prefix. One that
+/// cannot be read does not count: a backend refuses it anyway.
+#[must_use]
+pub fn hevc_uses_scaling_lists<'a>(nal_units: impl IntoIterator<Item = &'a [u8]>) -> bool {
+    use bitstream::hevc;
+
+    nal_units.into_iter().any(|nal| {
+        hevc::nal_type(nal) == Ok(hevc::NAL_SPS)
+            && hevc::parse_sps(nal).is_ok_and(|sps| sps.scaling_lists.is_some())
+    })
 }
 
 #[cfg(test)]

@@ -9,8 +9,8 @@
 //!
 //! - IRAP slices only (`nal_unit_type` 16..=23: BLA/IDR/CRA), I-slice type,
 //!   4:2:0 or monochrome chroma, luma bit depth 8 or 10.
-//! - Multiple slice segments (including dependent segments), tiles and
-//!   wavefronts are supported; scaling lists, range/SCC extensions
+//! - Multiple slice segments (including dependent segments), tiles,
+//!   wavefronts and scaling lists are supported; range/SCC extensions
 //!   (`sps`/`pps_extension_present_flag`) and `separate_colour_plane_flag`
 //!   are **not** — such streams fail with a clear
 //!   `HwDecodeError::Unavailable` reason rather than decoding incorrectly.
@@ -18,8 +18,8 @@
 //! Structures parsed: the `hvcC` HEVCDecoderConfigurationRecord (ISO/IEC
 //! 14496-15 §8.3.3.1), SPS/PPS NAL units (ITU-T H.265 §7.3.2), and slice
 //! segment headers (§7.3.6) precisely far enough to fill VAAPI's
-//! `VAPictureParameterBufferHEVC` + `VASliceParameterBufferHEVC` long-format
-//! buffers, including `slice_data_byte_offset` (RBSP byte offset of
+//! `VAPictureParameterBufferHEVC` + `VAIQMatrixBufferHEVC` +
+//! `VASliceParameterBufferHEVC` long-format buffers, including `slice_data_byte_offset` (RBSP byte offset of
 //! `slice_data()`) and the emulation-prevention-byte count VAAPI wants.
 
 use super::bits::{BitReader, OutOfScope, PResult, ParseError, Rbsp, rbsp_from_nal_payload};
@@ -132,6 +132,127 @@ pub fn split_length_prefixed(payload: &[u8], length_size: usize) -> PResult<Vec<
     Ok(nals)
 }
 
+// ── Scaling lists ───────────────────────────────────────────────────────────
+
+/// The default 8x8 to 32x32 list for intra blocks (H.265 Table 7-6).
+#[rustfmt::skip]
+const DEFAULT_LIST_INTRA: [u8; 64] = [
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 16, 17, 16, 17, 18,
+    17, 18, 18, 17, 18, 21, 19, 20, 21, 20, 19, 21, 24, 22, 22, 24,
+    24, 22, 22, 24, 25, 25, 27, 30, 27, 25, 25, 29, 31, 35, 35, 31,
+    29, 36, 41, 44, 41, 36, 47, 54, 54, 47, 65, 70, 65, 88, 88, 115,
+];
+
+/// The default 8x8 to 32x32 list for inter blocks (H.265 Table 7-6).
+#[rustfmt::skip]
+const DEFAULT_LIST_INTER: [u8; 64] = [
+    16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 17, 17, 17, 17, 17, 18,
+    18, 18, 18, 18, 18, 20, 20, 20, 20, 20, 20, 20, 24, 24, 24, 24,
+    24, 24, 24, 24, 25, 25, 25, 25, 25, 25, 25, 28, 28, 28, 28, 28,
+    28, 33, 33, 33, 33, 33, 41, 41, 41, 41, 54, 54, 54, 71, 71, 91,
+];
+
+/// The quantisation matrices of a parameter set (H.265 §7.4.5): `ScalingList`
+/// with prediction resolved, in the order the stream codes the coefficients,
+/// which is the up-right diagonal scan.
+///
+/// The first index is `matrixId`: intra Y, Cb, Cr, then inter Y, Cb, Cr. 32x32
+/// blocks have a luma list only, so theirs is `matrixId / 3`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScalingLists {
+    pub size_4x4: [[u8; 16]; 6],
+    pub size_8x8: [[u8; 64]; 6],
+    pub size_16x16: [[u8; 64]; 6],
+    pub size_32x32: [[u8; 64]; 2],
+    /// `scaling_list_dc_coef_minus8 + 8`.
+    pub dc_16x16: [u8; 6],
+    pub dc_32x32: [u8; 2],
+}
+
+impl Default for ScalingLists {
+    /// The lists of a stream that enables scaling lists and codes none
+    /// (H.265 Tables 7-5 and 7-6).
+    fn default() -> Self {
+        const INTRA: [u8; 64] = DEFAULT_LIST_INTRA;
+        const INTER: [u8; 64] = DEFAULT_LIST_INTER;
+        let by_matrix_id = [INTRA, INTRA, INTRA, INTER, INTER, INTER];
+        ScalingLists {
+            size_4x4: [[16; 16]; 6],
+            size_8x8: by_matrix_id,
+            size_16x16: by_matrix_id,
+            size_32x32: [INTRA, INTER],
+            dc_16x16: [16; 6],
+            dc_32x32: [16; 2],
+        }
+    }
+}
+
+/// Parse `scaling_list_data()` (H.265 §7.3.4).
+fn parse_scaling_list_data(r: &mut BitReader<'_>) -> PResult<ScalingLists> {
+    let mut lists = ScalingLists::default();
+    parse_lists_of_size(r, &mut lists.size_4x4, None)?;
+    parse_lists_of_size(r, &mut lists.size_8x8, None)?;
+    parse_lists_of_size(r, &mut lists.size_16x16, Some(&mut lists.dc_16x16))?;
+    parse_lists_of_size(r, &mut lists.size_32x32, Some(&mut lists.dc_32x32))?;
+    Ok(lists)
+}
+
+/// Parse the lists of one `sizeId` over their default values. `dc` is there for
+/// the sizes that code a DC coefficient of their own.
+fn parse_lists_of_size<const COEFS: usize, const LISTS: usize>(
+    r: &mut BitReader<'_>,
+    lists: &mut [[u8; COEFS]; LISTS],
+    mut dc: Option<&mut [u8; LISTS]>,
+) -> PResult<()> {
+    for i in 0..LISTS {
+        let coded = r.flag()?; // scaling_list_pred_mode_flag
+        if !coded {
+            // scaling_list_pred_matrix_id_delta. For 32x32 it counts in steps of
+            // three matrixId, which is one list here.
+            let delta = r.ue_max(
+                i as u32,
+                "scaling list predicted from one that is not there",
+            )?;
+            // Zero stands for the default list, which is there already.
+            if delta > 0 {
+                let from = i - delta as usize;
+                lists[i] = lists[from];
+                if let Some(dc) = &mut dc {
+                    dc[i] = dc[from];
+                }
+            }
+            continue;
+        }
+        let mut coef = 8;
+        if let Some(dc) = &mut dc {
+            coef = r.se()?.saturating_add(8); // scaling_list_dc_coef_minus8
+            if !(1..=255).contains(&coef) {
+                return Err(ParseError("scaling_list_dc_coef_minus8 out of range"));
+            }
+            dc[i] = coef as u8;
+        }
+        for entry in &mut lists[i] {
+            let delta = r.se()?; // scaling_list_delta_coef
+            if !(-128..=127).contains(&delta) {
+                return Err(ParseError("scaling_list_delta_coef out of range"));
+            }
+            coef = (coef + delta).rem_euclid(256);
+            if coef == 0 {
+                return Err(ParseError("scaling list coefficient is zero"));
+            }
+            *entry = coef as u8;
+        }
+    }
+    Ok(())
+}
+
+/// The lists that apply to a picture, `None` where its SPS does not enable
+/// scaling. Those of the PPS override those of the SPS.
+pub fn active_scaling_lists<'a>(sps: &'a Sps, pps: &'a Pps) -> Option<&'a ScalingLists> {
+    let of_sps = sps.scaling_lists.as_ref()?;
+    Some(pps.scaling_lists.as_ref().unwrap_or(of_sps))
+}
+
 // ── SPS ─────────────────────────────────────────────────────────────────────
 
 /// The SPS fields the VAAPI buffers and the slice-header parser need
@@ -158,7 +279,9 @@ pub struct Sps {
     pub log2_diff_max_min_transform_block_size: u8,
     pub max_transform_hierarchy_depth_inter: u8,
     pub max_transform_hierarchy_depth_intra: u8,
-    pub scaling_list_enabled: bool,
+    /// Present with `scaling_list_enabled_flag`: the lists the SPS codes, or
+    /// else the default ones.
+    pub scaling_lists: Option<ScalingLists>,
     pub amp_enabled: bool,
     pub sample_adaptive_offset_enabled: bool,
     pub pcm_enabled: bool,
@@ -300,8 +423,7 @@ fn sps_rbsp(nal: &[u8]) -> PResult<Rbsp> {
 /// its default.
 ///
 /// For a backend whose platform decoder reads the SPS itself: unlike
-/// [`parse_sps`], this does not refuse coding tools that follow, such as
-/// scaling lists.
+/// [`parse_sps`], this does not mind what follows.
 pub fn parse_sps_picture_format(nal: &[u8]) -> PResult<Sps> {
     let rbsp = sps_rbsp(nal)?;
     let mut sps = Sps::default();
@@ -390,13 +512,13 @@ pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
     sps.max_transform_hierarchy_depth_inter = r.ue_max(4, "SPS tx depth out of range")? as u8;
     sps.max_transform_hierarchy_depth_intra = r.ue_max(4, "SPS tx depth out of range")? as u8;
 
-    sps.scaling_list_enabled = r.flag()?;
-    if sps.scaling_list_enabled {
-        // Sending the IQ-matrix buffer (default or explicit lists) is not
-        // implemented; still-picture HEIC streams do not use scaling lists.
-        return Err(OutOfScope(
-            "HEVC scaling lists are outside the still-picture scope",
-        ));
+    if r.flag()? {
+        // scaling_list_enabled_flag, then sps_scaling_list_data_present_flag
+        sps.scaling_lists = Some(if r.flag()? {
+            parse_scaling_list_data(r)?
+        } else {
+            ScalingLists::default()
+        });
     }
     sps.amp_enabled = r.flag()?;
     sps.sample_adaptive_offset_enabled = r.flag()?;
@@ -511,6 +633,8 @@ pub struct Pps {
     pub pps_deblocking_filter_disabled: bool,
     pub pps_beta_offset_div2: i8,
     pub pps_tc_offset_div2: i8,
+    /// The lists the PPS codes, if any. See [`active_scaling_lists`].
+    pub scaling_lists: Option<ScalingLists>,
     pub lists_modification_present: bool,
     pub log2_parallel_merge_level_minus2: u8,
     pub slice_segment_header_extension_present: bool,
@@ -584,9 +708,7 @@ pub fn parse_pps(nal: &[u8]) -> PResult<Pps> {
     }
     if r.flag()? {
         // pps_scaling_list_data_present_flag
-        return Err(OutOfScope(
-            "HEVC scaling lists are outside the still-picture scope",
-        ));
+        pps.scaling_lists = Some(parse_scaling_list_data(r)?);
     }
     pps.lists_modification_present = r.flag()?;
     pps.log2_parallel_merge_level_minus2 = r.ue_max(4, "PPS parallel merge level")? as u8;
@@ -830,7 +952,7 @@ pub fn build_pic_param(
     set(1, sps.chroma_format_idc & 2 != 0);
     set(2, false); // separate_colour_plane_flag (rejected earlier)
     set(3, sps.pcm_enabled);
-    set(4, sps.scaling_list_enabled);
+    set(4, sps.scaling_lists.is_some());
     set(5, pps.transform_skip_enabled);
     set(6, sps.amp_enabled);
     set(7, sps.strong_intra_smoothing_enabled);
@@ -951,6 +1073,47 @@ pub fn build_pic_param(
     })
 }
 
+/// `coded`, which is in up-right diagonal scan order (H.265 §6.5.3), as rows of
+/// `SIDE` coefficients.
+#[cfg(hwdec_backend = "vaapi")]
+fn raster_from_diagonal<const SIDE: usize, const COEFS: usize>(coded: &[u8; COEFS]) -> [u8; COEFS] {
+    const { assert!(SIDE * SIDE == COEFS) };
+    let mut raster = [0; COEFS];
+    let mut coded = coded.iter();
+    for diagonal in 0..2 * SIDE - 1 {
+        // Up and to the right, from the left or bottom edge.
+        for x in diagonal.saturating_sub(SIDE - 1)..=diagonal.min(SIDE - 1) {
+            let y = diagonal - x;
+            raster[y * SIDE + x] = *coded.next().expect("a scan visits each position once");
+        }
+    }
+    raster
+}
+
+/// Fill `VAIQMatrixBufferHEVC`, which the driver wants with every picture whose
+/// SPS enables scaling lists, the default ones too, and not with others.
+///
+/// The buffer holds each matrix in raster order, unlike the stream.
+#[cfg(hwdec_backend = "vaapi")]
+pub fn build_iq_matrix(sps: &Sps, pps: &Pps) -> Option<sys::VAIQMatrixBufferHEVC> {
+    let lists = active_scaling_lists(sps, pps)?;
+    Some(sys::VAIQMatrixBufferHEVC {
+        ScalingList4x4: lists.size_4x4.each_ref().map(raster_from_diagonal::<4, 16>),
+        ScalingList8x8: lists.size_8x8.each_ref().map(raster_from_diagonal::<8, 64>),
+        ScalingList16x16: lists
+            .size_16x16
+            .each_ref()
+            .map(raster_from_diagonal::<8, 64>),
+        ScalingList32x32: lists
+            .size_32x32
+            .each_ref()
+            .map(raster_from_diagonal::<8, 64>),
+        ScalingListDC16x16: lists.dc_16x16,
+        ScalingListDC32x32: lists.dc_32x32,
+        va_reserved: [0; sys::VA_PADDING_LOW],
+    })
+}
+
 /// Fill `VASliceParameterBufferHEVC` for one coded slice NAL of
 /// `slice_data_size` bytes at offset 0 of its own data buffer.
 #[cfg(hwdec_backend = "vaapi")]
@@ -1024,6 +1187,42 @@ pub(crate) const SPS_64X64_X265: &[u8] = &[
     0x00, 0x00, 0x03, 0x00, 0xc8, 0x00, 0x00, 0x03, 0x00, 0x08, 0x40,
 ];
 
+// As above, by x265 with `scaling-list=default`, which codes no list: the SPS only
+// enables them.
+#[cfg(test)]
+pub(crate) const SPS_LISTS_DEFAULT: &[u8] = &[
+    0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+    0x00, 0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0x56, 0x69, 0x24, 0xe5, 0x78, 0x0b, 0x40, 0x40, 0x00,
+    0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x03, 0x00, 0x42,
+];
+
+// As above, with the lists that `iq_matrix_holds_the_lists_in_raster_order`
+// describes, as a file for `scaling-list`. FFmpeg decodes the stream.
+#[cfg(test)]
+const SPS_LISTS_EXPLICIT: &[u8] = &[
+    0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03,
+    0x00, 0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0x56, 0x69, 0x24, 0xf8, 0x40, 0x8c, 0xcd, 0x88, 0x6d,
+    0x88, 0x6c, 0xcc, 0x85, 0x0d, 0x11, 0x99, 0xb1, 0x0d, 0xb1, 0x0d, 0x99, 0x90, 0xe0, 0x88, 0x8c,
+    0xcd, 0x88, 0x6d, 0x88, 0x6c, 0xcc, 0x85, 0x09, 0x11, 0x99, 0xb1, 0x0d, 0xb1, 0x4d, 0xb6, 0x31,
+    0xb6, 0xd8, 0xe6, 0xdb, 0x6c, 0x20, 0xdb, 0x6d, 0xb0, 0x83, 0x6d, 0xb6, 0x39, 0xb6, 0xd8, 0xc6,
+    0xdb, 0x14, 0xdb, 0x10, 0xd9, 0x99, 0x0a, 0x1c, 0x23, 0x33, 0x62, 0x1b, 0x62, 0x9b, 0x6c, 0x63,
+    0x6d, 0xb1, 0xcd, 0xb6, 0xd8, 0x41, 0xb6, 0xdb, 0x61, 0x06, 0xdb, 0x6c, 0x73, 0x6d, 0xb1, 0x8d,
+    0xb6, 0x29, 0xb6, 0x21, 0xb3, 0x32, 0x1c, 0x12, 0x11, 0x99, 0xb1, 0x0d, 0xb1, 0x4d, 0xb6, 0x31,
+    0xb6, 0xd8, 0xe6, 0xdb, 0x6c, 0x20, 0xdb, 0x6d, 0xb0, 0x83, 0x6d, 0xb6, 0x39, 0xb6, 0xd8, 0xc6,
+    0xdb, 0x14, 0xdb, 0x10, 0xd9, 0x99, 0x0a, 0x18, 0x29, 0x19, 0x9b, 0x10, 0xdb, 0x14, 0xdb, 0x63,
+    0x1b, 0x6d, 0x8e, 0x6d, 0xb6, 0xc2, 0x0d, 0xb6, 0xdb, 0x08, 0x36, 0xdb, 0x63, 0x9b, 0x6d, 0x8c,
+    0x6d, 0xb1, 0x4d, 0xb1, 0x0d, 0x99, 0x90, 0xa0, 0x88, 0xa4, 0x66, 0x6c, 0x43, 0x6c, 0x53, 0x6d,
+    0x8c, 0x6d, 0xb6, 0x39, 0xb6, 0xdb, 0x08, 0x36, 0xdb, 0x6c, 0x20, 0xdb, 0x6d, 0x8e, 0x6d, 0xb6,
+    0x31, 0xb6, 0xc5, 0x36, 0xc4, 0x36, 0x66, 0x43, 0x82, 0xa2, 0x91, 0x99, 0xb1, 0x0d, 0xb1, 0x4d,
+    0xb6, 0x31, 0xb6, 0xd8, 0xe6, 0xdb, 0x6c, 0x20, 0xdb, 0x6d, 0xb0, 0x83, 0x6d, 0xb6, 0x39, 0xb6,
+    0xd8, 0xc6, 0xdb, 0x14, 0xdb, 0x10, 0xd9, 0x99, 0x0a, 0x18, 0x64, 0x66, 0x6c, 0x43, 0x6c, 0x53,
+    0x6d, 0x8c, 0x6d, 0xb6, 0x39, 0xb6, 0xdb, 0x08, 0x36, 0xdb, 0x6c, 0x20, 0xdb, 0x6d, 0x8e, 0x6d,
+    0xb6, 0x31, 0xb6, 0xc5, 0x36, 0xc4, 0x36, 0x66, 0x48, 0x22, 0x64, 0x66, 0x6c, 0x43, 0x6c, 0x53,
+    0x6d, 0x8c, 0x6d, 0xb6, 0x39, 0xb6, 0xdb, 0x08, 0x36, 0xdb, 0x6c, 0x20, 0xdb, 0x6d, 0x8e, 0x6d,
+    0xb6, 0x31, 0xb6, 0xc5, 0x36, 0xc4, 0x36, 0x66, 0x45, 0x78, 0x0b, 0x40, 0x40, 0x00, 0x00, 0x03,
+    0x00, 0x40, 0x00, 0x00, 0x03, 0x00, 0x42,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1073,7 +1272,7 @@ mod tests {
         );
         assert_eq!(sps.cropped_size(), (64, 64));
         assert_eq!(sps.num_short_term_ref_pic_sets, 0);
-        assert!(!sps.scaling_list_enabled);
+        assert_eq!(sps.scaling_lists, None);
     }
 
     #[test]
@@ -1095,6 +1294,180 @@ mod tests {
         assert!(read(&[0b0011_0101, 9]).is_err(), "cut short");
     }
 
+    /// Unsigned Exp-Golomb `value`, as text.
+    fn ue(value: u32) -> String {
+        let code = format!("{:b}", value + 1);
+        "0".repeat(code.len() - 1) + &code
+    }
+
+    /// Signed Exp-Golomb `value`, as text.
+    fn se(value: i32) -> String {
+        ue(value.unsigned_abs() * 2 - u32::from(value > 0))
+    }
+
+    /// A list with a scaling_list_pred_mode_flag of 0.
+    fn predicted(delta: u32) -> String {
+        "0".to_string() + &ue(delta)
+    }
+
+    /// A coded list of `count` coefficients: `first`, and then each one more than
+    /// the last. Steps are modulo 256.
+    fn rising(dc: Option<i32>, first: i32, count: usize) -> String {
+        let dc_bits = dc.map(|dc| se(dc - 8)).unwrap_or_default();
+        let step = (first - dc.unwrap_or(8) + 128).rem_euclid(256) - 128;
+        "1".to_string() + &dc_bits + &se(step) + &se(1).repeat(count - 1)
+    }
+
+    fn pack(bits: &str) -> Vec<u8> {
+        let byte = |bits: &[u8]| {
+            let value = bits.iter().fold(0u8, |acc, bit| (acc << 1) | (bit - b'0'));
+            value << (8 - bits.len())
+        };
+        bits.as_bytes().chunks(8).map(byte).collect()
+    }
+
+    fn scaling_lists(bits: &str) -> PResult<ScalingLists> {
+        // The byte after it keeps the reader from ending exactly at the last bit.
+        parse_scaling_list_data(&mut BitReader::new(&pack(&(bits.to_string() + "10000000"))))
+    }
+
+    fn counting<const N: usize>(first: u8) -> [u8; N] {
+        std::array::from_fn(|i| first + i as u8)
+    }
+
+    #[test]
+    fn scaling_lists_predict_from_the_default_or_an_earlier_list() {
+        let default = predicted(0);
+        // All 20 lists by reference to the default.
+        assert_eq!(
+            scaling_lists(&default.repeat(20)),
+            Ok(ScalingLists::default())
+        );
+
+        let bits = [
+            // 4x4: coded, copied, default, copied from two and from four back.
+            rising(None, 20, 16),
+            predicted(1),
+            predicted(0),
+            predicted(2),
+            predicted(4),
+            predicted(1),
+            // 8x8: the default inter list copied from the default intra ones.
+            default.repeat(3),
+            predicted(3),
+            default.repeat(2),
+            // 16x16: the DC coefficient goes with the list.
+            rising(Some(99), 30, 64),
+            predicted(1),
+            predicted(0),
+            rising(Some(1), 40, 64),
+            predicted(3),
+            predicted(0),
+            // 32x32: one step is three matrixId, from intra to inter luma.
+            rising(Some(255), 50, 64),
+            predicted(1),
+        ]
+        .concat();
+        let lists = scaling_lists(&bits).unwrap();
+        let coded = counting::<16>(20);
+        let flat = [16; 16];
+        assert_eq!(lists.size_4x4, [coded, coded, flat, coded, coded, coded]);
+        assert_eq!(lists.size_8x8[3], DEFAULT_LIST_INTRA);
+        assert_eq!(lists.size_8x8[4], DEFAULT_LIST_INTER);
+        let (a, b) = (counting::<64>(30), counting::<64>(40));
+        let (intra, inter) = (DEFAULT_LIST_INTRA, DEFAULT_LIST_INTER);
+        assert_eq!(lists.size_16x16, [a, a, intra, b, a, inter]);
+        assert_eq!(lists.dc_16x16, [99, 99, 16, 1, 99, 16]);
+        assert_eq!(lists.size_32x32, [counting::<64>(50); 2]);
+        assert_eq!(lists.dc_32x32, [255, 255]);
+    }
+
+    #[test]
+    fn scaling_list_coefficients_wrap_modulo_256() {
+        let wrapping = ["1".to_string(), se(-9), se(-127), se(127)].concat() + &se(0).repeat(13);
+        let lists = scaling_lists(&(wrapping + &predicted(0).repeat(19))).unwrap();
+        assert_eq!(lists.size_4x4[0][..4], [255, 128, 255, 255]);
+    }
+
+    #[test]
+    fn malformed_scaling_lists_are_refused() {
+        let before_16x16 = predicted(0).repeat(12);
+        let before_32x32 = predicted(0).repeat(18);
+        for bits in [
+            predicted(1),                         // nothing before the first
+            predicted(0) + &predicted(2),         // before the first
+            before_32x32.clone() + &predicted(1), // a step of three matrixId
+            before_16x16.clone() + "1" + &se(-8), // a DC coefficient of 0
+            before_16x16 + "1" + &se(248),        // and of 256
+            before_32x32 + "1" + &se(i32::MAX),   // past the reader's range
+            "1".to_string() + &se(128),           // coefficient steps
+            "1".to_string() + &se(-129),
+            "1".to_string() + &se(-8), // a coefficient of 0
+            predicted(0).repeat(3) + "1" + &se(0).repeat(3), // cut short
+        ] {
+            let error = scaling_lists(&bits).unwrap_err();
+            assert!(matches!(error, ParseError(_)), "{bits}: {error:?}");
+        }
+    }
+
+    /// The values are those FFmpeg's `trace_headers` prints for the two streams.
+    #[test]
+    fn an_sps_is_read_to_its_end_after_scaling_lists() {
+        let default = parse_sps(SPS_LISTS_DEFAULT).unwrap();
+        assert_eq!(default.scaling_lists, Some(ScalingLists::default()));
+        let explicit = parse_sps(SPS_LISTS_EXPLICIT).unwrap();
+        let dc = explicit.scaling_lists.as_ref().map(|lists| lists.dc_16x16);
+        assert_eq!(dc, Some([20, 20, 25, 20, 29, 29]));
+        for sps in [default, explicit] {
+            assert!(!sps.amp_enabled && !sps.pcm_enabled);
+            assert!(sps.sample_adaptive_offset_enabled);
+            assert!(sps.sps_temporal_mvp_enabled && sps.strong_intra_smoothing_enabled);
+            let signal = VideoSignal {
+                full_range: false,
+                matrix_coefficients: None,
+            };
+            assert_eq!(sps.video_signal, Some(signal));
+        }
+    }
+
+    /// The x265 PPS with `lists` coded in it.
+    fn pps_with_lists(lists: &str) -> Vec<u8> {
+        let bits: String = PPS_64X64_X265.iter().map(|b| format!("{b:08b}")).collect();
+        // pps_scaling_list_data_present_flag is bit 44.
+        assert_eq!(&bits[44..45], "0");
+        pack(&[&bits[..44], "1", lists, &bits[45..]].concat())
+    }
+
+    #[test]
+    fn lists_of_the_pps_override_those_of_the_sps() {
+        let plain = parse_pps(PPS_64X64_X265).unwrap();
+        assert_eq!(plain.scaling_lists, None);
+        let lists = rising(None, 20, 16) + &predicted(0).repeat(19);
+        let own = parse_pps(&pps_with_lists(&lists)).unwrap();
+        assert_eq!(own.scaling_lists, Some(scaling_lists(&lists).unwrap()));
+        // What follows the lists is read from the right place.
+        assert_eq!(
+            own.log2_parallel_merge_level_minus2,
+            plain.log2_parallel_merge_level_minus2
+        );
+        assert_eq!(
+            own.lists_modification_present,
+            plain.lists_modification_present
+        );
+
+        let enabled = parse_sps(SPS_LISTS_DEFAULT).unwrap();
+        let disabled = parse_sps(SPS_64X64_X265).unwrap();
+        assert_eq!(
+            active_scaling_lists(&enabled, &plain),
+            Some(&ScalingLists::default())
+        );
+        assert_eq!(
+            active_scaling_lists(&enabled, &own),
+            own.scaling_lists.as_ref()
+        );
+        assert_eq!(active_scaling_lists(&disabled, &own), None);
+    }
+
     /// A minimal SPS: 64x48, with the given chroma format, bit depths, and
     /// conformance window offset, cut right after the picture format.
     fn short_sps(chroma_format_idc: u32, depth_minus8: u32, crop: Option<u32>) -> Vec<u8> {
@@ -1102,11 +1475,7 @@ mod tests {
         let push = |bits: &mut String, value: u32, width: usize| {
             bits.push_str(&format!("{value:0width$b}"));
         };
-        let ue = |bits: &mut String, value: u32| {
-            let code = format!("{:b}", value + 1);
-            bits.push_str(&"0".repeat(code.len() - 1));
-            bits.push_str(&code);
-        };
+        let ue = |bits: &mut String, value: u32| bits.push_str(&ue(value));
         push(&mut bits, 0, 4); // sps_video_parameter_set_id
         push(&mut bits, 0, 3); // sps_max_sub_layers_minus1
         push(&mut bits, 1, 1); // sps_temporal_id_nesting_flag
@@ -1127,10 +1496,7 @@ mod tests {
         ue(&mut bits, depth_minus8);
         ue(&mut bits, depth_minus8);
         let mut nal = vec![NAL_SPS << 1, 0x01];
-        for byte in bits.as_bytes().chunks(8) {
-            let byte = byte.iter().fold(0u8, |acc, b| (acc << 1) | (b - b'0')) << (8 - byte.len());
-            nal.push(byte);
-        }
+        nal.extend(pack(&bits));
         nal
     }
 
@@ -1183,14 +1549,11 @@ mod tests {
     /// A valid stream this backend does not decode is not a malformed one.
     #[test]
     fn undecoded_features_are_out_of_scope_not_malformed() {
-        // Setting pps_scaling_list_data_present_flag (bit 44 of this NAL) or
-        // pps_extension_present_flag (bit 48).
-        for bit in [44, 48] {
-            let mut pps = PPS_64X64_X265.to_vec();
-            pps[bit / 8] |= 0x80 >> (bit % 8);
-            let err = parse_pps(&pps).unwrap_err();
-            assert!(matches!(err, OutOfScope(_)), "bit {bit}: {err:?}");
-        }
+        // Setting pps_extension_present_flag.
+        let mut pps = PPS_64X64_X265.to_vec();
+        pps[6] |= 0x80;
+        let err = parse_pps(&pps).unwrap_err();
+        assert!(matches!(err, OutOfScope(_)), "{err:?}");
         let err = parse_pps(&PPS_64X64_X265[..4]).unwrap_err();
         assert!(matches!(err, ParseError(_)), "{err:?}");
     }
@@ -1230,6 +1593,77 @@ mod tests {
                 .all(|f| f.picture_id == sys::VA_INVALID_SURFACE
                     && f.flags == sys::VA_PICTURE_HEVC_INVALID)
         );
+    }
+
+    /// The driver reads the matrices by row, and the stream codes them by diagonal.
+    /// The expected values are what x265 was given, which it reads by row too.
+    #[cfg(hwdec_backend = "vaapi")]
+    #[test]
+    fn iq_matrix_holds_the_lists_in_raster_order() {
+        fn given<const N: usize>(side: usize, seed: usize) -> [u8; N] {
+            std::array::from_fn(|i| {
+                let (y, x) = (i / side, i % side);
+                (16 + y * 2 + x + seed) as u8
+            })
+        }
+        let sps = parse_sps(SPS_LISTS_EXPLICIT).unwrap();
+        let pps = parse_pps(PPS_64X64_X265).unwrap();
+        let iq = build_iq_matrix(&sps, &pps).unwrap();
+        for (i, seed) in [0, 0, 5, 0, 9, 9].into_iter().enumerate() {
+            assert_eq!(iq.ScalingList4x4[i], given(4, seed), "4x4 {i}");
+            assert_eq!(iq.ScalingList8x8[i], given(8, seed + 1), "8x8 {i}");
+            assert_eq!(iq.ScalingList16x16[i], given(8, seed + 2), "16x16 {i}");
+            assert_eq!(usize::from(iq.ScalingListDC16x16[i]), 20 + seed);
+        }
+        assert_eq!(iq.ScalingList32x32, [given(8, 3), given(8, 8)]);
+        assert_eq!(iq.ScalingListDC32x32, [20, 25]);
+
+        let pic = build_pic_param(&sps, &pps, NAL_IDR_N_LP, 0, 7).unwrap();
+        assert_ne!(pic.pic_fields & (1 << 4), 0, "scaling_list_enabled_flag");
+        // Without scaling lists there is no such buffer.
+        let sps = parse_sps(SPS_64X64_X265).unwrap();
+        assert!(build_iq_matrix(&sps, &pps).is_none());
+        let pic = build_pic_param(&sps, &pps, NAL_IDR_N_LP, 0, 7).unwrap();
+        assert_eq!(pic.pic_fields & (1 << 4), 0);
+    }
+
+    /// The default matrices by row, as decoders write them down.
+    #[cfg(hwdec_backend = "vaapi")]
+    #[test]
+    fn iq_matrix_of_a_stream_without_lists_of_its_own_is_the_default() {
+        #[rustfmt::skip]
+        const INTRA: [u8; 64] = [
+            16, 16, 16, 16, 17, 18, 21, 24,
+            16, 16, 16, 16, 17, 19, 22, 25,
+            16, 16, 17, 18, 20, 22, 25, 29,
+            16, 16, 18, 21, 24, 27, 31, 36,
+            17, 17, 20, 24, 30, 35, 41, 47,
+            18, 19, 22, 27, 35, 44, 54, 65,
+            21, 22, 25, 31, 41, 54, 70, 88,
+            24, 25, 29, 36, 47, 65, 88, 115,
+        ];
+        #[rustfmt::skip]
+        const INTER: [u8; 64] = [
+            16, 16, 16, 16, 17, 18, 20, 24,
+            16, 16, 16, 17, 18, 20, 24, 25,
+            16, 16, 17, 18, 20, 24, 25, 28,
+            16, 17, 18, 20, 24, 25, 28, 33,
+            17, 18, 20, 24, 25, 28, 33, 41,
+            18, 20, 24, 25, 28, 33, 41, 54,
+            20, 24, 25, 28, 33, 41, 54, 71,
+            24, 25, 28, 33, 41, 54, 71, 91,
+        ];
+        let sps = parse_sps(SPS_LISTS_DEFAULT).unwrap();
+        let iq = build_iq_matrix(&sps, &parse_pps(PPS_64X64_X265).unwrap()).unwrap();
+        assert_eq!(iq.ScalingList4x4, [[16; 16]; 6]);
+        assert_eq!(
+            iq.ScalingList8x8,
+            [INTRA, INTRA, INTRA, INTER, INTER, INTER]
+        );
+        assert_eq!(iq.ScalingList16x16, iq.ScalingList8x8);
+        assert_eq!(iq.ScalingList32x32, [INTRA, INTER]);
+        assert_eq!(iq.ScalingListDC16x16, [16; 6]);
+        assert_eq!(iq.ScalingListDC32x32, [16; 2]);
     }
 
     // Exercises the VAAPI parameter-buffer builders, which only exist in a

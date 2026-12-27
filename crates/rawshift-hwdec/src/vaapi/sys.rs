@@ -57,6 +57,7 @@ pub const VA_ENTRYPOINT_VLD: VAEntrypoint = 1;
 
 // VABufferType values (va.h).
 pub const VA_PICTURE_PARAMETER_BUFFER_TYPE: VABufferType = 0;
+pub const VA_IQ_MATRIX_BUFFER_TYPE: VABufferType = 1;
 pub const VA_SLICE_PARAMETER_BUFFER_TYPE: VABufferType = 4;
 pub const VA_SLICE_DATA_BUFFER_TYPE: VABufferType = 5;
 
@@ -249,6 +250,19 @@ pub struct VAPictureParameterBufferHEVC {
     pub num_extra_slice_header_bits: u8,
     pub st_rps_bits: u32,
     pub va_reserved: [u32; VA_PADDING_MEDIUM],
+}
+
+/// `VAIQMatrixBufferHEVC` (va_dec_hevc.h). Each matrix is in raster order.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VAIQMatrixBufferHEVC {
+    pub ScalingList4x4: [[u8; 16]; 6],
+    pub ScalingList8x8: [[u8; 64]; 6],
+    pub ScalingList16x16: [[u8; 64]; 6],
+    pub ScalingList32x32: [[u8; 64]; 2],
+    pub ScalingListDC16x16: [u8; 6],
+    pub ScalingListDC32x32: [u8; 2],
+    pub va_reserved: [u32; VA_PADDING_LOW],
 }
 
 /// `VASliceParameterBufferHEVC` (va_dec_hevc.h). `LongSliceFlags` is the
@@ -679,6 +693,14 @@ mod tests {
             556
         );
         assert_eq!(offset_of!(VAPictureParameterBufferHEVC, st_rps_bits), 568);
+
+        assert_eq!(size_of::<VAIQMatrixBufferHEVC>(), 1016);
+        assert_eq!(offset_of!(VAIQMatrixBufferHEVC, ScalingList8x8), 96);
+        assert_eq!(offset_of!(VAIQMatrixBufferHEVC, ScalingList16x16), 480);
+        assert_eq!(offset_of!(VAIQMatrixBufferHEVC, ScalingList32x32), 864);
+        assert_eq!(offset_of!(VAIQMatrixBufferHEVC, ScalingListDC16x16), 992);
+        assert_eq!(offset_of!(VAIQMatrixBufferHEVC, ScalingListDC32x32), 998);
+        assert_eq!(offset_of!(VAIQMatrixBufferHEVC, va_reserved), 1000);
 
         assert_eq!(size_of::<VASliceParameterBufferHEVC>(), 264);
         assert_eq!(offset_of!(VASliceParameterBufferHEVC, RefPicList), 20);

@@ -815,7 +815,7 @@ impl VaapiStillDecoder {
 
         let pic_param =
             hevc::build_pic_param(&sps, &pps, nut, st_rps_bits, surface).map_err(err)?;
-        let mut buffers = Vec::with_capacity(1 + slices.len() * 2);
+        let mut buffers = Vec::with_capacity(2 + slices.len() * 2);
         let mut push = |this: &Self, type_, bytes: &[u8]| -> Result<(), HwDecodeError> {
             match this.create_buffer(context, type_, bytes) {
                 Ok(id) => {
@@ -830,6 +830,9 @@ impl VaapiStillDecoder {
             sys::VA_PICTURE_PARAMETER_BUFFER_TYPE,
             as_bytes(&pic_param),
         )?;
+        if let Some(iq_matrix) = hevc::build_iq_matrix(&sps, &pps) {
+            push(self, sys::VA_IQ_MATRIX_BUFFER_TYPE, as_bytes(&iq_matrix))?;
+        }
         let last = slices.len() - 1;
         for (i, (nal, header)) in slices.iter().zip(&headers).enumerate() {
             let slice_param = hevc::build_slice_param(header, &pps, nal.len() as u32, i == last);
