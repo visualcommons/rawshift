@@ -17,7 +17,7 @@ use rawshift_video_core::{
     VideoResult, VideoTrack,
 };
 
-use crate::index::{FragmentedTrack, SampleIndex, index_fragment, presentation_shift};
+use crate::index::{SampleIndex, index_fragment, presentation_shift};
 
 /// The name that appears in [`VideoError::Container`] messages.
 pub const CONTAINER_NAME: &str = "MP4";
@@ -174,9 +174,7 @@ fn read_fragments<R: Read + Seek>(
     let defaults: HashMap<_, _> = mvex.trex.iter().map(|trex| (trex.track_id, trex)).collect();
     let mut tracks = HashMap::with_capacity(indices.len());
     for (trak, index) in moov.trak.iter().zip(indices) {
-        let id = trak.tkhd.track_id;
-        let trex = defaults.get(&id).copied().cloned().unwrap_or_default();
-        tracks.entry(id).or_insert(FragmentedTrack { index, trex });
+        tracks.entry(trak.tkhd.track_id).or_insert(index);
     }
 
     loop {
@@ -191,7 +189,7 @@ fn read_fragments<R: Read + Seek>(
             let mut moof = Vec::new();
             let size = next - reader.stream_position()?;
             reader.by_ref().take(size).read_to_end(&mut moof)?;
-            index_fragment(&moof, start, &mut tracks, end, budget);
+            index_fragment(&moof, start, &mut tracks, &defaults, end, budget);
         }
         reader.seek(SeekFrom::Start(next))?;
     }

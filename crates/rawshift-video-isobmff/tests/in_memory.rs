@@ -735,6 +735,58 @@ fn a_run_without_an_offset_follows_the_data_before_it() {
 }
 
 #[test]
+fn a_track_fragment_without_a_stated_size_does_not_misplace_the_next() {
+    let read = |defaults, skipped: Traf| {
+        let mut bytes = movie(&[empty_track(av1(), b"vide", 600)], mvex(defaults));
+        push_fragment(
+            &mut bytes,
+            |media| {
+                let mut first = skipped.clone();
+                first.trun = vec![run(Some(media), 2)];
+                let mut follower = traf(1, Some(0), vec![run(None, 1)]);
+                follower.tfhd.default_base_is_moof = false;
+                follower.tfhd.default_sample_size = Some(1);
+                // Its own offset places this one, whatever came before.
+                let mut placed = traf(1, Some(5), vec![run(Some(media + 7), 1)]);
+                placed.tfhd.default_sample_size = Some(1);
+                vec![first, follower, placed]
+            },
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+        );
+        times(bytes)
+    };
+
+    // The movie does not list track 9, but states its sample size.
+    let unlisted = traf(9, Some(0), vec![]);
+    assert_eq!(
+        read(vec![trex(1, 1, 1), trex(9, 1, 3)], unlisted.clone()),
+        [(7, 0), (8, 5)]
+    );
+    // Nothing states the size, so where the next data starts is not known.
+    assert_eq!(read(vec![trex(1, 1, 1)], unlisted), [(8, 5)]);
+    // A track the movie does list is no different.
+    assert_eq!(read(vec![], traf(1, Some(0), vec![])), [(8, 5)]);
+}
+
+#[test]
+fn fragments_are_found_wherever_the_ftyp_is() {
+    let mut bytes = movie(
+        &[empty_track(av1(), b"vide", 600)],
+        mvex(vec![trex(1, 10, 1)]),
+    );
+    let one = |media| vec![traf(1, None, vec![run(Some(media), 1)])];
+    push_fragment(&mut bytes, one, &[1]);
+    push_fragment(&mut bytes, one, &[2]);
+
+    // Without a `ftyp` before the `moov`, the search for one passes the
+    // fragments first.
+    let ftyp: Vec<u8> = bytes.drain(..FTYP_BYTES as usize).collect();
+    assert_eq!(times(bytes.clone()), [(1, 0), (2, 10)]);
+    bytes.extend(ftyp);
+    assert_eq!(times(bytes), [(1, 0), (2, 10)]);
+}
+
+#[test]
 fn fragment_times_come_from_the_fragment_or_continue_the_last_one() {
     let mut track = empty_track(av1(), b"vide", 600);
     // Presentation starts 100 ticks into the media.

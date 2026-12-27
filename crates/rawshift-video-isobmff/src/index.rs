@@ -245,8 +245,8 @@ impl SampleIndex {
     /// an offset starts. Either is `None` when it is not known.
     ///
     /// Returns where the data of this run ends. `None` means that the run was
-    /// cut short, by its table, the file, or the budget. The samples before
-    /// that point are kept.
+    /// cut short, by its table, the file, the budget, or a sample whose size
+    /// nothing states. The samples before that point are kept.
     ///
     /// `mp4-atom` can parse this atom too, but it expands a run of 16 bytes to
     /// 4096 entries in memory, and rejects a longer run that states no
@@ -286,13 +286,13 @@ impl SampleIndex {
                 if present & field != 0 {
                     take_u32(&mut run)
                 } else {
-                    Some(default)
+                    default
                 }
             };
-            let duration = value(RUN_DURATION, defaults.duration)?;
+            let duration = value(RUN_DURATION, Some(defaults.duration))?;
             let size = value(RUN_SIZE, defaults.size)?;
-            let flags = value(RUN_FLAGS, defaults.flags)?;
-            let composition = value(RUN_COMPOSITION, 0)?.cast_signed();
+            let flags = value(RUN_FLAGS, Some(defaults.flags))?;
+            let composition = value(RUN_COMPOSITION, Some(0))?.cast_signed();
 
             let next = offset.checked_add(u64::from(size))?;
             if next > file_len {
@@ -393,30 +393,26 @@ fn is_sync(flags: u32) -> bool {
 /// What a sample has where its run does not say.
 struct SampleDefaults {
     duration: u32,
-    size: u32,
+    /// `None` when the file does not say. Taking that for 0 would misplace the
+    /// data that follows.
+    size: Option<u32>,
     flags: u32,
-}
-
-/// A track that fragments may add samples to.
-pub struct FragmentedTrack<'a> {
-    /// The samples found so far.
-    pub index: &'a mut SampleIndex,
-    /// The track's defaults for the whole file.
-    pub trex: Trex,
 }
 
 /// Append the samples of one movie fragment to the tracks they belong to.
 ///
-/// `moof` is the body of the atom, which starts at `moof_start` in the file, and
-/// `tracks` is keyed by track id. `file_len` and `budget` are those of
-/// [`SampleIndex::build`].
+/// `moof` is the body of the atom, which starts at `moof_start` in the file.
+/// `tracks` holds the samples found so far, and `defaults` what each track has
+/// where a fragment does not say. Both are keyed by track id. `file_len` and
+/// `budget` are those of [`SampleIndex::build`].
 ///
 /// Never fails, for the reason given there. A part that cannot be read, or whose
 /// data cannot be located, adds no samples.
 pub fn index_fragment(
     moof: &[u8],
     moof_start: u64,
-    tracks: &mut HashMap<u32, FragmentedTrack<'_>>,
+    tracks: &mut HashMap<u32, &mut SampleIndex>,
+    defaults: &HashMap<u32, &Trex>,
     file_len: u64,
     budget: &mut u64,
 ) {
@@ -428,19 +424,24 @@ pub fn index_fragment(
             continue;
         };
         // A track the movie does not list still moves `data_end`.
-        let (mut unlisted, no_defaults) = (SampleIndex::default(), Trex::default());
-        let (index, trex) = match tracks.get_mut(&tfhd.track_id) {
-            Some(track) => (&mut *track.index, &track.trex),
-            None => (&mut unlisted, &no_defaults),
+        let mut unlisted = SampleIndex::default();
+        let index = match tracks.get_mut(&tfhd.track_id) {
+            Some(index) => &mut **index,
+            None => &mut unlisted,
         };
+        let trex = defaults.get(&tfhd.track_id);
         let defaults = SampleDefaults {
             duration: tfhd
                 .default_sample_duration
-                .unwrap_or(trex.default_sample_duration),
-            size: tfhd.default_sample_size.unwrap_or(trex.default_sample_size),
+                .or(trex.map(|trex| trex.default_sample_duration))
+                .unwrap_or(0),
+            size: tfhd
+                .default_sample_size
+                .or(trex.map(|trex| trex.default_sample_size)),
             flags: tfhd
                 .default_sample_flags
-                .unwrap_or(trex.default_sample_flags),
+                .or(trex.map(|trex| trex.default_sample_flags))
+                .unwrap_or(0),
         };
 
         // Without a `tfdt`, the fragment continues where the last one ended.
