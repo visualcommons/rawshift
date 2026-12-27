@@ -11,8 +11,20 @@
 //!   green on machines and CI without them.
 
 use criterion::{Criterion, criterion_group, criterion_main};
+#[cfg(any(
+    feature = "jpeg-decode",
+    feature = "png-decode",
+    feature = "webp-decode",
+    feature = "tiff-decode",
+))]
 use gamut_core::{EncodeImage, ImageRef, Rgb8};
 use rawshift_image::core::image::{CfaPattern, Dimensions, Point, RawImage, Rect};
+#[cfg(any(
+    feature = "jpeg-decode",
+    feature = "png-decode",
+    feature = "webp-decode",
+    feature = "tiff-decode",
+))]
 use rawshift_image::formats::{StandardFormat, decode_standard_image};
 
 /// Benchmark creating a RawImage (allocation + init).
@@ -54,10 +66,22 @@ fn bench_pixel_access(c: &mut Criterion) {
 // ── Standard-codec decode (gamut backends) ───────────────────────────────────
 
 /// The side of the synthetic image, in pixels.
+#[cfg(any(
+    feature = "jpeg-decode",
+    feature = "png-decode",
+    feature = "webp-decode",
+    feature = "tiff-decode",
+))]
 const SIDE: u32 = 512;
 
 /// A synthetic 8-bit RGB gradient with per-pixel variation, so codec work is
 /// representative (not a flat plane the entropy coder shortcuts).
+#[cfg(any(
+    feature = "jpeg-decode",
+    feature = "png-decode",
+    feature = "webp-decode",
+    feature = "tiff-decode",
+))]
 fn synthetic_rgb8() -> Vec<u8> {
     (0..SIDE)
         .flat_map(|y| (0..SIDE).map(move |x| (x, y)))
@@ -71,10 +95,22 @@ fn synthetic_rgb8() -> Vec<u8> {
         .collect()
 }
 
+#[cfg(any(
+    feature = "jpeg-decode",
+    feature = "png-decode",
+    feature = "webp-decode",
+    feature = "tiff-decode",
+))]
 fn image(samples: &[u8]) -> ImageRef<'_, Rgb8> {
     ImageRef::new(samples, Dimensions::new(SIDE, SIDE).unwrap()).expect("valid RGB buffer")
 }
 
+#[cfg(any(
+    feature = "jpeg-decode",
+    feature = "png-decode",
+    feature = "webp-decode",
+    feature = "tiff-decode",
+))]
 fn bench_decode(c: &mut Criterion, name: &str, bytes: &[u8], format: StandardFormat) {
     c.bench_function(name, |b| {
         b.iter(|| decode_standard_image(bytes, format).expect("decode"));
