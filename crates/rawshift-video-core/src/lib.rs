@@ -16,8 +16,9 @@
 //! # The model
 //!
 //! - **Identity** — [`ContainerId`], [`VideoCodecId`], [`AudioCodecId`],
-//!   [`TrackKind`], [`TrackId`]. All `#[non_exhaustive]`, and all naming more
-//!   than rawshift can decode, so "recognised but unsupported" is expressible.
+//!   [`TrackKind`], [`TrackId`], [`FourCc`]. The enums are `#[non_exhaustive]`
+//!   and name more than rawshift can decode, so "recognised but unsupported" is
+//!   expressible.
 //! - **Errors** — [`VideoError`], which keeps every backend's own error type
 //!   private, and distinguishes a capability gap from a broken file via
 //!   [`VideoError::is_capability_gap`].
@@ -53,7 +54,7 @@ pub use decode::{DecoderRegistry, VideoDecoder, VideoDecoderFactory, VideoEncode
 pub use demux::{ContainerSniffer, Demuxer};
 pub use error::{VideoError, VideoResult};
 pub use frame::{FrameDesc, FramePixelFormat, Plane, VideoFrame};
-pub use id::{AudioCodecId, ContainerId, TrackId, TrackKind, VideoCodecId};
+pub use id::{AudioCodecId, ContainerId, FourCc, TrackId, TrackKind, VideoCodecId};
 pub use metadata::{ContainerMetadata, VideoMetadata};
 pub use nal::{NalLengthSize, is_random_access_point, split_length_prefixed};
 pub use packet::{Packet, SeekMode, SeekTo};

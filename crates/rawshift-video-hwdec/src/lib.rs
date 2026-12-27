@@ -107,8 +107,10 @@ impl VideoDecoderFactory for HwDecoderFactory {
 
     fn open(&self, track: &VideoTrack) -> VideoResult<Box<dyn VideoDecoder>> {
         let record = track.codec_config.as_bytes();
-        let config = hw_config(self.codec, record)
-            .ok_or(VideoError::UnsupportedCodec { codec: self.codec })?;
+        let config = hw_config(self.codec, record).ok_or(VideoError::UnsupportedCodec {
+            codec: self.codec,
+            fourcc: track.fourcc,
+        })?;
 
         let inner = hw::video_decoder(config).map_err(|e| video_error(self.codec, e))?;
 

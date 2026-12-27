@@ -31,9 +31,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for track in video.tracks() {
         match track {
             Track::Video(v) => println!(
-                "  #{} video  {} {} rotation {} {:?} frames, config {} bytes",
+                "  #{} video  {}{} {} rotation {} {:?} frames, config {} bytes",
                 v.id,
                 v.codec,
+                v.fourcc.map_or(String::new(), |f| format!(" ({f})")),
                 v.dimensions.map_or("unsized".to_owned(), |d| format!(
                     "{}x{}",
                     d.width(),

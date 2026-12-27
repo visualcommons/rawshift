@@ -61,8 +61,8 @@ pub use file::{VideoFile, VideoProbe, VideoSource, detect_container};
 // benefit.
 pub use rawshift_video_core::{
     AudioCodecId, AudioTrack, ChromaSubsampling, CicpColor, CodecConfig, ColorRange, ContainerId,
-    ContainerMetadata, Demuxer, FrameDesc, FramePixelFormat, MatrixCoefficients, Packet, Plane,
-    Rotation, SeekMode, SeekTo, Track, TrackId, TrackKind, VideoCodecId, VideoDecoder,
+    ContainerMetadata, Demuxer, FourCc, FrameDesc, FramePixelFormat, MatrixCoefficients, Packet,
+    Plane, Rotation, SeekMode, SeekTo, Track, TrackId, TrackKind, VideoCodecId, VideoDecoder,
     VideoDecoderFactory, VideoEncoder, VideoError, VideoFrame, VideoMetadata, VideoResult,
     VideoTrack,
 };
