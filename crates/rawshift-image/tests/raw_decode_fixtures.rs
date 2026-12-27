@@ -466,3 +466,40 @@ fn nef_black_levels() {
         );
     }
 }
+
+#[test]
+fn raf_uncompressed_matches_libraw() {
+    assert_matches_libraw("FUJIFILM/X-A1/X-A1_12bit_uncompressed.RAF", "RAF");
+    assert_matches_libraw("FUJIFILM/X-T2/X-T2_uncompressed.RAF", "RAF");
+}
+
+#[test]
+fn raf_lossless_matches_libraw() {
+    assert_matches_libraw("FUJIFILM/X-T2/X-T2_lossless.RAF", "RAF");
+    assert_matches_libraw("FUJIFILM/X-T4/X-T4_lossless.RAF", "RAF");
+}
+
+#[test]
+fn raf_lossy_matches_libraw() {
+    assert_matches_libraw("FUJIFILM/X-T4/X-T4_lossy.RAF", "RAF");
+}
+
+/// The expected values are the ones ExifTool reads from the same files.
+#[test]
+fn raf_black_levels() {
+    for (name, black_level) in [
+        ("X-A1/X-A1_12bit_uncompressed", 255),
+        ("X-T2/X-T2_uncompressed", 1020),
+        ("X-T4/X-T4_lossy", 1022),
+    ] {
+        let path = format!("FUJIFILM/{name}.RAF");
+        let Some((raw, _)) = open_camera_file(&path, "RAF") else {
+            return;
+        };
+        assert_eq!(
+            raw.metadata().image.black_levels,
+            [black_level; 4],
+            "{path}"
+        );
+    }
+}
