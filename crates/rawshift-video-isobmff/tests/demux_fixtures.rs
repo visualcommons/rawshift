@@ -210,6 +210,71 @@ fn seeking_an_unknown_track_is_reported_rather_than_ignored() {
 }
 
 #[test]
+fn every_packet_of_a_fragmented_file_agrees_with_ffprobe() {
+    for (name, movflags, delay) in [
+        // Every sample in a fragment, and offsets from the `moof`.
+        (
+            "fragmented.mp4",
+            "+frag_keyframe+empty_moov+default_base_moof",
+            0,
+        ),
+        // The same with offsets from the start of the file, and an edit list.
+        ("fragmented_delayed.mp4", "+frag_keyframe+delay_moov", 0),
+        // The first samples in the sample tables, and the rest in fragments.
+        ("fragmented_hybrid.mp4", "+frag_keyframe", 0),
+        // Negative composition offsets, as CMAF allows, start the
+        // presentation at 0. ffprobe moves it later, by the two frames of the
+        // reorder delay, so that no offset is negative.
+        (
+            "fragmented_cmaf.mp4",
+            "+cmaf+frag_keyframe+empty_moov",
+            1_024,
+        ),
+    ] {
+        let path = fixture!(
+            common::fragmented(name, movflags),
+            "fragmented H.264 and AAC MP4"
+        );
+        let whole = std::fs::read(&path).expect("fixture is readable");
+        let mut demuxer = open(&path);
+        assert_eq!(only_video_track(&demuxer).frame_count, Some(50), "{name}");
+
+        let mut read = vec![Vec::new(); 2];
+        let mut keyframes = 0;
+        while let Some(packet) = demuxer.next_packet().expect("packets read") {
+            let slot = packet.track.get() as usize - 1;
+            keyframes += usize::from(slot == 0 && packet.is_keyframe);
+            read[slot].push(packet);
+        }
+        assert_eq!(keyframes, 5, "{name}");
+
+        for (stream, packets) in ["v:0", "a:0"].into_iter().zip(&read) {
+            let Some(expected) = common::ffprobe_packets(&path, stream) else {
+                eprintln!("skipping the ffprobe comparison: ffprobe is unavailable");
+                return;
+            };
+            assert_eq!(packets.len(), expected.len(), "{name} {stream}");
+            for (packet, [pts, dts, duration, size, pos]) in packets.iter().zip(expected) {
+                let delay = if stream == "v:0" { delay } else { 0 };
+                let shown = packet.pts.map(|pts| pts + delay);
+                assert_eq!((shown, packet.dts), (pts, dts), "{name} {stream}");
+                // ffprobe replaces the durations of AAC with the codec's own.
+                if stream == "v:0" {
+                    assert_eq!(
+                        packet.duration.map(|d| d as i64),
+                        duration,
+                        "{name} at {pts:?}"
+                    );
+                }
+                let stored =
+                    &whole[pos.expect("a position") as usize..][..size.expect("a size") as usize];
+                assert!(packet.data == stored, "{name} {stream} at {pts:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_non_isobmff_file_is_rejected_rather_than_half_read() {
     use std::io::Cursor;
 

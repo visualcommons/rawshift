@@ -137,6 +137,60 @@ pub fn h264_mov() -> Option<PathBuf> {
     )
 }
 
+/// H.264 with B-frames and AAC audio, in fragments written as `movflags` says.
+pub fn fragmented(name: &str, movflags: &str) -> Option<PathBuf> {
+    clip(
+        name,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96:duration=2:rate=25",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=2",
+            "-c:v",
+            "libx264",
+            "-bf",
+            "3",
+            "-g",
+            "12",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            movflags,
+        ],
+    )
+}
+
+/// The packets of one stream, as ffprobe reads them: `pts`, `dts`, `duration`,
+/// `size`, and `pos`. `None` stands for a value it does not know.
+pub fn ffprobe_packets(path: &Path, stream: &str) -> Option<Vec<[Option<i64>; 5]>> {
+    let out = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", stream, "-show_entries"])
+        .args([
+            "packet=pts,dts,duration,size,pos",
+            "-of",
+            "csv=print_section=0",
+        ])
+        .arg(path)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let packets = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let mut fields = line.split(',').map(|field| field.trim().parse().ok());
+            std::array::from_fn(|_| fields.next().flatten())
+        })
+        .collect();
+    Some(packets)
+}
+
 /// Ask ffprobe for values, as ground truth to compare rawshift against.
 pub fn ffprobe(path: &Path, entries: &str, extra: &[&str]) -> Option<String> {
     let out = Command::new("ffprobe")

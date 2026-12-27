@@ -12,12 +12,18 @@
 //! table truncates the index rather than panicking or producing a byte range
 //! that points outside the file.
 //!
+//! A fragmented file states most samples in the `moof` atoms that follow the
+//! `moov`. [`index_fragment`] appends those to the index the tables gave.
+//!
 //! Uncompressed audio states one sample per audio frame, 48 000 or so a second.
 //! Those are indexed in groups, so the index stays small next to the media.
 
-use std::iter::{repeat, repeat_n};
+use std::collections::HashMap;
+use std::iter::{from_fn, repeat, repeat_n};
 
-use mp4_atom::{Edts, Stbl, StszSamples, Stts};
+use mp4_atom::{
+    Atom, DecodeMaybe, Edts, FourCC, Header, Stbl, StszSamples, Stts, Tfdt, Tfhd, Traf, Trex, Trun,
+};
 
 /// The most audio frames in one group: 85 ms at 48 kHz.
 const GROUP_FRAMES: usize = 4096;
@@ -52,6 +58,12 @@ pub struct Sample {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SampleIndex {
     samples: Vec<Sample>,
+    /// When the sample after the last one decodes, unless a fragment says.
+    end: i64,
+    /// What the timestamps have subtracted from them.
+    shift: i64,
+    /// The timescale of an audio track, whose short samples form groups.
+    audio_timescale: Option<u32>,
 }
 
 impl SampleIndex {
@@ -85,12 +97,18 @@ impl SampleIndex {
         file_len: u64,
         budget: &mut u64,
     ) -> Self {
+        let mut index = Self {
+            samples: Vec::new(),
+            end: 0i64.saturating_sub(shift),
+            shift,
+            audio_timescale,
+        };
         let chunk_offsets: Vec<u64> = match (&stbl.stco, &stbl.co64) {
             // co64 wins when both are present: a file large enough to need
             // 64-bit offsets has a stco that cannot address it.
             (_, Some(co64)) => co64.entries.clone(),
             (Some(stco), None) => stco.entries.iter().map(|&o| u64::from(o)).collect(),
-            (None, None) => return Self::default(),
+            (None, None) => return index,
         };
 
         // stss lists the sync samples by 1-based number. Its *absence* means
@@ -126,7 +144,6 @@ impl SampleIndex {
             audio_timescale.filter(|_| stbl.ctts.is_none() && stbl.stss.is_none());
         let mut is_frame = false;
 
-        let mut samples = Vec::new();
         let mut number = 0usize;
         let mut dts = 0i64;
 
@@ -194,7 +211,7 @@ impl SampleIndex {
                             });
                     let shown = dts.saturating_add(composition.next().unwrap_or(0));
                     if readable > 0 {
-                        samples.push(Sample {
+                        index.samples.push(Sample {
                             offset,
                             // More than one is at most GROUP_BYTES together.
                             size: size * readable as u32,
@@ -217,7 +234,112 @@ impl SampleIndex {
         }
 
         *budget -= number as u64;
-        Self { samples }
+        index.end = dts.saturating_sub(shift);
+        index
+    }
+
+    /// Append the samples of one `trun`, given the body of that atom.
+    ///
+    /// `base` is what the run's own data offset counts from, and `follow` is
+    /// where the data of the run before it ended, which is where a run without
+    /// an offset starts. Either is `None` when it is not known.
+    ///
+    /// Returns where the data of this run ends. `None` means that the run was
+    /// cut short, by its table, the file, or the budget. The samples before
+    /// that point are kept.
+    ///
+    /// `mp4-atom` can parse this atom too, but it expands a run of 16 bytes to
+    /// 4096 entries in memory, and rejects a longer run that states no
+    /// per-sample values, which is how constant-size audio is stored.
+    fn push_run(
+        &mut self,
+        mut run: &[u8],
+        base: Option<u64>,
+        follow: Option<u64>,
+        defaults: &SampleDefaults,
+        file_len: u64,
+        budget: &mut u64,
+    ) -> Option<u64> {
+        let present = take_u32(&mut run)?;
+        let count = take_u32(&mut run)?;
+        let mut offset = if present & RUN_DATA_OFFSET != 0 {
+            base?.checked_add_signed(i64::from(take_u32(&mut run)?.cast_signed()))?
+        } else {
+            follow?
+        };
+        let mut first_flags = if present & RUN_FIRST_FLAGS != 0 {
+            Some(take_u32(&mut run)?)
+        } else {
+            None
+        };
+        // As in `build`: composition offsets belong to single samples.
+        let audio_timescale = self
+            .audio_timescale
+            .filter(|_| present & RUN_COMPOSITION == 0);
+        // How many audio frames the last entry groups, or 0 when it is not one
+        // of this run's groups.
+        let mut frames = 0;
+
+        for _ in 0..count {
+            *budget = budget.checked_sub(1)?;
+            let mut value = |field, default| {
+                if present & field != 0 {
+                    take_u32(&mut run)
+                } else {
+                    Some(default)
+                }
+            };
+            let duration = value(RUN_DURATION, defaults.duration)?;
+            let size = value(RUN_SIZE, defaults.size)?;
+            let flags = value(RUN_FLAGS, defaults.flags)?;
+            let composition = value(RUN_COMPOSITION, 0)?.cast_signed();
+
+            let next = offset.checked_add(u64::from(size))?;
+            if next > file_len {
+                return None;
+            }
+
+            let is_sync = is_sync(first_flags.take().unwrap_or(flags));
+            let is_frame = is_sync
+                && duration != 0
+                && audio_timescale
+                    .is_some_and(|scale| u64::from(duration) * 1_000 < u64::from(scale));
+            let most = (GROUP_BYTES / (size as usize).max(1)).clamp(1, GROUP_FRAMES) as u64;
+            match self.samples.last_mut() {
+                Some(group)
+                    if is_frame
+                        && (1..most).contains(&frames)
+                        && u64::from(group.size) == u64::from(size) * frames
+                        && group.duration == u64::from(duration) * frames =>
+                {
+                    // `most` keeps this within GROUP_BYTES.
+                    group.size += size;
+                    group.duration += u64::from(duration);
+                    frames += 1;
+                }
+                _ => {
+                    self.samples.push(Sample {
+                        offset,
+                        size,
+                        dts: self.end,
+                        pts: self.end.saturating_add(i64::from(composition)),
+                        duration: u64::from(duration),
+                        is_sync,
+                    });
+                    frames = u64::from(is_frame);
+                }
+            }
+
+            offset = next;
+            self.end = self.end.saturating_add(i64::from(duration));
+        }
+        Some(offset)
+    }
+
+    /// How long the samples last together, in the track's timescale.
+    #[must_use]
+    pub fn duration(&self) -> u64 {
+        self.samples.iter().map(|s| s.duration).sum()
     }
 
     /// The samples, in decode order.
@@ -248,6 +370,128 @@ impl SampleIndex {
         // start of the track is the only honest answer.
         Some(landing.unwrap_or(0))
     }
+}
+
+/// The `trun` flags that say which values the run states.
+const RUN_DATA_OFFSET: u32 = 0x1;
+const RUN_FIRST_FLAGS: u32 = 0x4;
+const RUN_DURATION: u32 = 0x100;
+const RUN_SIZE: u32 = 0x200;
+const RUN_FLAGS: u32 = 0x400;
+const RUN_COMPOSITION: u32 = 0x800;
+
+/// Whether the flags of a fragment's sample mark it as a sync sample.
+///
+/// Some writers leave the non-sync bit clear and state only that the sample
+/// depends on others, which a sync sample cannot.
+fn is_sync(flags: u32) -> bool {
+    let is_non_sync = flags & 0x1_0000 != 0;
+    let depends_on = (flags >> 24) & 3;
+    !is_non_sync && depends_on != 1
+}
+
+/// What a sample has where its run does not say.
+struct SampleDefaults {
+    duration: u32,
+    size: u32,
+    flags: u32,
+}
+
+/// A track that fragments may add samples to.
+pub struct FragmentedTrack<'a> {
+    /// The samples found so far.
+    pub index: &'a mut SampleIndex,
+    /// The track's defaults for the whole file.
+    pub trex: Trex,
+}
+
+/// Append the samples of one movie fragment to the tracks they belong to.
+///
+/// `moof` is the body of the atom, which starts at `moof_start` in the file, and
+/// `tracks` is keyed by track id. `file_len` and `budget` are those of
+/// [`SampleIndex::build`].
+///
+/// Never fails, for the reason given there. A part that cannot be read, or whose
+/// data cannot be located, adds no samples.
+pub fn index_fragment(
+    moof: &[u8],
+    moof_start: u64,
+    tracks: &mut HashMap<u32, FragmentedTrack<'_>>,
+    file_len: u64,
+    budget: &mut u64,
+) {
+    // Where the data of the preceding track fragment ended.
+    let mut data_end = Some(moof_start);
+    for traf in children(moof, Traf::KIND) {
+        let Some(tfhd) = child::<Tfhd>(traf) else {
+            data_end = None;
+            continue;
+        };
+        // A track the movie does not list still moves `data_end`.
+        let (mut unlisted, no_defaults) = (SampleIndex::default(), Trex::default());
+        let (index, trex) = match tracks.get_mut(&tfhd.track_id) {
+            Some(track) => (&mut *track.index, &track.trex),
+            None => (&mut unlisted, &no_defaults),
+        };
+        let defaults = SampleDefaults {
+            duration: tfhd
+                .default_sample_duration
+                .unwrap_or(trex.default_sample_duration),
+            size: tfhd.default_sample_size.unwrap_or(trex.default_sample_size),
+            flags: tfhd
+                .default_sample_flags
+                .unwrap_or(trex.default_sample_flags),
+        };
+
+        // Without a `tfdt`, the fragment continues where the last one ended.
+        if let Some(tfdt) = child::<Tfdt>(traf) {
+            index.end = i64::try_from(tfdt.base_media_decode_time)
+                .unwrap_or(i64::MAX)
+                .saturating_sub(index.shift);
+        }
+        if tfhd.duration_is_empty {
+            index.end = index.end.saturating_add(i64::from(defaults.duration));
+        }
+
+        let base = match tfhd.base_data_offset {
+            Some(offset) => Some(offset),
+            None if tfhd.default_base_is_moof => Some(moof_start),
+            None => data_end,
+        };
+        data_end = base;
+        for run in children(traf, Trun::KIND) {
+            data_end = index.push_run(run, base, data_end, &defaults, file_len, budget);
+        }
+    }
+}
+
+/// The bodies of the atoms of one kind among `atoms`, up to the first atom that
+/// does not fit.
+fn children(mut atoms: &[u8], kind: FourCC) -> impl Iterator<Item = &[u8]> {
+    from_fn(move || {
+        loop {
+            let header = Header::decode_maybe(&mut atoms).ok()??;
+            let size = header.size.unwrap_or(atoms.len());
+            let (body, rest) = atoms.split_at_checked(size)?;
+            atoms = rest;
+            if header.kind == kind {
+                return Some(body);
+            }
+        }
+    })
+}
+
+/// The first `A` among `atoms`, if it is readable.
+fn child<A: Atom>(atoms: &[u8]) -> Option<A> {
+    let mut body = children(atoms, A::KIND).next()?;
+    A::decode_body(&mut body).ok()
+}
+
+/// Take a big-endian number off the front of `bytes`.
+fn take_u32(bytes: &mut &[u8]) -> Option<u32> {
+    let (value, rest) = bytes.split_first_chunk()?;
+    *bytes = rest;
+    Some(u32::from_be_bytes(*value))
 }
 
 /// A walk over the runs of an `stts` table.

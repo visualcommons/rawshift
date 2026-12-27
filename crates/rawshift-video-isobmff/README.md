@@ -6,7 +6,7 @@ MP4, M4V and QuickTime (MOV) support for
 The box layer is [`mp4-atom`](https://crates.io/crates/mp4-atom) (MIT, pure
 Rust, no build script). It performs no interpretation, so this crate owns the
 parts that give a container meaning: the sample index reconstructed from the
-`stbl` tables, the track model, and the demux and seek semantics.
+`stbl` tables and the `moof` fragments, the track model, and the demux and seek semantics.
 
 ## Why not an off-the-shelf demuxer
 
@@ -36,11 +36,17 @@ large the media is.
 Uncompressed audio, which cameras often record, counts every audio frame as a
 sample. Those are indexed and delivered in packets of up to 4096 audio frames.
 
+Fragmented MP4 (`mvex`/`moof`) is read too: recordings written to survive an
+interruption, and DASH or CMAF streams whose segments are joined to their
+initialization segment in one file. Opening one visits the header of every
+fragment. The duration and frame count are those of the fragments found, and a
+file cut short yields the samples that are complete.
+
 ## Not covered
 
-Fragmented MP4 (`mvex`/`moof`) is rejected with a clear error rather than
-presented as a track with no samples. Camera-origin files — rawshift's subject
-— are not fragmented.
+A DASH or CMAF media segment on its own does not open, because the `moov` that
+describes its tracks is in another file. Encrypted samples are delivered as they
+are stored.
 
 ## License
 
