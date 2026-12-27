@@ -266,8 +266,8 @@ are not claimed as supported:
 - The first picture of a Dual Pixel CR3, which is the normal one. The second is not
   readable. This and other bodies were [compared once](../references/canon-cr3/README.md#rawshift-today)
   with LibRaw, on 86 files that CI does not have.
-- CR3 that starts with green or blue, or with 9 to 13 bits, and the first frame of a CR3 track
-  with several. No such file was found. Synthetic files test the colour patterns.
+- CR3 that starts with green or blue, and the first frame of a CR3 track with several. No
+  such file was found. Synthetic files test the colour patterns.
 - DNG with a CFA mosaic, and DNG with uncompressed, Deflate, or lossy JPEG data. gamut
   decodes them.
 
@@ -275,7 +275,7 @@ Everything else is refused, and the metadata stays readable:
 
 - **CRW** ([#158]) has no pixel decode. Detection and metadata are tested on files from the
   Canon EOS D30 and 10D and the PowerShot G5 and G6.
-- **CR3:** RAW burst, for which no sample file was found, and
+- **CR3:** RAW burst and samples of other than 14 bits, for which no sample file was found, and
   [variants of the codec](../references/canon-cr3/README.md#rawshift-today) that no file uses.
 - **CR2:** sRaw and mRaw, which hold YCbCr. `EOS_5D_Mark_II_sRAW1.CR2` proves that such a
   file opens and is refused.

@@ -109,8 +109,10 @@ same order. The rest of the body, big-endian, from [LibRaw] and the files:
 | `ff13`, 16 bytes | Subband index (4 bits) and 12 bits of 0, factor (16 bits), base (32 bits), unused bytes at the end (16 bits), 0 |
 
 In every file seen the lowest subband is predicted, no bits are dropped, no row has its own
-quantiser, and there is one row of tiles. Files of bodies up to DIGIC 8 have two tiles, or
-one in the crop mode of the EOS RP. Files of later bodies have one.
+quantiser, and there is one row of tiles. [LibRaw] refuses a tile of fewer than 22 columns or
+rows in a plane, the last one included, which is 44 in the image. rawshift does the same.
+Files of bodies up to DIGIC 8 have two tiles, or one in the crop mode of the EOS RP. Files of
+later bodies have one.
 
 | Mode | Encoding type | Wavelet levels | Subbands per plane |
 | --- | --- | --- | --- |
@@ -169,6 +171,9 @@ A quantiser `q` has the step `s[q mod 6] * 2^(q div 6) / 64`, rounded down, with
 45, 51, 57, 64, 72. HEVC scales its coefficients with the same six numbers (ITU-T H.265,
 8.6.4.2).
 
+The rest is from `crx.cpp` in [LibRaw]. The C-RAW files in the fixtures decode with it, but
+whether they reach the codes of 8 bits or the limit of `0x168000` was not checked:
+
 - **Version `0x100`:** a coefficient is multiplied by the step of its subband, or by 1 if
   that is 0.
 - **Version `0x200`:** each tile starts with a map that has one quantiser for 8 columns and 2
@@ -206,7 +211,7 @@ As of [rawshift#157], in `crates/rawshift-image-cr3/src/decoder.rs` and `src/crx
 - Takes black and white from ColorData. A file without a known one has black 0 and the
   highest value of its bit depth.
 - Returns `Unsupported` for what no file has confirmed: encoding types other than 0, which
-  include RAW burst; other versions; samples with other than 9 to 14 bits; one plane;
+  include RAW burst; other versions; samples of other than 14 bits; one plane;
   other numbers of wavelet levels; several rows of tiles; several tiles in version `0x200`;
   dropped bits; and a quantiser for each row.
 - Does not apply the aspect ratio set in the camera.
@@ -255,9 +260,9 @@ All of them have 14 bits and start with red. Synthetic files test the other colo
 | CR3-3 | Why is `IAD1` wrong in 1.6x crop mode? | Resolved | Only its active area is, as [canon_cr3] says. The crop is right in every file [listed above](#image-area). Why the camera states such an active area is not known, and no decoder needs it. |
 | CR3-4 | How is the Dual Pixel track combined with the main image? | Open | The [values](#dual-pixel-raw) fit a sum and one half, as in CR2. Which half it is, and whether the sum is exact, needs a picture out of focus. The normal picture does not need it. |
 | CR3-5 | What are `CNOP`, `CTBO` record 4, and `CTMD` record type 3? | Open | Not needed for decoding. |
-
 | CR3-6 | How are the frames of a RAW burst stored? | Open | [LibRaw] converts encoding type 3. No published sample was found, so rawshift refuses it. A sample file and its LibRaw hash would settle it. |
 | CR3-7 | Which cameras write dropped bits, a quantiser for each row, or several tiles in version `0x200`? | Open | [LibRaw] reads all three. None of the files seen has one. |
+| CR3-8 | Which cameras write samples of 9 to 13 bits, and on what scale are their levels? | Open | [LibRaw] accepts up to 14 bits, except 8, and codes them alike. All files seen have 14. ColorData of a 12-bit [CR2](../canon-cr2/README.md#levels) has levels on both scales, so a wrong guess would make a wrong picture. rawshift refuses them until a sample file settles it. |
 
 ## Sources
 

@@ -275,8 +275,8 @@ rawshift decodes. It no longer writes any format, and needs no C++ toolchain.
 - The `raw-stabilizing` feature now includes `cr2`, `cr3`, `nef`, and `raf`, whose sensor
   values match LibRaw on camera files. `raw-incomplete` is `crw` alone.
 - CR3 sensor data decodes: lossless RAW and lossy C-RAW, in full-frame and cropped modes, and
-  the normal picture of a Dual Pixel RAW. RAW burst is `RawError::Unsupported`. Every
-  CR3 used to fail as a malformed file.
+  the normal picture of a Dual Pixel RAW. RAW burst, and samples of other than 14 bits, are
+  `RawError::Unsupported`. Every CR3 used to fail as a malformed file.
 - `Cr3Metadata` states the image area, the black and white levels, the bit depth, and the
   colour pattern of the file. They were the full size, 0, the highest value, 14, and mostly
   RGGB. `sensor_size` is now the whole sensor with its masked borders, where it
