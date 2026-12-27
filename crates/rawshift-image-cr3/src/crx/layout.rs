@@ -24,6 +24,16 @@ pub(super) struct Tile<'a> {
     pub levels: Vec<Level>,
 }
 
+impl Tile<'_> {
+    /// The bytes that [`read`] allocates for a tile, with its place in the list of tiles.
+    pub fn memory(levels: u8) -> u64 {
+        let subbands = PLANES * subband_count(levels) * size_of::<Subband<'_>>();
+        let levels = usize::from(levels) * size_of::<Level>();
+        let planes = PLANES * size_of::<Vec<Subband<'_>>>();
+        (size_of::<Self>() + planes + subbands + levels) as u64
+    }
+}
+
 /// Where a subband is, and how its coefficients were quantised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Subband<'a> {
@@ -89,6 +99,16 @@ impl Level {
     }
 }
 
+/// The bytes of the header that one tile takes: a record for it, for each plane, and for each
+/// subband, with 4 bytes before each body.
+fn tile_records(version: Version, levels: u8) -> usize {
+    let (tile, plane, subband) = match version {
+        Version::V1 => (12, 12, 12),
+        Version::V2 => (20, 12, 20),
+    };
+    tile + PLANES * (plane + subband_count(levels) * subband)
+}
+
 /// Reads fields from the header.
 struct Records<'a> {
     rest: &'a [u8],
@@ -141,18 +161,17 @@ pub(super) fn read<'a>(
     header: &'a [u8],
     mut data: &'a [u8],
 ) -> RawResult<Vec<Tile<'a>>> {
-    let count = config.width.div_ceil(config.tile_width);
-    let last_width = config.width - config.tile_width * (count - 1);
-    if last_width < super::MIN_TILE {
-        return Err(malformed(format!("Invalid tile of {last_width} columns")));
-    }
+    let (count, last_width) = config.tiles();
     let height = config.height as usize / 2;
     let mut records = Records {
         rest: header,
         version,
     };
     // The number of tiles follows from the image, but each one takes bytes of the header.
-    let mut tiles = Vec::new();
+    if header.len() / tile_records(version, config.levels) < count as usize {
+        return Err(malformed("The sensor data has fewer tiles than the image"));
+    }
+    let mut tiles = Vec::with_capacity(count as usize);
     for index in 0..count {
         let last = index + 1 == count;
         let width = if last { last_width } else { config.tile_width } as usize / 2;
@@ -177,20 +196,24 @@ pub(super) fn read<'a>(
                 tile_data
             }
         };
-        let planes = (0..PLANES)
-            .map(|plane| {
-                let (size, body) = records.next::<8>(2)?;
-                let mut plane_data = take(&mut tile_data, size)?;
-                // Bit 27 tells that the lowest subband is predicted from the row above.
-                // The two below it would drop bits of the samples.
-                if be_u32(body, 4) != (plane as u32) << 28 | 1 << 27 {
-                    return Err(unsupported("sensor data with an unknown kind of plane"));
-                }
-                (0..subband_count(config.levels))
-                    .map(|index| read_subband(&mut records, index, &mut plane_data))
-                    .collect()
-            })
-            .collect::<RawResult<_>>()?;
+        // `Tile::memory` counts on the exact capacities, which `collect` does not give for
+        // results.
+        let mut planes = Vec::with_capacity(PLANES);
+        for plane in 0..PLANES {
+            let (size, body) = records.next::<8>(2)?;
+            let mut plane_data = take(&mut tile_data, size)?;
+            // Bit 27 tells that the lowest subband is predicted from the row above. The two
+            // below it would drop bits of the samples.
+            if be_u32(body, 4) != (plane as u32) << 28 | 1 << 27 {
+                return Err(unsupported("sensor data with an unknown kind of plane"));
+            }
+            let count = subband_count(config.levels);
+            let mut subbands = Vec::with_capacity(count);
+            for index in 0..count {
+                subbands.push(read_subband(&mut records, index, &mut plane_data)?);
+            }
+            planes.push(subbands);
+        }
         tiles.push(Tile {
             width,
             height,

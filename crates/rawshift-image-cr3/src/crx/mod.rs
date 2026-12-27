@@ -26,6 +26,7 @@ use rawshift_image_core::image::{CfaPattern, Dimensions};
 use rawshift_image_core::{FormatError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
 
+use layout::{Level, Tile};
 use quant::StepTables;
 use wavelet::PlaneRows;
 
@@ -43,12 +44,12 @@ const PLANES: usize = 4;
 /// Rows of a plane that are decoded before they are written to the image.
 const BATCH_ROWS: usize = 32;
 
-/// Rows of coefficients that the decoder of a lossy plane keeps, at most, counted in rows
-/// of the plane.
-const WAVELET_ROWS: usize = 24;
-
-/// The smallest side of a tile. Other decoders refuse smaller ones too.
+/// The smallest side of a tile, as in LibRaw.
 const MIN_TILE: u32 = 44;
+
+/// Room in the budget for what does not grow with the image: the thread pool queues the rows
+/// in blocks of 1.5 KB, of which it holds two at a time.
+const SMALL_ALLOCATIONS: u64 = 4 << 10;
 
 /// The two versions of the header at the start of the sensor data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,7 +141,9 @@ impl Config {
         if self.cfa_pattern().is_none() {
             return Err(malformed(format!("Invalid CFA order {}", self.cfa)));
         }
-        if !(9..=14).contains(&self.bit_depth) {
+        // The samples of 9 to 13 bits would decode alike, but nothing tells the scale of the
+        // levels that such a file states.
+        if self.bit_depth != 14 {
             return Err(unsupported(format!("samples of {} bits", self.bit_depth)));
         }
         match (version, self.levels) {
@@ -164,6 +167,10 @@ impl Config {
                 self.width, self.height, self.tile_width, self.tile_height
             )));
         }
+        let (_, last_width) = self.tiles();
+        if last_width < MIN_TILE {
+            return Err(malformed(format!("Invalid tile of {last_width} columns")));
+        }
         if self.tile_height != self.height {
             return Err(unsupported("data with several rows of tiles"));
         }
@@ -171,6 +178,47 @@ impl Config {
             return Err(unsupported("data of version 0x200 with several tiles"));
         }
         Ok(version)
+    }
+
+    /// The number of tiles, which follow each other in one row, and the width of the last.
+    fn tiles(&self) -> (u32, u32) {
+        let count = self.width.div_ceil(self.tile_width);
+        (count, self.width - self.tile_width * (count - 1))
+    }
+
+    /// The most bytes that [`decode`] holds at once, without the data it reads.
+    ///
+    /// The peak is while the rows go to the image. The quantisers of a map are gone by then,
+    /// and they took less than the image does.
+    fn memory(&self, version: Version) -> u64 {
+        let (count, last_width) = self.tiles();
+        let height = self.height as usize / 2;
+        let tile = |width: u32, left: bool, right: bool| {
+            let width = width as usize / 2;
+            let levels = Level::all(width, height, self.levels, left, right);
+            let batch = width as u64 * BATCH_ROWS.min(height) as u64 * size_of::<i32>() as u64;
+            let unit = size_of::<Unit<'_>>() as u64 + batch + PlaneRows::memory(width, &levels);
+            let tables = match version {
+                Version::V1 => 0,
+                Version::V2 => StepTables::memory(width, height),
+            };
+            let steps = size_of::<Option<StepTables>>() as u64 + tables;
+            Tile::memory(self.levels) + steps + PLANES as u64 * unit
+        };
+        // All tiles between the first and the last take the same.
+        let tiles = tile(last_width, count > 1, false)
+            + match count {
+                1 => 0,
+                _ => tile(self.tile_width, false, true),
+            }
+            + match count {
+                1 | 2 => 0,
+                _ => u64::from(count - 2).saturating_mul(tile(self.tile_width, true, true)),
+            };
+        self.pixels()
+            .saturating_mul(size_of::<u16>() as u64)
+            .saturating_add(tiles)
+            .saturating_add(SMALL_ALLOCATIONS)
     }
 
     /// Where the plane `index` (red, the green of the red rows, the green of the blue rows,
@@ -203,13 +251,13 @@ pub(crate) fn decode(config: &Config, data: &[u8]) -> RawResult<Vec<u16>> {
         .split_at_checked(header_size)
         .ok_or_else(|| malformed("The header of the sensor data is cut short"))?;
     let tiles = layout::read(config, version, header, data)?;
-    let steps = tiles
-        .iter()
-        .map(|tile| match tile.quantiser_map {
-            Some(map) => StepTables::read(map, tile.width, tile.height).map(Some),
-            None => Ok(None),
-        })
-        .collect::<RawResult<Vec<_>>>()?;
+    let mut steps = Vec::with_capacity(tiles.len());
+    for tile in &tiles {
+        steps.push(match tile.quantiser_map {
+            Some(map) => Some(StepTables::read(map, tile.width, tile.height)?),
+            None => None,
+        });
+    }
 
     let height = tiles[0].height;
     let mut units = Vec::with_capacity(PLANES * tiles.len());
@@ -266,15 +314,9 @@ pub(crate) fn decode(config: &Config, data: &[u8]) -> RawResult<Vec<u16>> {
 /// Holds everything that [`decode`] takes at once to `limits`: the samples, the `data`
 /// bytes, and the rows and tables in between. Fails first for what it does not support.
 pub(crate) fn check_budget(config: &Config, data: u64, limits: DecodeLimits) -> RawResult<()> {
-    config.check()?;
+    let version = config.check()?;
     ifd::check_budget("CR3 decode", config.width, config.height, limits)?;
-    let row = u64::from(config.width) * 2;
-    let samples = row * u64::from(config.height);
-    // Four planes of half the width, in 4 bytes for each value.
-    let rows = row * 2 * (BATCH_ROWS + WAVELET_ROWS) as u64;
-    // Less than one value of 4 bytes for every 8 of a plane.
-    let tables = if config.levels == 0 { 0 } else { samples / 16 };
-    let bytes = (samples + rows + tables).saturating_add(data);
+    let bytes = config.memory(version).saturating_add(data);
     if limits.admits_bytes(bytes) {
         return Ok(());
     }
@@ -358,12 +400,14 @@ mod tests {
 
     #[test]
     fn data_that_no_file_confirms_is_unsupported() {
-        let edits: [fn(&mut Config); 10] = [
+        let edits: [fn(&mut Config); 12] = [
             |config| config.encoding = 1,
             |config| config.encoding = 3,
             |config| config.version = 0x300,
             |config| config.planes = 1,
             |config| config.bit_depth = 8,
+            |config| config.bit_depth = 9,
+            |config| config.bit_depth = 13,
             |config| config.bit_depth = 15,
             |config| config.levels = 1,
             |config| config.levels = 15,
@@ -461,5 +505,27 @@ mod tests {
         let limits = DecodeLimits::new().with_max_width(5999);
         assert!(check_budget(&config, 0, limits).is_err());
         assert!(check_budget(&config, u64::MAX, DecodeLimits::new()).is_ok());
+    }
+
+    /// The sizes that a file states do not overflow, whatever the caller admits.
+    #[test]
+    fn the_largest_sizes_have_a_budget() {
+        let any = DecodeLimits::new()
+            .with_max_width(u32::MAX)
+            .with_max_height(u32::MAX)
+            .with_max_pixels(u64::MAX);
+        let side = u32::MAX - 1;
+        for (version, levels, tile) in [
+            (0x100, 0, side),
+            (0x100, 3, side),
+            (0x200, 3, side),
+            (0x100, 3, 50),
+        ] {
+            let config = Config::test(version, levels, side, side, tile);
+            assert!(check_budget(&config, u64::MAX, any).is_ok(), "{config:?}");
+            let limits = any.with_max_image_bytes(usize::MAX - 1);
+            let refused = check_budget(&config, 0, limits);
+            assert!(matches!(refused, Err(RawError::LimitExceeded { .. })));
+        }
     }
 }

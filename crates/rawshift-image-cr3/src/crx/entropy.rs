@@ -188,6 +188,13 @@ impl<'a> Subband<'a> {
         }
     }
 
+    /// The bytes that [`new`](Self::new) allocates.
+    pub fn memory(width: usize, predicted: bool) -> u64 {
+        let width = width as u64;
+        let parameters = if predicted { 0 } else { width };
+        (2 * (width + 1) + parameters) * size_of::<i32>() as u64
+    }
+
     /// Decodes the next row.
     pub fn next(&mut self) -> RawResult<&[i32]> {
         match self.parameters.take() {

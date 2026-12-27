@@ -153,7 +153,9 @@ impl<R: Read + Seek> Cr3File<R> {
 
     /// Holds a later [`decode_raw`](Self::decode_raw) to `limits`.
     ///
-    /// The byte budget covers the samples, the compressed data, and the memory for decoding.
+    /// The byte budget covers all that `decode_raw` holds at once: the samples, the
+    /// compressed data, and the memory for decoding. It does not cover the metadata, which
+    /// is already read.
     /// The default is 32768 pixels per side and 2^28 pixels, with no byte budget.
     #[must_use]
     pub fn with_limits(mut self, limits: DecodeLimits) -> Self {

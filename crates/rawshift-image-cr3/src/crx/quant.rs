@@ -95,6 +95,13 @@ impl StepTables {
         })
     }
 
+    /// The bytes that the tables of a tile of `width` x `height` hold.
+    pub fn memory(width: usize, height: usize) -> u64 {
+        let height = height.div_ceil(2);
+        let rows: usize = [4, 2, 1].map(|rows| height.div_ceil(rows)).iter().sum();
+        width.div_ceil(8) as u64 * rows as u64 * size_of::<u32>() as u64
+    }
+
     /// The steps for `level`, counted from the coarsest.
     pub fn level(&self, level: usize) -> &StepTable {
         &self.levels[level]

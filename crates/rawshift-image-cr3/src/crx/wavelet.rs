@@ -143,6 +143,21 @@ impl<'a> PlaneRows<'a> {
         Ok(rows)
     }
 
+    /// The bytes that [`new`](Self::new) allocates for a tile of `width` with `levels`.
+    pub fn memory(width: usize, levels: &[Level]) -> u64 {
+        let lowest = levels.first().map_or(width, |level| level.low_width);
+        let mut bytes = Subband::memory(lowest, true);
+        for (index, level) in levels.iter().enumerate() {
+            let width = levels.get(index + 1).map_or(width, |finer| finer.low_width);
+            let values = level.low_width as u64 + level.high_width as u64 + 4 * width as u64;
+            bytes += size_of::<Join<'_>>() as u64
+                + 2 * Subband::memory(level.high_width, false)
+                + Subband::memory(level.low_width, false)
+                + values * size_of::<i32>() as u64;
+        }
+        bytes
+    }
+
     /// Decodes the next row into `output`, which is as wide as it.
     pub fn next(&mut self, output: &mut [i32]) -> RawResult<()> {
         match self {
