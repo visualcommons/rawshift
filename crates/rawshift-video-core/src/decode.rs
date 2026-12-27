@@ -207,7 +207,10 @@ impl DecoderRegistry {
                 "a decoder is compiled in, but no backend on this machine supports this track",
             ))
         } else {
-            Err(VideoError::UnsupportedCodec { codec: track.codec })
+            Err(VideoError::UnsupportedCodec {
+                codec: track.codec,
+                fourcc: track.fourcc,
+            })
         }
     }
 }
@@ -237,6 +240,7 @@ mod tests {
         VideoTrack {
             id: crate::id::TrackId::new(1),
             codec,
+            fourcc: None,
             dimensions: Dimensions::new(1920, 1080).ok(),
             color: CicpColor::UNSPECIFIED,
             bit_depth: None,

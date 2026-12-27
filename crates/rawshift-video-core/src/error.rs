@@ -10,7 +10,7 @@ use std::io;
 
 use thiserror::Error;
 
-use crate::id::{ContainerId, TrackId, VideoCodecId};
+use crate::id::{ContainerId, FourCc, TrackId, VideoCodecId};
 
 /// Anything that can go wrong reading or decoding a video file.
 ///
@@ -56,10 +56,17 @@ pub enum VideoError {
     /// Distinct from [`HwDecoderUnavailable`](Self::HwDecoderUnavailable):
     /// this one means no decoder for the codec was compiled in at all, not
     /// that a compiled decoder found no backend at runtime.
-    #[error("unsupported codec: {codec}")]
+    #[error("unsupported codec: {codec}{}", match .fourcc {
+        Some(fourcc) => format!(" ({fourcc})"),
+        None => String::new(),
+    })]
     UnsupportedCodec {
         /// The codec the track carries.
         codec: VideoCodecId,
+        /// The container's own code for it, as in
+        /// [`VideoTrack::fourcc`](crate::track::VideoTrack::fourcc). It names
+        /// the codec where `codec` is [`VideoCodecId::Other`].
+        fourcc: Option<FourCc>,
     },
 
     /// A decoder was found, and decoding failed.
@@ -164,7 +171,8 @@ mod tests {
     fn capability_gaps_are_distinguished_from_corruption() {
         assert!(
             VideoError::UnsupportedCodec {
-                codec: VideoCodecId::ProRes
+                codec: VideoCodecId::ProRes,
+                fourcc: None,
             }
             .is_capability_gap()
         );
@@ -190,6 +198,25 @@ mod tests {
 
         let unknown = VideoError::UnsupportedContainer { detected: None };
         assert_eq!(unknown.to_string(), "unsupported container: unrecognised");
+    }
+
+    #[test]
+    fn unsupported_codec_names_the_code_when_there_is_one() {
+        let unsupported = |codec, fourcc: Option<&[u8; 4]>| {
+            VideoError::UnsupportedCodec {
+                codec,
+                fourcc: fourcc.copied().map(FourCc::new),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            unsupported(VideoCodecId::Other, Some(b"mp4v")),
+            "unsupported codec: unknown (mp4v)"
+        );
+        assert_eq!(
+            unsupported(VideoCodecId::Vp9, None),
+            "unsupported codec: VP9"
+        );
     }
 
     #[test]

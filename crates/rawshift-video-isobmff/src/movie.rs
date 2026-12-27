@@ -3,14 +3,17 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Duration;
 
-use mp4_atom::{Atom, Codec, Colr, Encode, Ftyp, Header, Moov, ReadAtom, ReadFrom, Trak};
+use mp4_atom::{
+    Atom, Av01, Avc1, Codec, Colr, Encode, Ftyp, Header, Hev1, Hvc1, Moov, ReadAtom, ReadFrom,
+    Trak, Uncv, Vp08, Vp09,
+};
 
 use rawshift_core::metadata::URational;
 use rawshift_core::{BitDepth, Dimensions, MetadataNamespace, MetadataValue};
 use rawshift_video_core::{
-    AudioCodecId, AudioTrack, ChromaSubsampling, CicpColor, CodecConfig, ContainerId, OtherTrack,
-    Rotation, Track, TrackId, TrackKind, VideoCodecId, VideoError, VideoMetadata, VideoResult,
-    VideoTrack,
+    AudioCodecId, AudioTrack, ChromaSubsampling, CicpColor, CodecConfig, ContainerId, FourCc,
+    OtherTrack, Rotation, Track, TrackId, TrackKind, VideoCodecId, VideoError, VideoMetadata,
+    VideoResult, VideoTrack,
 };
 
 use crate::index::{SampleIndex, presentation_shift};
@@ -183,6 +186,7 @@ fn map_track(trak: &Trak) -> Track {
         .and_then(|codec| map_video_track(id, codec, time_base))
         .or_else(|| map_unread_video_track(id, trak, codec?, time_base));
     if let Some(mut video) = video {
+        video.fourcc = codec.and_then(video_entry_type);
         video.duration = duration;
         video.frame_count = Some(stbl_sample_count(stbl));
         video.rotation = rotation_of(trak);
@@ -295,6 +299,23 @@ fn map_unread_video_track(
         })
         .and_then(Result::ok);
     Some(VideoTrack::new(id, codec, size, time_base))
+}
+
+/// The type of a video sample entry, or `None` for an entry the box layer reads
+/// as something other than video.
+fn video_entry_type(codec: &Codec) -> Option<FourCc> {
+    let kind = match codec {
+        Codec::Avc1(_) => Avc1::KIND,
+        Codec::Hvc1(_) => Hvc1::KIND,
+        Codec::Hev1(_) => Hev1::KIND,
+        Codec::Av01(_) => Av01::KIND,
+        Codec::Vp08(_) => Vp08::KIND,
+        Codec::Vp09(_) => Vp09::KIND,
+        Codec::Uncv(_) => Uncv::KIND,
+        Codec::Unknown(kind) => *kind,
+        _ => return None,
+    };
+    Some(FourCc::new(kind.into()))
 }
 
 /// Re-encode a configuration atom back to its record body.
@@ -585,6 +606,22 @@ mod tests {
         };
         assert_eq!(size(1920, 1080), Some((1920, 1080)));
         assert_eq!(size(0, 1080), None);
+    }
+
+    #[test]
+    fn a_video_entry_keeps_the_type_the_file_gives_it() {
+        let type_of = |codec| video_entry_type(&codec).map(FourCc::get);
+        for (codec, kind) in [
+            (Avc1::default().into(), b"avc1"),
+            (Hvc1::default().into(), b"hvc1"),
+            (Hev1::default().into(), b"hev1"),
+            (Av01::default().into(), b"av01"),
+            (Vp08::default().into(), b"vp08"),
+            (Vp09::default().into(), b"vp09"),
+            (Codec::Unknown(FourCC::new(b"s263")), b"s263"),
+        ] {
+            assert_eq!(type_of(codec), Some(*kind));
+        }
     }
 
     #[test]

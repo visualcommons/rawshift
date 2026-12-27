@@ -49,6 +49,7 @@ without one it reports `VideoError::HwDecoderUnavailable`, and
 | H.264 / AVC | seam ready, no backend path yet | the API is final; the VAAPI picture-parameter path is a follow-up |
 | ProRes | named, not implemented | MP4 and MOV list the track; Matroska lists it as a data track |
 | AV1, VP9 | named, not implemented | AV1 stills decode through `rawshift-image` |
+| Any other | not implemented | MP4 and MOV list the track as `VideoCodecId::Other`, with its code in `VideoTrack::fourcc`; Matroska does so without a code for a codec its backend names, such as VP8, and lists the rest as data tracks |
 
 **Decode scope.** Every HEVC random access point decodes, which covers keyframe
 extraction, poster frames, thumbnails and scrubbing, and decodes an All-Intra

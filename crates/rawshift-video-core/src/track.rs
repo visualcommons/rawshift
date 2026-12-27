@@ -13,7 +13,7 @@ use gamut_color::{
 use rawshift_core::metadata::URational;
 use rawshift_core::{BitDepth, ColorDescription, Dimensions};
 
-use crate::id::{AudioCodecId, TrackId, TrackKind, VideoCodecId};
+use crate::id::{AudioCodecId, FourCc, TrackId, TrackKind, VideoCodecId};
 
 /// The codec configuration record a track carries out of band.
 ///
@@ -228,6 +228,13 @@ pub struct VideoTrack {
     pub id: TrackId,
     /// The codec the samples are coded with.
     pub codec: VideoCodecId,
+    /// The four-character code the container gives the codec.
+    ///
+    /// For MP4 and QuickTime this is the type of the sample entry, such as
+    /// `hvc1` or `mp4v`, and it is what identifies a
+    /// [`VideoCodecId::Other`] track. `None` for Matroska and WebM, which
+    /// identify codecs in another way.
+    pub fourcc: Option<FourCc>,
     /// Coded picture size, before [`rotation`](Self::rotation) is applied.
     ///
     /// `None` when the container states no size, or a zero one.
@@ -278,6 +285,7 @@ impl VideoTrack {
         Self {
             id,
             codec,
+            fourcc: None,
             dimensions,
             color: CicpColor::UNSPECIFIED,
             bit_depth: None,

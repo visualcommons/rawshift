@@ -4,14 +4,16 @@
 //! codecs an installed ffmpeg may lack. Nothing here skips.
 
 use std::io::Cursor;
+use std::time::Duration;
 
 use mp4_atom::{
     Atom, Audio, Av01, Av1c, Avc1, Avcc, Codec, Dops, Edts, Elst, ElstEntry, Encode, FourCC, Ftyp,
-    Hdlr, Hvc1, Hvcc, Mdhd, Mdia, Minf, Moov, Mvhd, Opus, Sowt, Stbl, Stco, Stsc, StscEntry, Stsd,
-    Stss, Stsz, StszSamples, Stts, SttsEntry, Tkhd, Trak, Visual,
+    Hdlr, Hvc1, Hvcc, Matrix, Mdhd, Mdia, Minf, Moov, Mvhd, Opus, Sowt, Stbl, Stco, Stsc,
+    StscEntry, Stsd, Stss, Stsz, StszSamples, Stts, SttsEntry, Tkhd, Trak, Visual,
 };
 use rawshift_video_core::{
-    ChromaSubsampling, Demuxer, SeekMode, SeekTo, Track, TrackId, VideoCodecId, VideoError,
+    ChromaSubsampling, Demuxer, FourCc, Rotation, SeekMode, SeekTo, Track, TrackId, VideoCodecId,
+    VideoError,
 };
 use rawshift_video_isobmff::IsoBmffDemuxer;
 
@@ -38,6 +40,7 @@ struct TestTrack {
     /// One-based numbers of the sync samples, or `None` for all of them.
     sync: Option<Vec<u32>>,
     edits: Vec<ElstEntry>,
+    matrix: Matrix,
 }
 
 /// Every sample is this long, and holds its own offset byte.
@@ -57,6 +60,7 @@ impl TestTrack {
             per_chunk: 1,
             sync: None,
             edits: Vec::new(),
+            matrix: Matrix::default(),
         }
     }
 
@@ -96,6 +100,7 @@ impl TestTrack {
                 track_id: id,
                 width: VISUAL.0.into(),
                 height: VISUAL.1.into(),
+                matrix: self.matrix.clone(),
                 ..Default::default()
             },
             edts: (!self.edits.is_empty()).then(|| Edts {
@@ -398,8 +403,13 @@ fn a_video_track_of_an_unread_codec_is_still_a_video_track() {
         },
         ..Default::default()
     };
-    let codec_of = |kind: &[u8; 4], handler| {
-        let bytes = file(&[TestTrack::new(avc1.clone(), handler, 600)]);
+    let read = |kind: &[u8; 4], handler| {
+        let mut track = TestTrack::new(avc1.clone(), handler, 600);
+        track.delta = 300;
+        // The matrix a phone writes for a portrait recording.
+        (track.matrix.a, track.matrix.b) = (0, 1 << 16);
+        (track.matrix.c, track.matrix.d) = (-1 << 16, 0);
+        let bytes = file(&[track]);
         let mut demuxer = open(retag(bytes, Avc1::KIND, kind));
         // Its packets are delivered, with the sync table's keyframe flags.
         let track = demuxer.tracks()[0].clone();
@@ -407,10 +417,22 @@ fn a_video_track_of_an_unread_codec_is_still_a_video_track() {
         track
     };
 
-    for kind in [b"apch", b"apcn", b"apcs", b"apco", b"ap4h", b"ap4x"] {
-        let track = codec_of(kind, b"vide");
-        let video = track.as_video().expect("ProRes is video");
-        assert_eq!(video.codec, VideoCodecId::ProRes);
+    for (kind, codec) in [
+        (b"apch", VideoCodecId::ProRes),
+        (b"apcn", VideoCodecId::ProRes),
+        (b"apcs", VideoCodecId::ProRes),
+        (b"apco", VideoCodecId::ProRes),
+        (b"ap4h", VideoCodecId::ProRes),
+        (b"ap4x", VideoCodecId::ProRes),
+        (b"mp4v", VideoCodecId::Other),
+        (b"s263", VideoCodecId::Other),
+    ] {
+        let track = read(kind, b"vide");
+        let video = track.as_video().expect("the handler says video");
+        assert_eq!(video.codec, codec);
+        assert_eq!(video.fourcc, Some(FourCc::new(*kind)));
+        assert_eq!(video.rotation, Rotation::Clockwise90);
+        assert_eq!(video.duration, Some(Duration::from_millis(500)));
         assert_eq!(
             video.dimensions.map(|d| (d.width(), d.height())),
             Some((64, 48))
@@ -418,11 +440,12 @@ fn a_video_track_of_an_unread_codec_is_still_a_video_track() {
         // The sample entry is not read, so these are unknown and not guessed.
         assert_eq!((video.bit_depth, video.chroma), (None, None));
     }
-    assert_eq!(
-        codec_of(b"zzzz", b"vide").as_video().map(|v| v.codec),
-        Some(VideoCodecId::Other)
-    );
-    assert!(matches!(codec_of(b"tmcd", b"tmcd"), Track::Other(_)));
+    assert!(matches!(read(b"tmcd", b"tmcd"), Track::Other(_)));
+
+    // An audio sample entry in a video track names no video codec.
+    let demuxer = open(file(&[TestTrack::new(opus(), b"vide", 600)]));
+    let video = demuxer.tracks()[0].as_video().expect("a video handler");
+    assert_eq!((video.codec, video.fourcc), (VideoCodecId::Other, None));
 }
 
 #[test]

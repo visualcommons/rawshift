@@ -95,9 +95,11 @@ into the `rawshift` facade behind a new `video` feature. Five crates make it up
   `UnsupportedContainer`.
 - **Decode** — HEVC random access points through `rawshift-hwdec`, which
   covers keyframe extraction, thumbnails, scrubbing, and All-Intra HEVC
-  recordings. H.264's seam is final and its backend path is a follow-up. ProRes
-  tracks in MP4 and QuickTime are listed, and return a matchable
-  `UnsupportedCodec`.
+  recordings. H.264's seam is final and its backend path is a follow-up. Every
+  other video track in MP4 and QuickTime is listed too, as `VideoCodecId::Other`
+  where rawshift has no name for its codec. `VideoTrack::fourcc` holds the
+  file's four-character code, and decoding returns a matchable
+  `UnsupportedCodec` that names it.
 - **Everything but decode works with no hardware decoder**, on every target
   in `docs/SUPPORT.md` including `wasm32` and `musl`. A missing backend
   surfaces as `VideoError::HwDecoderUnavailable`, and
