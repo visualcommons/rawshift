@@ -2,14 +2,14 @@
 //!
 //! Enumerates auxiliary images (thumbnails, depth maps, HDR gain maps,
 //! alpha/auxiliary) and dumps all extracted metadata — all of which works
-//! with **no hardware decoder** — then attempts pixel decode, which needs a
-//! hardware HEVC backend (`hw` feature + a usable platform decoder) and
-//! otherwise reports `HwDecoderUnavailable`.
+//! with **no decoder** — then attempts pixel decode, which needs the GPU (`hw`
+//! feature + a usable platform decoder) or the FFmpeg installed on a Linux
+//! system (`libav` feature) and otherwise reports `HwDecoderUnavailable`.
 //!
 //! Usage:
-//!   cargo run --example heic_inspect --features heic -- <input.heic>
+//!   cargo run --example heic_inspect --features heic,hw,libav -- <input.heic>
 
-use rawshift_image::formats::{HeicFile, heic_hw_decode_available};
+use rawshift_image::formats::{HeicFile, heic_decode_available, heic_hw_decode_available};
 
 fn human_bytes(blob: Option<&Vec<u8>>) -> String {
     match blob {
@@ -57,9 +57,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // ── Pixel decode (needs a hardware HEVC decoder) ─────────────────────────
+    // ── Pixel decode (needs an HEVC decoder) ─────────────────────────────────
     println!(
-        "\nHardware HEVC decode available: {}",
+        "\nHEVC decode available: {} (hardware: {})",
+        heic_decode_available(),
         heic_hw_decode_available()
     );
     match file.decode_primary() {

@@ -70,8 +70,8 @@ fn decode_avif(_data: &[u8], _cfg: &AvifDecodeConfig) -> RawResult<RgbImage> {
 
 /// Decode a HEIC/HEIF file: gamut-heic parses the container and drives the
 /// decode pipeline; the HEVC codestream is decoded by a rawshift-hwdec
-/// hardware decoder. Without one (no `hw` feature, or no usable backend on
-/// this machine) this returns [`RawError::HwDecoderUnavailable`].
+/// hardware decoder (`hw`) or the system's FFmpeg (`libav`). Where neither is
+/// compiled in and usable, this returns [`RawError::HwDecoderUnavailable`].
 #[cfg(feature = "heic-decode")]
 fn decode_heic(data: &[u8], cfg: &HeicDecodeConfig) -> RawResult<RgbImage> {
     use rawshift_image_core::ImageDecoder;
@@ -175,8 +175,9 @@ pub enum DecodeOptions {
     /// with `rawshift-hwdec` hardware AV1 decode tried first under `hw`.
     #[cfg(feature = "avif-decode")]
     Avif(AvifDecodeConfig),
-    /// HEIC/HEIF via `gamut-heic` (container/pipeline) + `rawshift-hwdec`
-    /// (hardware HEVC codestream decode).
+    /// HEIC/HEIF via `gamut-heic` (container/pipeline), with the HEVC
+    /// codestream decoded by `rawshift-hwdec` hardware under `hw` and by the
+    /// system's FFmpeg under `libav`.
     #[cfg(feature = "heic-decode")]
     Heic(HeicDecodeConfig),
     /// SVG via `resvg`.

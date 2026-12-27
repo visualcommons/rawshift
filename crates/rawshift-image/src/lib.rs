@@ -20,7 +20,9 @@
 //! colour pipeline), vendor tag catalogues, and the high-level API.
 //!
 //! Hardware still-frame decode of HEVC (HEIC) and AV1 (AVIF) is provided by
-//! the `rawshift-hwdec` crate through the `hw`/`hw-*` features.
+//! the `rawshift-hwdec` crate through the `hw`/`hw-*` features. On 64-bit
+//! linux-gnu, the `rawshift-libav` crate decodes HEVC with the FFmpeg installed
+//! on the system, through the `libav` feature.
 //!
 //! The non-gamut backends that remain are permanent exceptions (`gif`,
 //! `resvg`, `zune-ppm`); see the workspace upstream-first policy.
@@ -50,8 +52,9 @@
 //!   container/pipeline and software AV1 decode; `hw` tries a hardware AV1
 //!   decoder first)
 //! - HEIC decode (requires `heic` feature; gamut-heic container/pipeline —
-//!   metadata and auxiliary enumeration always work; pixel decode needs a
-//!   hardware HEVC decoder via `hw`, else `RawError::HwDecoderUnavailable`)
+//!   metadata and auxiliary enumeration always work; pixel decode needs an HEVC
+//!   decoder, the GPU via `hw` or the system's FFmpeg via `libav`, else
+//!   `RawError::HwDecoderUnavailable`)
 //! - APV (detection only; no Rust decoder exists yet)
 //!
 //! ## Quick Start
@@ -111,9 +114,10 @@
 //! 4. **Implementation aliases** — the three retained flags naming the
 //!    non-gamut backends: `gif-decode-gif` / `svg-decode-resvg` /
 //!    `ppm-decode-zune` (permanent exceptions).
-//! 5. **Infrastructure** — `ifd-parser`, `exif`, `serde`, and the verified
+//! 5. **Infrastructure** — `ifd-parser`, `exif`, `serde`, the verified
 //!    hardware decode flags `hw` / `hw-videotoolbox` / `hw-vaapi` /
-//!    `hw-mediacodec` (see `docs/SUPPORT.md`).
+//!    `hw-mediacodec`, and `libav`, which opens the system's FFmpeg at run time
+//!    (see `docs/SUPPORT.md`).
 //!
 //! See the "Feature Flags" section of the README for the full hierarchy.
 

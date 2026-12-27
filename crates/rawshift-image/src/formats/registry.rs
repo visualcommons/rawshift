@@ -144,7 +144,7 @@ pub fn available_decoders() -> Vec<CodecInfo> {
     // entry reports the container/pipeline decoder, which is always compiled
     // with `heic-decode`; whether the HEVC codestream can actually be decoded
     // on this machine is runtime-conditional — probe it with
-    // `formats::heic_hw_decode_available()`.
+    // `formats::heic_decode_available()`.
     #[cfg(feature = "heic-decode")]
     decoders.push(CodecInfo::new(
         CodecId::new("heic/gamut"),
