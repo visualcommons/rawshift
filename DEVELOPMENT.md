@@ -148,8 +148,9 @@ must not happen is a *listed* codec failing to decode.
 
 ## One-time setup
 
-In the repository, under Settings → Actions → General → *Workflow permissions*, check
-**"Allow GitHub Actions to create and approve pull requests."**
+A GitHub App installed on this repository only, with Contents and Pull requests write, opens
+the Release PR so that CI runs on it. Set its client ID as the `RELEASE_APP_CLIENT_ID`
+variable and its private key as the `RELEASE_APP_PRIVATE_KEY` secret.
 
 ### Adding a crate
 
