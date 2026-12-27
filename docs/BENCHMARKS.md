@@ -96,7 +96,10 @@ What is slower, and why:
 
 - **LZW TIFF, 8-bit Deflate TIFF, and uncompressed TIFF**
   ([#132](https://github.com/visualcommons/rawshift/issues/132)). The time is spent in
-  gamut-tiff. Its LZW decoder allocates memory for every code. For 8-bit files, most
+  gamut-tiff. At `5dd94e0` its LZW decoder allocated memory for every code. That is
+  fixed, so the LZW row no longer describes it: see [TIFF decoding](#tiff-decoding).
+  The other two are still slower
+  ([#168](https://github.com/visualcommons/rawshift/issues/168)). For 8-bit files, most
   of the added time is widening the samples to 16 bits.
 - **WebP encoding** ([#131](https://github.com/visualcommons/rawshift/issues/131)).
   gamut-webp 1.0 searches harder by default, and at `5dd94e0` rawshift used that
@@ -223,6 +226,50 @@ before.
 The first conversion in a process also builds the table, which takes about 0.8 ms on
 one core. The medians leave that out. It makes a single conversion of an image below
 about 0.06 megapixels slower than before.
+
+### TIFF decoding
+
+gamut-tiff no longer allocates memory for every LZW code
+([gamut#1389](https://github.com/visualcommons/gamut/issues/1389)). LZW files now decode
+as fast as they did with the `tiff` crate, within the noise. 8-bit Deflate and
+uncompressed files are still slower
+([#168](https://github.com/visualcommons/rawshift/issues/168)).
+
+Measured on 2026-12-26 on the same machine, in the `bench` profile. **Before** is
+`cf33081` (`tiff` 0.11.3), **upgrade** is `5dd94e0` (gamut-tiff 2.0.0), and **now** is
+`108c78a` (gamut-tiff from gamut `e470288`). A temporary benchmark, not in the
+repository, decoded a new synthetic 1024×1024 RGB gradient with texture and noise. All
+three commits read the same files, written by `5dd94e0`, and decoded them to the same
+pixels. Five rounds ran on one core and four with 12 threads, and the order of the
+commits changed between rounds.
+
+**The host was busy.** It took 15 to 51% of the CPU time in the runs on one core, and
+16 to 29% with 12 threads. The times are therefore up to about twice those in the tables
+above, and the ranges are wide. Read only the ratios, and only the large ones.
+
+One core, medians in milliseconds:
+
+| File | Before | Upgrade | Now | Upgrade over before | Now over before |
+|---|---:|---:|---:|---:|---:|
+| 16-bit, LZW | 70.6 | 539 | 52.3 | 7.64 (5.55–9.72) | **0.92** (0.73–1.63) |
+| 8-bit, Deflate | 17.6 | 29.9 | 28.9 | 1.50 (0.97–2.72) | 1.67 (1.54–2.92) |
+| 16-bit, uncompressed | 0.390 | 0.909 | 0.828 | 2.80 (1.66–7.10) | 2.39 (1.88–11.37) |
+| 16-bit, Deflate | 47.8 | 43.3 | 54.3 | 0.91 (0.80–1.58) | 0.91 (0.85–1.58) |
+
+12 threads:
+
+| File | Before | Upgrade | Now | Upgrade over before | Now over before |
+|---|---:|---:|---:|---:|---:|
+| 16-bit, LZW | 62.4 | 603 | 62.7 | 9.38 (7.84–10.59) | **0.95** (0.87–2.04) |
+| 8-bit, Deflate | 21.9 | 25.9 | 49.1 | 1.30 (1.06–2.44) | 2.39 (1.18–3.29) |
+| 16-bit, uncompressed | 0.470 | 1.45 | 1.17 | 2.73 (1.95–3.42) | 2.88 (1.22–7.09) |
+| 16-bit, Deflate | 47.8 | 40.5 | 41.1 | 0.86 (0.66–1.11) | 0.84 (0.73–1.06) |
+
+Every run set `MALLOC_MMAP_THRESHOLD_=1073741824` and
+`MALLOC_TRIM_THRESHOLD_=2147483648`, which keep glibc from returning the image buffers
+to the system after each decode. The uncompressed row depends on it. With glibc's
+defaults, one run took 0.53 ms before, 9.6 ms at the upgrade, and 9.7 ms now, because
+gamut-tiff's extra buffers were faulted in again every time.
 
 ### Demosaicing: the border colour fixes
 
