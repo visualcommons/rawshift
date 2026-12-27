@@ -192,8 +192,8 @@ impl VideoFile {
     /// # Errors
     ///
     /// [`VideoError::NoSuchTrack`] when the track does not exist or is not
-    /// video, [`VideoError::UnsupportedCodec`] when no decoder for its codec
-    /// was compiled in, and [`VideoError::HwDecoderUnavailable`] when one was
+    /// video, [`VideoError::UnsupportedCodec`] naming the codec when no decoder
+    /// for it was compiled in, and [`VideoError::HwDecoderUnavailable`] when one was
     /// but no backend on this machine can drive it.
     pub fn decoder(&self, track: TrackId) -> VideoResult<Box<dyn VideoDecoder>> {
         let video = self
@@ -573,6 +573,29 @@ mod tests {
         assert!(error.is_capability_gap(), "{error}");
         let error = video.thumbnail().expect_err("no decoder");
         assert!(error.is_capability_gap(), "{error}");
+    }
+
+    #[test]
+    #[cfg(feature = "mp4")]
+    fn decoding_an_unknown_codec_fails_with_its_code() {
+        let mut bytes = hevc_mp4().into_inner();
+        let entry = bytes
+            .windows(4)
+            .position(|w| w == b"hvc1")
+            .expect("the sample entry is there");
+        bytes[entry..entry + 4].copy_from_slice(b"mp4v");
+
+        let mut video = VideoFile::open(Cursor::new(bytes)).expect("opens");
+        for error in [
+            video.decoder(TrackId::new(7)).err().expect("no decoder"),
+            video.thumbnail().expect_err("no decoder"),
+        ] {
+            assert!(
+                matches!(error, VideoError::UnsupportedCodec { .. }),
+                "{error}"
+            );
+            assert_eq!(error.to_string(), "unsupported codec: unknown (mp4v)");
+        }
     }
 
     /// Turns every packet into a one-colour frame holding the packet's last

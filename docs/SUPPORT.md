@@ -131,6 +131,13 @@ exist. Only frame decode requires a backend, and its absence surfaces as the
 matchable `VideoError::HwDecoderUnavailable` with
 `rawshift_video::hw_decode_available()` reporting capability up front.
 
+A video track is listed even where rawshift has no decoder for its codec. In MP4 and
+QuickTime files `VideoTrack::fourcc` holds the four-character code of its sample
+entry, such as `mp4v` or `s263`, and opening a decoder for the track fails with
+`VideoError::UnsupportedCodec`, which names that code. The size of a track whose
+sample entry is not read is the one its track header states, which is the size it
+is shown at.
+
 ### Limits and refusals
 
 AVIF and HEIC decode hold each picture to the caller's `DecodeLimits`, against

@@ -86,7 +86,10 @@ pub enum VideoCodecId {
     Vp9,
     /// Apple ProRes. Named, not implemented — see the crate README.
     ProRes,
-    /// A codec rawshift recognises the track as carrying but does not name.
+    /// A codec rawshift does not name.
+    ///
+    /// [`VideoTrack::fourcc`](crate::track::VideoTrack::fourcc) says which one
+    /// it is, where the container states a code.
     Other,
 }
 
@@ -108,6 +111,35 @@ impl VideoCodecId {
 impl fmt::Display for VideoCodecId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+/// A four-character code, as a container spells a codec.
+///
+/// Held as the file's own bytes, which need not be text. [`Display`](fmt::Display)
+/// escapes the ones that are not printable ASCII, so a crafted code cannot put
+/// control characters into a log line or an error message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FourCc([u8; 4]);
+
+impl FourCc {
+    /// Wrap the four bytes of a code.
+    #[must_use]
+    pub const fn new(bytes: [u8; 4]) -> Self {
+        Self(bytes)
+    }
+
+    /// The code's bytes, as the file stores them.
+    #[must_use]
+    pub const fn get(self) -> [u8; 4] {
+        self.0
+    }
+}
+
+impl fmt::Display for FourCc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0.escape_ascii())
     }
 }
 
@@ -207,6 +239,15 @@ impl fmt::Display for TrackId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_four_character_code_prints_as_text_and_escapes_the_rest() {
+        assert_eq!(FourCc::new(*b"mp4v").to_string(), "mp4v");
+        assert_eq!(FourCc::new(*b"raw ").to_string(), "raw ");
+        let crafted = FourCc::new([0x1b, b'[', b'\n', 0xff]);
+        assert_eq!(crafted.to_string(), r"\x1b[\n\xff");
+        assert_eq!(crafted.get(), [0x1b, b'[', b'\n', 0xff]);
+    }
 
     #[test]
     fn isobmff_flavours_are_grouped() {
