@@ -8,8 +8,7 @@ on:
   # lands) would otherwise get no checks at all — not pending ones, none — and
   # sit unverified for as long as the parent is open.
   pull_request:
-  # release-plz.yml starts these checks on the release PR: a pull request pushed
-  # with the default token does not start them itself. Also works by hand.
+  # By hand, on any branch.
   workflow_dispatch:
 
 # Supersede in-flight runs for the same ref, but never on master, where a rapid
