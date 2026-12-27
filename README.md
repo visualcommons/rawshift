@@ -74,6 +74,10 @@ availability, and maturity status, plus notes on encoding and default
 implementations — lives in the
 [`rawshift-image` README](./crates/rawshift-image/README.md#format-support).
 
+HDR images (PQ and HLG) keep their samples when decoded. Converting one to sRGB for
+an SDR screen is an explicit call; see
+[HDR images](./crates/rawshift-image/README.md#hdr-images).
+
 ### Video
 
 With the `video` feature, rawshift reads the tracks, timeline, and metadata of

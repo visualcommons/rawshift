@@ -28,6 +28,9 @@
 //!    - **Corrections**: Lens distortion, vignetting, and other optical fixes (often handled
 //!      via opcodes in formats like DNG).
 //!    - See [`tonemap`] and [`opcodes`].
+//!
+//! A decoded PQ or HLG image is not RAW data and takes none of these steps. [`hdr`]
+//! converts one to sRGB.
 
 pub mod bad_pixel;
 pub mod black_level;
@@ -35,6 +38,7 @@ pub mod ca_correction;
 pub mod cfa;
 pub mod color;
 pub mod denoise;
+pub mod hdr;
 pub mod lens_correction;
 #[cfg(feature = "dng-decode")]
 pub mod opcodes {
@@ -55,6 +59,7 @@ pub use color::{
     estimate_cct_from_as_shot_neutral, interpolate_color_matrix,
 };
 pub use denoise::{apply_bilateral_filter, apply_gaussian_blur};
+pub use hdr::{HdrToSrgbOptions, convert_hdr_to_srgb};
 pub use lens_correction::{apply_warp_rectilinear, apply_warp_rectilinear_tangential};
 pub use orientation::{
     apply_crop, apply_orientation, flip_horizontal, flip_vertical, rotate_90_ccw, rotate_90_cw,

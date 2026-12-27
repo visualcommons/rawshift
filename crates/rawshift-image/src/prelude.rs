@@ -21,7 +21,8 @@
 //! - **`processing`** — `ProcessingOptions` and demosaicing types.
 //! - **`transforms`** — `apply_black_level`, `apply_white_balance`,
 //!   `apply_white_balance_raw`, `apply_color_matrix`, `apply_tone_reproduction`,
-//!   `apply_tonemap`, `compute_camera_to_srgb`, `ColorSpaceTransform`, and more.
+//!   `apply_tonemap`, `compute_camera_to_srgb`, `convert_to_srgb`,
+//!   `convert_hdr_to_srgb`, `ColorSpaceTransform`, and more.
 
 // core
 pub use crate::core::image::{CfaPattern, RawImage, Rect, XTransPattern};
@@ -84,11 +85,12 @@ pub use crate::processing::{
 
 // transforms
 pub use crate::transforms::{
-    BadPixelCorrectionMode, ColorSpaceTransform, ColorTemperature, apply_bad_pixel_correction,
-    apply_bilateral_filter, apply_black_level, apply_ca_correction, apply_color_matrix, apply_crop,
-    apply_gains_rgb, apply_gaussian_blur, apply_matrix_rgb, apply_orientation,
-    apply_tone_reproduction, apply_tonemap, apply_white_balance, apply_white_balance_raw,
-    compute_camera_to_srgb, convert_to_srgb, correct_bad_pixels, detect_bad_pixels,
-    estimate_cct_from_as_shot_neutral, flip_horizontal, flip_vertical, interpolate_color_matrix,
-    rotate_90_ccw, rotate_90_cw, rotate_180, subtract_black_level_uniform,
+    BadPixelCorrectionMode, ColorSpaceTransform, ColorTemperature, HdrToSrgbOptions,
+    apply_bad_pixel_correction, apply_bilateral_filter, apply_black_level, apply_ca_correction,
+    apply_color_matrix, apply_crop, apply_gains_rgb, apply_gaussian_blur, apply_matrix_rgb,
+    apply_orientation, apply_tone_reproduction, apply_tonemap, apply_white_balance,
+    apply_white_balance_raw, compute_camera_to_srgb, convert_hdr_to_srgb, convert_to_srgb,
+    correct_bad_pixels, detect_bad_pixels, estimate_cct_from_as_shot_neutral, flip_horizontal,
+    flip_vertical, interpolate_color_matrix, rotate_90_ccw, rotate_90_cw, rotate_180,
+    subtract_black_level_uniform,
 };
