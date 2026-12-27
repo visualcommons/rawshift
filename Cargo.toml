@@ -62,8 +62,8 @@ gamut-metadata = "3.0.0"
 gamut-xmp = "3.0.0"
 gamut-icc = "3.0.0"
 gamut-jpeg = "1.0.0"
-# default-features off: gamut-jxl defaults to decode+encode; rawshift's
-# `jxl-decode` / `jxl-encode` features select the halves explicitly.
+# default-features off: gamut-jxl defaults to decode+encode, and encode builds
+# libjxl from source. rawshift only decodes.
 gamut-jxl = { version = "1.0.0", default-features = false }
 gamut-png = "1.0.0"
 gamut-webp = "1.0.0"
@@ -160,7 +160,6 @@ gamut-iptc      = { git = "https://github.com/visualcommons/gamut", rev = "e4702
 gamut-isobmff   = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-jpeg      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-jxl       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
-gamut-jxl-sys   = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-metadata  = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-png       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-riff      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }

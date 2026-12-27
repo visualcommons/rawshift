@@ -1,20 +1,15 @@
 # rawshift gallery
 
-A cross-platform GUI that demonstrates rawshift's decode and encode paths end
-to end, including hardware-accelerated HEIC/AVIF decode.
+A cross-platform GUI that demonstrates rawshift's decode paths, including
+hardware-accelerated HEIC/AVIF decode.
 
-Pick images from the filesystem. Each one is decoded, re-encoded through every
-selected output format with adjustable settings, written to the system temp
-directory, and decoded back. Results are shown side by side per source with a
-numeric comparison against the original — or, where a stage failed, the error
-text inside an empty placeholder.
-
-The settings panel has no control for JPEG density, JPEG XL coded bit depth, or
-C2PA. Those keep the library's defaults.
+Pick images from the filesystem. Each one is decoded, RAW files are developed, and
+the result is shown with how its colour was handled, or with the error text where it
+did not decode.
 
 ```sh
 mise run gallery                          # the window
-mise run gallery:headless path/to/*.jpg   # the same matrix, no window
+mise run gallery:headless path/to/*.jpg   # the same, printed
 mise run gallery:check                    # fmt + clippy + tests
 ```
 
@@ -46,30 +41,15 @@ whose build script requires `wayland-client` through pkg-config.
 
 | Module | Role |
 | --- | --- |
-| `pipeline.rs` | decode → encode → temp file → decode → compare. No `iced` types. |
+| `pipeline.rs` | detection, decode, and RAW development. No `iced` types. |
 | `color.rs` | container colour resolution and the display transform via gamut-cmm. |
-| `settings.rs` | the encode-settings model, holding the library's own config structs. |
 | `render.rs` | decoded image to texture, with preview downsampling. |
-| `headless.rs` | the same matrix with no window. |
+| `headless.rs` | the same with no window. A file that needs an absent hardware decoder is not counted as a failure. |
 | `app.rs` | the window: state, messages, update, view. |
 
-`pipeline`, `color`, and `settings` are free of `iced` types on purpose: the
+`pipeline` and `color` are free of `iced` types on purpose: the
 headless runner and the unit tests drive exactly the code the window does, so
 there is no second implementation to drift.
-
-## What the numbers mean
-
-- **bit-exact** — every sample matched.
-- **LOSSLESS VIOLATED** — a lossless configuration (PNG, TIFF, or lossless
-  WebP/AVIF/JXL) changed a bit it codes, which is a defect rather than expected
-  loss. WebP, and AVIF unless a depth of 10 or 12 bits is chosen, code 8 bits, so a
-  source with more shows a small max Δ there without this verdict.
-- **PSNR / max Δ** — for lossy configurations, computed on the
-  full-resolution buffers (the on-screen previews are downsampled; the numbers
-  are not).
-- **no hardware decoder** — HEIC only: expected on a machine with no backend, and not
-  counted as a failure. A decoder that exists but *rejects* the bitstream is
-  counted: that is an interoperability gap, not an absent backend.
 
 ## Colour management
 

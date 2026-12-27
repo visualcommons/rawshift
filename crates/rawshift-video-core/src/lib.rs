@@ -26,7 +26,7 @@
 //!   [`CicpColor`] and [`Rotation`]. All header-derived, so a full track list
 //!   is available on targets with no decoder at all.
 //! - **Packets and frames** — [`Packet`] in, [`VideoFrame`] out.
-//! - **Contracts** — [`Demuxer`], [`VideoDecoder`], [`VideoEncoder`], and the
+//! - **Contracts** — [`Demuxer`], [`VideoDecoder`], and the
 //!   [`DecoderRegistry`] that picks between decoder backends.
 //!
 //! # Decoding is a two-step conversation
@@ -50,7 +50,7 @@ pub mod packet;
 pub mod sniff;
 pub mod track;
 
-pub use decode::{DecoderRegistry, VideoDecoder, VideoDecoderFactory, VideoEncoder};
+pub use decode::{DecoderRegistry, VideoDecoder, VideoDecoderFactory};
 pub use demux::{ContainerSniffer, Demuxer};
 pub use error::{VideoError, VideoResult};
 pub use frame::{FrameDesc, FramePixelFormat, Plane, VideoFrame};

@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "TIFF decoding and encoding for rawshift"
+description = "TIFF decoding for rawshift"
 readme = "README.md"
 
 [dependencies]
@@ -20,5 +20,7 @@ serde = { workspace = true, optional = true }
 [features]
 default = ["decode"]
 decode = ["dep:gamut-tiff", "dep:rawshift-image-metadata", "dep:tracing"]
-encode = ["dep:gamut-tiff", "dep:rawshift-image-metadata", "dep:tracing"]
 serde = ["dep:serde", "gamut-core/serde", "rawshift-image-core/serde"]
+
+[dev-dependencies]
+gamut-exif = { workspace = true }

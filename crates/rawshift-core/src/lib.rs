@@ -29,12 +29,11 @@
 //! `rawshift-video-core` and the `rawshift-video-*` crates:
 //!
 //! - Geometry — [`image::Dimensions`], [`image::Point`], [`image::Rect`].
-//! - Codec descriptors — [`codec::CodecId`], [`codec::CodecInfo`],
-//!   [`codec::CodecDirection`]. A codec registry spans stills and video.
+//! - Codec descriptors — [`codec::CodecId`], [`codec::CodecInfo`]. A codec
+//!   registry spans stills and video.
 //! - Metadata model — [`metadata::ImageMetadata`] and its
 //!   [`metadata::MetadataEntry`]/[`metadata::MetadataKey`]/[`metadata::MetadataValue`]/[`metadata::MetadataNamespace`]
-//!   parts, plus [`codec::MetadataEmbedOptions`]. EXIF/XMP semantics are the
-//!   same for a video file as for a still.
+//!   parts. EXIF/XMP semantics are the same for a video file as for a still.
 //! - Rationals — [`metadata::URational`], [`metadata::SRational`]. These are the
 //!   EXIF/TIFF wire representation, shared with the metadata model above.
 //! - Color and bit depth descriptors ([`ColorDescription`], [`BitDepth`]),
@@ -55,15 +54,15 @@ pub mod color;
 pub mod image;
 pub mod metadata;
 
-pub use codec::{CodecDirection, CodecId, CodecInfo, MetadataEmbedOptions};
+pub use codec::{CodecId, CodecInfo};
 pub use color::{BitDepth, ColorDescription, ColorPrimaries, TransferCharacteristics};
 pub use image::{
     CfaPattern, Dimensions, Point, RawImage, RawImageBuilder, Rect, XTransPattern,
     white_level_from_bit_depth,
 };
 pub use metadata::{
-    C2paSlot, ExtractMetadata, ImageMetadata, MetadataEntry, MetadataKey, MetadataNamespace,
-    MetadataValue, SonyCorrectionParams, SonyLensCorrection,
+    ExtractMetadata, ImageMetadata, MetadataEntry, MetadataKey, MetadataNamespace, MetadataValue,
+    SonyCorrectionParams, SonyLensCorrection,
 };
 
 // Pixel vocabulary, re-exported from gamut-core. `Pixel` and `Sample` are

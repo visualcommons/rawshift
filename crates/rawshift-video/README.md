@@ -77,8 +77,7 @@ licence.
 - **Bundles** — `video` (every container and codec), `full` (adds `hw`).
 - **Containers** — `mp4`, `mkv`, `avi`, `mxf`.
 - **Codecs** — `h264`, `hevc`.
-- **Directions** — `h264-decode`, `hevc-decode`. Encode is a finished trait
-  seam with no implementations, so no `-encode` flag gates anything yet.
+- **Decode** — `h264-decode`, `hevc-decode`. rawshift encodes nothing.
 - **Backends** — `hw` (portable), `hw-vaapi` / `hw-videotoolbox` /
   `hw-mediacodec` (pinned; these fail to compile off-target by design).
 - **Device aliases** — `xavc-hs` (HEVC in MP4), `xavc-s` (H.264 in MP4).

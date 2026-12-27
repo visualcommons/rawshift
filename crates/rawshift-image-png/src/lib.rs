@@ -4,7 +4,7 @@
 #[cfg(feature = "decode")]
 use rawshift_image_core::FormatError;
 use rawshift_image_core::{FormatId, FormatSniffer};
-#[cfg(any(feature = "decode", feature = "encode"))]
+#[cfg(feature = "decode")]
 use rawshift_image_core::{RawError, RawResult, RgbImage};
 
 /// Hostile-input resource limits for PNG decoding.
@@ -168,87 +168,6 @@ fn decoder(config: &PngDecodeConfig) -> gamut_png::PngDecoder {
 #[cfg(feature = "decode")]
 fn scale(value: u8) -> u16 {
     u16::from(value) * 257
-}
-
-/// Declares that the samples `encoder` will write are in `color`, given the ICC
-/// profile in the image's metadata.
-///
-/// A profile becomes an `iCCP` chunk and code points a `cICP` one, as
-/// [`declare_color`](rawshift_image_core::declare_color) chooses. With
-/// `embed_icc` off no profile is written: a colour space the source's profile
-/// describes is declared by its code points, and sRGB not at all.
-#[cfg(feature = "encode")]
-#[must_use]
-pub fn with_color(
-    encoder: gamut_png::PngEncoder,
-    color: rawshift_image_core::ColorDescription,
-    icc: Option<&[u8]>,
-    embed_icc: bool,
-) -> gamut_png::PngEncoder {
-    use rawshift_image_core::DeclaredColor;
-
-    let srgb = rawshift_image_metadata::icc::IccProfile::srgb();
-    let icc = icc.filter(|_| embed_icc);
-    let profile = match rawshift_image_core::declare_color(color, icc) {
-        DeclaredColor::CodePoints(color) => {
-            // Every code point gamut-color models fits PNG's byte.
-            let (primaries, transfer) = color.code_points();
-            return encoder.with_cicp(gamut_png::Cicp::new(primaries as u8, transfer as u8, true));
-        }
-        DeclaredColor::Profile(profile) => profile,
-        DeclaredColor::Srgb => srgb.as_bytes(),
-    };
-    if embed_icc {
-        // "ICC Profile" is the conventional iCCP profile name.
-        encoder
-            .with_icc_profile_name("ICC Profile")
-            .with_icc_profile(profile)
-    } else {
-        encoder
-    }
-}
-
-#[cfg(feature = "encode")]
-impl rawshift_image_core::ImageEncoder for Png {
-    type Options = ();
-    type Input = RgbImage;
-    fn encode_to_writer<W: std::io::Write>(
-        input: &Self::Input,
-        metadata: &rawshift_image_core::ImageMetadata,
-        _: &Self::Options,
-        mut writer: W,
-    ) -> RawResult<()> {
-        use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb16};
-        use rawshift_image_metadata::exif::ExifBuilder;
-        let error = |error: gamut_core::Error| {
-            RawError::Encode(rawshift_image_core::EncodeError::Encoding {
-                format: "PNG",
-                message: error.to_string(),
-            })
-        };
-        let dimensions = Dimensions::new(input.width(), input.height()).map_err(error)?;
-        let image = ImageRef::<Rgb16>::new(input.data(), dimensions).map_err(error)?;
-        let mut encoder = with_color(
-            gamut_png::PngEncoder::new(),
-            input.color(),
-            metadata.icc_profile.as_deref(),
-            true,
-        );
-        if let Ok(exif) = ExifBuilder::new(metadata).build_bytes() {
-            encoder = encoder.with_exif(&exif);
-        }
-        if let Some(xmp) = metadata
-            .xmp
-            .as_deref()
-            .filter(|value| std::str::from_utf8(value).is_ok())
-        {
-            encoder = encoder.with_xmp(xmp).map_err(error)?;
-        }
-        let mut output = Vec::new();
-        encoder.encode_image(image, &mut output).map_err(error)?;
-        writer.write_all(&output)?;
-        Ok(())
-    }
 }
 
 #[cfg(all(test, feature = "decode"))]

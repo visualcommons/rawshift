@@ -17,10 +17,11 @@ fetching needs no account or token.
 Standard-format fixtures (JPEG, PNG, GIF, TIFF, WebP, SVG, AVIF, JXL) are
 generated locally by `examples/generate_test_fixtures.rs` with full EXIF, ICC,
 and XMP metadata embedded. The HEIC fixture is generated with external tools
-(`heif-enc`, see `tests/heic_hw_decode.rs` module docs) because rawshift is
-deliberately HEIC decode-only.
+(`heif-enc`, see `tests/heic_hw_decode.rs` module docs) because gamut has no HEIC
+encoder. The JXL fixture is copied from `crates/rawshift-image/tests/data/jxl/`, because
+writing one needs libjxl.
 
-> **After a gamut update:** the JPEG, PNG, WebP, TIFF, AVIF, and JXL fixtures are
+> **After a gamut update:** the JPEG, PNG, WebP, TIFF, and AVIF fixtures are
 > written by gamut encoders, whose output bytes change between releases. Re-run
 > `mise run fixtures:generate` to refresh them. The `expected.json` ground truth
 > does not depend on the encoded bytes and stays valid.
@@ -77,8 +78,8 @@ test_data/
     ├── tiff/test_8x8.tiff
     ├── webp/test_8x8.webp
     ├── svg/test_8x8.svg
-    ├── avif/test_8x8.avif         # (with avif-encode feature)
-    ├── jxl/test_8x8.jxl           # (with jxl-encode feature)
+    ├── avif/test_8x8.avif
+    ├── jxl/test_8x8.jxl
     └── heic/test_64x64.heic       # (external: heif-enc, see tests/heic_hw_decode.rs)
 ```
 
@@ -184,8 +185,8 @@ independent decoder. A RAW format leaves the `raw-incomplete` feature once its s
 | GIF    | Complete | None (format limitation)            |
 | TIFF   | Complete | None (the fixture carries no blocks) |
 | SVG    | Complete | None (not raster metadata)          |
-| AVIF   | Feature  | EXIF + ICC + XMP (`avif-encode`)    |
-| JXL    | Feature  | EXIF + ICC + XMP (`jxl-encode`)     |
+| AVIF   | Complete | EXIF + ICC + XMP                    |
+| JXL    | Complete | EXIF + ICC + XMP                    |
 | HEIC   | Feature  | Read-only EXIF/ICC/XMP (`heic`)     |
 | APV    | N/A      | Detection only (no decode)          |
 
@@ -253,23 +254,20 @@ opens is logged as `opened fixture <path>`.
       sample is lossless JPEG, and the JPEG XL one is from a Samsung SM-S901E
 - [ ] NEF and RAF storage variants without a sample
       ([#177](https://github.com/visualcommons/rawshift/issues/177))
-- [ ] JXL fixture decode test — generator (gated behind `jxl-encode`) writes
-      `test_8x8.jxl` and its `expected.json`, but `standard_decode_fixtures`
-      has no JXL case yet (decode itself is covered by the
-      `export_format_tests` round-trips)
+- [ ] JXL fixture decode test — `standard_decode_fixtures` has no JXL case yet
+      (decode itself is covered by `tests/jxl_colour.rs`)
 - [ ] TIFF metadata — library reads EXIF from TIFF but no metadata is embedded
-      in the TIFF test fixture (the round trip through rawshift's own encoder is
-      covered by `export_format_tests`)
+      in the TIFF test fixture (`tests/standard_metadata.rs` covers a file that
+      gamut wrote)
 
 ### Metadata coverage gaps
 - [ ] IPTC metadata — read from TIFF only, as raw bytes (`iptc_raw`); no other
-      format reads it, and no encoder writes it
+      format reads it
 - [ ] EXIF and XMP from JXL — rawshift reads only the ICC profile of a JXL.
       gamut-jxl 1.0 can read the `Exif` and `xml ` boxes
       (`JxlDecoder::metadata`), but rawshift does not call it yet
-- [ ] XMP round-trip — tests read the packet back from AVIF, JPEG, TIFF, and
-      WebP (WebP only that one is present); the PNG export test only looks for the
-      written chunk
+- [ ] XMP content — tests check that a packet is found in AVIF, JPEG, PNG, TIFF, and
+      WebP, on files that gamut wrote
 - [ ] Custom ICC profiles — tests decode Adobe RGB and Display P3 profiles, but
       they are built by gamut-icc or by hand; no camera or phone file is used
 - [ ] Metadata loss detection — no tests verify what metadata is lost per format

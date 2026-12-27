@@ -1,8 +1,8 @@
-//! Pure-Rust WebP decoding, encoding, and metadata support via `gamut-webp`.
+//! Pure-Rust WebP decoding and metadata support via `gamut-webp`.
 #![forbid(unsafe_code)]
 
 use rawshift_image_core::{FormatId, FormatSniffer};
-#[cfg(any(feature = "decode", feature = "encode"))]
+#[cfg(feature = "decode")]
 use rawshift_image_core::{RawError, RawResult, RgbImage};
 
 /// Configuration for the pure-Rust `gamut-webp` decoder.
@@ -81,61 +81,9 @@ pub fn probe_color(data: &[u8]) -> rawshift_image_core::ColorDescription {
     }
 }
 
-#[cfg(feature = "encode")]
-impl rawshift_image_core::ImageEncoder for WebP {
-    type Options = ();
-    type Input = RgbImage;
-
-    fn encode_to_writer<W: std::io::Write>(
-        input: &Self::Input,
-        metadata: &rawshift_image_core::ImageMetadata,
-        _: &Self::Options,
-        mut writer: W,
-    ) -> RawResult<()> {
-        use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
-        use gamut_webp::WebpEncoder;
-        use rawshift_image_core::EncodeError;
-        use rawshift_image_metadata::{exif::ExifBuilder, icc::IccProfile};
-
-        let encoding_error = |error: gamut_core::Error| {
-            RawError::Encode(EncodeError::Encoding {
-                format: "WebP",
-                message: error.to_string(),
-            })
-        };
-        let dimensions = Dimensions::new(input.width(), input.height()).map_err(encoding_error)?;
-        let samples: Vec<u8> = input
-            .data()
-            .iter()
-            .map(|value| (value >> 8) as u8)
-            .collect();
-        let image = ImageRef::<Rgb8>::new(&samples, dimensions).map_err(encoding_error)?;
-
-        let srgb = IccProfile::srgb();
-        let color =
-            rawshift_image_core::declare_color(input.color(), metadata.icc_profile.as_deref());
-        let mut encoder = WebpEncoder::lossy(75);
-        if let Some(icc) = color.to_icc_profile(srgb.as_bytes()) {
-            encoder = encoder.with_icc_profile(&icc);
-        }
-        if let Ok(exif) = ExifBuilder::new(metadata).build_bytes() {
-            encoder = encoder.with_exif(&exif);
-        }
-        if let Some(xmp) = metadata.xmp.as_deref()
-            && gamut_xmp::XmpMeta::parse(xmp).is_ok()
-        {
-            encoder = encoder.with_xmp(xmp);
-        }
-
-        let output = encoder.encode_to_vec(image).map_err(encoding_error)?;
-        writer.write_all(&output)?;
-        Ok(())
-    }
-}
-
 /// Extract EXIF, ICC, and XMP metadata, and the C2PA manifest store, from a WebP
 /// container.
-#[cfg(any(feature = "decode", feature = "encode"))]
+#[cfg(feature = "decode")]
 pub fn read_metadata(data: &[u8]) -> rawshift_image_core::ImageMetadata {
     let mut metadata = read_blocks(data);
     metadata.c2pa = read_c2pa(data);
@@ -143,7 +91,7 @@ pub fn read_metadata(data: &[u8]) -> rawshift_image_core::ImageMetadata {
 }
 
 /// The payload of the first `C2PA` chunk.
-#[cfg(any(feature = "decode", feature = "encode"))]
+#[cfg(feature = "decode")]
 fn read_c2pa(data: &[u8]) -> Option<Vec<u8>> {
     let chunk = gamut_webp::c2pa_span(data).ok()??;
     // The span includes the chunk's eight-byte header.
@@ -153,7 +101,7 @@ fn read_c2pa(data: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The EXIF, ICC, and XMP chunks.
-#[cfg(any(feature = "decode", feature = "encode"))]
+#[cfg(feature = "decode")]
 fn read_blocks(data: &[u8]) -> rawshift_image_core::ImageMetadata {
     use gamut_metadata::{Metadata, MetadataBlock};
 
@@ -186,37 +134,17 @@ mod tests {
         assert!(!WebP::matches(b"not a WebP file"));
     }
 
-    #[cfg(all(feature = "decode", feature = "encode"))]
-    #[test]
-    fn encode_decode_round_trip_preserves_dimensions_and_metadata() {
-        use rawshift_image_core::{ImageDecoder, ImageEncoder, ImageMetadata};
-
-        let image = RgbImage::new(
-            2,
-            2,
-            vec![
-                0xffff, 0, 0, 0, 0xffff, 0, 0, 0, 0xffff, 0xffff, 0xffff, 0xffff,
-            ],
-        )
-        .expect("valid image");
-        let mut encoded = Vec::new();
-        WebP::encode_to_writer(&image, &ImageMetadata::default(), &(), &mut encoded)
-            .expect("encode WebP");
-
-        let decoded = WebP::decode(&encoded, &WebpDecodeConfig::default()).expect("decode WebP");
-        assert_eq!((decoded.width(), decoded.height()), (2, 2));
-        assert_eq!(decoded.data().len(), image.data().len());
-        assert!(read_metadata(&encoded).icc_profile.is_some());
-    }
-
-    #[cfg(all(feature = "decode", feature = "encode"))]
+    #[cfg(feature = "decode")]
     #[test]
     fn a_file_cut_off_in_its_chunks_is_not_reported_as_srgb() {
-        use rawshift_image_core::{ColorDescription, ImageEncoder, ImageMetadata};
+        use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
+        use rawshift_image_core::ColorDescription;
 
-        let image = RgbImage::new(1, 1, vec![0; 3]).expect("valid image");
-        let mut webp = Vec::new();
-        WebP::encode_to_writer(&image, &ImageMetadata::default(), &(), &mut webp)
+        let srgb = rawshift_image_metadata::icc::IccProfile::srgb();
+        let image = ImageRef::<Rgb8>::new(&[0; 3], Dimensions::new(1, 1).unwrap()).unwrap();
+        let webp = gamut_webp::WebpEncoder::lossy(75)
+            .with_icc_profile(srgb.as_bytes())
+            .encode_to_vec(image)
             .expect("encode WebP");
         assert_eq!(probe_color(&webp), ColorDescription::SRGB);
         // 40 bytes end inside the ICC profile, the first chunk after `VP8X`.

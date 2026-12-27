@@ -2,16 +2,17 @@
 //!
 //! Covers three layers:
 //! - RAW data-structure primitives (creation, pixel access),
-//! - the gamut-backed standard codecs (JPEG/PNG/WebP/TIFF encode + decode round-trips
-//!   on a synthetic image — the going-forward per-format regression baseline
-//!   after the gamut migration),
+//! - the gamut-backed standard codecs (JPEG/PNG/WebP/TIFF decode of a synthetic
+//!   image, encoded with gamut before the measurement starts),
 //! - hardware HEIC/AVIF still decode (`hw` feature). The hardware benches
 //!   generate their fixtures locally with `heif-enc` / `avifenc` and skip
 //!   cleanly when the tool is not installed or no hardware decoder is usable
 //!   at runtime, so `cargo bench` stays green on GPU-less machines and CI.
 
 use criterion::{Criterion, criterion_group, criterion_main};
+use gamut_core::{EncodeImage, ImageRef, Rgb8};
 use rawshift_image::core::image::{CfaPattern, Dimensions, Point, RawImage, Rect};
+use rawshift_image::formats::{StandardFormat, decode_standard_image};
 
 /// Benchmark creating a RawImage (allocation + init).
 fn bench_raw_image_creation(c: &mut Criterion) {
@@ -49,119 +50,84 @@ fn bench_pixel_access(c: &mut Criterion) {
     });
 }
 
-// ── Standard-codec round-trips (gamut backends) ──────────────────────────────
+// ── Standard-codec decode (gamut backends) ───────────────────────────────────
 
-/// A synthetic 16-bit RGB gradient with per-pixel variation, so codec work is
+/// The side of the synthetic image, in pixels.
+const SIDE: u32 = 512;
+
+/// A synthetic 8-bit RGB gradient with per-pixel variation, so codec work is
 /// representative (not a flat plane the entropy coder shortcuts).
-#[cfg(any(
-    all(feature = "jpeg-decode", feature = "jpeg-encode"),
-    all(feature = "png-decode", feature = "png-encode"),
-    all(feature = "webp-decode", feature = "webp-encode"),
-    all(feature = "tiff-decode", feature = "tiff-encode"),
-))]
-fn synthetic_rgb(width: u32, height: u32) -> rawshift_image::core::RgbImage {
-    let mut data = Vec::with_capacity((width * height * 3) as usize);
-    for y in 0..height {
-        for x in 0..width {
-            let r = (x * 65535 / width.max(1)) as u16;
-            let g = (y * 65535 / height.max(1)) as u16;
-            let b = (((x ^ y) & 0xFF) as u16) * 257;
-            data.extend_from_slice(&[r, g, b]);
-        }
-    }
-    rawshift_image::core::RgbImage::new(width, height, data).expect("valid RGB buffer")
+fn synthetic_rgb8() -> Vec<u8> {
+    (0..SIDE)
+        .flat_map(|y| (0..SIDE).map(move |x| (x, y)))
+        .flat_map(|(x, y)| {
+            [
+                (x * 255 / SIDE) as u8,
+                (y * 255 / SIDE) as u8,
+                ((x ^ y) & 0xFF) as u8,
+            ]
+        })
+        .collect()
 }
 
-#[cfg(all(feature = "jpeg-decode", feature = "jpeg-encode"))]
+fn image(samples: &[u8]) -> ImageRef<'_, Rgb8> {
+    ImageRef::new(samples, Dimensions::new(SIDE, SIDE).unwrap()).expect("valid RGB buffer")
+}
+
+fn bench_decode(c: &mut Criterion, name: &str, bytes: &[u8], format: StandardFormat) {
+    c.bench_function(name, |b| {
+        b.iter(|| decode_standard_image(bytes, format).expect("decode"));
+    });
+}
+
+#[cfg(feature = "jpeg-decode")]
 fn bench_jpeg_codec(c: &mut Criterion) {
-    use rawshift_image::core::metadata::ImageMetadata;
-    use rawshift_image::formats::export::EncodeOptions;
-    use rawshift_image::formats::{StandardFormat, decode_standard_image, encode_rgb_image_to_vec};
-
-    let image = synthetic_rgb(512, 512);
-    let metadata = ImageMetadata::default();
-    let opts = EncodeOptions::jpeg();
-
-    c.bench_function("jpeg_encode_512x512", |b| {
-        b.iter(|| encode_rgb_image_to_vec(&image, &metadata, &opts).expect("encode JPEG"));
-    });
-
-    let bytes = encode_rgb_image_to_vec(&image, &metadata, &opts).expect("encode JPEG");
-    c.bench_function("jpeg_decode_512x512", |b| {
-        b.iter(|| decode_standard_image(&bytes, StandardFormat::Jpeg).expect("decode JPEG"));
-    });
+    let samples = synthetic_rgb8();
+    let bytes = gamut_jpeg::JpegEncoder::new()
+        .encode_to_vec(image(&samples))
+        .expect("encode JPEG");
+    bench_decode(c, "jpeg_decode_512x512", &bytes, StandardFormat::Jpeg);
 }
 
-#[cfg(not(all(feature = "jpeg-decode", feature = "jpeg-encode")))]
+#[cfg(not(feature = "jpeg-decode"))]
 fn bench_jpeg_codec(_c: &mut Criterion) {}
 
-#[cfg(all(feature = "png-decode", feature = "png-encode"))]
+#[cfg(feature = "png-decode")]
 fn bench_png_codec(c: &mut Criterion) {
-    use rawshift_image::core::metadata::ImageMetadata;
-    use rawshift_image::formats::export::EncodeOptions;
-    use rawshift_image::formats::{StandardFormat, decode_standard_image, encode_rgb_image_to_vec};
-
-    let image = synthetic_rgb(512, 512);
-    let metadata = ImageMetadata::default();
-    let opts = EncodeOptions::png();
-
-    c.bench_function("png_encode_512x512", |b| {
-        b.iter(|| encode_rgb_image_to_vec(&image, &metadata, &opts).expect("encode PNG"));
-    });
-
-    let bytes = encode_rgb_image_to_vec(&image, &metadata, &opts).expect("encode PNG");
-    c.bench_function("png_decode_512x512", |b| {
-        b.iter(|| decode_standard_image(&bytes, StandardFormat::Png).expect("decode PNG"));
-    });
+    let samples = synthetic_rgb8();
+    let bytes = gamut_png::PngEncoder::new()
+        .encode_to_vec(image(&samples))
+        .expect("encode PNG");
+    bench_decode(c, "png_decode_512x512", &bytes, StandardFormat::Png);
 }
 
-#[cfg(not(all(feature = "png-decode", feature = "png-encode")))]
+#[cfg(not(feature = "png-decode"))]
 fn bench_png_codec(_c: &mut Criterion) {}
 
-#[cfg(all(feature = "webp-decode", feature = "webp-encode"))]
+#[cfg(feature = "webp-decode")]
 fn bench_webp_codec(c: &mut Criterion) {
-    use rawshift_image::core::metadata::ImageMetadata;
-    use rawshift_image::formats::export::EncodeOptions;
-    use rawshift_image::formats::{StandardFormat, decode_standard_image, encode_rgb_image_to_vec};
-
-    let image = synthetic_rgb(512, 512);
-    let metadata = ImageMetadata::default();
-    let opts = EncodeOptions::webp_lossy();
-
-    c.bench_function("webp_encode_512x512", |b| {
-        b.iter(|| encode_rgb_image_to_vec(&image, &metadata, &opts).expect("encode WebP"));
-    });
-
-    let bytes = encode_rgb_image_to_vec(&image, &metadata, &opts).expect("encode WebP");
-    c.bench_function("webp_decode_512x512", |b| {
-        b.iter(|| decode_standard_image(&bytes, StandardFormat::WebP).expect("decode WebP"));
-    });
+    let samples = synthetic_rgb8();
+    let bytes = gamut_webp::WebpEncoder::lossy(75)
+        .encode_to_vec(image(&samples))
+        .expect("encode WebP");
+    bench_decode(c, "webp_decode_512x512", &bytes, StandardFormat::WebP);
 }
 
-#[cfg(not(all(feature = "webp-decode", feature = "webp-encode")))]
+#[cfg(not(feature = "webp-decode"))]
 fn bench_webp_codec(_c: &mut Criterion) {}
 
-#[cfg(all(feature = "tiff-decode", feature = "tiff-encode"))]
+#[cfg(feature = "tiff-decode")]
 fn bench_tiff_codec(c: &mut Criterion) {
-    use rawshift_image::core::metadata::ImageMetadata;
-    use rawshift_image::formats::export::EncodeOptions;
-    use rawshift_image::formats::{StandardFormat, decode_standard_image, encode_rgb_image_to_vec};
-
-    let image = synthetic_rgb(512, 512);
-    let metadata = ImageMetadata::default();
-    let opts = EncodeOptions::tiff();
-
-    c.bench_function("tiff_encode_512x512", |b| {
-        b.iter(|| encode_rgb_image_to_vec(&image, &metadata, &opts).expect("encode TIFF"));
-    });
-
-    let bytes = encode_rgb_image_to_vec(&image, &metadata, &opts).expect("encode TIFF");
-    c.bench_function("tiff_decode_512x512", |b| {
-        b.iter(|| decode_standard_image(&bytes, StandardFormat::Tiff).expect("decode TIFF"));
-    });
+    let samples = synthetic_rgb8();
+    let bytes = gamut_tiff::TiffEncoder::new()
+        .with_compression(gamut_tiff::Compression::Deflate)
+        .with_predictor(gamut_tiff::Predictor::HorizontalDifferencing)
+        .encode_to_vec(image(&samples))
+        .expect("encode TIFF");
+    bench_decode(c, "tiff_decode_512x512", &bytes, StandardFormat::Tiff);
 }
 
-#[cfg(not(all(feature = "tiff-decode", feature = "tiff-encode")))]
+#[cfg(not(feature = "tiff-decode"))]
 fn bench_tiff_codec(_c: &mut Criterion) {}
 
 // ── Hardware HEIC/AVIF decode (`hw` feature) ─────────────────────────────────

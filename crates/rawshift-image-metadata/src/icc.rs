@@ -1,10 +1,9 @@
-//! ICC profile handling for image export.
+//! ICC profile bytes, and the sRGB profile as a conversion target.
 //!
-//! The profile bytes themselves are built and validated with `gamut-icc` (the
-//! upstream home for ICC parsing/serialization); every format embeds them
-//! through its gamut encoder.
+//! The bytes are built and validated with `gamut-icc`, the upstream home for ICC
+//! parsing and serialization.
 
-/// Embedded ICC profile data.
+/// ICC profile data.
 #[derive(Debug, Clone)]
 pub struct IccProfile {
     data: Vec<u8>,
@@ -13,7 +12,8 @@ pub struct IccProfile {
 impl IccProfile {
     /// Create an sRGB ICC profile.
     ///
-    /// This is a minimal sRGB profile suitable for embedding in most images.
+    /// This is a minimal profile, suitable as the destination of a colour
+    /// transform.
     /// The profile is based on the sRGB IEC61966-2.1 specification.
     pub fn srgb() -> Self {
         Self {

@@ -43,19 +43,6 @@ fn main() {
             "ppm-decode",
         ],
     );
-    // `any_standard_encode` — at least one standard (non-RAW) encoder is on.
-    emit_cfg_alias(
-        "any_standard_encode",
-        &[
-            "png-encode",
-            "jpeg-encode",
-            "webp-encode",
-            "avif-encode",
-            "jxl-encode",
-            "tiff-encode",
-            "dng-encode",
-        ],
-    );
 
     // TODO: Generate large static tables from constant files
 }

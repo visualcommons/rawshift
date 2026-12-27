@@ -128,25 +128,6 @@ impl StandardFormat {
             _ => false,
         }
     }
-
-    /// Whether this format can be encoded from an [`RgbImage`](crate::core::RgbImage).
-    pub fn supports_encode(self) -> bool {
-        match self {
-            #[cfg(feature = "png-encode")]
-            StandardFormat::Png => true,
-            #[cfg(feature = "jpeg-encode")]
-            StandardFormat::Jpeg => true,
-            #[cfg(feature = "webp-encode")]
-            StandardFormat::WebP => true,
-            #[cfg(feature = "avif-encode")]
-            StandardFormat::Avif => true,
-            #[cfg(feature = "jxl-encode")]
-            StandardFormat::Jxl => true,
-            #[cfg(feature = "tiff-encode")]
-            StandardFormat::Tiff => true,
-            _ => false,
-        }
-    }
 }
 
 impl std::fmt::Display for StandardFormat {
@@ -311,7 +292,7 @@ mod tests {
         assert_eq!(StandardFormat::Apv.mime_type(), "video/apv");
     }
 
-    // ── supports_decode / supports_encode ───────────────────────────────
+    // ── supports_decode ───────────────────────────────
 
     #[test]
     fn supports_decode_standard_formats() {
@@ -334,36 +315,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn supports_encode_standard_formats() {
-        let all = [
-            (StandardFormat::Png, cfg!(feature = "png-encode")),
-            (StandardFormat::Jpeg, cfg!(feature = "jpeg-encode")),
-            (StandardFormat::WebP, cfg!(feature = "webp-encode")),
-            (StandardFormat::Avif, cfg!(feature = "avif-encode")),
-            (StandardFormat::Jxl, cfg!(feature = "jxl-encode")),
-            (StandardFormat::Tiff, cfg!(feature = "tiff-encode")),
-            // Formats without encoding support
-            (StandardFormat::Gif, false),
-            (StandardFormat::Heic, false),
-            (StandardFormat::Svg, false),
-            (StandardFormat::Ppm, false),
-            (StandardFormat::Apv, false),
-        ];
-        for (format, expected) in all {
-            assert_eq!(format.supports_encode(), expected, "{format}");
-        }
-    }
-
     #[cfg(feature = "avif-decode")]
     #[test]
     fn avif_supports_decode_with_feature() {
         assert!(StandardFormat::Avif.supports_decode());
-    }
-
-    #[cfg(feature = "avif-encode")]
-    #[test]
-    fn avif_supports_encode_with_feature() {
-        assert!(StandardFormat::Avif.supports_encode());
     }
 }

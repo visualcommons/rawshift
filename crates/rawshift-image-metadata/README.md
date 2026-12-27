@@ -7,7 +7,7 @@ They convert between the metadata model of
 [`rawshift-core`](../rawshift-core/README.md) and the
 [gamut](https://github.com/visualcommons/gamut) metadata crates:
 
-- `icc`: the sRGB profile that encoders embed.
+- `icc`: ICC profile bytes, and an sRGB profile to convert to.
 - `exif`: building and parsing EXIF.
 - `xmp`: checking that an XMP packet is well formed.
 - `bridge`: conversion to and from the unified model of `gamut-metadata`.

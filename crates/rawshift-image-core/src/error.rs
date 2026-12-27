@@ -7,7 +7,6 @@
 //! - [`ParseError`] — TIFF/binary parse issues
 //! - [`FormatError`] — Format-specific decode failures
 //! - [`ProcessingError`] — Demosaic, color, tonemap
-//! - [`EncodeError`] — Output encoding
 //! - [`RawError::Unsupported`] / [`RawError::HwDecoderUnavailable`] — the input
 //!   may be well formed, but this build or machine cannot decode it (see
 //!   [`RawError::is_unsupported`])
@@ -17,7 +16,7 @@
 use std::io;
 use thiserror::Error;
 
-use crate::{BitDepth, FormatId};
+use crate::FormatId;
 
 /// Main error type for the rawshift library.
 #[derive(Debug, Error)]
@@ -37,10 +36,6 @@ pub enum RawError {
     /// Processing pipeline error.
     #[error(transparent)]
     Processing(#[from] ProcessingError),
-
-    /// Output encoding error.
-    #[error(transparent)]
-    Encode(#[from] EncodeError),
 
     /// The input uses a feature, compression, or format that no compiled
     /// decoder handles. This says nothing against the input itself.
@@ -278,32 +273,6 @@ pub enum ProcessingError {
     Color(String),
 }
 
-/// Output encoding errors.
-///
-/// `#[non_exhaustive]`: new encoder backends may introduce new error variants
-/// without that being a breaking change.
-#[derive(Debug, Error)]
-#[non_exhaustive]
-pub enum EncodeError {
-    /// Generic encoding/export error.
-    #[error("Encoding error ({format}): {message}")]
-    Encoding {
-        /// Format name (e.g., "JPEG", "PNG")
-        format: &'static str,
-        /// Error description
-        message: String,
-    },
-
-    /// The selected encoder does not support the requested output bit depth.
-    #[error("{format} encoder does not support {requested:?} output")]
-    UnsupportedBitDepth {
-        /// Format name (e.g., "JPEG", "AVIF")
-        format: &'static str,
-        /// The bit depth that was requested but is not supported.
-        requested: BitDepth,
-    },
-}
-
 /// Result type alias using RawError.
 pub type RawResult<T> = Result<T, RawError>;
 
@@ -396,18 +365,5 @@ mod tests {
         let fmt_err = FormatError::Cr2("test error".to_string());
         let raw_err: RawError = fmt_err.into();
         assert!(matches!(raw_err, RawError::Format(FormatError::Cr2(_))));
-    }
-
-    #[test]
-    fn test_encode_error_conversion() {
-        let enc_err = EncodeError::Encoding {
-            format: "PNG",
-            message: "test".to_string(),
-        };
-        let raw_err: RawError = enc_err.into();
-        assert!(matches!(
-            raw_err,
-            RawError::Encode(EncodeError::Encoding { .. })
-        ));
     }
 }

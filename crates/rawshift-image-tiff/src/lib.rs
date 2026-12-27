@@ -1,12 +1,11 @@
 //! TIFF format support.
 //!
-//! [gamut-tiff](https://docs.rs/gamut-tiff) reads and writes the files; this
+//! [gamut-tiff](https://docs.rs/gamut-tiff) reads the files; this
 //! crate maps them onto rawshift's RGB image and metadata types.
 #![forbid(unsafe_code)]
 
 use gamut_core::DecodeLimits;
-use rawshift_image_core::{BitDepth, MetadataEmbedOptions};
-#[cfg(any(feature = "decode", feature = "encode"))]
+#[cfg(feature = "decode")]
 use rawshift_image_core::{ImageMetadata, RawError, RawResult, RgbImage};
 
 /// Decode configuration for the TIFF decoder.
@@ -22,46 +21,6 @@ pub struct TiffDecodeConfig {
     ///
     /// The byte budget counts samples as the file stores them.
     pub limits: DecodeLimits,
-}
-
-/// How the TIFF encoder compresses image data. Every choice is lossless.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum TiffCompression {
-    /// No compression: fastest, largest, and read by every TIFF reader.
-    None,
-    /// Byte-oriented run lengths. Rarely shrinks photographs.
-    PackBits,
-    /// LZW over horizontally differenced samples.
-    Lzw,
-    /// Adobe Deflate over horizontally differenced samples.
-    #[default]
-    Deflate,
-}
-
-/// Encode options for the TIFF encoder.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TiffEncodeOptions {
-    /// How the image data is compressed.
-    pub compression: TiffCompression,
-    /// Bits per sample: `BitDepth::Eight` or `BitDepth::Sixteen`.
-    pub bit_depth: BitDepth,
-    /// Which metadata blocks are written.
-    pub metadata: MetadataEmbedOptions,
-    /// Bytes to reserve for a C2PA manifest store, at least 8. Default: `None`.
-    /// [`encode_with_c2pa_slot`] reports where they are.
-    pub c2pa_reserve: Option<usize>,
-}
-
-impl Default for TiffEncodeOptions {
-    fn default() -> Self {
-        Self {
-            compression: TiffCompression::default(),
-            bit_depth: BitDepth::Sixteen,
-            metadata: MetadataEmbedOptions::default(),
-            c2pa_reserve: None,
-        }
-    }
 }
 
 /// TIFF format marker.
@@ -177,7 +136,7 @@ fn decode_error(source: gamut_core::Error) -> RawError {
 /// Returns what can be read: a file whose directories are malformed yields
 /// default (empty) metadata, and one with an unreadable EXIF or GPS pointer
 /// yields no ICC, XMP, IPTC, or C2PA.
-#[cfg(any(feature = "decode", feature = "encode"))]
+#[cfg(feature = "decode")]
 pub fn read_metadata(data: &[u8]) -> ImageMetadata {
     use rawshift_image_metadata::exif::ExifParser;
 
@@ -194,119 +153,6 @@ pub fn read_metadata(data: &[u8]) -> ImageMetadata {
         Err(e) => tracing::warn!("Skipping TIFF metadata blocks: {e}"),
     }
     metadata
-}
-
-#[cfg(feature = "encode")]
-impl rawshift_image_core::ImageEncoder for Tiff {
-    type Options = TiffEncodeOptions;
-    type Input = RgbImage;
-    fn encode_to_writer<W: std::io::Write>(
-        input: &Self::Input,
-        metadata: &ImageMetadata,
-        options: &Self::Options,
-        mut writer: W,
-    ) -> RawResult<()> {
-        let (data, _) = encode_with_c2pa_slot(input, metadata, options)?;
-        writer.write_all(&data)?;
-        Ok(())
-    }
-}
-
-/// Encodes `image` as one RGB page, and reports where the space
-/// [`TiffEncodeOptions::c2pa_reserve`] asked for is.
-///
-/// The slot is `None` when nothing was reserved.
-///
-/// # Errors
-///
-/// [`EncodeError::UnsupportedBitDepth`](rawshift_image_core::EncodeError::UnsupportedBitDepth)
-/// for a depth other than 8 or 16 bits, and
-/// [`EncodeError::Encoding`](rawshift_image_core::EncodeError::Encoding) when
-/// gamut-tiff refuses the image or the reservation.
-#[cfg(feature = "encode")]
-pub fn encode_with_c2pa_slot(
-    image: &RgbImage,
-    metadata: &ImageMetadata,
-    options: &TiffEncodeOptions,
-) -> RawResult<(Vec<u8>, Option<rawshift_image_core::C2paSlot>)> {
-    use gamut_core::{Dimensions, ImageRef, Rgb8, Rgb16};
-    use gamut_tiff::{Compression, Predictor, TiffEncoder, TiffMetadata};
-    use rawshift_image_core::EncodeError;
-    use rawshift_image_metadata::{exif::ExifBuilder, icc::IccProfile, xmp};
-
-    let error = |error: gamut_core::Error| {
-        RawError::Encode(EncodeError::Encoding {
-            format: "TIFF",
-            message: error.to_string(),
-        })
-    };
-
-    // Differencing neighbouring samples is what makes the two dictionary coders
-    // shrink photographs.
-    let (compression, predictor) = match options.compression {
-        TiffCompression::None => (Compression::None, Predictor::None),
-        TiffCompression::PackBits => (Compression::PackBits, Predictor::None),
-        TiffCompression::Lzw => (Compression::Lzw, Predictor::HorizontalDifferencing),
-        TiffCompression::Deflate => (Compression::Deflate, Predictor::HorizontalDifferencing),
-    };
-
-    let mut blocks = TiffMetadata::new();
-    if options.metadata.embed_exif {
-        blocks = blocks.with_exif(ExifBuilder::new(metadata).build());
-    }
-    if options.metadata.embed_icc {
-        let srgb = IccProfile::srgb();
-        let color =
-            rawshift_image_core::declare_color(image.color(), metadata.icc_profile.as_deref());
-        match color.to_icc_profile(srgb.as_bytes()) {
-            Some(icc) => blocks = blocks.with_icc(icc.into_owned()),
-            None => tracing::warn!(
-                "No ICC profile expresses CICP {:?}; the TIFF declares no colour space",
-                image.color().code_points()
-            ),
-        }
-    }
-    if options.metadata.embed_xmp
-        && let Some(packet) = &metadata.xmp
-    {
-        match xmp::validate(packet) {
-            Ok(()) => blocks = blocks.with_xmp(packet.clone()),
-            Err(e) => tracing::warn!("Failed to embed XMP in TIFF: {e}"),
-        }
-    }
-
-    let mut encoder = TiffEncoder::new()
-        .with_compression(compression)
-        .with_predictor(predictor)
-        .with_tiff_metadata(blocks);
-    if let Some(len) = options.c2pa_reserve {
-        encoder = encoder.with_c2pa_reserved(len);
-    }
-    let dimensions = Dimensions::new(image.width(), image.height()).map_err(error)?;
-    let mut data = Vec::new();
-    let report = match options.bit_depth {
-        BitDepth::Eight => {
-            let samples: Vec<u8> = image.data().iter().map(|&v| (v >> 8) as u8).collect();
-            let page = ImageRef::<Rgb8>::new(&samples, dimensions).map_err(error)?;
-            encoder.encode_with_report(page, &mut data)
-        }
-        BitDepth::Sixteen => {
-            let page = ImageRef::<Rgb16>::new(image.data(), dimensions).map_err(error)?;
-            encoder.encode_with_report(page, &mut data)
-        }
-        requested => {
-            return Err(RawError::Encode(EncodeError::UnsupportedBitDepth {
-                format: "TIFF",
-                requested,
-            }));
-        }
-    }
-    .map_err(error)?;
-    let slot = report.c2pa.map(|ranges| rawshift_image_core::C2paSlot {
-        store: ranges.store(),
-        hash_exclusions: vec![ranges.count_field(), ranges.store()],
-    });
-    Ok((data, slot))
 }
 
 #[cfg(all(test, feature = "decode"))]
@@ -410,18 +256,19 @@ mod tests {
 
     #[test]
     fn an_unreadable_exif_or_gps_pointer_drops_the_other_blocks() {
+        use gamut_exif::{ByteOrder, Exif, ExifTag, Value};
         use gamut_tiff::TiffMetadata;
         use rawshift_image_core::metadata::URational;
-        use rawshift_image_metadata::exif::ExifBuilder;
 
-        let mut written = ImageMetadata::default();
-        written.camera.make = "SONY".into();
-        written.exif.iso = Some(800);
-        written.gps.latitude = Some([40, 44, 0].map(|v| URational::new(v, 1)));
-        written.gps.latitude_ref = Some('N');
+        let mut exif = Exif::new(ByteOrder::LittleEndian);
+        exif.set_tag(ExifTag::Make, Value::Ascii("SONY".into()));
+        exif.set_tag(ExifTag::PhotographicSensitivity, Value::Short(vec![800]));
+        let latitude = vec![(40, 1), (44, 1), (0, 1)];
+        exif.set_tag(ExifTag::GpsLatitude, Value::Rational(latitude));
+        exif.set_tag(ExifTag::GpsLatitudeRef, Value::Ascii("N".into()));
         let (icc, xmp, iptc) = (vec![7; 132], b"<x/>".to_vec(), vec![0x1C, 2, 5, 0, 1, b'A']);
         let blocks = TiffMetadata::new()
-            .with_exif(ExifBuilder::new(&written).build())
+            .with_exif(exif)
             .with_icc(icc.clone())
             .with_xmp(xmp.clone())
             .with_iptc(iptc.clone());
@@ -430,7 +277,10 @@ mod tests {
         let read = read_metadata(&data);
         assert_eq!(read.camera.make, "SONY");
         assert_eq!(read.exif.iso, Some(800));
-        assert_eq!(read.gps.latitude, written.gps.latitude);
+        assert_eq!(
+            read.gps.latitude,
+            Some([40, 44, 0].map(|v| URational::new(v, 1)))
+        );
         assert_eq!(read.icc_profile, Some(icc));
         assert_eq!(read.xmp, Some(xmp));
         assert_eq!(read.iptc_raw, Some(iptc));
@@ -510,74 +360,5 @@ mod tests {
         jpeg[at..at + 12].copy_from_slice(&entry(6));
         let err = Tiff::decode(&jpeg, &TiffDecodeConfig::default()).unwrap_err();
         assert!(err.is_unsupported(), "{err}");
-    }
-}
-
-#[cfg(all(test, feature = "decode", feature = "encode"))]
-mod encode_tests {
-    use super::*;
-    use rawshift_image_core::{EncodeError, ImageDecoder, ImageEncoder};
-
-    fn gradient() -> RgbImage {
-        let samples = (0..64 * 32 * 3).map(|v: u32| (v * 11) as u16).collect();
-        RgbImage::new(64, 32, samples).unwrap()
-    }
-
-    #[test]
-    fn every_compression_round_trips_at_both_depths() {
-        let image = gradient();
-        for compression in [
-            TiffCompression::None,
-            TiffCompression::PackBits,
-            TiffCompression::Lzw,
-            TiffCompression::Deflate,
-        ] {
-            for bit_depth in [BitDepth::Eight, BitDepth::Sixteen] {
-                let options = TiffEncodeOptions {
-                    compression,
-                    bit_depth,
-                    ..TiffEncodeOptions::default()
-                };
-                let data =
-                    Tiff::encode_to_vec(&image, &ImageMetadata::default(), &options).unwrap();
-                let info = gamut_tiff::TiffDecoder::new().info(&data).unwrap();
-                assert_eq!(info.bits_per_sample, u32::from(bit_depth.bits()));
-
-                let decoded = Tiff::decode(&data, &TiffDecodeConfig::default()).unwrap();
-                let expected: Vec<u16> = match bit_depth {
-                    BitDepth::Eight => image.data().iter().map(|&v| (v >> 8) * 257).collect(),
-                    _ => image.data().to_vec(),
-                };
-                assert_eq!(decoded.data(), expected, "{compression:?} {bit_depth:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn the_default_is_deflate_with_a_predictor() {
-        let data = Tiff::encode_to_vec(
-            &gradient(),
-            &ImageMetadata::default(),
-            &TiffEncodeOptions::default(),
-        )
-        .unwrap();
-        let info = gamut_tiff::TiffDecoder::new().info(&data).unwrap();
-        assert_eq!(info.compression, gamut_tiff::Compression::Deflate);
-        assert_eq!(
-            info.predictor,
-            gamut_tiff::Predictor::HorizontalDifferencing
-        );
-    }
-
-    #[test]
-    fn depths_tiff_does_not_store_are_refused() {
-        let options = TiffEncodeOptions {
-            bit_depth: BitDepth::Ten,
-            ..TiffEncodeOptions::default()
-        };
-        assert!(matches!(
-            Tiff::encode_to_vec(&gradient(), &ImageMetadata::default(), &options),
-            Err(RawError::Encode(EncodeError::UnsupportedBitDepth { .. }))
-        ));
     }
 }

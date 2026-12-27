@@ -14,12 +14,14 @@ Image processing is messy and no single library could do it all (e.g., accurate 
 
 ## Scope and Priorities
 
-rawshift is both a wrapper for image and video encoding/decoding needs, as well as implementations for various (often proprietary) RAW formats validated against specific camera bodies.
+rawshift is both a wrapper for image and video decoding needs, as well as implementations for various (often proprietary) RAW formats validated against specific camera bodies.
 
 The key priorities in order are:
-- **Porting and stabilizing capabilities into Rust:** Most codecs, AV1 still images included, are now pure Rust through [gamut](https://github.com/visualcommons/gamut). JPEG XL encoding still wraps the reference C++ library, and HEVC (HEIC) pixels are decoded only by platform hardware decoders. It is unreasonable to port everything in the short term and it is equally important to actively avoid implementations that are vibe-coded or that have dubious code licensing. The goal is to eventually support portable Rust equivalents that have the same features and performance characteristics of the benchmark implementations.
-- **Output Quality:** Porting to Rust expands our test coverage and allows us to contribute to dependent libraries for feature parity. We validate these improvements by testing decoding against our camera database and encoding against our user base.
-- **Performance:** Given mature and feature-complete libraries, we optimize the cost of common operations for various tasks end-to-end (e.g. format transcoding, metadata modification)
+- **Porting and stabilizing capabilities into Rust:** Most codecs, AV1 still images included, are now pure Rust through [gamut](https://github.com/visualcommons/gamut). HEVC (HEIC) pixels are decoded only by platform hardware decoders. It is unreasonable to port everything in the short term and it is equally important to actively avoid implementations that are vibe-coded or that have dubious code licensing. The goal is to eventually support portable Rust equivalents that have the same features and performance characteristics of the benchmark implementations.
+- **Output Quality:** Porting to Rust expands our test coverage and allows us to contribute to dependent libraries for feature parity. We validate these improvements by testing decoding against our camera database.
+- **Performance:** Given mature and feature-complete libraries, we optimize the cost of common operations for various tasks end-to-end (e.g. thumbnailing, RAW development, metadata reading)
+
+rawshift does not encode. Hand the decoded samples to an encoder of your choice, such as one of the gamut crates.
 
 <!-- TODO: Add in-repo benchmark comparing our current outputs to other libraries -->
 
@@ -31,18 +33,16 @@ The key priorities in order are:
 
 ### Seeing it work
 
-`crates/rawshift-image/examples/` holds small CLI examples (decode, encode,
-develop a RAW, dump metadata, inspect an AVIF/HEIC container).
+`crates/rawshift-image/examples/` holds small CLI examples (develop a RAW, dump
+metadata, inspect an AVIF/HEIC container).
 
 For an end-to-end view there is a GUI, [`examples/gallery`](examples/gallery):
-pick images and each is decoded, re-encoded through every selected output
-format with adjustable settings, written to the temp directory, decoded
-back, and shown side by side against the source with PSNR / max-delta /
-bit-exact verdicts. It also reports which hardware decode backend is active.
+pick images and each is decoded, or developed if it is a RAW, and shown with how its
+colour was handled. It also reports which hardware decode backend is active.
 
 ```sh
 mise run gallery                          # the window
-mise run gallery:headless path/to/*.jpg   # the same matrix, no window
+mise run gallery:headless path/to/*.jpg   # the same, printed
 ```
 
 It is a standalone package outside the workspace and is never published. Its
@@ -55,8 +55,7 @@ current focus; video support covers less so far (see [Video](#video)).
 
 > Features and performance are constantly improving. Most functionality is
 > implemented from scratch to meet project goals, so expect progressive
-> format-support improvements over time. We aim to be liberal in what we accept
-> (decode) and strict in what we give (encode).
+> format-support improvements over time. We aim to be liberal in what we accept.
 
 ### Images
 
@@ -69,9 +68,8 @@ HEIC, GIF, TIFF, SVG, PPM) plus a growing set of RAW formats, prioritised as:
 - Canon CR3
 - Canon CR2
 
-The full per-format decode/encode support table — backend libraries, encode
-availability, and maturity status, plus notes on encoding and default
-implementations — lives in the
+The full per-format support table, with backend libraries and maturity status, is in
+the
 [`rawshift-image` README](./crates/rawshift-image/README.md#format-support).
 
 HDR images (PQ and HLG) keep their samples when decoded. Converting one to sRGB for
@@ -83,7 +81,7 @@ an SDR screen is an explicit call; see
 With the `video` feature, rawshift reads the tracks, timeline, and metadata of
 MP4, M4V, QuickTime, Matroska, WebM, AVI, and MXF files on every target, and decodes
 HEVC keyframes where a VAAPI decoder is available. H.264, ProRes, and frames between
-keyframes do not decode yet, and there is no encoder. The full support table is in
+keyframes do not decode yet. The full support table is in
 the [`rawshift-video` README](./crates/rawshift-video/README.md#support).
 
 ## Crates
@@ -93,7 +91,7 @@ rawshift is a Cargo workspace:
 | Crate            | Purpose                                                                                                          |
 | ---------------- | ---------------------------------------------------------------------------------------------------------------- |
 | [`rawshift`](./crates/rawshift)                       | Facade. Re-exports `rawshift-image` and `rawshift-video` behind the coarse `image` and `video` features. Most consumers depend on this. |
-| [`rawshift-image`](./crates/rawshift-image/README.md) | Still-image decoding, RAW processing, and encoding. Carries the full per-format feature system.                  |
+| [`rawshift-image`](./crates/rawshift-image/README.md) | Still-image decoding and RAW processing. Carries the full per-format feature system.                  |
 | `rawshift-image-*` format crates                     | Independently usable format leaves (`jpeg`, `png`, `dng`, `arw`, and others) behind shared `rawshift-image-core` contracts. |
 | `rawshift-image-{metadata,ifd,ljpeg}`                 | Focused support crates shared by format leaves; applications normally use them transitively.                    |
 | [`rawshift-video`](./crates/rawshift-video/README.md) | Video containers, tracks, timelines, metadata, and hardware frame decode (see [Video](#video)).                  |
@@ -127,11 +125,11 @@ The image and video libraries each carry their own feature systems — restating
 them here would duplicate state that drifts. See each crate's README:
 
 - [`rawshift-image` feature flags](./crates/rawshift-image/README.md#feature-flags)
-  — a tiered per-format system (bundles → formats → directions →
+  — a tiered per-format system (bundles → formats → decode →
   infrastructure; gamut is the backend, plus three retained implementation
   aliases for the permanent exceptions).
 - [`rawshift-video` feature flags](./crates/rawshift-video/README.md#feature-flags)
-  — mirrors the image tiers: bundles, containers, codecs, directions, and
+  — mirrors the image tiers: bundles, containers, codecs, decode, and
   hardware backends.
 
 ## Official supported device list
@@ -174,7 +172,7 @@ The workspace dependency table is the single point where upstream behaviour ente
    fixture-driven tests. Do not use workspace-wide `--all-features`: it
    deliberately enables mutually exclusive platform hardware backends.
 4. **Full benchmark run.** Run the criterion benches (`decode`, `demosaic`, `pipeline`) before and after the update on one idle machine, as [docs/BENCHMARKS.md](docs/BENCHMARKS.md) describes. Unexplained regressions block the update.
-5. **CHANGELOG note.** Any behavioural change — decoder output bytes, error variants, metadata round-trip fidelity — gets a `CHANGELOG.md` entry. A pure no-op update is recorded as such.
+5. **CHANGELOG note.** Any behavioural change — decoder output bytes, error variants, metadata fidelity — gets a `CHANGELOG.md` entry. A pure no-op update is recorded as such.
 
 Crates are added to `[workspace.dependencies]` **lazily**, as each migration issue starts consuming one, so the dependency list stays an accurate record of what rawshift actually uses.
 

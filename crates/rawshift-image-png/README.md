@@ -1,6 +1,6 @@
 # rawshift-image-png
 
-PNG decoding and encoding for
+PNG decoding for
 [rawshift](https://github.com/visualcommons/rawshift), through
 [`gamut-png`](https://github.com/visualcommons/gamut).
 
@@ -14,7 +14,6 @@ instead of this crate.
 ## Feature Flags
 
 - `decode` (default): the decoder.
-- `encode`: the encoder.
 - `serde`: `Serialize` and `Deserialize` for the option types.
 
 ## License

@@ -1,6 +1,6 @@
 # rawshift-image-dng
 
-Adobe DNG decoding and encoding for
+Adobe DNG decoding for
 [rawshift](https://github.com/visualcommons/rawshift), through
 [`gamut-dng`](https://github.com/visualcommons/gamut).
 
@@ -9,7 +9,6 @@ Adobe DNG decoding and encoding for
 - `DngContainer` lists every image a file declares without decoding it, and holds
   the decode of all of them to one budget.
 - `opcodes` reads DNG opcode lists and applies gain maps.
-- `export_dng` writes a DNG.
 
 Most applications should use [`rawshift`](https://crates.io/crates/rawshift)
 instead of this crate.
@@ -17,7 +16,6 @@ instead of this crate.
 ## Feature Flags
 
 - `decode` (default): the decoder.
-- `encode`: the encoder.
 - `serde`: `Serialize` and `Deserialize` for the option types.
 
 ## License

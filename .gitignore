@@ -24,3 +24,6 @@ test_fixtures
 .sidecar-start.sh
 .sidecar-base
 .td-root
+
+# Small committed test inputs.
+!/crates/rawshift-image/tests/data/jxl/*.jxl

@@ -42,8 +42,8 @@ Modules: `image` (geometry and sensor types), `color`, `codec`, `metadata`.
 | `pixel.rs` (`Sample`/`FromF32`/`Rgb<S>`/`Rgba<S>`) | deleted → re-export gamut-core `Sample`/`Pixel` markers; f32 stays transform-internal scratch |
 | `ColorSpace` | deleted → new `ColorDescription` (CICP primaries+transfer pair; consts `SRGB`, `LINEAR_SRGB` (pipeline working space), `DISPLAY_P3`, `REC2020`, `UNSPECIFIED`; ICC-authoritative spaces such as Adobe RGB map to `UNSPECIFIED` with the preserved ICC profile as the authority); manual serde via CICP code points, because gamut's own derives write variant names |
 | `BitDepth` | deleted → re-export `gamut_color::BitDepth` |
-| `CodecId`/`CodecInfo`/`CodecDirection`, `MetadataEmbedOptions` | kept (no gamut equivalent; video-shared / policy layer) |
-| `ImageMetadata` + typed structs + `extra` table, `MetadataValue/Key/Namespace/Entry`, `URational`/`SRational` | kept — camera color science is rawshift's domain; gamut-metadata is the carrier; bridge `to_gamut`/`from_gamut` in rawshift-image |
+| `CodecId`/`CodecInfo` | kept (no gamut equivalent; video-shared) |
+| `ImageMetadata` + typed structs + `extra` table, `MetadataValue/Key/Namespace/Entry`, `URational`/`SRational` | kept — camera color science is rawshift's domain; gamut-metadata is the carrier; bridge `from_gamut` in rawshift-image-metadata |
 | `MetadataExtractor` | kept, renamed `ExtractMetadata` (collision with gamut trait) |
 | `IccProfile` | deleted → gamut-icc profile type (full ICC.1:2022) |
 
@@ -75,14 +75,14 @@ pub struct RgbImage { buf: ImageBuf<Rgb16>, color: ColorDescription,
 - Colour conversion: `convert_to_srgb` takes SDR spaces and refuses PQ and HLG.
   `convert_hdr_to_srgb(image, &HdrToSrgbOptions { peak_nits, target_nits })` tone maps
   those two through gamut-tonemap. Decoding never tone maps.
-- Encode: `encode_rgb_image{,_to_vec,_to_writer}(image, metadata, …, options)`.
+- Encode: none. rawshift decodes; callers bring their own encoder.
 - RAW: `RawFile<R>::{open, open_as, format, metadata, thumbnail, decode_raw,
-  process, export, is_linear_raw_dng}`; `ProcessingOptions` unchanged.
+  process, is_linear_raw_dng}`; `ProcessingOptions` unchanged.
 - Working format: u16 interleaved end-to-end; f32 transform-internal only.
 - Errors: `RawError` gains `Gamut { context, source: gamut_core::Error }`,
   `HwDecoderUnavailable { codec, reason }`, `LimitExceeded { context, reason }`,
   and `FormatMismatch { expected, found }`; backend-specific variants deleted.
-- Registry: `available_decoders/encoders()` report the compiled backends with
+- Registry: `available_decoders()` reports the compiled backends with
   hand-maintained pinned versions. The HEIC entry reports the
   container/pipeline decoder (always compiled with the feature); whether the
   codestream can be decoded on this machine is runtime-conditional — probe
@@ -104,44 +104,27 @@ rawshift-owned mirrors of committed gamut knobs; see the tables below.
 | `Avif`, `Heic`, `Tiff` | `limits: DecodeLimits` (gamut defaults: 32768 pixels per side, 2^28 pixels, no byte budget) |
 | `Jpeg`, `WebP`, `Jxl`, `Gif`, `Ppm` | — (empty config types reserved for future knobs. JPEG, WebP, and JXL decode under gamut's default limits; rawshift does not expose their `with_limits` yet) |
 
-### EncodeOptions
-
-| Variant | Fields (defaults) |
-| --- | --- |
-| `Png` | `common`, `compression` (Default), `filter` (MinSumAbs), `auto_reduce` (false) |
-| `Jpeg` | `common`, `quality: u8` (90), `subsampling` (4:2:0), `progressive` (false), `restart_interval: u16` (0), `density` (1:1 aspect ratio) |
-| `WebP` | `common`, `mode` (Lossy), `quality: u8` (75, lossy only), `effort: u8` (4 lossy, 0 lossless) |
-| `Avif` | `common`, `lossless: bool` (true), `quality: u8` (80, lossy only); `common.bit_depth` of `Ten` or `Twelve` codes that depth, `Eight` and `Sixteen` code 8 bits |
-| `Jxl` | `common`, `lossless: bool` (true), `distance: f32` (1.0), `effort: u8` (7), `use_container` (false), `coded_bit_depth` (None) |
-| `Tiff` | `common`, `compression` (Deflate; or `Lzw`, `PackBits`, `None`) |
-| `Dng` | `software`, `embed_exif`, `embed_gps`, `c2pa_reserve` (own config shape; LinearRaw 16-bit uncompressed). `software` and `embed_gps` have no effect yet |
-
-`CommonEncodeOptions { metadata: MetadataEmbedOptions (all true), bit_depth:
-BitDepth (Sixteen where supported), c2pa_reserve: Option<usize> (None) }`.
-
 ## Format capability matrix
 
-| Format | Decode | Encode | Backend |
-| --- | --- | --- | --- |
-| JPEG | ✅ | ✅ | gamut-jpeg |
-| PNG | ✅ | ✅ | gamut-png |
-| WebP | ✅ | ✅ | gamut-webp (pure Rust VP8/VP8L) |
-| JXL | ✅ (pure Rust) | ✅ (libjxl via gamut-jxl-sys) | gamut-jxl |
-| TIFF | ✅ (1/8/16-bit, 4-bit grey, JPEG) | ✅ (8/16-bit RGB) | gamut-tiff |
-| AVIF | ✅ software, hardware first under `hw` | ✅ (8/10/12-bit RGB, lossless or lossy) | gamut-avif, plus rawshift-hwdec AV1 under `hw` |
-| HEIC | ✅ hardware | — | gamut-heic container + rawshift-hwdec HEVC |
-| DNG | ✅ | ✅ | gamut-dng |
-| GIF / SVG / PPM | ✅ | — | `gif` / `resvg` / `zune-ppm` (permanent exceptions) |
-| APV | detect-only | — | magic bytes |
-| ARW / CR2 / NEF / RAF | ✅ (in-repo; the storage variants in [SUPPORT.md](./SUPPORT.md#camera-raw)) | — | gamut-ifd engine + rawshift tag catalogue |
-| CR3 / CRW | metadata only | — | gamut-isobmff + gamut-ifd (CR3); in-repo CIFF reader (CRW) |
+| Format | Decode | Backend |
+| --- | --- | --- |
+| JPEG | ✅ | gamut-jpeg |
+| PNG | ✅ | gamut-png |
+| WebP | ✅ | gamut-webp (pure Rust VP8/VP8L) |
+| JXL | ✅ (pure Rust) | gamut-jxl |
+| TIFF | ✅ (1/8/16-bit, 4-bit grey, JPEG) | gamut-tiff |
+| AVIF | ✅ software, hardware first under `hw` | gamut-avif, plus rawshift-hwdec AV1 under `hw` |
+| HEIC | ✅ hardware | gamut-heic container + rawshift-hwdec HEVC |
+| DNG | ✅ | gamut-dng |
+| GIF / SVG / PPM | ✅ | `gif` / `resvg` / `zune-ppm` (permanent exceptions) |
+| APV | detect-only | magic bytes |
+| ARW / CR2 / NEF / RAF | ✅ (in-repo; the storage variants in [SUPPORT.md](./SUPPORT.md#camera-raw)) | gamut-ifd engine + rawshift tag catalogue |
+| CR3 / CRW | metadata only | gamut-isobmff + gamut-ifd (CR3); in-repo CIFF reader (CRW) |
 
 ## Feature flags & compile boundaries
 
-Defaults: `jpeg, png, webp, jxl-decode, gif, tiff, ppm` — `jxl-encode` is
-excluded from defaults because it wraps the reference libjxl (cmake + C++
-toolchain via gamut-jxl-sys); it is part of `jxl` and `full`. Formats compose
-`<format>-decode`/`<format>-encode`. Bundles: `raw-stabilizing` (arw,
+Defaults: `jpeg, png, webp, jxl, gif, tiff, ppm`. `<format>` selects
+`<format>-decode`. Bundles: `raw-stabilizing` (arw,
 cr2, dng, nef, raf), `raw-incomplete` (cr3, crw), `experimental`, `serde`, and
 `full` = all formats + serde + experimental + `hw`.
 

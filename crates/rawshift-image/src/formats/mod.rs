@@ -1,11 +1,9 @@
-//! Image format support: RAW decoders, standard-format decode, and encoding.
+//! Image format support: RAW decoders and standard-format decode.
 //!
 //! RAW formats (ARW, CR2, CR3, CRW, DNG, NEF, RAF) are opened through
 //! [`RawFile::open`], the common entry point with automatic format detection.
-//! Standard formats decode via [`decode_standard_image`] and encode via
-//! [`encode_rgb_image`] and friends; see [`export`] for the format-keyed
-//! [`export::EncodeOptions`] and [`registry`] for the compiled
-//! backend inventory.
+//! Standard formats decode via [`decode_standard_image`]. [`registry`] lists the
+//! compiled backends.
 
 #[cfg(feature = "arw-decode")]
 pub(crate) mod arw {
@@ -31,12 +29,6 @@ pub(crate) mod crw {
 pub(crate) mod dng {
     pub use rawshift_image_dng::*;
 }
-#[cfg(feature = "dng-encode")]
-pub(crate) mod dng_export {
-    pub use rawshift_image_dng::*;
-}
-mod encode;
-pub mod export;
 #[cfg(feature = "heic-decode")]
 pub(crate) mod heic {
     pub use rawshift_image_heic::*;
@@ -60,17 +52,11 @@ pub(crate) mod standard;
 pub use avif::{AvifAuxImage, AvifAuxKind, AvifFile, avif_hw_decode_available};
 #[cfg(feature = "dng-decode")]
 pub use dng::{DngChunks, DngContainer, DngFile, DngImageLayout};
-#[cfg(feature = "dng-encode")]
-pub use dng_export::{DngEncodeConfig, export_dng};
-pub use encode::{
-    EncodedImage, encode_rgb_image, encode_rgb_image_to_vec, encode_rgb_image_to_writer,
-    encode_rgb_image_with_report,
-};
 /// The budget every limit-taking decoder accepts, shared with gamut.
 pub use gamut_core::DecodeLimits;
 #[cfg(feature = "heic-decode")]
 pub use heic::{HeicAuxImage, HeicAuxKind, HeicFile, heic_hw_decode_available};
-pub use registry::{available_decoders, available_encoders};
+pub use registry::available_decoders;
 pub use standard::{
     AvifDecodeConfig, DecodeOptions, GifDecodeConfig, HeicDecodeConfig, ImageProbe,
     JpegDecodeConfig, JxlDecodeConfig, PngDecodeConfig, ResvgDecodeConfig, StandardFormat,
@@ -90,10 +76,8 @@ use {
         apply_color_matrix, apply_tone_reproduction, apply_white_balance, apply_white_balance_raw,
         compute_camera_to_srgb,
     },
-    export::EncodeOptions,
     rawshift_image_core::FormatId,
     std::io::{Read, Seek, SeekFrom},
-    std::path::Path,
     tracing::instrument,
 };
 
@@ -583,50 +567,6 @@ impl<R: Read + Seek> RawFile<R> {
         rgb_image.set_color(crate::core::ColorDescription::SRGB);
 
         Ok(rgb_image)
-    }
-
-    /// Export the raw file to an image format based on the encoded options.
-    ///
-    /// This runs the full processing pipeline:
-    /// 1. Decode raw data
-    /// 2. Apply black level subtraction and normalization
-    /// 3. Demosaic
-    /// 4. Apply White Balance (if specified)
-    /// 5. Apply Color Matrix (if specified)
-    /// 6. Apply Gamma Correction (if specified)
-    /// 7. Save to disk using format-specific encoder
-    #[instrument(
-        skip(self),
-        fields(
-            path = %path.as_ref().display(),
-            process = ?processing_options,
-            encode = ?encode_options
-        )
-    )]
-    pub fn export<P: AsRef<Path>>(
-        &mut self,
-        path: P,
-        processing_options: &ProcessingOptions,
-        encode_options: &EncodeOptions,
-    ) -> RawResult<()> {
-        tracing::trace!("Exporting raw file");
-
-        let rgb_image = self.process(processing_options)?;
-
-        // Build metadata for EXIF embedding.
-        // If orientation was applied to pixel data, mark the output as orientation=1 (Normal)
-        // so viewers don't apply it a second time.
-        let raw_orientation = self.metadata().image.orientation.unwrap_or(1);
-        let exif_metadata = {
-            let mut m = self.metadata();
-            if raw_orientation != 1 {
-                m.image.orientation = Some(1);
-            }
-            m
-        };
-
-        tracing::info!("Encoding image to disk: {:?}", path.as_ref());
-        encode_rgb_image(&rgb_image, &exif_metadata, path.as_ref(), encode_options)
     }
 
     /// Helper to check if the current file is a LinearRaw DNG

@@ -6,8 +6,8 @@
 //!
 //! - **`image`** (default) — re-exports [`rawshift-image`] **at the crate
 //!   root**: RAW decoding for Sony/Canon/Nikon/Fujifilm/Adobe, standard
-//!   formats (JPEG, PNG, WebP, JXL, GIF, TIFF, AVIF, HEIC, SVG), the full RAW
-//!   processing pipeline, and encoding. Everything appears at the root, e.g.
+//!   formats (JPEG, PNG, WebP, JXL, GIF, TIFF, AVIF, HEIC, SVG), and the full RAW
+//!   processing pipeline. Everything appears at the root, e.g.
 //!   [`formats`], [`core`], [`processing`], [`transforms`], [`prelude`].
 //! - **`video`** — re-exports [`rawshift-video`] under [`video`]: MP4, M4V,
 //!   QuickTime, Matroska, WebM, AVI and MXF containers, tracks, timelines and

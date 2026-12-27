@@ -6,5 +6,3 @@ pub mod bridge;
 #[cfg(feature = "exif")]
 pub mod exif;
 pub mod icc;
-#[cfg(feature = "exif")]
-pub mod xmp;

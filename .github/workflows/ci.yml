@@ -95,14 +95,7 @@ jobs:
       # `rawshift-image/full` enables `avif` and `heic` (pure-Rust gamut-avif /
       # gamut-heic — no system library; AVIF pixels decode in software, HEIC pixels
       # need rawshift-hwdec via `full`'s `hw` flag, and the AVIF/HEIC hardware
-      # tests skip gracefully on GPU-less runners) and `jxl-encode`
-      # (builds libjxl hermetically through gamut-jxl-sys — cmake + clang for
-      # its bindings). libdav1d-dev is no longer needed: the `image` crate's
-      # avif-native decoder (its consumer) left with #33.
-      - name: Install system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build clang libclang-dev
+      # tests skip gracefully on GPU-less runners).
       # Keyed on the pins alone, so an unchanged fixtures.json downloads nothing.
       - uses: actions/cache@v4
         with:
@@ -170,10 +163,8 @@ jobs:
   # x86_64-pc-windows-msvc. The four with native GitHub runners get an
   # explicit `--features full` check here (the test matrix only exercises
   # default features at the OS level). aarch64-apple-ios and
-  # aarch64-linux-android are excluded: `full` includes `jxl-encode`
-  # (cmake-built libjxl via gamut-jxl-sys) and `webp` (libwebp, C), and hosted
-  # runners have no cross C/C++ toolchain for those targets; their
-  # boundary-relevant half (the hw pins) is covered by compile-boundaries.
+  # aarch64-linux-android have no native runner; their boundary-relevant half
+  # (the hw pins) is covered by compile-boundaries.
   full-check:
     name: Check (full)
     runs-on: ${{ matrix.os }}
@@ -197,13 +188,6 @@ jobs:
           install: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      # `full` pulls `jxl-encode` (gamut-jxl-sys cmake-builds libjxl; clang for
-      # its bindings). The macOS and Windows runners ship cmake + LLVM already.
-      - name: Install system libraries (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev
       - run: mise run check:full
 
   # Packages every publishable crate and builds each one from its package, so a
@@ -225,9 +209,9 @@ jobs:
   # The demonstration GUI (examples/gallery). A standalone package outside the
   # workspace, so no other job builds it.
   #
-  # Builds and unit-tests only. The window needs a display server, but the
-  # round-trip logic it drives does not — `--headless` runs the same matrix, and
-  # the unit tests cover decode/encode/compare and the colour transform.
+  # Builds and unit-tests only. The window needs a display server, but the decode
+  # logic it drives does not: `--headless` runs the same code, and the unit tests
+  # cover loading and the colour transform.
   gallery:
     name: Gallery (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -247,17 +231,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: examples/gallery
-      # libjxl (via gamut-jxl, pulled by rawshift-image/full) builds from
-      # source, hence cmake/clang. Nothing is installed for windowing: the
-      # gallery selects iced's `x11` + `wayland` features, and the latter
-      # brings `winit/wayland-dlopen`, so libwayland is loaded at runtime
-      # rather than linked. Dropping those features sends the build into
-      # `wayland-sys`, which needs libwayland-dev via pkg-config.
-      - name: Install system libraries (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev
+      # Nothing is installed for windowing: the gallery selects iced's `x11` +
+      # `wayland` features, and the latter brings `winit/wayland-dlopen`, so
+      # libwayland is loaded at runtime rather than linked. Dropping those features
+      # sends the build into `wayland-sys`, which needs libwayland-dev via pkg-config.
       - run: mise run gallery:check
 
   # The dev toolchain floats on stable (rust-toolchain.toml); this job proves

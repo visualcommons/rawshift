@@ -418,7 +418,7 @@ mod tests {
 
     // ── JPEG roundtrip ────────────────────────────────────────────────────
 
-    #[cfg(all(feature = "jpeg-decode", feature = "jpeg-encode"))]
+    #[cfg(feature = "jpeg-decode")]
     #[test]
     fn jpeg_roundtrip_dimensions() {
         use gamut_core::{Dimensions as GDimensions, EncodeImage, ImageRef, Rgb8};
@@ -448,7 +448,7 @@ mod tests {
     // ── PNG roundtrip ─────────────────────────────────────────────────────
 
     /// Encode `pixels` as PNG through gamut-png with the given typed layout.
-    #[cfg(all(feature = "png-decode", feature = "png-encode"))]
+    #[cfg(feature = "png-decode")]
     fn encode_png_as<P>(pixels: &[P::Sample], w: u32, h: u32) -> Vec<u8>
     where
         P: gamut_core::Pixel,
@@ -463,7 +463,7 @@ mod tests {
         encoded
     }
 
-    #[cfg(all(feature = "png-decode", feature = "png-encode"))]
+    #[cfg(feature = "png-decode")]
     #[test]
     fn png_roundtrip_dimensions() {
         // Encode a 4x4 8-bit RGB image to PNG, then decode it and check
@@ -485,7 +485,7 @@ mod tests {
         assert_eq!(decoded.data()[0], u8_to_u16(pixels_u8[0]));
     }
 
-    #[cfg(all(feature = "png-decode", feature = "png-encode"))]
+    #[cfg(feature = "png-decode")]
     #[test]
     fn png_16bit_samples_pass_through_natively() {
         // 16-bit RGB sources must decode sample-exact (no 8-bit round trip).
@@ -495,7 +495,7 @@ mod tests {
         assert_eq!(decoded.data(), pixels.as_slice());
     }
 
-    #[cfg(all(feature = "png-decode", feature = "png-encode"))]
+    #[cfg(feature = "png-decode")]
     #[test]
     fn png_rgba_drops_alpha() {
         let pixels: Vec<u8> = vec![10, 20, 30, 0, 40, 50, 60, 128];
@@ -508,7 +508,7 @@ mod tests {
         assert_eq!(decoded.data(), expected.as_slice());
     }
 
-    #[cfg(all(feature = "png-decode", feature = "png-encode"))]
+    #[cfg(feature = "png-decode")]
     #[test]
     fn png_grayscale_expands_to_rgb() {
         let pixels: Vec<u8> = vec![0, 7, 255, 128];
@@ -518,7 +518,7 @@ mod tests {
         assert_eq!(decoded.data(), expected.as_slice());
     }
 
-    #[cfg(all(feature = "png-decode", feature = "png-encode"))]
+    #[cfg(feature = "png-decode")]
     #[test]
     fn png_decode_config_dimension_guard_rejects() {
         // A 1x1 RGB PNG against a 0-width cap must refuse before decoding.
@@ -552,7 +552,7 @@ mod tests {
         assert!(matches!(opts, DecodeOptions::Png(_)));
     }
 
-    #[cfg(all(feature = "png-decode", feature = "png-encode"))]
+    #[cfg(feature = "png-decode")]
     #[test]
     fn decode_standard_image_with_selects_png_backend() {
         const W: u32 = 4;
@@ -580,7 +580,7 @@ mod tests {
 
     // ── detect + decode consistency ───────────────────────────────────────
 
-    #[cfg(all(feature = "jpeg-decode", feature = "jpeg-encode"))]
+    #[cfg(feature = "jpeg-decode")]
     #[test]
     fn detect_then_decode_jpeg() {
         use gamut_core::{Dimensions as GDimensions, EncodeImage, ImageRef, Rgb8};

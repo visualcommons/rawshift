@@ -6,7 +6,7 @@
 
 [package]
 name = "rawshift-gallery"
-description = "Colour-managed decode/encode round-trip gallery — a demonstration GUI for rawshift."
+description = "Colour-managed decode gallery — a demonstration GUI for rawshift."
 version = "0.1.1"
 edition = "2024"
 # Not MSRV-bound: this crate is never published and is excluded from the MSRV
@@ -65,6 +65,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4.5", features = ["derive"] }
 
+# rawshift only decodes. These write the files that the tests load.
+[dev-dependencies]
+gamut-core = "4.0.0"
+gamut-dng = "2.0.0"
+gamut-png = "1.0.0"
+gamut-tiff = "2.0.0"
+
 # TEMPORARY: the same block as in the workspace `Cargo.toml`, which does not reach a
 # package outside the workspace, plus gamut-cmm. Change both together, and remove both
 # together. See "Upstream dependency: gamut" in the repository's README.md.
@@ -88,7 +95,6 @@ gamut-iptc      = { git = "https://github.com/visualcommons/gamut", rev = "e4702
 gamut-isobmff   = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-jpeg      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-jxl       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
-gamut-jxl-sys   = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-metadata  = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-png       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-riff      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }

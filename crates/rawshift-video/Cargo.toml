@@ -46,9 +46,8 @@ mxf = ["dep:rawshift-video-mxf"]
 h264 = ["h264-decode"]
 hevc = ["hevc-decode"]
 
-# ── Tier 3: directions ───────────────────────────────────────────────────────
-# Decode only. Encode is a finished trait seam with no implementations, so
-# there is nothing for an `-encode` feature to gate yet.
+# ── Tier 3: decode ───────────────────────────────────────────────────────────
+# Decode only: rawshift encodes nothing.
 h264-decode = ["dep:rawshift-video-hwdec", "rawshift-video-hwdec/h264"]
 hevc-decode = ["dep:rawshift-video-hwdec", "rawshift-video-hwdec/hevc"]
 

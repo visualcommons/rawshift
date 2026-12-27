@@ -3,10 +3,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
-use rawshift_image::core::RgbImage;
-use rawshift_image::core::metadata::ImageMetadata;
-use rawshift_image::formats::encode_rgb_image_to_vec;
-use rawshift_image::formats::export::{EncodeOptions, PngEncodeConfig};
+use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
 
 fn headless(input: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_rawshift-gallery"))
@@ -17,17 +14,15 @@ fn headless(input: &Path) -> Output {
 }
 
 #[test]
-fn the_exit_status_says_whether_every_round_trip_passed() {
+fn the_exit_status_says_whether_every_file_decoded() {
     let dir = std::env::temp_dir().join(format!("rawshift-gallery-exit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp directory is writable");
 
-    let image = RgbImage::new(4, 4, vec![0x8080; 4 * 4 * 3]).expect("valid buffer");
-    let png = encode_rgb_image_to_vec(
-        &image,
-        &ImageMetadata::default(),
-        &EncodeOptions::Png(PngEncodeConfig::default()),
-    )
-    .expect("a grey image encodes");
+    let size = Dimensions::new(4, 4).expect("not empty");
+    let image = ImageRef::<Rgb8>::new(&[0x80; 4 * 4 * 3], size).expect("valid buffer");
+    let png = gamut_png::PngEncoder::new()
+        .encode_to_vec(image)
+        .expect("a grey image encodes");
     std::fs::write(dir.join("good.png"), png).expect("temp directory is writable");
     std::fs::write(dir.join("broken.png"), b"not an image").expect("temp directory is writable");
 

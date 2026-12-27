@@ -11,13 +11,11 @@
 //! - **`data`** — Camera color-calibration database (`CameraCalibration`,
 //!   `get_camera_calibration`, `all_cameras`).
 //! - **`error`** — `RawError`, `ParseError`, `FormatError`, `ProcessingError`,
-//!   `EncodeError`, and `RawResult`.
+//!   and `RawResult`.
 //! - **`formats`** — `RawFile`, `RawFormat`, `DngContainer`, `DecodeLimits`,
 //!   `StandardFormat`,
 //!   `decode_standard_image`, `detect_standard_format`,
-//!   `read_standard_image_metadata`, `DngEncodeConfig`, `EncodeOptions`,
-//!   `CommonEncodeOptions`, `OutputFormat`, and the per-format decode/encode
-//!   configs.
+//!   `read_standard_image_metadata`, and the per-format decode configs.
 //! - **`processing`** — `ProcessingOptions` and demosaicing types.
 //! - **`transforms`** — `apply_black_level`, `apply_white_balance`,
 //!   `apply_white_balance_raw`, `apply_color_matrix`, `apply_tone_reproduction`,
@@ -27,12 +25,12 @@
 // core
 pub use crate::core::image::{CfaPattern, RawImage, Rect, XTransPattern};
 pub use crate::core::metadata::{
-    C2paSlot, CameraInfo, DateTimeInfo, DngCalibrationInfo, DngColorInfo, DngProfileInfo, ExifInfo,
+    CameraInfo, DateTimeInfo, DngCalibrationInfo, DngColorInfo, DngProfileInfo, ExifInfo,
     ExtractMetadata, GpsInfo, ImageInfo, ImageMetadata, MetadataEntry, MetadataKey,
     MetadataNamespace, MetadataValue, SonyCorrectionParams, SonyLensCorrection,
 };
 pub use crate::core::{
-    CodecDirection, CodecId, CodecInfo, ColorDescription, Dimensions, IccProfile, RgbImage,
+    BitDepth, CodecId, CodecInfo, ColorDescription, Dimensions, IccProfile, RgbImage,
 };
 pub use crate::core::{Pixel, Rgb8, Rgb16, Rgba8, Rgba16, Sample};
 
@@ -42,25 +40,15 @@ pub use crate::data::cameras::find_camera_calibration;
 pub use crate::data::cameras::{CameraCalibration, all_cameras, get_camera_calibration};
 
 // error
-pub use crate::error::{
-    EncodeError, FormatError, ParseError, ProcessingError, RawError, RawResult,
-};
+pub use crate::error::{FormatError, ParseError, ProcessingError, RawError, RawResult};
 
-// formats — encode option system
-pub use crate::formats::export::{
-    AvifEncodeConfig, BitDepth, CommonEncodeOptions, EncodeOptions, JpegDensity, JpegDensityUnit,
-    JpegEncodeConfig, JpegSubsampling, JxlEncodeConfig, MetadataEmbedOptions, OutputFormat,
-    PngCompressionLevel, PngEncodeConfig, PngFilterStrategy, PngFilterType, TiffCompression,
-    TiffEncodeConfig, WebPMode, WebpEncodeConfig,
-};
-// formats — decoders, format detection, encode/decode entry points
+// formats — decoders, format detection, decode entry points
 pub use crate::formats::{
-    AvifDecodeConfig, DecodeLimits, DecodeOptions, EncodedImage, GifDecodeConfig, HeicDecodeConfig,
-    ImageProbe, JpegDecodeConfig, JxlDecodeConfig, PngDecodeConfig, ResvgDecodeConfig,
-    StandardFormat, TiffDecodeConfig, WebpDecodeConfig, ZunePpmDecodeConfig, available_decoders,
-    available_encoders, decode_standard_image, decode_standard_image_with, detect_standard_format,
-    encode_rgb_image, encode_rgb_image_to_vec, encode_rgb_image_to_writer,
-    encode_rgb_image_with_report, probe_standard_image, read_standard_image_metadata,
+    AvifDecodeConfig, DecodeLimits, DecodeOptions, GifDecodeConfig, HeicDecodeConfig, ImageProbe,
+    JpegDecodeConfig, JxlDecodeConfig, PngDecodeConfig, ResvgDecodeConfig, StandardFormat,
+    TiffDecodeConfig, WebpDecodeConfig, ZunePpmDecodeConfig, available_decoders,
+    decode_standard_image, decode_standard_image_with, detect_standard_format,
+    probe_standard_image, read_standard_image_metadata,
 };
 
 #[cfg(any_raw)]
@@ -74,9 +62,6 @@ pub use crate::formats::{HeicAuxImage, HeicAuxKind, HeicFile, heic_hw_decode_ava
 
 #[cfg(feature = "dng-decode")]
 pub use crate::formats::{DngChunks, DngContainer, DngFile, DngImageLayout};
-
-#[cfg(feature = "dng-encode")]
-pub use crate::formats::{DngEncodeConfig, export_dng};
 
 // processing
 pub use crate::processing::{

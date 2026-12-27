@@ -14,10 +14,6 @@ mise trust && mise install
 mise run setup   # register the git hooks
 ```
 
-`rawshift-image/full` builds libjxl from source, which also needs `cmake`, `clang` and
-libclang from the system package manager. See the "Install system libraries" step in
-[`ci.yml`](.github/workflows/ci.yml).
-
 ## Gates
 
 Each gate is defined once, as a task in [`mise.toml`](mise.toml). The git hooks
@@ -32,8 +28,8 @@ Each gate is defined once, as a task in [`mise.toml`](mise.toml). The git hooks
 
 - Neither hook runs tests or downloads fixtures. `mise run test`, and so `verify`,
   does both.
-- Builds are capped at four parallel jobs, so that building libjxl fits in about 7 GB of
-  memory. Set `CARGO_BUILD_JOBS` to change it, e.g. `CARGO_BUILD_JOBS=12 mise run verify`.
+- Builds are capped at four parallel jobs, so that a machine with about 7 GB of
+  memory can build the workspace. Set `CARGO_BUILD_JOBS` to change it, e.g. `CARGO_BUILD_JOBS=12 mise run verify`.
 - The MSRV is `rust-version` in the workspace `Cargo.toml`. `mise run check:msrv` checks it
   with `cargo +<msrv>`, against both the committed `Cargo.lock` and a fresh MSRV-aware
   resolution.

@@ -516,19 +516,19 @@ fn assert_metadata_extraction(format_dir: &str, expected_format: StandardFormat)
     }
 }
 
-#[cfg(any(feature = "jpeg-decode", feature = "jpeg-encode"))]
+#[cfg(feature = "jpeg-decode")]
 #[test]
 fn read_metadata_jpeg_from_file() {
     assert_metadata_extraction("jpeg", StandardFormat::Jpeg);
 }
 
-#[cfg(any(feature = "png-decode", feature = "png-encode"))]
+#[cfg(feature = "png-decode")]
 #[test]
 fn read_metadata_png_from_file() {
     assert_metadata_extraction("png", StandardFormat::Png);
 }
 
-#[cfg(any(feature = "webp-decode", feature = "webp-encode"))]
+#[cfg(feature = "webp-decode")]
 #[test]
 fn read_metadata_webp_from_file() {
     assert_metadata_extraction("webp", StandardFormat::WebP);

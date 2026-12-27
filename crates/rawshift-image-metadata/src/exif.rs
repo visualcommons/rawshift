@@ -1,222 +1,11 @@
-//! EXIF metadata parsing and generation.
+//! EXIF metadata parsing.
 //!
-//! Builds and parses EXIF blobs with `gamut-exif` (the upstream home for the
-//! EXIF model — see the Upstream-First Policy) and converts them to and from
-//! [`ImageMetadata`]. Locating a blob in a file, and embedding one, belong to
-//! each format's gamut codec.
+//! Parses EXIF blobs with `gamut-exif` (the upstream home for the EXIF model —
+//! see the Upstream-First Policy) and converts them to [`ImageMetadata`].
+//! Locating a blob in a file belongs to each format's gamut codec.
 
-use gamut_exif::{
-    AltitudeRef, ByteOrder, Exif, ExifTag, ExifWriter, Ifd, LatitudeRef, LongitudeRef, Value,
-};
+use gamut_exif::{AltitudeRef, Exif, ExifTag, Ifd, LatitudeRef, LongitudeRef, Value};
 use rawshift_core::metadata::ImageMetadata;
-
-/// Error type for EXIF operations.
-#[derive(Debug)]
-pub enum ExifError {
-    /// Failed to serialize EXIF data
-    Serialization(String),
-}
-
-impl std::fmt::Display for ExifError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ExifError::Serialization(msg) => write!(f, "EXIF serialization error: {}", msg),
-        }
-    }
-}
-
-impl std::error::Error for ExifError {}
-
-/// Builder for EXIF metadata from `ImageMetadata`.
-///
-/// Creates EXIF data for a format's encoder to embed.
-pub struct ExifBuilder<'a> {
-    metadata: &'a ImageMetadata,
-}
-
-impl<'a> ExifBuilder<'a> {
-    /// Create a new ExifBuilder from ImageMetadata.
-    pub fn new(metadata: &'a ImageMetadata) -> Self {
-        Self { metadata }
-    }
-
-    /// Build an EXIF model using `gamut-exif`.
-    pub fn build(&self) -> Exif {
-        let mut exif = Exif::new(ByteOrder::LittleEndian);
-
-        // Camera info
-        if !self.metadata.camera.make.is_empty() {
-            exif.set_tag(
-                ExifTag::Make,
-                Value::Ascii(self.metadata.camera.make.clone()),
-            );
-        }
-        if !self.metadata.camera.model.is_empty() {
-            exif.set_tag(
-                ExifTag::Model,
-                Value::Ascii(self.metadata.camera.model.clone()),
-            );
-        }
-        if let Some(ref lens_make) = self.metadata.camera.lens_make {
-            exif.set_tag(ExifTag::LensMake, Value::Ascii(lens_make.clone()));
-        }
-        if let Some(ref lens_model) = self.metadata.camera.lens_model {
-            exif.set_tag(ExifTag::LensModel, Value::Ascii(lens_model.clone()));
-        }
-        if let Some(ref serial) = self.metadata.camera.serial_number {
-            exif.set_tag(ExifTag::BodySerialNumber, Value::Ascii(serial.clone()));
-        }
-
-        // EXIF exposure info
-        if let Some(iso) = self.metadata.exif.iso {
-            let value = match u16::try_from(iso) {
-                Ok(short) => Value::Short(vec![short]),
-                Err(_) => Value::Long(vec![iso]),
-            };
-            exif.set_tag(ExifTag::PhotographicSensitivity, value);
-        }
-        if let Some(r) = self.metadata.exif.exposure_time {
-            exif.set_tag(
-                ExifTag::ExposureTime,
-                Value::Rational(vec![(r.numerator, r.denominator)]),
-            );
-        }
-        if let Some(r) = self.metadata.exif.f_number {
-            exif.set_tag(
-                ExifTag::FNumber,
-                Value::Rational(vec![(r.numerator, r.denominator)]),
-            );
-        }
-        if let Some(r) = self.metadata.exif.focal_length {
-            exif.set_tag(
-                ExifTag::FocalLength,
-                Value::Rational(vec![(r.numerator, r.denominator)]),
-            );
-        }
-        if let Some(fl_35mm) = self.metadata.exif.focal_length_35mm {
-            exif.set_tag(ExifTag::FocalLengthIn35mmFilm, Value::Short(vec![fl_35mm]));
-        }
-        if let Some(program) = self.metadata.exif.exposure_program {
-            exif.set_tag(ExifTag::ExposureProgram, Value::Short(vec![program]));
-        }
-        if let Some(metering) = self.metadata.exif.metering_mode {
-            exif.set_tag(ExifTag::MeteringMode, Value::Short(vec![metering]));
-        }
-        if let Some(flash) = self.metadata.exif.flash {
-            exif.set_tag(ExifTag::Flash, Value::Short(vec![flash]));
-        }
-        if let Some(r) = self.metadata.exif.exposure_compensation {
-            exif.set_tag(
-                ExifTag::ExposureBiasValue,
-                Value::SRational(vec![(r.numerator, r.denominator)]),
-            );
-        }
-        if let Some(r) = self.metadata.exif.max_aperture {
-            exif.set_tag(
-                ExifTag::MaxApertureValue,
-                Value::Rational(vec![(r.numerator, r.denominator)]),
-            );
-        }
-        if let Some(r) = self.metadata.exif.brightness_value {
-            exif.set_tag(
-                ExifTag::BrightnessValue,
-                Value::SRational(vec![(r.numerator, r.denominator)]),
-            );
-        }
-
-        // Date/time info
-        if let Some(ref dt) = self.metadata.datetime.datetime_original {
-            exif.set_tag(ExifTag::DateTimeOriginal, Value::Ascii(dt.clone()));
-        }
-        if let Some(ref dt) = self.metadata.datetime.create_date {
-            exif.set_tag(ExifTag::DateTimeDigitized, Value::Ascii(dt.clone()));
-        }
-        if let Some(ref dt) = self.metadata.datetime.modify_date {
-            exif.set_tag(ExifTag::DateTime, Value::Ascii(dt.clone()));
-        }
-        if let Some(ref offset) = self.metadata.datetime.offset_time {
-            exif.set_tag(ExifTag::OffsetTime, Value::Ascii(offset.clone()));
-        }
-        if let Some(ref subsec) = self.metadata.datetime.subsec_time {
-            exif.set_tag(ExifTag::SubSecTime, Value::Ascii(subsec.clone()));
-        }
-
-        // GPS info
-        self.build_gps(&mut exif);
-
-        // Image info
-        if let Some(orient) = self.metadata.image.orientation {
-            exif.set_tag(ExifTag::Orientation, Value::Short(vec![orient]));
-        }
-
-        exif
-    }
-
-    /// Build GPS-related EXIF tags.
-    fn build_gps(&self, exif: &mut Exif) {
-        let gps = &self.metadata.gps;
-        let triple = |v: &[rawshift_core::metadata::URational; 3]| {
-            Value::Rational(vec![
-                (v[0].numerator, v[0].denominator),
-                (v[1].numerator, v[1].denominator),
-                (v[2].numerator, v[2].denominator),
-            ])
-        };
-
-        if let Some(ref lat) = gps.latitude {
-            exif.set_tag(ExifTag::GpsLatitude, triple(lat));
-        }
-        if let Some(lat_ref) = gps.latitude_ref {
-            exif.set_tag(ExifTag::GpsLatitudeRef, Value::Ascii(lat_ref.to_string()));
-        }
-        if let Some(ref lon) = gps.longitude {
-            exif.set_tag(ExifTag::GpsLongitude, triple(lon));
-        }
-        if let Some(lon_ref) = gps.longitude_ref {
-            exif.set_tag(ExifTag::GpsLongitudeRef, Value::Ascii(lon_ref.to_string()));
-        }
-        if let Some(r) = gps.altitude {
-            exif.set_tag(
-                ExifTag::GpsAltitude,
-                Value::Rational(vec![(r.numerator, r.denominator)]),
-            );
-        }
-        if let Some(alt_ref) = gps.altitude_ref {
-            exif.set_tag(ExifTag::GpsAltitudeRef, Value::Byte(vec![alt_ref]));
-        }
-        if let Some(ref timestamp) = gps.timestamp {
-            exif.set_tag(ExifTag::GpsTimeStamp, triple(timestamp));
-        }
-        if let Some(ref datestamp) = gps.datestamp {
-            exif.set_tag(ExifTag::GpsDateStamp, Value::Ascii(datestamp.clone()));
-        }
-        if let Some(r) = gps.speed {
-            exif.set_tag(
-                ExifTag::GpsSpeed,
-                Value::Rational(vec![(r.numerator, r.denominator)]),
-            );
-        }
-        if let Some(r) = gps.img_direction {
-            exif.set_tag(
-                ExifTag::GpsImgDirection,
-                Value::Rational(vec![(r.numerator, r.denominator)]),
-            );
-        }
-    }
-
-    /// Build raw TIFF-level EXIF bytes (no APP1 wrapper or `Exif\0\0` prefix).
-    ///
-    /// These bytes are the form the gamut encoders take (`with_exif` on the
-    /// JPEG/PNG/JXL/AVIF encoders wraps them format-specifically). For WebP,
-    /// prepend `b"Exif\0\0"` before passing to the muxer.
-    pub fn build_bytes(&self) -> Result<Vec<u8>, ExifError> {
-        let exif = self.build();
-        ExifWriter::new()
-            .with_marker(false)
-            .write(&exif)
-            .map_err(|e| ExifError::Serialization(e.to_string()))
-    }
-}
 
 // ── ExifParser ────────────────────────────────────────────────────────────────
 
@@ -538,105 +327,48 @@ mod tests {
     use super::*;
     use rawshift_core::metadata::*;
 
-    fn sample_metadata() -> ImageMetadata {
-        ImageMetadata {
-            camera: CameraInfo {
-                make: "SONY".into(),
-                model: "ILCE-6700".into(),
-                lens_model: Some("E 18-135mm F3.5-5.6 OSS".into()),
-                ..Default::default()
-            },
-            exif: ExifInfo {
-                iso: Some(800),
-                exposure_time: Some(URational::new(1, 250)),
-                f_number: Some(URational::new(56, 10)),
-                focal_length: Some(URational::new(35, 1)),
-                focal_length_35mm: Some(52),
-                exposure_program: Some(3), // Aperture priority
-                metering_mode: Some(5),    // Pattern
-                ..Default::default()
-            },
-            datetime: DateTimeInfo {
-                datetime_original: Some("2025:12:01 14:30:00".into()),
-                ..Default::default()
-            },
-            gps: GpsInfo {
-                latitude: Some([
-                    URational::new(40, 1),
-                    URational::new(44, 1),
-                    URational::new(0, 1),
-                ]),
-                latitude_ref: Some('N'),
-                longitude: Some([
-                    URational::new(73, 1),
-                    URational::new(59, 1),
-                    URational::new(0, 1),
-                ]),
-                longitude_ref: Some('W'),
-                ..Default::default()
-            },
-            ..Default::default()
+    /// A TIFF stream with camera, exposure, date, and position tags.
+    fn sample_blob() -> Vec<u8> {
+        use gamut_exif::{ByteOrder, ExifWriter};
+
+        let ascii = |s: &str| Value::Ascii(s.into());
+        let mut exif = Exif::new(ByteOrder::LittleEndian);
+        for (tag, value) in [
+            (ExifTag::Make, ascii("SONY")),
+            (ExifTag::Model, ascii("ILCE-6700")),
+            (ExifTag::LensModel, ascii("E 18-135mm F3.5-5.6 OSS")),
+            (ExifTag::PhotographicSensitivity, Value::Short(vec![800])),
+            (ExifTag::ExposureTime, Value::Rational(vec![(1, 250)])),
+            (ExifTag::FNumber, Value::Rational(vec![(56, 10)])),
+            (ExifTag::FocalLengthIn35mmFilm, Value::Short(vec![52])),
+            (ExifTag::ExposureProgram, Value::Short(vec![3])),
+            (ExifTag::MeteringMode, Value::Short(vec![5])),
+            (ExifTag::ExposureBiasValue, Value::SRational(vec![(-1, 3)])),
+            (ExifTag::DateTimeOriginal, ascii("2025:12:01 14:30:00")),
+            (ExifTag::OffsetTime, ascii("-05:00")),
+            (ExifTag::Orientation, Value::Short(vec![6])),
+            (
+                ExifTag::GpsLatitude,
+                Value::Rational(vec![(40, 1), (44, 1), (0, 1)]),
+            ),
+            (ExifTag::GpsLatitudeRef, ascii("N")),
+            (
+                ExifTag::GpsLongitude,
+                Value::Rational(vec![(73, 1), (59, 1), (0, 1)]),
+            ),
+            (ExifTag::GpsLongitudeRef, ascii("W")),
+            (ExifTag::GpsAltitude, Value::Rational(vec![(10, 1)])),
+            (ExifTag::GpsAltitudeRef, Value::Byte(vec![0])),
+            (ExifTag::GpsDateStamp, ascii("2025:12:01")),
+        ] {
+            exif.set_tag(tag, value);
         }
+        ExifWriter::new().with_marker(false).write(&exif).unwrap()
     }
 
     #[test]
-    fn test_exif_builder_creates_metadata() {
-        let md = sample_metadata();
-        let builder = ExifBuilder::new(&md);
-        let exif = builder.build();
-
-        assert_eq!(exif.make(), Some("SONY"));
-        assert_eq!(exif.iso(), Some(800));
-        assert!(exif.gps_ifd().is_some());
-    }
-
-    #[test]
-    fn test_exif_builder_produces_bytes() {
-        let md = sample_metadata();
-        let builder = ExifBuilder::new(&md);
-        let bytes = builder.build_bytes().expect("Should build EXIF bytes");
-
-        // Should produce non-empty bytes
-        assert!(!bytes.is_empty(), "EXIF bytes should not be empty");
-    }
-
-    #[test]
-    fn test_empty_metadata_no_panic() {
-        let md = ImageMetadata::default();
-        let builder = ExifBuilder::new(&md);
-
-        // gamut-exif serialises an empty model to a valid (empty-IFD) TIFF
-        // stream — unlike little_exif, which panicked on this input.
-        let bytes = builder.build_bytes().expect("empty EXIF should serialise");
-        assert!(!bytes.is_empty());
-    }
-
-    #[test]
-    fn test_exif_builder_with_partial_data() {
-        let md = ImageMetadata {
-            camera: CameraInfo {
-                make: "Apple".into(),
-                model: "iPhone 17 Pro Max".into(),
-                ..Default::default()
-            },
-            exif: ExifInfo {
-                iso: Some(100),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let builder = ExifBuilder::new(&md);
-        let bytes = builder.build_bytes().expect("Should build EXIF bytes");
-
-        assert!(!bytes.is_empty());
-    }
-
-    #[test]
-    fn test_build_parse_round_trip() {
-        let md = sample_metadata();
-        let bytes = ExifBuilder::new(&md).build_bytes().expect("build");
-        let parsed = ExifParser::parse_exif_blob(&bytes);
+    fn tags_fill_the_typed_fields_and_the_generic_table() {
+        let parsed = ExifParser::parse_exif_blob(&sample_blob());
 
         assert_eq!(parsed.camera.make, "SONY");
         assert_eq!(parsed.camera.model, "ILCE-6700");
@@ -664,6 +396,15 @@ mod tests {
         );
         assert_eq!(parsed.gps.latitude_ref, Some('N'));
         assert_eq!(parsed.gps.longitude_ref, Some('W'));
+        assert_eq!(parsed.gps.altitude, Some(URational::new(10, 1)));
+        assert_eq!(parsed.gps.altitude_ref, Some(0));
+        assert_eq!(parsed.gps.datestamp.as_deref(), Some("2025:12:01"));
+        assert_eq!(
+            parsed.exif.exposure_compensation,
+            Some(SRational::new(-1, 3))
+        );
+        assert_eq!(parsed.datetime.offset_time.as_deref(), Some("-05:00"));
+        assert_eq!(parsed.image.orientation, Some(6));
         // The generic table mirrors the tags too.
         assert!(
             parsed.get(MetadataNamespace::Exif, "0x010f").is_some(),

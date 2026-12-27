@@ -8,15 +8,14 @@
 //! bytes in [`ImageMetadata::icc_profile`](crate::metadata::ImageMetadata) and
 //! is authoritative for spaces CICP cannot express (e.g. Adobe RGB).
 //!
-//! [`BitDepth`] is gamut's encode-side depth descriptor, re-exported so the
-//! whole workspace shares one vocabulary.
+//! [`BitDepth`] is gamut's depth descriptor of a coded picture, re-exported so
+//! the whole workspace shares one vocabulary.
 
 /// Bits per pixel sample of an encoded image (re-exported from `gamut-color`).
 ///
-/// `#[non_exhaustive]` upstream. Of the encoders, only AVIF codes `Ten` and
-/// `Twelve`; the others reject them as unsupported. Note the sensor-side depth on
-/// [`RawImage`](crate::image::RawImage) stays a raw `u8` (12/14-bit sensors
-/// have no encode-side equivalent here).
+/// `#[non_exhaustive]` upstream. The sensor-side depth on
+/// [`RawImage`](crate::image::RawImage) stays a raw `u8`, because this type has no
+/// 14 bits.
 pub use gamut_color::BitDepth;
 
 pub use gamut_color::cicp::{ColorPrimaries, TransferCharacteristics};
@@ -48,8 +47,7 @@ impl ColorDescription {
 
     /// Linear sRGB: BT.709 primaries + linear transfer.
     ///
-    /// The working space of the RAW development pipeline and the documented
-    /// input of the encode functions.
+    /// The working space of the RAW development pipeline.
     pub const LINEAR_SRGB: Self = Self {
         primaries: ColorPrimaries::Bt709,
         transfer: TransferCharacteristics::Linear,
@@ -149,29 +147,6 @@ impl<'de> serde::Deserialize<'de> for ColorDescription {
     }
 }
 
-/// Serde adapter for the re-exported [`BitDepth`], whose upstream
-/// serde form is the variant name. Serializes as the bit count.
-///
-/// Use on struct fields:
-/// `#[cfg_attr(feature = "serde", serde(with = "rawshift_core::color::bit_depth_serde"))]`
-#[cfg(feature = "serde")]
-pub mod bit_depth_serde {
-    use super::BitDepth;
-    use serde::Deserialize;
-
-    /// Serialize as the number of bits (`8`, `10`, `12`, `16`).
-    pub fn serialize<S: serde::Serializer>(v: &BitDepth, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_u8(v.bits())
-    }
-
-    /// Deserialize from the number of bits; rejects unmodelled depths.
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BitDepth, D::Error> {
-        let bits = u8::deserialize(d)?;
-        BitDepth::from_bits(u32::from(bits))
-            .ok_or_else(|| serde::de::Error::custom(format!("unsupported bit depth: {bits}")))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,23 +205,5 @@ mod tests {
         assert!(
             serde_json::from_str::<ColorDescription>(r#"{"primaries":3,"transfer":13}"#).is_err()
         );
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn bit_depth_serde_round_trip() {
-        #[derive(serde::Serialize, serde::Deserialize)]
-        struct Holder {
-            #[serde(with = "super::bit_depth_serde")]
-            depth: BitDepth,
-        }
-        let json = serde_json::to_string(&Holder {
-            depth: BitDepth::Twelve,
-        })
-        .unwrap();
-        assert_eq!(json, r#"{"depth":12}"#);
-        let back: Holder = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.depth, BitDepth::Twelve);
-        assert!(serde_json::from_str::<Holder>(r#"{"depth":13}"#).is_err());
     }
 }

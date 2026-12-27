@@ -1,6 +1,6 @@
 # rawshift
 
-Clean-slate implementation for raw image decoding with full metadata support and conversion.
+Clean-slate implementation for raw image decoding with full metadata support. It does not encode.
 
 ## Performance
 
