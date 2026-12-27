@@ -19,8 +19,8 @@ mod common;
 use common::{build_hvcc_and_payload, ffmpeg, has_render_node, luma_variance, split_annex_b};
 
 use rawshift_hwdec::{
-    ChromaSubsampling, CodecConfig, DecodeLimits, DecodedFrame, HwBackend, HwCodec, PixelFormat,
-    StillDecodeRequest, available_codecs, backend, decoder,
+    ChromaSubsampling, CodecConfig, DecodeLimits, DecodedFrame, HwBackend, HwCodec, HwDecodeError,
+    PixelFormat, StillDecodeRequest, available_codecs, backend, decoder,
 };
 
 // ── gating helpers ──────────────────────────────────────────────────────────
@@ -47,6 +47,16 @@ macro_rules! device_or_skip {
 /// Generate one intra HEVC frame with ffmpeg/libx265 and decode it through
 /// the hardware; returns `None` when the encoder is unavailable (→ skip).
 fn decode_generated_hevc(pix_fmt: &str, tag: &str) -> Option<DecodedFrame> {
+    let (frame, _) = try_decode_generated_hevc(pix_fmt, tag)?;
+    Some(frame.expect("hardware HEVC decode"))
+}
+
+/// As [`decode_generated_hevc`], with the driver's answer as it is and the stream
+/// that was decoded.
+fn try_decode_generated_hevc(
+    pix_fmt: &str,
+    tag: &str,
+) -> Option<(Result<DecodedFrame, HwDecodeError>, Vec<u8>)> {
     let path = std::env::temp_dir().join(format!("rawshift_vaapi_test_{tag}.265"));
     let path_str = path.to_str().unwrap();
     if !ffmpeg(&[
@@ -83,14 +93,14 @@ fn decode_generated_hevc(pix_fmt: &str, tag: &str) -> Option<DecodedFrame> {
         width: 64,
         height: 64,
         bit_depth: if pix_fmt.contains("10") { 10 } else { 8 },
-        chroma: ChromaSubsampling::Cs420,
+        chroma: if pix_fmt.contains("422") {
+            ChromaSubsampling::Cs422
+        } else {
+            ChromaSubsampling::Cs420
+        },
         limits: DecodeLimits::new(),
     };
-    Some(
-        decoder
-            .decode_still(&request)
-            .expect("hardware HEVC decode"),
-    )
+    Some((decoder.decode_still(&request), annex_b))
 }
 
 /// `device_or_skip!` as a function usable from helpers.
@@ -177,6 +187,62 @@ fn vaapi_decodes_real_hevc_main10_to_p010() {
         "decoded 10-bit pattern must have real content (variance {variance})"
     );
     eprintln!("VAAPI HEVC Main10: 64x64 P010 decoded, luma variance {variance:.1}");
+}
+
+// ── (b'') HEVC Main 4:2:2 10 real decode ────────────────────────────────────
+
+/// Few drivers have the profile. The others must say so, and not that the stream is
+/// broken. Where the picture decodes, every sample is FFmpeg's.
+#[test]
+fn vaapi_decodes_real_hevc_422_10_or_has_no_decoder_for_it() {
+    let Some((result, stream)) = try_decode_generated_hevc("yuv422p10le", "main422_10") else {
+        return;
+    };
+    let frame = match result {
+        Ok(frame) => frame,
+        Err(HwDecodeError::Unavailable { reason, .. }) => {
+            eprintln!("Skipping VAAPI HEVC Main 4:2:2 10 pixels: {reason}");
+            return;
+        }
+        Err(error) => panic!("a sound stream is not refused as broken: {error}"),
+    };
+    assert_eq!((frame.width(), frame.height()), (64, 64));
+    assert_eq!(frame.format(), PixelFormat::P210);
+    assert_eq!(frame.bit_depth(), 10);
+
+    let dir = std::env::temp_dir();
+    let (input, output) = (
+        dir.join("rawshift_vaapi_test_422_reference.265"),
+        dir.join("rawshift_vaapi_test_422_reference.yuv"),
+    );
+    std::fs::write(&input, stream).expect("write the stream");
+    assert!(ffmpeg(&[
+        "-i",
+        input.to_str().unwrap(),
+        "-pix_fmt",
+        "p210le",
+        "-f",
+        "rawvideo",
+        output.to_str().unwrap(),
+    ]));
+    let reference = std::fs::read(&output).expect("read the reference");
+    let _ = (std::fs::remove_file(&input), std::fs::remove_file(&output));
+
+    // The low six bits of a word are padding.
+    let samples = |bytes: &[u8]| -> Vec<u16> {
+        let words = bytes.as_chunks::<2>().0.iter();
+        words.map(|&word| u16::from_le_bytes(word) >> 6).collect()
+    };
+    let decoded: Vec<u16> = frame
+        .planes()
+        .iter()
+        .flat_map(|plane| {
+            let rows = plane.data.chunks(plane.stride);
+            rows.flat_map(|row| samples(&row[..64 * 2]))
+        })
+        .collect();
+    assert!(decoded == samples(&reference), "the samples of FFmpeg");
+    eprintln!("VAAPI HEVC Main 4:2:2 10: 64x64 P210 decoded, equal to FFmpeg's");
 }
 
 // ── (c) AV1 Profile 0 real decode ───────────────────────────────────────────

@@ -33,7 +33,7 @@ pub fn open(config: VideoConfig<'_>) -> Result<Box<dyn HwVideoDecoder>, HwDecode
     let caps = super::probe();
 
     let supported = match codec {
-        HwCodec::Hevc => caps.hevc_main || caps.hevc_main10,
+        HwCodec::Hevc => caps.hevc_any(),
         // The driver may well decode H.264, but this crate has no H.264
         // picture-parameter path yet. Refusing here keeps `open` consistent
         // with `available_video_codecs`, which does not advertise it.

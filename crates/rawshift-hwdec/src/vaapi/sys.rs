@@ -50,6 +50,7 @@ pub const VA_PROFILE_H264_MAIN: VAProfile = 6;
 pub const VA_PROFILE_H264_HIGH: VAProfile = 7;
 pub const VA_PROFILE_HEVC_MAIN: VAProfile = 17;
 pub const VA_PROFILE_HEVC_MAIN10: VAProfile = 18;
+pub const VA_PROFILE_HEVC_MAIN422_10: VAProfile = 24;
 pub const VA_PROFILE_AV1_PROFILE0: VAProfile = 32;
 
 // VAEntrypoint values (va.h).
@@ -67,10 +68,14 @@ pub const VA_CONFIG_ATTRIB_RT_FORMAT: c_int = 0;
 // VA_RT_FORMAT_* (va.h).
 pub const VA_RT_FORMAT_YUV420: u32 = 0x0000_0001;
 pub const VA_RT_FORMAT_YUV420_10: u32 = 0x0000_0100;
+pub const VA_RT_FORMAT_YUV422_10: u32 = 0x0000_0200;
 
 // Pixel FOURCCs (va.h).
 pub const VA_FOURCC_NV12: u32 = 0x3231_564E;
 pub const VA_FOURCC_P010: u32 = 0x3031_3050;
+/// Packed 4:2:2 in one plane: two-byte little-endian words in the order Y, Cb,
+/// Y, Cr, with the sample in the ten most significant bits.
+pub const VA_FOURCC_Y210: u32 = 0x3031_3259;
 
 // VAGenericValueType (va.h).
 pub const VA_GENERIC_VALUE_TYPE_INTEGER: c_int = 1;
@@ -252,6 +257,52 @@ pub struct VAPictureParameterBufferHEVC {
     pub va_reserved: [u32; VA_PADDING_MEDIUM],
 }
 
+/// `VAPictureParameterBufferHEVCRext` (va_dec_hevc.h).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VAPictureParameterBufferHEVCRext {
+    pub range_extension_pic_fields: u32,
+    pub diff_cu_chroma_qp_offset_depth: u8,
+    pub chroma_qp_offset_list_len_minus1: u8,
+    pub log2_sao_offset_scale_luma: u8,
+    pub log2_sao_offset_scale_chroma: u8,
+    pub log2_max_transform_skip_block_size_minus2: u8,
+    pub cb_qp_offset_list: [i8; 6],
+    pub cr_qp_offset_list: [i8; 6],
+    /// Padding of the C structure, named so that no byte is uninitialised.
+    pub padding: [u8; 3],
+}
+
+/// `VAPictureParameterBufferHEVCScc` (va_dec_hevc.h). rawshift decodes no screen
+/// content, and declares it because it is part of the size of
+/// [`VAPictureParameterBufferHEVCExtension`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VAPictureParameterBufferHEVCScc {
+    pub screen_content_pic_fields: u32,
+    pub palette_max_size: u8,
+    pub delta_palette_max_predictor_size: u8,
+    pub predictor_palette_size: u8,
+    /// Padding of the C structure.
+    pub padding: u8,
+    pub predictor_palette_entries: [[u16; 128]; 3],
+    pub pps_act_y_qp_offset_plus5: i8,
+    pub pps_act_cb_qp_offset_plus5: i8,
+    pub pps_act_cr_qp_offset_plus3: i8,
+    /// Padding of the C structure.
+    pub padding_end: u8,
+}
+
+/// `VAPictureParameterBufferHEVCExtension` (va_dec_hevc.h): what a profile of the
+/// range extensions takes in place of [`VAPictureParameterBufferHEVC`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VAPictureParameterBufferHEVCExtension {
+    pub base: VAPictureParameterBufferHEVC,
+    pub rext: VAPictureParameterBufferHEVCRext,
+    pub scc: VAPictureParameterBufferHEVCScc,
+}
+
 /// `VAIQMatrixBufferHEVC` (va_dec_hevc.h). Each matrix is in raster order.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -300,6 +351,32 @@ pub struct VASliceParameterBufferHEVC {
     pub entry_offset_to_subset_array: u16,
     pub slice_data_num_emu_prevn_bytes: u16,
     pub va_reserved: [u32; VA_PADDING_LOW - 2],
+}
+
+/// `VASliceParameterBufferHEVCRext` (va_dec_hevc.h). Its offsets replace those of
+/// [`VASliceParameterBufferHEVC`] with wider ones.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VASliceParameterBufferHEVCRext {
+    pub luma_offset_l0: [i16; 15],
+    pub ChromaOffsetL0: [[i16; 2]; 15],
+    pub luma_offset_l1: [i16; 15],
+    pub ChromaOffsetL1: [[i16; 2]; 15],
+    pub slice_ext_flags: u32,
+    pub slice_act_y_qp_offset: i8,
+    pub slice_act_cb_qp_offset: i8,
+    pub slice_act_cr_qp_offset: i8,
+    /// Padding of the C structure.
+    pub padding: u8,
+}
+
+/// `VASliceParameterBufferHEVCExtension` (va_dec_hevc.h): what a profile of the
+/// range extensions takes in place of [`VASliceParameterBufferHEVC`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VASliceParameterBufferHEVCExtension {
+    pub base: VASliceParameterBufferHEVC,
+    pub rext: VASliceParameterBufferHEVCRext,
 }
 
 // ── AV1 decode parameter buffers (va_dec_av1.h) ─────────────────────────────
@@ -721,6 +798,37 @@ mod tests {
             offset_of!(VASliceParameterBufferHEVC, slice_data_num_emu_prevn_bytes),
             252
         );
+    }
+
+    #[test]
+    fn hevc_extension_struct_layouts_match_va_abi() {
+        type PicRext = VAPictureParameterBufferHEVCRext;
+        assert_eq!(size_of::<PicRext>(), 24);
+        assert_eq!(offset_of!(PicRext, diff_cu_chroma_qp_offset_depth), 4);
+        assert_eq!(offset_of!(PicRext, cb_qp_offset_list), 9);
+        assert_eq!(offset_of!(PicRext, cr_qp_offset_list), 15);
+
+        type PicScc = VAPictureParameterBufferHEVCScc;
+        assert_eq!(size_of::<PicScc>(), 780);
+        assert_eq!(offset_of!(PicScc, predictor_palette_entries), 8);
+        assert_eq!(offset_of!(PicScc, pps_act_y_qp_offset_plus5), 776);
+
+        type Pic = VAPictureParameterBufferHEVCExtension;
+        assert_eq!(size_of::<Pic>(), 1408);
+        assert_eq!(offset_of!(Pic, rext), 604);
+        assert_eq!(offset_of!(Pic, scc), 628);
+
+        type SliceRext = VASliceParameterBufferHEVCRext;
+        assert_eq!(size_of::<SliceRext>(), 188);
+        assert_eq!(offset_of!(SliceRext, ChromaOffsetL0), 30);
+        assert_eq!(offset_of!(SliceRext, luma_offset_l1), 90);
+        assert_eq!(offset_of!(SliceRext, ChromaOffsetL1), 120);
+        assert_eq!(offset_of!(SliceRext, slice_ext_flags), 180);
+        assert_eq!(offset_of!(SliceRext, slice_act_y_qp_offset), 184);
+
+        type Slice = VASliceParameterBufferHEVCExtension;
+        assert_eq!(size_of::<Slice>(), 452);
+        assert_eq!(offset_of!(Slice, rext), 264);
     }
 
     #[test]

@@ -210,6 +210,7 @@ impl HwVideoDecoder {
             hw::PixelFormat::P010 => FramePixelFormat::P010,
             hw::PixelFormat::I420 => FramePixelFormat::I420,
             hw::PixelFormat::I010 => FramePixelFormat::I010,
+            hw::PixelFormat::P210 => FramePixelFormat::P210,
         };
 
         let dimensions = rawshift_core::Dimensions::new(decoded.width(), decoded.height())
@@ -351,6 +352,29 @@ mod tests {
         assert_eq!(frame.range(), ColorRange::Limited);
         assert_eq!(frame.matrix(), MatrixCoefficients::Bt2020Ncl);
         assert!(decoder.receive_frame().expect("receives").is_none());
+    }
+
+    #[test]
+    fn a_422_frame_stays_one() {
+        // 2x2 in 16-bit words, with a row of chroma for each row of luma.
+        let plane = |first: u8| hw::Plane {
+            data: (first..first + 8).collect(),
+            stride: 4,
+        };
+        let planes = vec![plane(0), plane(8)];
+        let range = hw::ColorRange::Limited;
+        let decoded = hw::DecodedFrame::new(hw::PixelFormat::P210, 2, 2, 10, range, planes)
+            .expect("a consistent frame");
+        let decoder = HwVideoDecoder {
+            codec: VideoCodecId::Hevc,
+            inner: Box::new(StubSession(None)),
+            color: CicpColor::UNSPECIFIED,
+        };
+        let frame = decoder
+            .lift(hw::VideoFrame::new(decoded, None, 0))
+            .expect("lifts");
+        assert_eq!(frame.format(), FramePixelFormat::P210);
+        assert_eq!(frame.planes()[1].data, plane(8).data);
     }
 
     #[test]

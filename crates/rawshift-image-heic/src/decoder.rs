@@ -849,16 +849,16 @@ mod hw {
         Ok(out)
     }
 
-    /// Lift a hardware surface ([`HwFrame`]: NV12/P010/I420/I010, byte planes
-    /// with strides) into gamut-heic's uniform-`u16` planar frame.
+    /// Lift a hardware surface ([`HwFrame`]: NV12/P010/P210/I420/I010, byte
+    /// planes with strides) into gamut-heic's uniform-`u16` planar frame.
     ///
-    /// All four surface formats are 4:2:0 containers, but a **monochrome**
-    /// coded stream (`hvcC` chroma_format_idc 0 — e.g. an alpha or depth
-    /// auxiliary) still comes back from hardware in one of them, with neutral
-    /// chroma planes. `coded_chroma` (from the `hvcC`) decides: monochrome
-    /// streams drop the surface's chroma planes and present as
-    /// [`ChromaSubsampling::Cs400`]; everything else presents as
-    /// [`ChromaSubsampling::Cs420`]. `PlanarFrame::new` revalidates the geometry.
+    /// Every surface format has chroma, but a **monochrome** coded stream
+    /// (`hvcC` chroma_format_idc 0 — e.g. an alpha or depth auxiliary) still
+    /// comes back from hardware in one of them, with neutral chroma planes.
+    /// `coded_chroma` (from the `hvcC`) decides: monochrome streams drop the
+    /// surface's chroma planes and present as [`ChromaSubsampling::Cs400`];
+    /// everything else presents with the subsampling of the surface.
+    /// `PlanarFrame::new` revalidates the geometry.
     pub(super) fn hw_frame_to_planar(
         frame: &HwFrame,
         coded_chroma: ChromaSubsampling,
@@ -866,7 +866,9 @@ mod hw {
         let (w, h) = (frame.width(), frame.height());
         let dimensions = Dimensions::new(w, h)?;
         let bit_depth = frame.bit_depth();
-        let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
+        let surface_chroma = frame.format().chroma_subsampling();
+        let (cw, ch) = surface_chroma.chroma_dimensions(w, h);
+        let (cw, ch) = (cw as usize, ch as usize);
         let planes = frame.planes();
 
         if coded_chroma == ChromaSubsampling::Cs400 {
@@ -877,7 +879,7 @@ mod hw {
                 PixelFormat::I010 => {
                     read_plane_16(&planes[0], w as usize, h as usize, 0, bit_depth)
                 }
-                PixelFormat::P010 => read_plane_16(
+                PixelFormat::P010 | PixelFormat::P210 => read_plane_16(
                     &planes[0],
                     w as usize,
                     h as usize,
@@ -913,8 +915,8 @@ mod hw {
                     read_plane_16(&planes[2], cw, ch, shift, bit_depth),
                 )
             }
-            PixelFormat::P010 => {
-                // P010 stores the value in the most significant bits.
+            PixelFormat::P010 | PixelFormat::P210 => {
+                // Both store the value in the most significant bits.
                 let shift = 16 - u32::from(bit_depth);
                 let (cb, cr) = deinterleave_16(&planes[1], cw, ch, shift, bit_depth);
                 (
@@ -925,7 +927,7 @@ mod hw {
             }
         };
 
-        PlanarFrame::new(dimensions, bit_depth, ChromaSubsampling::Cs420, y, cb, cr)
+        PlanarFrame::new(dimensions, bit_depth, surface_chroma, y, cb, cr)
     }
 }
 
@@ -1874,6 +1876,33 @@ mod tests {
             let planar = hw_frame_to_planar(&i010, ChromaSubsampling::Cs420).unwrap();
             assert_eq!(planar.y(), &[value, value]);
             assert_eq!(planar.cb(), &[value]);
+        }
+
+        #[test]
+        fn p210_lifts_to_a_422_frame() {
+            // 10-bit values, stored << 6. Each of the two rows has chroma of its own.
+            let plane = |values: &[u16], stride| Plane {
+                data: values.iter().flat_map(|v| (v << 6).to_le_bytes()).collect(),
+                stride,
+            };
+            let p210 = HwFrame::new(
+                PixelFormat::P210,
+                2,
+                2,
+                10,
+                ColorRange::Limited,
+                vec![
+                    plane(&[612, 613, 614, 615], 4),
+                    plane(&[100, 900, 200, 800], 4),
+                ],
+            )
+            .unwrap();
+            let planar = hw_frame_to_planar(&p210, ChromaSubsampling::Cs422).unwrap();
+            assert_eq!(planar.chroma(), ChromaSubsampling::Cs422);
+            assert_eq!(planar.bit_depth(), 10);
+            assert_eq!(planar.y(), &[612, 613, 614, 615]);
+            assert_eq!(planar.cb(), &[100, 200]);
+            assert_eq!(planar.cr(), &[900, 800]);
         }
 
         /// A synthetic in-process "hardware" decoder: asserts the request the
