@@ -1172,32 +1172,49 @@ mod tests {
         assert!(copy_plane(&data, 1, 6, 1, 1, 2, 2).is_none(), "row overrun");
     }
 
-    /// The profile chosen for a picture without range extensions.
-    fn profile_of(
+    /// The profile, surface format, and fourcc chosen for a picture without range
+    /// extensions.
+    fn surface_of(
         chroma_format_idc: u32,
         bit_depth_luma: u8,
         bit_depth_chroma: u8,
-    ) -> Result<sys::VAProfile, HwDecodeError> {
+    ) -> Result<(sys::VAProfile, u32, u32), HwDecodeError> {
         let sps = hevc::Sps {
             chroma_format_idc,
             bit_depth_luma,
             bit_depth_chroma,
             ..Default::default()
         };
-        hevc_surface(&sps, &hevc::Pps::default())
-            .map(|(profile, ..)| profile)
-            .map_err(|e| header_err(HwCodec::Hevc, e))
+        hevc_surface(&sps, &hevc::Pps::default()).map_err(|e| header_err(HwCodec::Hevc, e))
     }
 
     /// A valid HEVC stream of another profile has no decoder here; that must
     /// not read as a malformed file.
     #[test]
     fn streams_out_of_scope_are_unavailable_not_failed() {
-        assert_eq!(profile_of(1, 8, 8).unwrap(), sys::VA_PROFILE_HEVC_MAIN);
-        assert_eq!(profile_of(0, 10, 8).unwrap(), sys::VA_PROFILE_HEVC_MAIN10);
         assert_eq!(
-            profile_of(2, 10, 10).unwrap(),
-            sys::VA_PROFILE_HEVC_MAIN422_10
+            surface_of(1, 8, 8).unwrap(),
+            (
+                sys::VA_PROFILE_HEVC_MAIN,
+                sys::VA_RT_FORMAT_YUV420,
+                sys::VA_FOURCC_NV12
+            )
+        );
+        assert_eq!(
+            surface_of(0, 10, 8).unwrap(),
+            (
+                sys::VA_PROFILE_HEVC_MAIN10,
+                sys::VA_RT_FORMAT_YUV420_10,
+                sys::VA_FOURCC_P010
+            )
+        );
+        assert_eq!(
+            surface_of(2, 10, 10).unwrap(),
+            (
+                sys::VA_PROFILE_HEVC_MAIN422_10,
+                sys::VA_RT_FORMAT_YUV422_10,
+                sys::VA_FOURCC_Y210
+            )
         );
         for (chroma, luma_depth, chroma_depth) in [
             (2, 8, 8),
@@ -1207,7 +1224,7 @@ mod tests {
             (3, 10, 10),
             (1, 12, 12),
         ] {
-            let err = profile_of(chroma, luma_depth, chroma_depth).unwrap_err();
+            let err = surface_of(chroma, luma_depth, chroma_depth).unwrap_err();
             assert!(
                 matches!(err, HwDecodeError::Unavailable { .. }),
                 "got: {err}"
