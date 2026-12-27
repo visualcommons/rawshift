@@ -149,10 +149,11 @@ What it covers:
   goes to FFmpeg first, because rawshift has never run one on a real GPU.
 - **Damaged files.** A picture FFmpeg finds an error in is refused. The `ffmpeg`
   command line conceals errors instead. A file that ends before its picture data
-  does is always refused. Two kinds of damage inside a complete file can go unnoticed by FFmpeg. A picture
-  with a whole slice missing decodes with that area blank. One with a slice cut
-  short can decode with wrong pixels after the cut, unless the encoder wrote entry
-  points for the rows of blocks (wavefront parallel processing).
+  does is always refused. Two kinds of damage inside a complete file can go
+  unnoticed by FFmpeg. A picture with a whole slice missing decodes with that
+  area blank. One with a slice cut short can decode with wrong pixels after the
+  cut, unless the encoder wrote entry points for the rows of blocks (wavefront
+  parallel processing).
 - **Untrusted files.** The size is held to `DecodeLimits` before FFmpeg gets the
   picture. That does not rule out a memory error inside FFmpeg, whose decoder is
   written in C and assembly, so keep it up to date.
