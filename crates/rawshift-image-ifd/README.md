@@ -10,6 +10,7 @@ decoders share:
 - `parse_tree` reads the directories of a file and the ones they point to. It
   skips a malformed child instead of failing.
 - `tags` names the tags the decoders read, including private ones of Sony.
+- `canon` reads the levels and the image area from the MakerNote of a Canon file.
 - `extract_exif`, `extract_gps`, and similar functions fill the metadata types of
   `rawshift-core`.
 

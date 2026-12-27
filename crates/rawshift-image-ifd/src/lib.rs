@@ -14,6 +14,8 @@
 //!   `tiff::metadata_helper` results exactly.
 #![forbid(unsafe_code)]
 
+pub mod canon;
+
 use std::collections::BTreeSet;
 use std::io::{Read, Seek, SeekFrom};
 
