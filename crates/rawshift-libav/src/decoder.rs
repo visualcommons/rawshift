@@ -62,7 +62,9 @@ impl Decoder {
     /// It has to state the picture size, which is held to `limits` before FFmpeg allocates
     /// memory for a picture. A later packet can still bring parameter sets with another
     /// size. FFmpeg holds that one to the number of pixels in `limits` as well, but only
-    /// after cropping, so take parameter sets out of the packets of an untrusted file.
+    /// after cropping, so take parameter sets out of the packets of an untrusted file. When
+    /// adding start codes to its NAL units, refuse one that already contains one, because
+    /// FFmpeg would find another unit in it.
     ///
     /// # Errors
     ///

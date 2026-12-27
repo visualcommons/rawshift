@@ -981,15 +981,27 @@ mod libav {
     /// That way the decoder checks the size before it gets the picture. It checks only
     /// one, so an item with two different sequence parameter sets is not taken. A still
     /// image needs one.
+    ///
+    /// FFmpeg splits the stream at start codes, so a NAL unit with one inside could hide
+    /// another. HEVC does not allow that, and the image is refused as malformed. A unit
+    /// is what its own header says, whatever array of the record it is in.
     pub(super) fn start_coded(config: &HevcConfig, payload: &[u8]) -> GamutResult<StartCoded> {
         let mut parameter_sets = Vec::new();
-        config.annex_b_parameter_sets(&mut parameter_sets);
         let mut picture = Vec::with_capacity(payload.len());
-        let mut sps: Vec<&[u8]> = config.sps().collect();
-        for nal in iter_nal_units(payload, config.nal_length_size()) {
+        let mut sps: Vec<&[u8]> = Vec::new();
+        let units = config.arrays.iter().flat_map(|array| &array.nal_units);
+        let mut configured: Vec<&[u8]> = units.map(Vec::as_slice).collect();
+        // By the type in the header: a set comes after those it refers to.
+        configured.sort_by_key(|nal| nal.first().map(|byte| byte & 0x7E));
+        let configured = configured.into_iter().map(|nal| (true, Ok(nal)));
+        let coded = iter_nal_units(payload, config.nal_length_size()).map(|nal| (false, nal));
+        for (in_record, nal) in configured.chain(coded) {
             let nal = nal?;
+            if nal.windows(3).any(|bytes| bytes == [0, 0, 1]) {
+                return Err(invalid("HEIC: a NAL unit contains a start code"));
+            }
             let unit_type = NalHeader::parse(nal)?.unit_type;
-            let out = if unit_type.is_parameter_set() {
+            let out = if in_record || unit_type.is_parameter_set() {
                 &mut parameter_sets
             } else {
                 &mut picture
@@ -1597,6 +1609,46 @@ mod tests {
             let error = start_coded(&config(SPS), &item(&[other, SLICE])).unwrap_err();
             assert!(error.to_string().contains("sequence parameter set"));
             assert!(start_coded(&config(SPS), &[0, 0, 0, 9, 1]).is_err());
+        }
+
+        /// FFmpeg reads each set on its own, and needs the ones it refers to by then.
+        #[test]
+        fn the_sets_of_a_record_are_put_in_order() {
+            let ordered = config(SPS);
+            let mut reversed = ordered.clone();
+            reversed.arrays.reverse();
+            let item = item(&[SLICE]);
+            assert_eq!(
+                start_coded(&reversed, &item).unwrap(),
+                start_coded(&ordered, &item).unwrap()
+            );
+        }
+
+        /// A record can claim that an array holds something else than it does.
+        #[test]
+        fn a_sequence_parameter_set_in_the_wrong_array_is_counted() {
+            let mut config = config(SPS);
+            config.arrays[0].nal_units[0] = vec![0x42, 0x01, 0x56];
+            let error = start_coded(&config, &item(&[SLICE])).unwrap_err();
+            assert!(error.to_string().contains("sequence parameter set"));
+        }
+
+        /// FFmpeg would split such a unit in two and read the second as any other.
+        #[test]
+        fn a_start_code_inside_a_unit_is_refused() {
+            let hiding = |nal: &[u8]| [nal, &[0, 0, 1], &[0x42, 0x01, 0x56]].concat();
+            for (config, item) in [
+                (config(SPS), item(&[&hiding(SLICE)])),
+                (config(SPS), item(&[&hiding(PPS), SLICE])),
+                (config(&hiding(SPS)), item(&[SLICE])),
+            ] {
+                let error = start_coded(&config, &item).unwrap_err();
+                assert!(error.to_string().contains("start code"), "{error}");
+            }
+
+            // Zeros at the end of a unit join the start code that follows, and hide nothing.
+            let padded = [SLICE, &[0, 0]].concat();
+            assert!(start_coded(&config(SPS), &item(&[&padded, SLICE])).is_ok());
         }
     }
 

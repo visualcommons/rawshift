@@ -418,11 +418,23 @@ fn malformed_pictures_are_format_errors() {
     let slices = &coded.pictures[0];
     assert_eq!(slices.len(), 2);
     let truncated = vec![slices[0][..slices[0].len() / 2].to_vec()];
+    // FFmpeg decodes these two, because it splits them at the start codes inside. What
+    // they hide could be a picture past the limits.
+    let joined = |units: &[Vec<u8>]| vec![units.join(&[0, 0, 1][..])];
+    let hidden_sets = hvcc(coded.kind, &joined(&coded.parameter_sets));
     for (what, item) in [
         ("no picture", coded_item(1, b"hvc1", record(), vec![])),
         (
             "the last slice alone",
             coded_item(1, b"hvc1", record(), length_prefixed(&slices[1..])),
+        ),
+        (
+            "a slice hidden in another",
+            coded_item(1, b"hvc1", record(), length_prefixed(&joined(slices))),
+        ),
+        (
+            "parameter sets hidden in another",
+            coded_item(1, b"hvc1", hidden_sets, length_prefixed(slices)),
         ),
         (
             "half a picture",
