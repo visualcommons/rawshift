@@ -148,7 +148,8 @@ What it covers:
   and FFmpeg gets those that the GPU does not take or fails on. Every other kind
   goes to FFmpeg first, because rawshift has never run one on a real GPU.
 - **Damaged files.** A picture with errors is refused. The `ffmpeg` command line
-  conceals them instead.
+  conceals them instead. FFmpeg does not notice when a whole slice is missing, so
+  such a picture decodes with that area blank.
 - **Untrusted files.** The size is held to `DecodeLimits` before FFmpeg gets the
   picture. That does not rule out a memory error inside FFmpeg, whose decoder is
   written in C and assembly, so keep it up to date.

@@ -31,7 +31,10 @@ fn find_api(codec: Codec) -> Result<&'static Api, LibavError> {
 /// one, [`flush`](Self::flush) and take the rest.
 ///
 /// Decoding is strict: a stream FFmpeg finds an error in fails, where the `ffmpeg`
-/// command line would conceal it. It uses the calling thread only. It keeps FFmpeg from
+/// command line would conceal it. FFmpeg does not notice when a whole slice is missing,
+/// though, and its samples are then zero, or those of an earlier picture of the stream.
+///
+/// It uses the calling thread only. It keeps FFmpeg from
 /// printing, except for one message about a picture of an impossible size, which FFmpeg
 /// does not tie to a decoder.
 pub struct Decoder {
@@ -218,8 +221,9 @@ impl Decoder {
             for row in 0..rows {
                 // SAFETY: FFmpeg describes a plane of a planar format by a pointer to its
                 // first row and the distance between rows. `layout` is that format's, so
-                // the plane has at least `rows` rows of `row_bytes` bytes, all initialised
-                // by the decoder and unchanged while `self` is borrowed.
+                // the plane has at least `rows` rows of `row_bytes` bytes, unchanged while
+                // `self` is borrowed. All are initialised, even where the decoder wrote
+                // nothing: FFmpeg fills the buffers of its picture pool when it makes them.
                 let row = unsafe { std::slice::from_raw_parts(data.add(row * stride), row_bytes) };
                 if layout.bytes_per_sample() == 1 {
                     plane.extend(row.iter().map(|&sample| u16::from(sample)));

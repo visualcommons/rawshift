@@ -29,7 +29,8 @@ depend on this crate directly.
   offered so far.
 - The size the stream configuration states is held to the caller's `DecodeLimits` before
   FFmpeg allocates a picture.
-- A stream with errors fails. It is not concealed, as the `ffmpeg` command line does.
+- A stream with errors fails. It is not concealed, as the `ffmpeg` command line does. The
+  exception is a missing slice, which FFmpeg does not notice: that area stays blank.
 - Each decoder runs on the calling thread and changes no state of the process, the log
   level of FFmpeg included.
 

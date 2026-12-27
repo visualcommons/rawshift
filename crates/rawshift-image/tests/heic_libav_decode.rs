@@ -413,12 +413,17 @@ fn malformed_pictures_are_format_errors() {
     if !available() {
         return;
     }
-    let coded = encode(KINDS[0], 1, "scaling-list=off");
+    let coded = encode(KINDS[0], 1, "ctu=16:slices=2");
     let record = || hvcc(coded.kind, &coded.parameter_sets);
-    let slice = &coded.pictures[0][0];
-    let truncated = vec![slice[..slice.len() / 2].to_vec()];
+    let slices = &coded.pictures[0];
+    assert_eq!(slices.len(), 2);
+    let truncated = vec![slices[0][..slices[0].len() / 2].to_vec()];
     for (what, item) in [
         ("no picture", coded_item(1, b"hvc1", record(), vec![])),
+        (
+            "the last slice alone",
+            coded_item(1, b"hvc1", record(), length_prefixed(&slices[1..])),
+        ),
         (
             "half a picture",
             coded_item(1, b"hvc1", record(), length_prefixed(&truncated)),
@@ -440,4 +445,15 @@ fn malformed_pictures_are_format_errors() {
             result.map(|image| image.size())
         );
     }
+
+    // FFmpeg does not notice that the last slice is missing. Its area has to be blank, and
+    // not show what was in memory before.
+    let first = coded_item(1, b"hvc1", record(), length_prefixed(&slices[..1]));
+    let image = decode_standard_image(&heic(vec![first]), StandardFormat::Heic).unwrap();
+    let expected = default_rgb16(&coded, 0);
+    assert_eq!(pixels(&image)[..WIDTH], expected[..WIDTH]);
+    let (r, g, b) = bt601_ycbcr_to_rgb(0, 0, 0, ColorRange::Limited);
+    let blank = [r, g, b].map(|sample| u16::from(sample) * 257);
+    let last_row = &pixels(&image)[WIDTH * (HEIGHT - 1)..];
+    assert!(last_row.iter().all(|&pixel| pixel == blank));
 }
