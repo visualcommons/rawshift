@@ -6,8 +6,6 @@
 //! parameter sets. Two copies of that drift, and the second copy is where the
 //! bug hides.
 
-#![allow(dead_code)]
-
 use rawshift_hwdec::DecodedFrame;
 use std::process::Command;
 
