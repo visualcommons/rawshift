@@ -90,9 +90,10 @@ into the `rawshift` facade behind a new `video` feature. Five crates make it up
 
 - **Containers** — MP4, M4V and QuickTime on `mp4-atom` with a rawshift-owned
   sample index; Matroska and WebM on `symphonia-format-mkv`. Both read tracks,
-  timelines and metadata. Rotation and colour signalling are read from MP4 and
-  QuickTime only. AVI and MXF files are recognised and return a matchable
-  `UnsupportedContainer`.
+  timelines and metadata. Fragmented MP4 is read too, with every fragment in one
+  timeline, and a recording cut short keeps the samples that are complete.
+  Rotation and colour signalling are read from MP4 and QuickTime only. AVI and MXF
+  files are recognised and return a matchable `UnsupportedContainer`.
 - **Decode** — HEVC random access points through `rawshift-hwdec`, which
   covers keyframe extraction, thumbnails, scrubbing, and All-Intra HEVC
   recordings. H.264's seam is final and its backend path is a follow-up. Every

@@ -131,6 +131,11 @@ exist. Only frame decode requires a backend, and its absence surfaces as the
 matchable `VideoError::HwDecoderUnavailable` with
 `rawshift_video::hw_decode_available()` reporting capability up front.
 
+Fragmented MP4 and QuickTime files, where each `moof` atom indexes a part of the
+media, demux like any other. That includes a DASH or CMAF stream joined with its
+initialization segment into one file. A media segment on its own does not open,
+because the `moov` that describes its tracks is in another file.
+
 MP4 and QuickTime files list a video track even where rawshift has no decoder for
 its codec. `VideoTrack::fourcc` holds the four-character code of its sample entry,
 such as `mp4v` or `s263`, and opening a decoder for the track fails with
@@ -186,7 +191,7 @@ only.
 | JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with rawshift's own encoders. No corpus from other encoders |
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. **Pixel decode was not run**, because it needs a GPU |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
-| Video containers | MP4, MOV, MKV, and WebM files that the tests build in memory. Further MP4 and MOV tests generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
+| Video containers | MP4, MOV, MKV, and WebM files that the tests build in memory. Further MP4 and MOV tests, fragmented files among them, generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
 | Video decode | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU |
 | VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits, error kinds, and session handling changed since were **not run on a device** |
 | MediaCodec | Not implemented yet ([#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |

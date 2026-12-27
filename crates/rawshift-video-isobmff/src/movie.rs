@@ -1,11 +1,12 @@
 //! Reading the movie header, and mapping its tracks onto rawshift's model.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::time::Duration;
 
 use mp4_atom::{
-    Atom, Av01, Avc1, Codec, Colr, Encode, Ftyp, Header, Hev1, Hvc1, Moov, ReadAtom, ReadFrom,
-    Trak, Uncv, Vp08, Vp09,
+    Atom, Av01, Avc1, Codec, Colr, Encode, Ftyp, Header, Hev1, Hvc1, Moof, Moov, Mvex, ReadAtom,
+    ReadFrom, Trak, Uncv, Vp08, Vp09,
 };
 
 use rawshift_core::metadata::URational;
@@ -16,7 +17,7 @@ use rawshift_video_core::{
     VideoResult, VideoTrack,
 };
 
-use crate::index::{SampleIndex, presentation_shift};
+use crate::index::{SampleIndex, index_fragment, presentation_shift};
 
 /// The name that appears in [`VideoError::Container`] messages.
 pub const CONTAINER_NAME: &str = "MP4";
@@ -45,6 +46,9 @@ impl Movie {
     /// into memory. An atom that states a size past the end of the file ends the
     /// walk, so each step moves forward and stays inside the file.
     ///
+    /// The movie header of a fragmented file is followed by a `moof` for each
+    /// fragment, so there the walk goes on to the end of the file.
+    ///
     /// # Errors
     ///
     /// [`VideoError::Container`] when no `moov` is present or an atom is
@@ -55,20 +59,10 @@ impl Movie {
 
         let mut ftyp: Option<Ftyp> = None;
         let mut moov: Option<Moov> = None;
+        let mut moov_end = end;
 
-        while reader.stream_position()? < end {
-            let header = match Header::read_from(reader) {
-                Ok(header) => header,
-                // A trailing partial atom is where damaged files end; stop
-                // rather than failing a file whose moov we may already have.
-                Err(_) => break,
-            };
-
-            let body = reader.stream_position()?;
-            if header
-                .size
-                .is_some_and(|size| size as u64 > end.saturating_sub(body))
-            {
+        while let Some((header, next)) = next_atom(reader, end)? {
+            if next > end {
                 if header.kind == Moov::KIND {
                     return Err(VideoError::container(
                         CONTAINER_NAME,
@@ -87,18 +81,11 @@ impl Movie {
                         Moov::read_atom(&header, reader)
                             .map_err(|e| VideoError::container(CONTAINER_NAME, e))?,
                     );
+                    moov_end = next;
                 }
-                _ => {
-                    // Skip the body. An atom with no stated size runs to the
-                    // end of the file, so there is nothing after it.
-                    match header.size {
-                        Some(size) => {
-                            reader.seek(SeekFrom::Start(body + size as u64))?;
-                        }
-                        None => break,
-                    }
-                }
+                _ => {}
             }
+            reader.seek(SeekFrom::Start(next))?;
 
             if ftyp.is_some() && moov.is_some() {
                 break;
@@ -111,16 +98,6 @@ impl Movie {
                 "no moov atom: not a playable ISOBMFF file",
             ));
         };
-
-        // Fragmented files carry their sample tables in moof boxes rather than
-        // in stbl, so the index built here would be empty. Say so plainly
-        // instead of presenting a track with no samples.
-        if moov.mvex.is_some() {
-            return Err(VideoError::container(
-                CONTAINER_NAME,
-                "fragmented MP4 (mvex present) is not supported yet",
-            ));
-        }
 
         let container = container_of(ftyp.as_ref());
         let mut tracks = Vec::with_capacity(moov.trak.len());
@@ -144,7 +121,16 @@ impl Movie {
             ));
         }
 
-        let metadata = build_metadata(&moov, ftyp.as_ref(), container);
+        let mut metadata = build_metadata(&moov, ftyp.as_ref(), container);
+
+        if let Some(mvex) = &moov.mvex {
+            reader.seek(SeekFrom::Start(moov_end))?;
+            read_fragments(reader, end, &moov, mvex, &mut indices, &mut budget)?;
+            for (track, index) in tracks.iter_mut().zip(&indices) {
+                count_fragments(track, index);
+            }
+            metadata.container.duration = fragmented_duration(&moov, mvex, &tracks);
+        }
 
         Ok(Self {
             tracks,
@@ -153,6 +139,95 @@ impl Movie {
             metadata,
         })
     }
+}
+
+/// The header of the next top-level atom, and where the atom ends, which may be
+/// past `end`, the end of the file. Leaves the reader at the atom's body.
+///
+/// `None` at the end of the file. A trailing partial atom is where damaged files
+/// end, so that is `None` too, and does not fail a file whose `moov` was read.
+fn next_atom<R: Read + Seek>(reader: &mut R, end: u64) -> VideoResult<Option<(Header, u64)>> {
+    if reader.stream_position()? >= end {
+        return Ok(None);
+    }
+    let Ok(header) = Header::read_from(reader) else {
+        return Ok(None);
+    };
+    let body = reader.stream_position()?;
+    // An atom with no stated size runs to the end of the file.
+    let next = header
+        .size
+        .map_or(end, |size| body.saturating_add(size as u64));
+    Ok(Some((header, next)))
+}
+
+/// Append the samples of every `moof` from the reader's position on to
+/// `indices`, which are parallel to the movie's tracks.
+fn read_fragments<R: Read + Seek>(
+    reader: &mut R,
+    end: u64,
+    moov: &Moov,
+    mvex: &Mvex,
+    indices: &mut [SampleIndex],
+    budget: &mut u64,
+) -> VideoResult<()> {
+    let defaults: HashMap<_, _> = mvex.trex.iter().map(|trex| (trex.track_id, trex)).collect();
+    let mut tracks = HashMap::with_capacity(indices.len());
+    for (trak, index) in moov.trak.iter().zip(indices) {
+        tracks.entry(trak.tkhd.track_id).or_insert(index);
+    }
+
+    loop {
+        let start = reader.stream_position()?;
+        let Some((header, next)) = next_atom(reader, end)? else {
+            break;
+        };
+        if next > end {
+            break;
+        }
+        if header.kind == Moof::KIND {
+            let mut moof = Vec::new();
+            let size = next - reader.stream_position()?;
+            reader.by_ref().take(size).read_to_end(&mut moof)?;
+            index_fragment(&moof, start, &mut tracks, &defaults, end, budget);
+        }
+        reader.seek(SeekFrom::Start(next))?;
+    }
+    Ok(())
+}
+
+/// Give a track of a fragmented file the duration and frame count of the samples
+/// that were found. Its own header covers only what is outside the fragments.
+fn count_fragments(track: &mut Track, index: &SampleIndex) {
+    let duration = ticks_to_duration(index.duration(), track.time_base());
+    match track {
+        Track::Video(video) => {
+            video.duration = duration;
+            video.frame_count = Some(index.samples().len() as u64);
+        }
+        Track::Audio(audio) => audio.duration = duration,
+        Track::Other(other) => other.duration = duration,
+        _ => {}
+    }
+}
+
+/// The duration of a fragmented movie: the one it states for all fragments
+/// together, or that of its longest track. A writer that could be interrupted
+/// cannot state one up front.
+fn fragmented_duration(moov: &Moov, mvex: &Mvex, tracks: &[Track]) -> Option<Duration> {
+    let stated = mvex.mehd.as_ref().map_or(0, |mehd| mehd.fragment_duration);
+    if stated != 0 {
+        return ticks_to_duration(stated, URational::new(1, moov.mvhd.timescale.max(1)));
+    }
+    tracks
+        .iter()
+        .filter_map(|track| match track {
+            Track::Video(video) => video.duration,
+            Track::Audio(audio) => audio.duration,
+            Track::Other(other) => other.duration,
+            _ => None,
+        })
+        .max()
 }
 
 /// The container flavour implied by the `ftyp` brands.

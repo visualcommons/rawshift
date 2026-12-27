@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use mp4_atom::{
     Atom, Audio, Av01, Av1c, Avc1, Avcc, Codec, Dops, Edts, Elst, ElstEntry, Encode, FourCC, Ftyp,
-    Hdlr, Hvc1, Hvcc, Matrix, Mdhd, Mdia, Minf, Moov, Mvhd, Opus, Sowt, Stbl, Stco, Stsc,
-    StscEntry, Stsd, Stss, Stsz, StszSamples, Stts, SttsEntry, Tkhd, Trak, Visual,
+    Hdlr, Hvc1, Hvcc, Matrix, Mdhd, Mdia, Mehd, Minf, Moof, Moov, Mvex, Mvhd, Opus, Sowt, Stbl,
+    Stco, Stsc, StscEntry, Stsd, Stss, Stsz, StszSamples, Stts, SttsEntry, Tfdt, Tfhd, Tkhd, Traf,
+    Trak, Trex, Trun, TrunEntry, Visual,
 };
 use rawshift_video_core::{
     ChromaSubsampling, Demuxer, FourCc, Rotation, SeekMode, SeekTo, Track, TrackId, VideoCodecId,
@@ -131,6 +132,11 @@ impl TestTrack {
 
 /// A file of 256 media bytes and `tracks`, numbered from 1.
 fn file(tracks: &[TestTrack]) -> Vec<u8> {
+    movie(tracks, None)
+}
+
+/// As [`file`], with the atom that announces fragments.
+fn movie(tracks: &[TestTrack], mvex: Option<Mvex>) -> Vec<u8> {
     let mut out = Vec::new();
     Ftyp {
         major_brand: FourCC::new(b"isom"),
@@ -154,6 +160,7 @@ fn file(tracks: &[TestTrack]) -> Vec<u8> {
             .zip(1..)
             .map(|(track, id)| track.trak(id))
             .collect(),
+        mvex,
         ..Default::default()
     }
     .encode(&mut out)
@@ -497,4 +504,489 @@ fn many_tracks_claiming_the_whole_file_share_one_budget() {
     let packets = drain(&mut open(bytes)).len();
     assert!(packets > 1_000, "{packets}");
     assert!(packets <= length, "{packets} samples in {length} bytes");
+}
+
+/// A sample that depends on no other, and one that depends on others.
+const SYNC: u32 = 0x0200_0000;
+const NON_SYNC: u32 = 0x0101_0000;
+
+/// Track defaults of one size and duration, with every sample a sync sample.
+fn trex(track_id: u32, duration: u32, size: u32) -> Trex {
+    Trex {
+        track_id,
+        default_sample_description_index: 1,
+        default_sample_duration: duration,
+        default_sample_size: size,
+        default_sample_flags: SYNC,
+    }
+}
+
+fn mvex(trex: Vec<Trex>) -> Option<Mvex> {
+    Some(Mvex { mehd: None, trex })
+}
+
+/// A track with nothing in its sample tables.
+fn empty_track(codec: impl Into<Codec>, handler: &'static [u8; 4], timescale: u32) -> TestTrack {
+    let mut track = TestTrack::new(codec, handler, timescale);
+    track.offsets = vec![];
+    track
+}
+
+/// A track fragment whose data offsets count from the `moof`.
+fn traf(track_id: u32, time: Option<u64>, runs: Vec<Trun>) -> Traf {
+    Traf {
+        tfhd: Tfhd {
+            track_id,
+            default_base_is_moof: true,
+            ..Default::default()
+        },
+        tfdt: time.map(|base_media_decode_time| Tfdt {
+            base_media_decode_time,
+        }),
+        trun: runs,
+        ..Default::default()
+    }
+}
+
+/// `count` samples that take every value from the defaults.
+fn run(data_offset: Option<i32>, count: usize) -> Trun {
+    Trun {
+        data_offset,
+        entries: vec![TrunEntry::default(); count],
+    }
+}
+
+/// Append a fragment. `trafs` is given the offset of `media` from the `moof`.
+fn push_fragment(out: &mut Vec<u8>, trafs: impl Fn(i32) -> Vec<Traf>, media: &[u8]) {
+    let encode = |media_offset| {
+        let mut moof = Vec::new();
+        Moof {
+            traf: trafs(media_offset),
+            ..Default::default()
+        }
+        .encode(&mut moof)
+        .expect("moof");
+        moof
+    };
+    let length = encode(0).len();
+    out.extend(encode(length as i32 + 8));
+    out.extend_from_slice(&(8 + media.len() as u32).to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    out.extend_from_slice(media);
+}
+
+/// The track, bytes, presentation and decode times, duration, and keyframe flag
+/// of a packet.
+type Read = (u32, Vec<u8>, i64, i64, u64, bool);
+
+fn packets(demuxer: &mut IsoBmffDemuxer<Cursor<Vec<u8>>>) -> Vec<Read> {
+    std::iter::from_fn(|| demuxer.next_packet().expect("packets read"))
+        .map(|p| {
+            (
+                p.track.get(),
+                p.data,
+                p.pts.expect("a pts"),
+                p.dts.expect("a dts"),
+                p.duration.expect("a duration"),
+                p.is_keyframe,
+            )
+        })
+        .collect()
+}
+
+/// The first byte and decode time of every packet.
+fn times(bytes: Vec<u8>) -> Vec<(u8, i64)> {
+    packets(&mut open(bytes))
+        .into_iter()
+        .map(|(_, data, _, dts, ..)| (data[0], dts))
+        .collect()
+}
+
+#[test]
+fn fragments_continue_the_sample_tables() {
+    // Two video samples in the tables, then two fragments of both tracks.
+    let mut video = TestTrack::new(av1(), b"vide", 600);
+    video.delta = 100;
+    video.offsets = vec![0, 4];
+    let audio = empty_track(opus(), b"soun", 48_000);
+    let mut bytes = movie(
+        &[video, audio],
+        mvex(vec![trex(2, 960, 3), trex(1, 100, 2)]),
+    );
+
+    // Everything from the track defaults, but for the first sample's flags.
+    push_fragment(
+        &mut bytes,
+        |media| {
+            let mut video = traf(1, Some(200), vec![run(Some(media), 2)]);
+            video.tfhd.default_sample_flags = Some(NON_SYNC);
+            video.trun[0].entries[0].flags = Some(SYNC);
+            vec![video, traf(2, Some(0), vec![run(Some(media + 4), 2)])]
+        },
+        &[10, 10, 11, 11, 20, 20, 20, 21, 21, 21],
+    );
+    // The fragment overrides the size, and the samples state everything else.
+    push_fragment(
+        &mut bytes,
+        |media| {
+            let entry = |duration, flags, cts| TrunEntry {
+                duration: Some(duration),
+                size: None,
+                flags: Some(flags),
+                cts: Some(cts),
+            };
+            let entries = vec![
+                entry(50, NON_SYNC, 150),
+                // Only the dependency says that this is no sync sample.
+                entry(150, 0x0100_0000, -50),
+                entry(100, SYNC, 0),
+            ];
+            let mut video = traf(
+                1,
+                Some(400),
+                vec![Trun {
+                    data_offset: Some(media),
+                    entries,
+                }],
+            );
+            video.tfhd.default_sample_size = Some(1);
+            vec![video]
+        },
+        &[12, 13, 14],
+    );
+
+    let mut demuxer = open(bytes);
+    let video = demuxer.tracks()[0].as_video().expect("a video track");
+    assert_eq!(video.frame_count, Some(7));
+    assert_eq!(video.duration, Some(Duration::from_secs_f64(700.0 / 600.0)));
+    let Track::Audio(audio) = &demuxer.tracks()[1] else {
+        panic!("an audio track");
+    };
+    assert_eq!(audio.duration, Some(Duration::from_millis(40)));
+    // No total is stated, so the movie lasts as long as its longest track.
+    assert_eq!(demuxer.metadata().container.duration, video.duration);
+
+    assert_eq!(
+        packets(&mut demuxer),
+        [
+            (1, vec![0, 1, 2, 3], 0, 0, 100, true),
+            (1, vec![4, 5, 6, 7], 100, 100, 100, true),
+            (1, vec![10; 2], 200, 200, 100, true),
+            (1, vec![11; 2], 300, 300, 100, false),
+            (2, vec![20; 3], 0, 0, 960, true),
+            (2, vec![21; 3], 960, 960, 960, true),
+            (1, vec![12], 550, 400, 50, false),
+            (1, vec![13], 400, 450, 150, false),
+            (1, vec![14], 600, 600, 100, true),
+        ]
+    );
+
+    // A seek reaches into the fragments, and moves both tracks.
+    let landed = demuxer
+        .seek(TrackId::new(1), SeekTo::Timestamp(599), SeekMode::Precise)
+        .expect("seeks");
+    assert_eq!(landed, 200);
+    assert_eq!(demuxer.next_packet().unwrap().unwrap().data, [10; 2]);
+}
+
+#[test]
+fn a_run_without_an_offset_follows_the_data_before_it() {
+    let track = || empty_track(av1(), b"vide", 600);
+    let mut bytes = movie(
+        &[track(), track()],
+        mvex(vec![trex(1, 1, 1), trex(2, 1, 1), trex(9, 1, 1)]),
+    );
+    let older = |id, runs| {
+        let mut traf = traf(id, Some(0), runs);
+        traf.tfhd.default_base_is_moof = false;
+        traf
+    };
+    push_fragment(
+        &mut bytes,
+        |media| {
+            // The movie does not list track 9, whose one sample is skipped.
+            let mut unlisted = older(9, vec![run(None, 1)]);
+            unlisted.tfhd.default_sample_size = Some(2);
+            vec![
+                older(1, vec![run(Some(media), 1), run(None, 1)]),
+                unlisted,
+                older(2, vec![run(None, 1), run(Some(1), 1)]),
+            ]
+        },
+        &[1, 2, 3, 4, 5, 6],
+    );
+    // An offset from the start of the file, into the first mdat.
+    push_fragment(
+        &mut bytes,
+        |_| {
+            let mut traf = traf(1, Some(7), vec![run(Some(2), 1)]);
+            traf.tfhd.base_data_offset = Some(u64::from(MEDIA_START) + 100);
+            vec![traf]
+        },
+        &[],
+    );
+
+    let mut read: Vec<_> = packets(&mut open(bytes))
+        .into_iter()
+        .map(|(track, data, ..)| (track, data[0]))
+        .collect();
+    read.sort_unstable();
+    assert_eq!(read, [(1, 1), (1, 2), (1, 102), (2, 5), (2, 6)]);
+}
+
+#[test]
+fn a_track_fragment_without_a_stated_size_does_not_misplace_the_next() {
+    let read = |defaults, skipped: Traf| {
+        let mut bytes = movie(&[empty_track(av1(), b"vide", 600)], mvex(defaults));
+        push_fragment(
+            &mut bytes,
+            |media| {
+                let mut first = skipped.clone();
+                first.trun = vec![run(Some(media), 2)];
+                let mut follower = traf(1, Some(0), vec![run(None, 1)]);
+                follower.tfhd.default_base_is_moof = false;
+                follower.tfhd.default_sample_size = Some(1);
+                // Its own offset places this one, whatever came before.
+                let mut placed = traf(1, Some(5), vec![run(Some(media + 7), 1)]);
+                placed.tfhd.default_sample_size = Some(1);
+                vec![first, follower, placed]
+            },
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+        );
+        times(bytes)
+    };
+
+    // The movie does not list track 9, but states its sample size.
+    let unlisted = traf(9, Some(0), vec![]);
+    assert_eq!(
+        read(vec![trex(1, 1, 1), trex(9, 1, 3)], unlisted.clone()),
+        [(7, 0), (8, 5)]
+    );
+    // Nothing states the size, so where the next data starts is not known.
+    assert_eq!(read(vec![trex(1, 1, 1)], unlisted), [(8, 5)]);
+    // A track the movie does list is no different.
+    assert_eq!(read(vec![], traf(1, Some(0), vec![])), [(8, 5)]);
+}
+
+#[test]
+fn fragments_are_found_wherever_the_ftyp_is() {
+    let mut bytes = movie(
+        &[empty_track(av1(), b"vide", 600)],
+        mvex(vec![trex(1, 10, 1)]),
+    );
+    let one = |media| vec![traf(1, None, vec![run(Some(media), 1)])];
+    push_fragment(&mut bytes, one, &[1]);
+    push_fragment(&mut bytes, one, &[2]);
+
+    // Without a `ftyp` before the `moov`, the search for one passes the
+    // fragments first.
+    let ftyp: Vec<u8> = bytes.drain(..FTYP_BYTES as usize).collect();
+    assert_eq!(times(bytes.clone()), [(1, 0), (2, 10)]);
+    bytes.extend(ftyp);
+    assert_eq!(times(bytes), [(1, 0), (2, 10)]);
+}
+
+#[test]
+fn fragment_times_come_from_the_fragment_or_continue_the_last_one() {
+    let mut track = empty_track(av1(), b"vide", 600);
+    // Presentation starts 100 ticks into the media.
+    track.edits = vec![ElstEntry {
+        segment_duration: 0,
+        media_time: Some(100),
+        media_rate: 1.into(),
+    }];
+    let mut bytes = movie(&[track], mvex(vec![trex(1, 10, 1)]));
+    let one = |time| move |media| vec![traf(1, time, vec![run(Some(media), 1)])];
+    push_fragment(&mut bytes, one(None), &[1]);
+    push_fragment(&mut bytes, one(None), &[2]);
+    // A gap, as a recording that lost a fragment has.
+    push_fragment(&mut bytes, one(Some(5_000)), &[3]);
+    push_fragment(&mut bytes, one(None), &[4]);
+    // A fragment without samples, which stands for 700 ticks.
+    push_fragment(
+        &mut bytes,
+        |_| {
+            let mut empty = traf(1, None, vec![]);
+            empty.tfhd.duration_is_empty = true;
+            empty.tfhd.default_sample_duration = Some(700);
+            vec![empty]
+        },
+        &[],
+    );
+    push_fragment(&mut bytes, one(None), &[5]);
+    // A time no file reaches must not overflow.
+    push_fragment(&mut bytes, one(Some(u64::MAX)), &[6]);
+    push_fragment(&mut bytes, one(None), &[7]);
+
+    let times = times(bytes);
+    assert_eq!(
+        times[..5],
+        [(1, -100), (2, -90), (3, 4_900), (4, 4_910), (5, 5_620)]
+    );
+    assert_eq!(times.len(), 7);
+}
+
+#[test]
+fn a_fragmented_file_cut_short_keeps_what_is_complete() {
+    let mut whole = movie(
+        &[empty_track(av1(), b"vide", 600)],
+        mvex(vec![trex(1, 10, 4)]),
+    );
+    let initialization = whole.len();
+    let two = |media| vec![traf(1, None, vec![run(Some(media), 2)])];
+    push_fragment(&mut whole, two, &[1; 8]);
+    let first = whole.len();
+    push_fragment(&mut whole, two, &[2; 8]);
+
+    // A sample counts once all four of its bytes are there.
+    let expected = |length| match length {
+        _ if length < first - 4 => 0,
+        _ if length < first => 1,
+        _ if length < whole.len() - 4 => 2,
+        _ if length < whole.len() => 3,
+        _ => 4,
+    };
+    for length in initialization..=whole.len() {
+        let mut demuxer = open(whole[..length].to_vec());
+        let video = demuxer.tracks()[0].as_video().expect("a video track");
+        let (count, duration) = (video.frame_count, video.duration);
+        let read = packets(&mut demuxer).len() as u64;
+        assert_eq!(read, expected(length), "{length} bytes");
+        assert_eq!(count, Some(read));
+        assert_eq!(
+            duration,
+            Some(Duration::from_secs_f64(read as f64 * 10.0 / 600.0))
+        );
+    }
+}
+
+#[test]
+fn a_stated_fragment_duration_is_the_duration_of_the_movie() {
+    let mut mvex = mvex(vec![trex(1, 10, 1)]);
+    mvex.as_mut().expect("is some").mehd = Some(Mehd {
+        fragment_duration: 2_500,
+    });
+    let bytes = movie(&[empty_track(av1(), b"vide", 600)], mvex);
+    assert_eq!(
+        open(bytes).metadata().container.duration,
+        Some(Duration::from_millis(2_500))
+    );
+}
+
+#[test]
+fn a_track_fragment_that_cannot_be_read_does_not_misplace_the_others() {
+    let mut bytes = movie(
+        &[
+            empty_track(av1(), b"vide", 600),
+            empty_track(av1(), b"vide", 600),
+        ],
+        mvex(vec![trex(1, 1, 1), trex(2, 1, 1)]),
+    );
+    let start = bytes.len();
+    push_fragment(
+        &mut bytes,
+        |media| {
+            let mut follower = traf(1, Some(50), vec![run(None, 1)]);
+            follower.tfhd.default_base_is_moof = false;
+            vec![
+                traf(2, Some(0), vec![run(Some(media), 1)]),
+                // Where its data starts depends on the one before it.
+                follower,
+                traf(1, Some(60), vec![run(Some(media + 2), 1)]),
+                // Before the start of the file.
+                traf(1, Some(70), vec![run(Some(i32::MIN), 1)]),
+            ]
+        },
+        &[1, 2, 3],
+    );
+    // A version of the first `tfhd` that does not exist.
+    let tfhd = bytes[start..]
+        .windows(4)
+        .position(|w| w == b"tfhd")
+        .expect("there is a tfhd");
+    bytes[start + tfhd + 4] = 9;
+    assert_eq!(times(bytes), [(3, 60)]);
+}
+
+/// A `moof` for track 1 with the given `trun` bodies, as they are.
+fn push_raw_runs(out: &mut Vec<u8>, runs: &[Vec<u8>]) {
+    let atom = |kind: &[u8; 4], body: &[u8]| {
+        let mut atom = (8 + body.len() as u32).to_be_bytes().to_vec();
+        atom.extend_from_slice(kind);
+        atom.extend_from_slice(body);
+        atom
+    };
+    let mut traf = Vec::new();
+    Tfhd {
+        track_id: 1,
+        default_base_is_moof: true,
+        ..Default::default()
+    }
+    .encode(&mut traf)
+    .expect("tfhd");
+    for run in runs {
+        traf.extend(atom(b"trun", run));
+    }
+    out.extend(atom(b"moof", &atom(b"traf", &traf)));
+}
+
+/// The body of a `trun` with the given flags and numbers.
+fn raw_run(numbers: &[u32]) -> Vec<u8> {
+    numbers.iter().flat_map(|n| n.to_be_bytes()).collect()
+}
+
+#[test]
+fn uncompressed_audio_in_a_fragment_is_grouped() {
+    // One run of 10 000 stereo 16-bit frames, which states no value per sample.
+    let mut bytes = movie(
+        &[empty_track(sowt(), b"soun", 48_000)],
+        mvex(vec![trex(1, 1, 4)]),
+    );
+    let moof = 8 + 8 + 16 + 8 + 12;
+    push_raw_runs(&mut bytes, &[raw_run(&[0x1, 10_000, moof + 8])]);
+    bytes.extend_from_slice(&(8 + 40_000u32).to_be_bytes());
+    bytes.extend_from_slice(b"mdat");
+    let media: Vec<u8> = (0..40_000u32).map(|i| (i / 7) as u8).collect();
+    bytes.extend_from_slice(&media);
+
+    let read = packets(&mut open(bytes));
+    let shape: Vec<_> = read.iter().map(|p| (p.1.len(), p.2, p.4)).collect();
+    assert_eq!(
+        shape,
+        [
+            (16_384, 0, 4_096),
+            (16_384, 4_096, 4_096),
+            (7_232, 8_192, 1_808)
+        ]
+    );
+    assert_eq!(
+        read.into_iter().flat_map(|p| p.1).collect::<Vec<_>>(),
+        media
+    );
+}
+
+#[test]
+fn a_run_that_claims_more_than_the_file_holds_is_bounded() {
+    let small = |size| {
+        movie(
+            &[empty_track(av1(), b"vide", 600)],
+            mvex(vec![trex(1, 1, size)]),
+        )
+    };
+    // Four billion samples from the start of the `moof`, in each of many runs.
+    let greedy = raw_run(&[0x1, u32::MAX, 0]);
+    for size in [0, 1] {
+        let mut bytes = small(size);
+        push_raw_runs(&mut bytes, &vec![greedy.clone(); 50]);
+        let length = bytes.len() as u64;
+        let demuxer = open(bytes);
+        let video = demuxer.tracks()[0].as_video().expect("a video track");
+        let count = video.frame_count.expect("a count");
+        assert!(count > 0 && count <= length, "{count} of {length}");
+    }
+
+    // A table that ends before the samples it claims keeps the ones it has.
+    let mut bytes = small(1);
+    push_raw_runs(&mut bytes, &[raw_run(&[0x101, 3, 0, 5, 6])]);
+    assert_eq!(packets(&mut open(bytes)).len(), 2);
 }

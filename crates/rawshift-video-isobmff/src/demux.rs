@@ -15,6 +15,9 @@ use crate::movie::{CONTAINER_NAME, Movie};
 /// Samples are read on demand from the source rather than held in memory, so
 /// opening a file costs only its headers however large the media is.
 ///
+/// A fragmented file, which spreads its headers over the media, is read to its
+/// end for them on opening. The media itself is still skipped.
+///
 /// Uncompressed audio comes in packets of up to 4096 audio frames, and not in
 /// one packet per frame, which is how the file counts them.
 pub struct IsoBmffDemuxer<R> {
@@ -32,8 +35,8 @@ impl<R: Read + Seek + Send> IsoBmffDemuxer<R> {
     ///
     /// # Errors
     ///
-    /// [`VideoError::Container`] for a file with no `moov`, a malformed atom,
-    /// or a fragmented file, and [`VideoError::Io`] for a reader failure.
+    /// [`VideoError::Container`] for a file with no `moov` or a malformed one,
+    /// and [`VideoError::Io`] for a reader failure.
     pub fn open(mut source: R) -> VideoResult<Self> {
         let movie = Movie::read(&mut source)?;
         let cursors = vec![0; movie.tracks.len()];
