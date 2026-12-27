@@ -12,6 +12,8 @@
 //!
 //! - **HEVC** Main / Main 10 still pictures (HEIC): IRAP intra frame(s),
 //!   4:2:0 or monochrome, 8/10-bit → NV12 / P010.
+//! - **HEVC** Main 4:2:2 10 still pictures → P210. The driver gives a packed
+//!   Y210 surface, which is split on readback. Not yet run on a device.
 //! - **AV1** Profile 0 (Main) still pictures (AVIF): one intra frame, any
 //!   tiling, optional film grain, 8/10-bit 4:2:0 or monochrome → NV12 /
 //!   P010.
@@ -58,7 +60,7 @@ use crate::{
 pub fn decoder(codec: HwCodec) -> Option<Box<dyn HwStillDecoder>> {
     let caps = probe();
     let supported = match codec {
-        HwCodec::Hevc => caps.hevc_main || caps.hevc_main10,
+        HwCodec::Hevc => caps.hevc_any(),
         HwCodec::Av1 => caps.av1_profile0,
         // H.264 exists only on the sequence seam: no rawshift still format
         // uses it, so offering a still decoder would advertise an untested
@@ -79,8 +81,7 @@ pub fn decoder(codec: HwCodec) -> Option<Box<dyn HwStillDecoder>> {
 /// Backend hook for [`crate::backend`].
 pub fn backend() -> Option<HwBackend> {
     let caps = probe();
-    (caps.hevc_main || caps.hevc_main10 || caps.av1_profile0 || caps.h264_any())
-        .then_some(HwBackend::Vaapi)
+    (caps.hevc_any() || caps.av1_profile0 || caps.h264_any()).then_some(HwBackend::Vaapi)
 }
 
 /// Backend hook for [`crate::available_codecs`].
@@ -90,7 +91,7 @@ pub fn available_codecs() -> &'static [HwCodec] {
     const AV1_ONLY: &[HwCodec] = &[HwCodec::Av1];
     const BOTH: &[HwCodec] = &[HwCodec::Hevc, HwCodec::Av1];
     let caps = probe();
-    match (caps.hevc_main || caps.hevc_main10, caps.av1_profile0) {
+    match (caps.hevc_any(), caps.av1_profile0) {
         (true, true) => BOTH,
         (true, false) => HEVC_ONLY,
         (false, true) => AV1_ONLY,
@@ -117,11 +118,7 @@ pub fn available_video_codecs() -> &'static [HwCodec] {
     const HEVC_ONLY: &[HwCodec] = &[HwCodec::Hevc];
 
     let caps = probe();
-    if caps.hevc_main || caps.hevc_main10 {
-        HEVC_ONLY
-    } else {
-        NONE
-    }
+    if caps.hevc_any() { HEVC_ONLY } else { NONE }
 }
 
 // ── Runtime probe ───────────────────────────────────────────────────────────
@@ -132,6 +129,7 @@ pub fn available_video_codecs() -> &'static [HwCodec] {
 struct Caps {
     hevc_main: bool,
     hevc_main10: bool,
+    hevc_main422_10: bool,
     av1_profile0: bool,
     h264_constrained_baseline: bool,
     h264_main: bool,
@@ -139,6 +137,28 @@ struct Caps {
 }
 
 impl Caps {
+    /// Whether the driver decodes HEVC at any profile rawshift accepts.
+    fn hevc_any(&self) -> bool {
+        self.hevc_main || self.hevc_main10 || self.hevc_main422_10
+    }
+
+    /// Refuses an HEVC `profile` that the driver does not decode.
+    fn require_hevc(&self, profile: sys::VAProfile) -> Result<(), HwDecodeError> {
+        let (supported, name) = match profile {
+            sys::VA_PROFILE_HEVC_MAIN => (self.hevc_main, "Main"),
+            sys::VA_PROFILE_HEVC_MAIN10 => (self.hevc_main10, "Main 10"),
+            sys::VA_PROFILE_HEVC_MAIN422_10 => (self.hevc_main422_10, "Main 4:2:2 10"),
+            _ => (false, "requested"),
+        };
+        if supported {
+            return Ok(());
+        }
+        Err(unavailable(
+            HwCodec::Hevc,
+            format!("the driver lacks the HEVC {name} profile at VLD"),
+        ))
+    }
+
     /// Whether the driver decodes H.264 at any profile rawshift accepts.
     fn h264_any(&self) -> bool {
         self.h264_constrained_baseline || self.h264_main || self.h264_high
@@ -181,6 +201,7 @@ fn probe_uncached() -> Option<Caps> {
             profile,
             sys::VA_PROFILE_HEVC_MAIN
                 | sys::VA_PROFILE_HEVC_MAIN10
+                | sys::VA_PROFILE_HEVC_MAIN422_10
                 | sys::VA_PROFILE_AV1_PROFILE0
                 | sys::VA_PROFILE_H264_CONSTRAINED_BASELINE
                 | sys::VA_PROFILE_H264_MAIN
@@ -195,6 +216,7 @@ fn probe_uncached() -> Option<Caps> {
         match profile {
             sys::VA_PROFILE_HEVC_MAIN => caps.hevc_main = true,
             sys::VA_PROFILE_HEVC_MAIN10 => caps.hevc_main10 = true,
+            sys::VA_PROFILE_HEVC_MAIN422_10 => caps.hevc_main422_10 = true,
             sys::VA_PROFILE_AV1_PROFILE0 => caps.av1_profile0 = true,
             sys::VA_PROFILE_H264_CONSTRAINED_BASELINE => caps.h264_constrained_baseline = true,
             sys::VA_PROFILE_H264_MAIN => caps.h264_main = true,
@@ -354,9 +376,19 @@ impl HwStillDecoder for VaapiStillDecoder {
     }
 }
 
-/// The VA profile, surface format, and fourcc that decode `sps`.
-fn hevc_surface(sps: &hevc::Sps) -> bits::PResult<(sys::VAProfile, u32, u32)> {
+/// The VA profile, surface format, and fourcc that decode a picture of `sps` and
+/// `pps`.
+fn hevc_surface(sps: &hevc::Sps, pps: &hevc::Pps) -> bits::PResult<(sys::VAProfile, u32, u32)> {
+    if sps.is_422_10() {
+        hevc::require_range_extensions_in_profile(sps, pps)?;
+        return Ok((
+            sys::VA_PROFILE_HEVC_MAIN422_10,
+            sys::VA_RT_FORMAT_YUV422_10,
+            sys::VA_FOURCC_Y210,
+        ));
+    }
     sps.require_main10()?;
+    hevc::require_range_extensions_in_profile(sps, pps)?;
     Ok(match sps.bit_depth_luma.max(sps.bit_depth_chroma) {
         8 => (
             sys::VA_PROFILE_HEVC_MAIN,
@@ -602,7 +634,11 @@ impl VaapiStillDecoder {
             let mut format = sys::VAImageFormat {
                 fourcc: expect_fourcc,
                 byte_order: 1, // VA_LSB_FIRST
-                bits_per_pixel: if bit_depth > 8 { 24 } else { 12 },
+                bits_per_pixel: match expect_fourcc {
+                    sys::VA_FOURCC_NV12 => 12,
+                    sys::VA_FOURCC_P010 => 24,
+                    _ => 32,
+                },
                 ..Default::default()
             };
             image = sys::VAImage::zeroed();
@@ -655,7 +691,8 @@ impl VaapiStillDecoder {
         result
     }
 
-    /// Map the image buffer and copy out NV12/P010 planes, cropped.
+    /// Map the image buffer and copy out its planes, cropped: NV12 and P010 as
+    /// they are, and packed Y210 as P210.
     fn copy_image_planes(
         &self,
         image: &sys::VAImage,
@@ -668,12 +705,10 @@ impl VaapiStillDecoder {
         let dpy = self.display.dpy;
         let (x0, y0, out_w, out_h) = crop;
 
-        if image.num_planes < 2 {
-            return Err(decode_err(codec, "driver image has fewer than 2 planes"));
-        }
-        let format = match image.format.fourcc {
-            sys::VA_FOURCC_NV12 => PixelFormat::Nv12,
-            sys::VA_FOURCC_P010 => PixelFormat::P010,
+        let (format, stored_planes) = match image.format.fourcc {
+            sys::VA_FOURCC_NV12 => (PixelFormat::Nv12, 2),
+            sys::VA_FOURCC_P010 => (PixelFormat::P010, 2),
+            sys::VA_FOURCC_Y210 => (PixelFormat::P210, 1),
             other => {
                 return Err(decode_err(
                     codec,
@@ -681,6 +716,12 @@ impl VaapiStillDecoder {
                 ));
             }
         };
+        if image.num_planes < stored_planes {
+            return Err(decode_err(
+                codec,
+                format!("driver image has fewer than {stored_planes} planes"),
+            ));
+        }
 
         let mut mapped: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: `image.buf` is the image's data buffer created by the
@@ -701,6 +742,22 @@ impl VaapiStillDecoder {
 
         let bps = format.bytes_per_sample();
         let frame = (|| -> Result<DecodedFrame, HwDecodeError> {
+            if format == PixelFormat::P210 {
+                // Four bytes per column, in groups of two columns. The crop starts
+                // at an even one, as its offset counts chroma samples.
+                let packed = copy_plane(
+                    data,
+                    image.offsets[0] as usize,
+                    image.pitches[0] as usize,
+                    x0 as usize * 4,
+                    y0 as usize,
+                    out_w.div_ceil(2) as usize * 8,
+                    out_h as usize,
+                )
+                .ok_or_else(|| decode_err(codec, "driver image plane is too small"))?;
+                let planes = split_y210(&packed, out_w as usize);
+                return DecodedFrame::new(format, out_w, out_h, bit_depth, range, planes);
+            }
             // Luma plane, cropped.
             let luma = copy_plane(
                 data,
@@ -773,18 +830,10 @@ impl VaapiStillDecoder {
             return Err(decode_err(codec, "stream carries no coded slice"));
         }
 
-        let (profile, rt_format, fourcc) = hevc_surface(&sps).map_err(err)?;
-        let caps = probe();
-        let profile_supported = match profile {
-            sys::VA_PROFILE_HEVC_MAIN => caps.hevc_main,
-            _ => caps.hevc_main10,
-        };
-        if !profile_supported {
-            return Err(unavailable(
-                codec,
-                "the driver lacks the required HEVC profile (Main/Main10) at VLD",
-            ));
-        }
+        let (profile, rt_format, fourcc) = hevc_surface(&sps, &pps).map_err(err)?;
+        probe().require_hevc(profile)?;
+        // A profile of the range extensions takes larger parameter buffers.
+        let extended = profile == sys::VA_PROFILE_HEVC_MAIN422_10;
 
         // Parse every slice header up front (fail before touching the GPU).
         let mut headers = Vec::with_capacity(slices.len());
@@ -825,22 +874,26 @@ impl VaapiStillDecoder {
                 Err(m) => Err(decode_err(codec, m)),
             }
         };
-        push(
-            self,
-            sys::VA_PICTURE_PARAMETER_BUFFER_TYPE,
-            as_bytes(&pic_param),
-        )?;
+        let pic_param_type = sys::VA_PICTURE_PARAMETER_BUFFER_TYPE;
+        if extended {
+            let pic_param = hevc::extend_pic_param(pic_param, &sps, &pps);
+            push(self, pic_param_type, as_bytes(&pic_param))?;
+        } else {
+            push(self, pic_param_type, as_bytes(&pic_param))?;
+        }
         if let Some(iq_matrix) = hevc::build_iq_matrix(&sps, &pps) {
             push(self, sys::VA_IQ_MATRIX_BUFFER_TYPE, as_bytes(&iq_matrix))?;
         }
         let last = slices.len() - 1;
         for (i, (nal, header)) in slices.iter().zip(&headers).enumerate() {
             let slice_param = hevc::build_slice_param(header, &pps, nal.len() as u32, i == last);
-            push(
-                self,
-                sys::VA_SLICE_PARAMETER_BUFFER_TYPE,
-                as_bytes(&slice_param),
-            )?;
+            let slice_param_type = sys::VA_SLICE_PARAMETER_BUFFER_TYPE;
+            if extended {
+                let slice_param = hevc::extend_slice_param(slice_param, header);
+                push(self, slice_param_type, as_bytes(&slice_param))?;
+            } else {
+                push(self, slice_param_type, as_bytes(&slice_param))?;
+            }
             push(self, sys::VA_SLICE_DATA_BUFFER_TYPE, nal)?;
         }
 
@@ -1009,9 +1062,102 @@ fn copy_plane(
     })
 }
 
+/// Split tightly packed Y210 rows, `width` columns wide, into the Y plane and the
+/// interleaved CbCr plane of [`PixelFormat::P210`]. Both formats keep the sample in
+/// the most significant bits, so the words move as they are.
+fn split_y210(packed: &Plane, width: usize) -> Vec<Plane> {
+    let rows = packed.data.len() / packed.stride;
+    let chroma_stride = packed.stride / 2;
+    let mut luma = Vec::with_capacity(chroma_stride * rows);
+    let mut chroma = Vec::with_capacity(chroma_stride * rows);
+    for row in packed.data.chunks_exact(packed.stride) {
+        for &[y0, y1, cb0, cb1, y2, y3, cr0, cr1] in row.as_chunks::<8>().0 {
+            luma.extend_from_slice(&[y0, y1, y2, y3]);
+            chroma.extend_from_slice(&[cb0, cb1, cr0, cr1]);
+        }
+        // An odd width leaves half of the last group unused.
+        luma.truncate(luma.len() - (chroma_stride - width * 2));
+    }
+    vec![
+        Plane {
+            data: luma,
+            stride: width * 2,
+        },
+        Plane {
+            data: chroma,
+            stride: chroma_stride,
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn y210_splits_into_the_planes_of_p210() {
+        let words = |words: &[u16]| words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        for width in [3, 4] {
+            // Two rows of two groups: Y, Cb, Y, Cr.
+            let packed = Plane {
+                data: words(&[
+                    0x1000, 0xA000, 0x1100, 0xB000, 0x1200, 0xA100, 0x1300, 0xB100, //
+                    0x2000, 0xC000, 0x2100, 0xD000, 0x2200, 0xC100, 0x2300, 0xD100,
+                ]),
+                stride: 16,
+            };
+            let rows = [
+                [0x1000, 0x1100, 0x1200, 0x1300],
+                [0x2000, 0x2100, 0x2200, 0x2300],
+            ];
+            let planes = split_y210(&packed, width);
+            assert_eq!(
+                planes[0].data,
+                words(&[&rows[0][..width], &rows[1][..width]].concat())
+            );
+            assert_eq!(
+                planes[1].data,
+                words(&[
+                    0xA000, 0xB000, 0xA100, 0xB100, //
+                    0xC000, 0xD000, 0xC100, 0xD100,
+                ])
+            );
+            let range = ColorRange::Limited;
+            let frame = DecodedFrame::new(PixelFormat::P210, width as u32, 2, 10, range, planes);
+            assert!(frame.is_ok());
+        }
+    }
+
+    /// A driver without the profile passes the stream on, which is no fault of the
+    /// file.
+    #[test]
+    fn a_profile_the_driver_lacks_is_unavailable() {
+        let older = Caps {
+            hevc_main: true,
+            hevc_main10: true,
+            ..Caps::default()
+        };
+        assert!(older.require_hevc(sys::VA_PROFILE_HEVC_MAIN10).is_ok());
+        let error = older
+            .require_hevc(sys::VA_PROFILE_HEVC_MAIN422_10)
+            .unwrap_err();
+        assert!(
+            matches!(&error, HwDecodeError::Unavailable { reason, .. } if reason.contains("4:2:2")),
+            "{error}"
+        );
+
+        let only_422 = Caps {
+            hevc_main422_10: true,
+            ..Caps::default()
+        };
+        assert!(only_422.hevc_any());
+        assert!(
+            only_422
+                .require_hevc(sys::VA_PROFILE_HEVC_MAIN422_10)
+                .is_ok()
+        );
+        assert!(only_422.require_hevc(sys::VA_PROFILE_HEVC_MAIN).is_err());
+    }
 
     #[test]
     fn copy_plane_crops_with_pitch() {
@@ -1026,25 +1172,59 @@ mod tests {
         assert!(copy_plane(&data, 1, 6, 1, 1, 2, 2).is_none(), "row overrun");
     }
 
-    /// A valid HEVC stream outside Main/Main10 has no decoder here; that must
+    /// The profile, surface format, and fourcc chosen for a picture without range
+    /// extensions.
+    fn surface_of(
+        chroma_format_idc: u32,
+        bit_depth_luma: u8,
+        bit_depth_chroma: u8,
+    ) -> Result<(sys::VAProfile, u32, u32), HwDecodeError> {
+        let sps = hevc::Sps {
+            chroma_format_idc,
+            bit_depth_luma,
+            bit_depth_chroma,
+            ..Default::default()
+        };
+        hevc_surface(&sps, &hevc::Pps::default()).map_err(|e| header_err(HwCodec::Hevc, e))
+    }
+
+    /// A valid HEVC stream of another profile has no decoder here; that must
     /// not read as a malformed file.
     #[test]
     fn streams_out_of_scope_are_unavailable_not_failed() {
-        let surface = |chroma_format_idc, bit_depth| {
-            let sps = hevc::Sps {
-                chroma_format_idc,
-                bit_depth_luma: bit_depth,
-                bit_depth_chroma: 8,
-                ..Default::default()
-            };
-            hevc_surface(&sps)
-                .map(|(profile, ..)| profile)
-                .map_err(|e| header_err(HwCodec::Hevc, e))
-        };
-        assert_eq!(surface(1, 8).unwrap(), sys::VA_PROFILE_HEVC_MAIN);
-        assert_eq!(surface(0, 10).unwrap(), sys::VA_PROFILE_HEVC_MAIN10);
-        for (chroma, depth) in [(2, 8), (3, 8), (1, 12)] {
-            let err = surface(chroma, depth).unwrap_err();
+        assert_eq!(
+            surface_of(1, 8, 8).unwrap(),
+            (
+                sys::VA_PROFILE_HEVC_MAIN,
+                sys::VA_RT_FORMAT_YUV420,
+                sys::VA_FOURCC_NV12
+            )
+        );
+        assert_eq!(
+            surface_of(0, 10, 8).unwrap(),
+            (
+                sys::VA_PROFILE_HEVC_MAIN10,
+                sys::VA_RT_FORMAT_YUV420_10,
+                sys::VA_FOURCC_P010
+            )
+        );
+        assert_eq!(
+            surface_of(2, 10, 10).unwrap(),
+            (
+                sys::VA_PROFILE_HEVC_MAIN422_10,
+                sys::VA_RT_FORMAT_YUV422_10,
+                sys::VA_FOURCC_Y210
+            )
+        );
+        for (chroma, luma_depth, chroma_depth) in [
+            (2, 8, 8),
+            (2, 10, 8),
+            (2, 12, 12),
+            (3, 8, 8),
+            (3, 10, 10),
+            (1, 12, 12),
+        ] {
+            let err = surface_of(chroma, luma_depth, chroma_depth).unwrap_err();
             assert!(
                 matches!(err, HwDecodeError::Unavailable { .. }),
                 "got: {err}"
@@ -1069,10 +1249,7 @@ mod tests {
     fn probe_is_infallible() {
         let caps = probe();
         let listed = available_codecs();
-        assert_eq!(
-            listed.contains(&HwCodec::Hevc),
-            caps.hevc_main || caps.hevc_main10
-        );
+        assert_eq!(listed.contains(&HwCodec::Hevc), caps.hevc_any());
         assert_eq!(listed.contains(&HwCodec::Av1), caps.av1_profile0);
         assert_eq!(backend().is_some(), !listed.is_empty());
     }

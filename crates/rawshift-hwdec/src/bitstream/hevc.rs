@@ -5,15 +5,15 @@
 //!
 //! This parser covers exactly what a HEIF/HEIC still image is (ISO/IEC
 //! 23008-12 §7.2: an IRAP intra picture, Main / Main 10 / Main Still
-//! Picture profile):
+//! Picture / Main 4:2:2 10 profile):
 //!
 //! - IRAP slices only (`nal_unit_type` 16..=23: BLA/IDR/CRA), I-slice type,
-//!   4:2:0 or monochrome chroma, luma bit depth 8 or 10.
+//!   4:2:0 or monochrome chroma at 8 or 10 bits, and 4:2:2 at 10 bits.
 //! - Multiple slice segments (including dependent segments), tiles,
-//!   wavefronts and scaling lists are supported; range/SCC extensions
-//!   (`sps`/`pps_extension_present_flag`) and `separate_colour_plane_flag`
-//!   are **not** — such streams fail with a clear
-//!   `HwDecodeError::Unavailable` reason rather than decoding incorrectly.
+//!   wavefronts, scaling lists, and, in 4:2:2, the range extensions are
+//!   supported; SCC extensions and `separate_colour_plane_flag` are **not** —
+//!   such streams fail with a clear `HwDecodeError::Unavailable` reason rather
+//!   than decoding incorrectly.
 //!
 //! Structures parsed: the `hvcC` HEVCDecoderConfigurationRecord (ISO/IEC
 //! 14496-15 §8.3.3.1), SPS/PPS NAL units (ITU-T H.265 §7.3.2), and slice
@@ -300,6 +300,37 @@ pub struct Sps {
     pub strong_intra_smoothing_enabled: bool,
     /// The VUI `video_signal_type` fields, when present.
     pub video_signal: Option<VideoSignal>,
+    pub range_extension: SpsRangeExtension,
+}
+
+/// `sps_range_extension()` (H.265 §7.3.2.2.2). Without one, every flag is off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpsRangeExtension {
+    pub transform_skip_rotation_enabled: bool,
+    pub transform_skip_context_enabled: bool,
+    pub implicit_rdpcm_enabled: bool,
+    pub explicit_rdpcm_enabled: bool,
+    pub extended_precision_processing: bool,
+    pub intra_smoothing_disabled: bool,
+    pub high_precision_offsets_enabled: bool,
+    pub persistent_rice_adaptation_enabled: bool,
+    pub cabac_bypass_alignment_enabled: bool,
+}
+
+impl SpsRangeExtension {
+    fn parse(r: &mut BitReader<'_>) -> PResult<Self> {
+        Ok(SpsRangeExtension {
+            transform_skip_rotation_enabled: r.flag()?,
+            transform_skip_context_enabled: r.flag()?,
+            implicit_rdpcm_enabled: r.flag()?,
+            explicit_rdpcm_enabled: r.flag()?,
+            extended_precision_processing: r.flag()?,
+            intra_smoothing_disabled: r.flag()?,
+            high_precision_offsets_enabled: r.flag()?,
+            persistent_rice_adaptation_enabled: r.flag()?,
+            cabac_bypass_alignment_enabled: r.flag()?,
+        })
+    }
 }
 
 impl Sps {
@@ -343,6 +374,41 @@ impl Sps {
         }
         Ok(())
     }
+
+    /// Whether the picture is 4:2:2 with 10 bits in every plane.
+    pub fn is_422_10(&self) -> bool {
+        self.chroma_format_idc == 2 && (self.bit_depth_luma, self.bit_depth_chroma) == (10, 10)
+    }
+}
+
+/// Refuses the range extensions that the profile of the picture does not have:
+/// all of them in Main and Main 10, and in Main 4:2:2 10 those for 16-bit and for
+/// 4:4:4 pictures.
+pub fn require_range_extensions_in_profile(sps: &Sps, pps: &Pps) -> PResult<()> {
+    if !sps.is_422_10() {
+        if sps.range_extension != SpsRangeExtension::default()
+            || pps.range_extension != PpsRangeExtension::default()
+        {
+            return Err(OutOfScope(
+                "HEVC range extensions are outside the Main/Main10 scope",
+            ));
+        }
+        return Ok(());
+    }
+    if sps.range_extension.extended_precision_processing
+        || sps.range_extension.cabac_bypass_alignment_enabled
+    {
+        return Err(OutOfScope(
+            "HEVC extended precision and CABAC bypass alignment are outside the \
+             Main 4:2:2 10 scope",
+        ));
+    }
+    if pps.range_extension.cross_component_prediction_enabled {
+        return Err(ParseError(
+            "PPS cross-component prediction in a picture that is not 4:4:4",
+        ));
+    }
+    Ok(())
 }
 
 /// Skip `profile_tier_level(1, max_sub_layers_minus1)` (H.265 §7.3.3).
@@ -551,13 +617,105 @@ pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
     sps.sps_temporal_mvp_enabled = r.flag()?;
     sps.strong_intra_smoothing_enabled = r.flag()?;
 
-    // VUI: parsed only as far as the video signal type.
     if r.flag()? {
+        // vui_parameters_present_flag
         sps.video_signal = parse_vui_video_signal(r)?;
+        skip_vui_after_video_signal(r, max_sub_layers_minus1)?;
     }
-    // sps_extension_present_flag and beyond are irrelevant to decoding here.
+    if r.flag()? {
+        // sps_extension_present_flag
+        let range = r.flag()?;
+        // The multilayer and 3D extensions say nothing about the base layer.
+        let _multilayer_and_3d = r.bits(2)?;
+        let scc = r.flag()?;
+        let _sps_extension_4bits = r.bits(4)?;
+        if range {
+            sps.range_extension = SpsRangeExtension::parse(r)?;
+        }
+        if scc {
+            return Err(OutOfScope(
+                "HEVC SCC SPS extension is outside the still-picture scope",
+            ));
+        }
+    }
 
     Ok(sps)
+}
+
+/// Skip what follows `video_signal_type` in `vui_parameters()` (H.265 §E.2.1).
+fn skip_vui_after_video_signal(r: &mut BitReader<'_>, max_sub_layers_minus1: u32) -> PResult<()> {
+    if r.flag()? {
+        // chroma_loc_info_present_flag
+        skip_ue(r, 2)?;
+    }
+    r.skip(3)?; // neutral_chroma_indication, field_seq, frame_field_info_present
+    if r.flag()? {
+        // default_display_window_flag
+        skip_ue(r, 4)?;
+    }
+    if r.flag()? {
+        // vui_timing_info_present_flag
+        r.skip(64)?; // vui_num_units_in_tick + vui_time_scale
+        if r.flag()? {
+            skip_ue(r, 1)?; // vui_num_ticks_poc_diff_one_minus1
+        }
+        if r.flag()? {
+            skip_hrd_parameters(r, max_sub_layers_minus1)?;
+        }
+    }
+    if r.flag()? {
+        // bitstream_restriction_flag
+        r.skip(3)?;
+        skip_ue(r, 5)?;
+    }
+    Ok(())
+}
+
+/// Skip `hrd_parameters(1, max_sub_layers_minus1)` (H.265 §E.2.2).
+fn skip_hrd_parameters(r: &mut BitReader<'_>, max_sub_layers_minus1: u32) -> PResult<()> {
+    let nal = r.flag()?;
+    let vcl = r.flag()?;
+    let mut sub_pic = false;
+    if nal || vcl {
+        sub_pic = r.flag()?;
+        if sub_pic {
+            r.skip(19)?;
+        }
+        r.skip(8)?; // bit_rate_scale + cpb_size_scale
+        if sub_pic {
+            r.skip(4)?; // cpb_size_du_scale
+        }
+        r.skip(15)?; // the lengths of three delays
+    }
+    for _ in 0..=max_sub_layers_minus1 {
+        let fixed_rate_general = r.flag()?;
+        let fixed_rate_within_cvs = fixed_rate_general || r.flag()?;
+        let mut low_delay = false;
+        if fixed_rate_within_cvs {
+            skip_ue(r, 1)?; // elemental_duration_in_tc_minus1
+        } else {
+            low_delay = r.flag()?;
+        }
+        let cpb_count = if low_delay {
+            1
+        } else {
+            1 + r.ue_max(31, "SPS cpb_cnt_minus1 out of range")?
+        };
+        for _ in 0..(u32::from(nal) + u32::from(vcl)) * cpb_count {
+            // The bit rate and buffer size, and those for sub-pictures.
+            skip_ue(r, if sub_pic { 4 } else { 2 })?;
+            r.skip(1)?; // cbr_flag
+        }
+    }
+    Ok(())
+}
+
+/// Skip `count` Exp-Golomb codes.
+fn skip_ue(r: &mut BitReader<'_>, count: u32) -> PResult<()> {
+    for _ in 0..count {
+        r.ue()?;
+    }
+    Ok(())
 }
 
 /// Parse `vui_parameters()` (H.265 §E.2.1) up to `matrix_coeffs`.
@@ -638,6 +796,51 @@ pub struct Pps {
     pub lists_modification_present: bool,
     pub log2_parallel_merge_level_minus2: u8,
     pub slice_segment_header_extension_present: bool,
+    pub range_extension: PpsRangeExtension,
+}
+
+/// `pps_range_extension()` (H.265 §7.3.2.3.2). Without one, every field is 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PpsRangeExtension {
+    pub log2_max_transform_skip_block_size_minus2: u8,
+    pub cross_component_prediction_enabled: bool,
+    pub chroma_qp_offset_list_enabled: bool,
+    pub diff_cu_chroma_qp_offset_depth: u8,
+    pub chroma_qp_offset_list_len_minus1: u8,
+    pub cb_qp_offset_list: [i8; 6],
+    pub cr_qp_offset_list: [i8; 6],
+    pub log2_sao_offset_scale_luma: u8,
+    pub log2_sao_offset_scale_chroma: u8,
+}
+
+impl PpsRangeExtension {
+    fn parse(r: &mut BitReader<'_>, transform_skip_enabled: bool) -> PResult<Self> {
+        let mut ext = PpsRangeExtension::default();
+        if transform_skip_enabled {
+            ext.log2_max_transform_skip_block_size_minus2 =
+                r.ue_max(3, "PPS transform skip block size out of range")? as u8;
+        }
+        ext.cross_component_prediction_enabled = r.flag()?;
+        ext.chroma_qp_offset_list_enabled = r.flag()?;
+        if ext.chroma_qp_offset_list_enabled {
+            ext.diff_cu_chroma_qp_offset_depth =
+                r.ue_max(3, "PPS diff_cu_chroma_qp_offset_depth out of range")? as u8;
+            let last = r.ue_max(5, "PPS chroma QP offset list too long")?;
+            ext.chroma_qp_offset_list_len_minus1 = last as u8;
+            let mut offset = || match r.se()? {
+                offset @ -12..=12 => Ok(offset as i8),
+                _ => Err(ParseError("PPS chroma QP offset out of range")),
+            };
+            for i in 0..=last as usize {
+                ext.cb_qp_offset_list[i] = offset()?;
+                ext.cr_qp_offset_list[i] = offset()?;
+            }
+        }
+        let mut sao_scale = || r.ue_max(6, "PPS log2_sao_offset_scale out of range");
+        ext.log2_sao_offset_scale_luma = sao_scale()? as u8;
+        ext.log2_sao_offset_scale_chroma = sao_scale()? as u8;
+        Ok(ext)
+    }
 }
 
 /// Parse a PPS NAL unit (full NAL including the two-byte header).
@@ -714,11 +917,17 @@ pub fn parse_pps(nal: &[u8]) -> PResult<Pps> {
     pps.log2_parallel_merge_level_minus2 = r.ue_max(4, "PPS parallel merge level")? as u8;
     pps.slice_segment_header_extension_present = r.flag()?;
     if r.flag()? {
-        // pps_extension_present_flag: range/SCC extensions change the slice
-        // header syntax this parser relies on.
-        return Err(OutOfScope(
-            "HEVC range/SCC PPS extensions are outside the still-picture scope",
-        ));
+        // pps_extension_present_flag. Extensions change the slice header syntax
+        // this parser relies on, and it knows that of the range extension only.
+        let range = r.flag()?;
+        if r.bits(7)? != 0 {
+            return Err(OutOfScope(
+                "HEVC PPS extensions other than range are outside the still-picture scope",
+            ));
+        }
+        if range {
+            pps.range_extension = PpsRangeExtension::parse(r, pps.transform_skip_enabled)?;
+        }
     }
     Ok(pps)
 }
@@ -745,6 +954,7 @@ pub struct SliceHeader {
     pub slice_qp_delta: i8,
     pub slice_cb_qp_offset: i8,
     pub slice_cr_qp_offset: i8,
+    pub cu_chroma_qp_offset_enabled: bool,
     pub slice_deblocking_filter_disabled: bool,
     pub slice_beta_offset_div2: i8,
     pub slice_tc_offset_div2: i8,
@@ -860,6 +1070,9 @@ pub fn parse_slice_header(nal: &[u8], sps: &Sps, pps: &Pps) -> PResult<SliceHead
         if pps.pps_slice_chroma_qp_offsets_present {
             sh.slice_cb_qp_offset = clip_i8(r.se()?, "slice_cb_qp_offset")?;
             sh.slice_cr_qp_offset = clip_i8(r.se()?, "slice_cr_qp_offset")?;
+        }
+        if pps.range_extension.chroma_qp_offset_list_enabled {
+            sh.cu_chroma_qp_offset_enabled = r.flag()?;
         }
         let mut deblocking_override = false;
         if pps.deblocking_filter_control_present {
@@ -1071,6 +1284,82 @@ pub fn build_pic_param(
         st_rps_bits,
         va_reserved: [0; sys::VA_PADDING_MEDIUM],
     })
+}
+
+/// Fill `VAPictureParameterBufferHEVCExtension` around `base`, for a profile of the
+/// range extensions.
+#[cfg(hwdec_backend = "vaapi")]
+pub fn extend_pic_param(
+    base: sys::VAPictureParameterBufferHEVC,
+    sps: &Sps,
+    pps: &Pps,
+) -> sys::VAPictureParameterBufferHEVCExtension {
+    let (sps, pps) = (&sps.range_extension, &pps.range_extension);
+    let flags = [
+        sps.transform_skip_rotation_enabled,
+        sps.transform_skip_context_enabled,
+        sps.implicit_rdpcm_enabled,
+        sps.explicit_rdpcm_enabled,
+        sps.extended_precision_processing,
+        sps.intra_smoothing_disabled,
+        sps.high_precision_offsets_enabled,
+        sps.persistent_rice_adaptation_enabled,
+        sps.cabac_bypass_alignment_enabled,
+        pps.cross_component_prediction_enabled,
+        pps.chroma_qp_offset_list_enabled,
+    ];
+    let bits = flags.iter().enumerate();
+    sys::VAPictureParameterBufferHEVCExtension {
+        base,
+        rext: sys::VAPictureParameterBufferHEVCRext {
+            range_extension_pic_fields: bits.fold(0, |word, (i, &on)| word | u32::from(on) << i),
+            diff_cu_chroma_qp_offset_depth: pps.diff_cu_chroma_qp_offset_depth,
+            chroma_qp_offset_list_len_minus1: pps.chroma_qp_offset_list_len_minus1,
+            log2_sao_offset_scale_luma: pps.log2_sao_offset_scale_luma,
+            log2_sao_offset_scale_chroma: pps.log2_sao_offset_scale_chroma,
+            log2_max_transform_skip_block_size_minus2: pps
+                .log2_max_transform_skip_block_size_minus2,
+            cb_qp_offset_list: pps.cb_qp_offset_list,
+            cr_qp_offset_list: pps.cr_qp_offset_list,
+            padding: [0; 3],
+        },
+        scc: sys::VAPictureParameterBufferHEVCScc {
+            screen_content_pic_fields: 0,
+            palette_max_size: 0,
+            delta_palette_max_predictor_size: 0,
+            predictor_palette_size: 0,
+            padding: 0,
+            predictor_palette_entries: [[0; 128]; 3],
+            pps_act_y_qp_offset_plus5: 0,
+            pps_act_cb_qp_offset_plus5: 0,
+            pps_act_cr_qp_offset_plus3: 0,
+            padding_end: 0,
+        },
+    }
+}
+
+/// Fill `VASliceParameterBufferHEVCExtension` around `base`, for a profile of the
+/// range extensions.
+#[cfg(hwdec_backend = "vaapi")]
+pub fn extend_slice_param(
+    base: sys::VASliceParameterBufferHEVC,
+    sh: &SliceHeader,
+) -> sys::VASliceParameterBufferHEVCExtension {
+    sys::VASliceParameterBufferHEVCExtension {
+        base,
+        rext: sys::VASliceParameterBufferHEVCRext {
+            // Weighted prediction, which I slices do not have.
+            luma_offset_l0: [0; 15],
+            ChromaOffsetL0: [[0; 2]; 15],
+            luma_offset_l1: [0; 15],
+            ChromaOffsetL1: [[0; 2]; 15],
+            slice_ext_flags: u32::from(sh.cu_chroma_qp_offset_enabled),
+            slice_act_y_qp_offset: 0,
+            slice_act_cb_qp_offset: 0,
+            slice_act_cr_qp_offset: 0,
+            padding: 0,
+        },
+    }
 }
 
 /// `coded`, which is in up-right diagonal scan order (H.265 §6.5.3), as rows of
@@ -1546,13 +1835,209 @@ mod tests {
         }
     }
 
+    // The parameter sets and the start of the slice of a 130x98 4:2:2 10-bit picture
+    // by x265.
+    const SPS_422_10: &[u8] = &[
+        0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9d, 0x28, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x5a, 0xb0, 0x11, 0x20, 0x69, 0xc9, 0x3b, 0x65, 0xba, 0x92, 0x4e, 0x57, 0x80, 0xb4,
+        0x04, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x05, 0x80, 0x52, 0x18, 0xf8,
+        0x00, 0x04, 0xc4, 0xb4, 0x00, 0x02, 0x62, 0x5a, 0x20,
+    ];
+    const PPS_422_10: &[u8] = &[0x44, 0x01, 0xc1, 0x72, 0xb0, 0x62, 0x40];
+    const SLICE_422_10: &[u8] = &[
+        0x28, 0x01, 0xaf, 0x74, 0x2f, 0xba, 0xc0, 0x2a, 0xff, 0x7e, 0xff, 0xdd,
+    ];
+
+    // The same with range extensions written into them, and with every optional part of
+    // the VUI after the colour. FFmpeg's `trace_headers` reads from them the values
+    // that the tests below expect.
+    const SPS_422_10_EXTENDED: &[u8] = &[
+        0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9d, 0x28, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x5a, 0xb0, 0x11, 0x20, 0x69, 0xc9, 0x3b, 0x65, 0xba, 0x92, 0x4e, 0x57, 0x80, 0xb4,
+        0xa6, 0x32, 0xa2, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x03, 0x00, 0x5e, 0xd3,
+        0x75, 0x94, 0xda, 0xd6, 0xb0, 0x46, 0x38, 0x81, 0x30, 0x2d, 0x81, 0x70, 0x0b, 0xa0, 0x5e,
+        0x00, 0x4b, 0x40, 0x25, 0xc0, 0x12, 0xf0, 0x09, 0x80, 0x01, 0xf4, 0x80, 0x3e, 0xa0, 0x07,
+        0xd6, 0x00, 0xfb, 0x16, 0x21, 0xa0, 0x80, 0xfc, 0x05, 0x2a,
+    ];
+    const PPS_422_10_EXTENDED: &[u8] = &[
+        0x44, 0x01, 0xc1, 0x76, 0xb0, 0x62, 0xc0, 0x11, 0x4c, 0x32, 0x18, 0x30, 0x98, 0xae,
+    ];
+    const SLICE_422_10_EXTENDED: &[u8] = &[
+        0x28, 0x01, 0xaf, 0x7a, 0x17, 0xdd, 0x60, 0x2a, 0xff, 0x7e, 0xff, 0xdd,
+    ];
+
+    /// `nal` with one more bit set, counted without emulation prevention bytes.
+    fn with_bit_set(nal: &[u8], bit: usize) -> Vec<u8> {
+        let mut rbsp = nal[..2].to_vec();
+        rbsp.extend(rbsp_from_nal_payload(&nal[2..]).data);
+        let mask = 0x80 >> (bit % 8);
+        assert_eq!(rbsp[bit / 8] & mask, 0);
+        rbsp[bit / 8] |= mask;
+        rbsp
+    }
+
+    #[test]
+    fn a_422_10_stream_without_extensions_is_read() {
+        let sps = parse_sps(SPS_422_10).unwrap();
+        assert!(sps.is_422_10());
+        assert_eq!(sps.cropped_size(), (130, 98));
+        assert_eq!(sps.scaling_lists, Some(ScalingLists::default()));
+        assert_eq!(sps.range_extension, SpsRangeExtension::default());
+        let pps = parse_pps(PPS_422_10).unwrap();
+        assert_eq!(pps.range_extension, PpsRangeExtension::default());
+        assert_eq!(require_range_extensions_in_profile(&sps, &pps), Ok(()));
+        let slice = parse_slice_header(SLICE_422_10, &sps, &pps).unwrap();
+        assert!(!slice.cu_chroma_qp_offset_enabled);
+        assert_eq!(slice.slice_qp_delta, -1);
+        assert_eq!(slice.slice_data_byte_offset, 7);
+    }
+
+    #[test]
+    fn range_extensions_are_read_from_both_parameter_sets_and_the_slice() {
+        let sps = parse_sps(SPS_422_10_EXTENDED).unwrap();
+        assert!(sps.is_422_10());
+        assert_eq!(
+            sps.range_extension,
+            SpsRangeExtension {
+                transform_skip_rotation_enabled: true,
+                implicit_rdpcm_enabled: true,
+                intra_smoothing_disabled: true,
+                persistent_rice_adaptation_enabled: true,
+                ..Default::default()
+            }
+        );
+        let pps = parse_pps(PPS_422_10_EXTENDED).unwrap();
+        assert_eq!(
+            pps.range_extension,
+            PpsRangeExtension {
+                log2_max_transform_skip_block_size_minus2: 3,
+                cross_component_prediction_enabled: false,
+                chroma_qp_offset_list_enabled: true,
+                diff_cu_chroma_qp_offset_depth: 1,
+                chroma_qp_offset_list_len_minus1: 2,
+                cb_qp_offset_list: [-12, 3, 0, 0, 0, 0],
+                cr_qp_offset_list: [12, -4, 5, 0, 0, 0],
+                log2_sao_offset_scale_luma: 0,
+                log2_sao_offset_scale_chroma: 0,
+            }
+        );
+        assert_eq!(require_range_extensions_in_profile(&sps, &pps), Ok(()));
+        let slice = parse_slice_header(SLICE_422_10_EXTENDED, &sps, &pps).unwrap();
+        assert!(slice.cu_chroma_qp_offset_enabled);
+        assert_eq!(slice.slice_qp_delta, -1);
+        assert!(slice.slice_loop_filter_across_slices_enabled);
+        assert_eq!(slice.num_entry_point_offsets, 1);
+        assert_eq!(slice.slice_data_byte_offset, 7);
+    }
+
+    /// The buffer and sub-layer cases that `SPS_422_10_EXTENDED` does not have.
+    #[test]
+    fn hrd_parameters_are_skipped_exactly() {
+        let skip = |bits: &str, max_sub_layers_minus1| {
+            let data = pack(&(bits.to_string() + "11111111"));
+            let mut r = BitReader::new(&data);
+            skip_hrd_parameters(&mut r, max_sub_layers_minus1).map(|()| r.bit_pos())
+        };
+        // Neither NAL nor VCL parameters. One layer has a fixed rate within the
+        // sequence only, and the other has low delay, and so no buffer count.
+        let bits = ["00", "01", &ue(9), &ue(31), "001"].concat();
+        assert_eq!(skip(&bits, 1), Ok(bits.len()));
+        // VCL parameters only, for two buffers without sub-pictures.
+        let buffer = [&ue(70), &ue(3), "1"].concat();
+        let lengths = "0".repeat(8 + 15);
+        let bits = ["010", &lengths, "1", &ue(0), &ue(1), &buffer, &buffer].concat();
+        assert_eq!(skip(&bits, 0), Ok(bits.len()));
+
+        let bits = ["00", "1", &ue(0), &ue(32)].concat();
+        assert!(matches!(skip(&bits, 0), Err(ParseError(_))));
+    }
+
+    #[test]
+    fn malformed_pps_range_extensions_are_refused() {
+        let parse = |bits: &[&str]| {
+            let data = pack(&(bits.concat() + "11111111"));
+            PpsRangeExtension::parse(&mut BitReader::new(&data), true)
+        };
+        let zero = ue(0);
+        assert!(parse(&[&zero, "00", &zero, &zero]).is_ok());
+        for bits in [
+            &[ue(4).as_str(), "00", &zero, &zero][..], // transform skip block size
+            &[&zero, "01", &ue(4), &zero, &zero, &zero, &zero, &zero], // depth
+            &[&zero, "01", &zero, &ue(6)],             // list length
+            &[&zero, "01", &zero, &zero, &se(13), &zero, &zero, &zero], // offset
+            &[&zero, "00", &ue(7), &zero],             // SAO scale
+        ] {
+            assert!(matches!(parse(bits), Err(ParseError(_))), "{bits:?}");
+        }
+    }
+
+    /// Main and Main 10 have no range extensions, and a driver has no field for them
+    /// there. The picture would come out wrong without a word.
+    #[test]
+    fn range_extensions_outside_the_profile_are_refused() {
+        let plain = parse_sps(SPS_64X64_X265).unwrap();
+        let extended = parse_sps(SPS_422_10_EXTENDED).unwrap();
+        let main_with_extension = Sps {
+            range_extension: extended.range_extension,
+            ..plain.clone()
+        };
+        let no_pps = Pps::default();
+        let with_pps = parse_pps(PPS_422_10_EXTENDED).unwrap();
+        assert_eq!(require_range_extensions_in_profile(&plain, &no_pps), Ok(()));
+        for (sps, pps) in [(&main_with_extension, &no_pps), (&plain, &with_pps)] {
+            let error = require_range_extensions_in_profile(sps, pps).unwrap_err();
+            assert!(matches!(error, OutOfScope(_)), "{error:?}");
+        }
+
+        // extended_precision_processing_flag and cabac_bypass_alignment_enabled_flag.
+        for bit in [641, 645] {
+            let sps = parse_sps(&with_bit_set(SPS_422_10_EXTENDED, bit)).unwrap();
+            let error = require_range_extensions_in_profile(&sps, &no_pps).unwrap_err();
+            assert!(matches!(error, OutOfScope(_)), "{error:?}");
+        }
+        // cross_component_prediction_enabled_flag, which only 4:4:4 may set.
+        let pps = parse_pps(&with_bit_set(PPS_422_10_EXTENDED, 62)).unwrap();
+        let error = require_range_extensions_in_profile(&extended, &pps).unwrap_err();
+        assert!(matches!(error, ParseError(_)), "{error:?}");
+    }
+
+    /// The bit positions are those of the fields in `va_dec_hevc.h`.
+    #[cfg(hwdec_backend = "vaapi")]
+    #[test]
+    fn extended_buffers_hold_the_range_extensions() {
+        let sps = parse_sps(SPS_422_10_EXTENDED).unwrap();
+        let pps = parse_pps(PPS_422_10_EXTENDED).unwrap();
+        let slice = parse_slice_header(SLICE_422_10_EXTENDED, &sps, &pps).unwrap();
+        let base = build_pic_param(&sps, &pps, NAL_IDR_N_LP, 0, 7).unwrap();
+        let pic = extend_pic_param(base, &sps, &pps);
+        assert_eq!(pic.base.pic_fields & 0b11, 2, "chroma_format_idc");
+        assert_eq!(pic.base.CurrPic.picture_id, 7);
+        // Rotation, implicit RDPCM, intra smoothing, Rice adaptation, and the QP list.
+        assert_eq!(pic.rext.range_extension_pic_fields, 0b100_1010_0101);
+        assert_eq!(pic.rext.log2_max_transform_skip_block_size_minus2, 3);
+        assert_eq!(pic.rext.diff_cu_chroma_qp_offset_depth, 1);
+        assert_eq!(pic.rext.chroma_qp_offset_list_len_minus1, 2);
+        assert_eq!(pic.rext.cb_qp_offset_list, [-12, 3, 0, 0, 0, 0]);
+        assert_eq!(pic.rext.cr_qp_offset_list, [12, -4, 5, 0, 0, 0]);
+
+        let base = build_slice_param(&slice, &pps, 99, true);
+        let extended = extend_slice_param(base, &slice);
+        assert_eq!(extended.base.slice_data_size, 99);
+        assert_eq!(extended.rext.slice_ext_flags, 1);
+        let off = SliceHeader::default();
+        assert_eq!(extend_slice_param(base, &off).rext.slice_ext_flags, 0);
+    }
+
     /// A valid stream this backend does not decode is not a malformed one.
     #[test]
     fn undecoded_features_are_out_of_scope_not_malformed() {
-        // Setting pps_extension_present_flag.
-        let mut pps = PPS_64X64_X265.to_vec();
-        pps[6] |= 0x80;
+        // pps_scc_extension_flag of a PPS with extensions.
+        let pps = with_bit_set(PPS_422_10_EXTENDED, 52);
         let err = parse_pps(&pps).unwrap_err();
+        assert!(matches!(err, OutOfScope(_)), "{err:?}");
+        // The same flag of the SPS.
+        let sps = with_bit_set(SPS_422_10_EXTENDED, 632);
+        let err = parse_sps(&sps).unwrap_err();
         assert!(matches!(err, OutOfScope(_)), "{err:?}");
         let err = parse_pps(&PPS_64X64_X265[..4]).unwrap_err();
         assert!(matches!(err, ParseError(_)), "{err:?}");

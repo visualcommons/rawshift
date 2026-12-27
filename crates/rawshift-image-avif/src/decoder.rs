@@ -632,18 +632,18 @@ mod hw {
         out
     }
 
-    /// Lift a hardware surface ([`HwFrame`]: NV12/P010/I420/I010, byte planes
-    /// with strides) into gamut-avif's uniform-`u16` planar [`DecodedFrame`].
+    /// Lift a hardware surface ([`HwFrame`]: byte planes with strides) into
+    /// gamut-avif's uniform-`u16` planar [`DecodedFrame`].
     ///
-    /// All four surface formats are 4:2:0 containers, but a **monochrome**
+    /// The surfaces of an AV1 picture are 4:2:0 containers, but a **monochrome**
     /// coded stream (`av1C` `monochrome` — e.g. an alpha or depth auxiliary)
     /// still comes back from hardware in one of them, with neutral chroma
     /// planes. `coded_chroma` (from the `av1C`) decides: monochrome streams
     /// drop the surface's chroma planes and present as
     /// [`ChromaSubsampling::Cs400`]; 4:2:0 streams present as
-    /// [`ChromaSubsampling::Cs420`]. A 4:2:2/4:4:4 coded stream cannot be carried
-    /// by a 4:2:0 surface, so it is rejected honestly (today's hardware
-    /// backends only decode AV1 Profile 0, which cannot code it either).
+    /// [`ChromaSubsampling::Cs420`]. A 4:2:2/4:4:4 coded stream, or a 4:2:2
+    /// surface, is rejected: today's hardware backends only decode AV1
+    /// Profile 0, which has neither.
     /// `DecodedFrame::new` revalidates the geometry.
     pub(super) fn hw_frame_to_decoded(
         frame: &HwFrame,
@@ -664,7 +664,7 @@ mod hw {
                     PixelFormat::I010 => {
                         read_plane_16(&planes[0], w as usize, h as usize, 0, bit_depth)
                     }
-                    PixelFormat::P010 => read_plane_16(
+                    PixelFormat::P010 | PixelFormat::P210 => read_plane_16(
                         &planes[0],
                         w as usize,
                         h as usize,
@@ -706,6 +706,12 @@ mod hw {
                             cb,
                             cr,
                         )
+                    }
+                    PixelFormat::P210 => {
+                        return Err(GamutError::unsupported(
+                            env!("CARGO_PKG_NAME"),
+                            "AVIF: a 4:2:2 hardware surface does not hold a 4:2:0 stream",
+                        ));
                     }
                 };
                 DecodedFrame::new(dimensions, bit_depth, ChromaSubsampling::Cs420, y, cb, cr)
@@ -1376,6 +1382,22 @@ mod tests {
 
             // A 4:4:4 coded stream cannot be carried by a 4:2:0 surface.
             assert!(hw_frame_to_decoded(&nv12, ChromaSubsampling::Cs444).is_err());
+
+            // Nor is a 4:2:2 surface what a 4:2:0 stream decodes to.
+            let plane = || Plane {
+                data: vec![0; 8],
+                stride: 4,
+            };
+            let p210 = HwFrame::new(
+                PixelFormat::P210,
+                2,
+                2,
+                10,
+                ColorRange::Limited,
+                vec![plane(), plane()],
+            )
+            .unwrap();
+            assert!(hw_frame_to_decoded(&p210, ChromaSubsampling::Cs420).is_err());
         }
 
         #[test]

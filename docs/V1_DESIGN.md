@@ -163,7 +163,7 @@ pub enum CodecConfig<'a> { Hvcc(&'a [u8]), Av1c(&'a [u8]) } // variant implies t
 pub struct StillDecodeRequest<'a> { config: CodecConfig<'a>,
     payload /* NAL units | OBUs */, width, height, bit_depth, chroma /* advisory */,
     limits: DecodeLimits }
-pub struct DecodedFrame { /* validated: format (Nv12|P010|I420|I010), width,
+pub struct DecodedFrame { /* validated: format (Nv12|P010|I420|I010|P210), width,
     height, bit_depth, range, planes — constructed via DecodedFrame::new only */ }
 pub trait HwStillDecoder: Send { fn decode_still(&mut self, req: &StillDecodeRequest<'_>) -> Result<DecodedFrame, HwDecodeError>; }
 pub fn decoder(codec: HwCodec) -> Option<Box<dyn HwStillDecoder>>;

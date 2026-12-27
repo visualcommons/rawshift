@@ -40,7 +40,7 @@ The API set is fixed:
 | API | Status | Platforms | HEVC | AV1 | H.264 | Linking |
 | --- | --- | --- | --- | --- | --- | --- |
 | VideoToolbox | ✅ in | macOS 11+, iOS 14+ | ✅ | ✅ runtime-probed (M3+ / A17 Pro+ hardware) | still: n/a · sequence: pending | system framework |
-| VAAPI (libva) | ✅ in | Linux (gnu) | ✅ Main / Main10 | ✅ AV1 Main (driver-dependent) | still: n/a · sequence: pending ([#70](https://github.com/visualcommons/rawshift/issues/70)) | dlopen at runtime — absence degrades to "no decoder", never a link failure |
+| VAAPI (libva) | ✅ in | Linux (gnu) | ✅ Main / Main10, and Main 4:2:2 10 where the driver has it (**not yet run on a device**) | ✅ AV1 Main (driver-dependent) | still: n/a · sequence: pending ([#70](https://github.com/visualcommons/rawshift/issues/70)) | dlopen at runtime — absence degrades to "no decoder", never a link failure |
 | MediaCodec (NDK) | ✅ in | Android | ✅ | ✅ (device codec; mandated on newer API levels) | still: n/a · sequence: pending | NDK |
 
 **Seam scope.** H.264 exists only on the sequence seam: `decoder(HwCodec::H264)`
@@ -128,8 +128,8 @@ This was decided in [#148](https://github.com/visualcommons/rawshift/issues/148)
 for these reasons:
 
 - **Need.** Without it, a HEIC does not decode on a machine without a GPU, nor
-  where the GPU does not take the stream, such as the 4:2:2 `.HIF` files of Sony
-  cameras.
+  where the GPU does not take the stream. Many GPUs do not take 4:2:2, which the
+  `.HIF` files of Sony cameras use.
 - **License and patents.** rawshift neither links nor distributes FFmpeg or any
   HEVC decoder. Whoever installs FFmpeg chooses the build and its terms.
 - **Portability.** Nothing is needed at build time. A machine without FFmpeg gets
@@ -219,7 +219,8 @@ software or a hardware decoder refuses it.
 
 `RawError::is_unsupported()` is true for a file this build or machine has no
 decoder for: `RawError::HwDecoderUnavailable`, which includes a HEIC whose
-stream the hardware does not take (4:2:2, 4:4:4, over 10 bits)
+stream the hardware does not take (4:4:4, over 10 bits, 8-bit 4:2:2, or 10-bit 4:2:2
+where the driver has no Main 4:2:2 10 profile)
 on a machine without FFmpeg, and `RawError::Unsupported` for a codec, compression, or coding tool nothing
 here decodes, such as LZW in a DNG. It is false for a malformed file and
 for a refused budget.

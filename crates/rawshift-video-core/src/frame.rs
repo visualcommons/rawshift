@@ -5,7 +5,7 @@
 //! the surface is recycled; a frame therefore never pins a decoder resource
 //! and can outlive the decoder that produced it.
 
-use gamut_color::{ColorRange, MatrixCoefficients};
+use gamut_color::{ChromaSubsampling, ColorRange, MatrixCoefficients};
 use rawshift_core::Dimensions;
 
 use crate::error::{VideoError, VideoResult};
@@ -23,30 +23,42 @@ pub struct Plane {
 
 /// The sample layout of a decoded picture.
 ///
-/// These are the four 4:2:0 layouts hardware decoders produce. rawshift's own
+/// These are the layouts hardware decoders produce. rawshift's own
 /// type rather than the backend's, so swapping backends is not a breaking
 /// change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum FramePixelFormat {
-    /// 8-bit, Y plane then interleaved CbCr. Two planes.
+    /// 8-bit 4:2:0, Y plane then interleaved CbCr. Two planes.
     Nv12,
-    /// 10-bit in 16-bit words, Y plane then interleaved CbCr, value in the
+    /// 10-bit 4:2:0 in 16-bit words, Y plane then interleaved CbCr, value in the
     /// **most** significant bits. Two planes.
     P010,
-    /// 8-bit planar Y, Cb, Cr. Three planes.
+    /// 8-bit 4:2:0 planar Y, Cb, Cr. Three planes.
     I420,
-    /// 10-bit planar Y, Cb, Cr in 16-bit words, value in the **least**
+    /// 10-bit 4:2:0 planar Y, Cb, Cr in 16-bit words, value in the **least**
     /// significant bits. Three planes.
     I010,
+    /// 10-bit 4:2:2, otherwise like [`P010`](Self::P010): the CbCr plane has as many
+    /// rows as the Y plane. Two planes.
+    P210,
 }
 
 impl FramePixelFormat {
+    /// How the chroma planes are subsampled.
+    #[must_use]
+    pub const fn chroma_subsampling(self) -> ChromaSubsampling {
+        match self {
+            Self::Nv12 | Self::P010 | Self::I420 | Self::I010 => ChromaSubsampling::Cs420,
+            Self::P210 => ChromaSubsampling::Cs422,
+        }
+    }
+
     /// How many planes this layout has.
     #[must_use]
     pub const fn plane_count(self) -> usize {
         match self {
-            Self::Nv12 | Self::P010 => 2,
+            Self::Nv12 | Self::P010 | Self::P210 => 2,
             Self::I420 | Self::I010 => 3,
         }
     }
@@ -56,25 +68,25 @@ impl FramePixelFormat {
     pub const fn bytes_per_sample(self) -> usize {
         match self {
             Self::Nv12 | Self::I420 => 1,
-            Self::P010 | Self::I010 => 2,
+            Self::P010 | Self::I010 | Self::P210 => 2,
         }
     }
 
-    /// Whether chroma is stored interleaved (`NV12`/`P010`) rather than as two
-    /// separate planes.
+    /// Whether chroma is stored interleaved (`NV12`/`P010`/`P210`) rather than
+    /// as two separate planes.
     #[must_use]
     pub const fn is_semi_planar(self) -> bool {
-        matches!(self, Self::Nv12 | Self::P010)
+        matches!(self, Self::Nv12 | Self::P010 | Self::P210)
     }
 
     /// How far to shift a stored 16-bit word right to recover the sample.
     ///
-    /// `P010` parks the 10-bit value in the top of the word; `I010` stores it
-    /// at the bottom. Zero for the 8-bit layouts.
+    /// `P010` and `P210` park the 10-bit value in the top of the word; `I010`
+    /// stores it at the bottom. Zero for the 8-bit layouts.
     #[must_use]
     pub const fn sample_shift(self) -> u32 {
         match self {
-            Self::P010 => 6,
+            Self::P010 | Self::P210 => 6,
             Self::Nv12 | Self::I420 | Self::I010 => 0,
         }
     }
@@ -186,10 +198,12 @@ impl VideoFrame {
         let bps = format.bytes_per_sample();
         let width = dimensions.width() as usize;
         let height = dimensions.height() as usize;
-        // 4:2:0: chroma is half resolution on both axes, rounded up so odd
-        // dimensions keep their final half-populated row and column.
-        let chroma_width = width.div_ceil(2);
-        let chroma_height = height.div_ceil(2);
+        // Rounded up, so odd dimensions keep their final half-populated row and
+        // column.
+        let (chroma_width, chroma_height) = format
+            .chroma_subsampling()
+            .chroma_dimensions(dimensions.width(), dimensions.height());
+        let (chroma_width, chroma_height) = (chroma_width as usize, chroma_height as usize);
 
         for (index, plane) in planes.iter().enumerate() {
             let (min_row_bytes, rows) = match (index, format.is_semi_planar()) {
@@ -398,8 +412,25 @@ mod tests {
     }
 
     #[test]
-    fn only_p010_parks_its_value_in_the_high_bits() {
+    fn p210_has_a_row_of_chroma_for_each_row_of_luma() {
+        let planes = |chroma_rows| {
+            let plane = |rows: usize| Plane {
+                data: vec![0; 8 * rows],
+                stride: 8,
+            };
+            vec![plane(4), plane(chroma_rows)]
+        };
+        let format = FramePixelFormat::P210;
+        assert_eq!(format.chroma_subsampling(), ChromaSubsampling::Cs422);
+        assert!(frame_from(planes(4), format, 4, 4).is_ok());
+        assert!(frame_from(planes(2), format, 4, 4).is_err());
+        assert!(frame_from(planes(2), FramePixelFormat::P010, 4, 4).is_ok());
+    }
+
+    #[test]
+    fn only_p010_and_p210_park_their_value_in_the_high_bits() {
         assert_eq!(FramePixelFormat::P010.sample_shift(), 6);
+        assert_eq!(FramePixelFormat::P210.sample_shift(), 6);
         assert_eq!(FramePixelFormat::I010.sample_shift(), 0);
         assert_eq!(FramePixelFormat::Nv12.sample_shift(), 0);
     }

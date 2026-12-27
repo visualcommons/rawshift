@@ -258,8 +258,7 @@ impl StillDecodeRequest<'_> {
 
 // ── Decoded frame ───────────────────────────────────────────────────────────
 
-/// The pixel layout of a [`DecodedFrame`] — the four surface formats the
-/// platform decoders emit for 4:2:0 content.
+/// The pixel layout of a [`DecodedFrame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PixelFormat {
     /// 8-bit 4:2:0, biplanar: full-size Y plane + half-size interleaved CbCr
@@ -275,15 +274,29 @@ pub enum PixelFormat {
     /// little-endian words with the sample value in the **least** significant
     /// bits.
     I010,
+    /// 10..16-bit 4:2:2, biplanar: like [`P010`](Self::P010), but the
+    /// interleaved CbCr plane is half as wide and just as high as the Y plane.
+    P210,
 }
 
 impl PixelFormat {
-    /// The number of planes this format carries (2 for biplanar NV12/P010,
-    /// 3 for planar I420/I010).
+    /// How the chroma planes are subsampled.
+    #[must_use]
+    pub fn chroma_subsampling(self) -> ChromaSubsampling {
+        match self {
+            PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::I420 | PixelFormat::I010 => {
+                ChromaSubsampling::Cs420
+            }
+            PixelFormat::P210 => ChromaSubsampling::Cs422,
+        }
+    }
+
+    /// The number of planes this format carries (2 for biplanar
+    /// NV12/P010/P210, 3 for planar I420/I010).
     #[must_use]
     pub fn plane_count(self) -> usize {
         match self {
-            PixelFormat::Nv12 | PixelFormat::P010 => 2,
+            PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::P210 => 2,
             PixelFormat::I420 | PixelFormat::I010 => 3,
         }
     }
@@ -294,7 +307,7 @@ impl PixelFormat {
     pub fn bytes_per_sample(self) -> usize {
         match self {
             PixelFormat::Nv12 | PixelFormat::I420 => 1,
-            PixelFormat::P010 | PixelFormat::I010 => 2,
+            PixelFormat::P010 | PixelFormat::I010 | PixelFormat::P210 => 2,
         }
     }
 
@@ -304,7 +317,9 @@ impl PixelFormat {
     pub fn supports_bit_depth(self, bit_depth: u8) -> bool {
         match self {
             PixelFormat::Nv12 | PixelFormat::I420 => bit_depth == 8,
-            PixelFormat::P010 | PixelFormat::I010 => (9..=16).contains(&bit_depth),
+            PixelFormat::P010 | PixelFormat::I010 | PixelFormat::P210 => {
+                (9..=16).contains(&bit_depth)
+            }
         }
     }
 }
@@ -320,8 +335,8 @@ pub struct Plane {
     pub stride: usize,
 }
 
-/// The validated output of a [`HwStillDecoder`]: a decoded 4:2:0 (or
-/// monochrome-in-4:2:0) picture in one of the four platform surface layouts.
+/// The validated output of a [`HwStillDecoder`]: a decoded 4:2:0, 4:2:2, or
+/// monochrome-in-4:2:0 picture in one of the [`PixelFormat`] layouts.
 ///
 /// Construct with [`DecodedFrame::new`], which checks the plane count and
 /// every plane's geometry against `format`/`width`/`height`, and the
@@ -374,7 +389,8 @@ impl DecodedFrame {
         }
 
         let bps = format.bytes_per_sample();
-        let (cw, ch) = (width.div_ceil(2) as usize, height.div_ceil(2) as usize);
+        let (cw, ch) = format.chroma_subsampling().chroma_dimensions(width, height);
+        let (cw, ch) = (cw as usize, ch as usize);
         for (index, plane) in planes.iter().enumerate() {
             // Plane geometry: index 0 is luma; for biplanar formats index 1 is
             // the interleaved CbCr plane (two samples per chroma column); for
@@ -430,7 +446,7 @@ impl DecodedFrame {
         self.height
     }
 
-    /// The per-sample bit depth (8 for NV12/I420, 9..=16 for P010/I010).
+    /// The per-sample bit depth (8 for NV12/I420, 9..=16 for the others).
     #[must_use]
     pub fn bit_depth(&self) -> u8 {
         self.bit_depth
@@ -1029,6 +1045,28 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn p210_chroma_is_half_as_wide_and_just_as_high() {
+        assert_eq!(
+            PixelFormat::P210.chroma_subsampling(),
+            ChromaSubsampling::Cs422
+        );
+        // 5x3 luma, and 3x3 pairs of chroma, in 16-bit words.
+        let frame = |chroma_rows: usize, bit_depth| {
+            DecodedFrame::new(
+                PixelFormat::P210,
+                5,
+                3,
+                bit_depth,
+                ColorRange::Limited,
+                vec![plane(30, 10), plane(12 * chroma_rows, 12)],
+            )
+        };
+        assert!(frame(3, 10).is_ok());
+        assert!(frame(2, 10).is_err(), "the height of 4:2:0 chroma");
+        assert!(frame(3, 8).is_err());
     }
 
     #[test]
