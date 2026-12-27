@@ -94,8 +94,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # `rawshift-image/full` enables `avif` and `heic` (pure-Rust gamut-avif /
       # gamut-heic — no system library; AVIF pixels decode in software, HEIC pixels
-      # need rawshift-hwdec via `full`'s `hw` flag, and the AVIF/HEIC hardware
-      # tests skip gracefully on GPU-less runners).
+      # need a GPU or the system's FFmpeg, through `full`'s `hw` and `libav`. Their
+      # tests skip here: the `libav` job below runs the FFmpeg ones, and no hosted
+      # runner has a GPU).
       # Keyed on the pins alone, so an unchanged fixtures.json downloads nothing.
       - uses: actions/cache@v4
         with:
@@ -112,6 +113,54 @@ jobs:
         with:
           name: coverage-report
           path: coverage.json
+
+  # HEVC decode through the system's FFmpeg, on every major version that rawshift-libav
+  # knows, compared with the output of that FFmpeg's own command line. The tests skip on
+  # other machines. Here they fail without an FFmpeg of the version named, because
+  # RAWSHIFT_REQUIRE_LIBAV is set.
+  libav:
+    name: FFmpeg ${{ matrix.ffmpeg }} (HEVC)
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ffmpeg: 7
+            libavcodec: 61
+            image: debian:trixie
+          - ffmpeg: 8
+            libavcodec: 62
+            image: ubuntu:26.04
+          # Fedora's own package has no HEVC decoder. RPM Fusion's has.
+          - ffmpeg: 9
+            libavcodec: 63
+            image: registry.fedoraproject.org/fedora:45
+    env:
+      RAWSHIFT_REQUIRE_LIBAV: ${{ matrix.libavcodec }}
+    steps:
+      - name: Install FFmpeg and build tools (apt)
+        if: matrix.ffmpeg != 9
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl ffmpeg gcc git libc6-dev
+      - name: Install FFmpeg and build tools (dnf)
+        if: matrix.ffmpeg == 9
+        run: |
+          dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-45.noarch.rpm
+          dnf install -y --setopt=install_weak_deps=False curl ffmpeg gcc git gzip tar
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+        with:
+          version: 2026.12.16
+          install: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ffmpeg-${{ matrix.ffmpeg }}
+      - run: mise run test:libav
 
   image-only:
     name: Build (image only)

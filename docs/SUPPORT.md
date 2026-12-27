@@ -17,8 +17,8 @@ upstream dependencies require — it is never raised independently.
 
 | Target | Tier | Hardware decode | Notes |
 | --- | --- | --- | --- |
-| `x86_64-unknown-linux-gnu` | 1 (CI build + test) | VAAPI (runtime dlopen) | primary development target |
-| `aarch64-unknown-linux-gnu` | 1 (CI build + test) | VAAPI (runtime dlopen) | |
+| `x86_64-unknown-linux-gnu` | 1 (CI build + test) | VAAPI (runtime dlopen) | primary development target; HEIC also decodes through the system's FFmpeg with `libav` |
+| `aarch64-unknown-linux-gnu` | 1 (CI build + test) | VAAPI (runtime dlopen) | `libav` as above, but CI runs it on `x86_64` only |
 | `aarch64-apple-darwin` | 1 (CI build + test) | VideoToolbox | |
 | `aarch64-apple-ios` | 1 (CI build) | VideoToolbox | device tests are manual |
 | `aarch64-linux-android` | 1 (CI build) | MediaCodec | minimum API level fixed when the backend lands |
@@ -77,10 +77,11 @@ translation layer over NVDEC**.
 - **D3D12 / Vulkan Video** — pre-1.0 API churn (Vulkan Video), the largest
   implementation surface of all options, and no coverage gain over the three
   chosen APIs on any tier-1 target.
-- **FFmpeg / libav** — excluded as a linked, bundled, or build-time dependency,
-  including as an optional feature. Loading a copy already installed on the
-  system at run time has none of the first two costs below and is tracked in
-  [#148](https://github.com/visualcommons/rawshift/issues/148). (1) **License:** FFmpeg is LGPL-2.1+ (GPL once `x264`/`x265`
+- **FFmpeg / libav, linked or bundled** — excluded as a linked, bundled, or
+  build-time dependency, including as an optional feature. Opening a copy
+  already installed on the system at run time has neither of the first two costs
+  below, and is [supported](#ffmpeg-installed-on-the-system). (1) **License:**
+  FFmpeg is LGPL-2.1+ (GPL once `x264`/`x265`
   are enabled). rawshift is MPL-2.0, and static linking an LGPL library into an
   iOS application binary leaves the end user no relinking path — the same
   redistribution concern that excluded NVDEC above. (2) **Portability:** it
@@ -97,9 +98,10 @@ translation layer over NVDEC**.
 
 ### Software decode
 
-- **HEVC: never.** No acceptable pure-Rust implementation exists, and the
+- **HEVC: never shipped.** No acceptable pure-Rust implementation exists, and the
   patent posture rules out shipping one. This covers video sequences as well as
-  still frames.
+  still frames. For HEIC, rawshift can use the decoder of an
+  [FFmpeg installed on the system](#ffmpeg-installed-on-the-system).
 - **H.264: never**, for the same reason. H.264 is patent-encumbered
   independently of any implementation's own license, and the Cisco OpenH264
   royalty grant covers Cisco's *prebuilt binary*, not a from-source build and
@@ -116,14 +118,58 @@ translation layer over NVDEC**.
   usable, is offered the item first. The software decoder refuses a stream that
   uses intra block copy or film grain, so such a file needs a hardware decoder.
 
+### FFmpeg installed on the system
+
+The `libav` feature decodes HEVC, for HEIC, with the FFmpeg that the user or the
+distribution has installed. `rawshift-libav` opens `libavcodec` and `libavutil` at
+run time. The feature is off by default and part of `full`.
+
+This was decided in [#148](https://github.com/visualcommons/rawshift/issues/148),
+for these reasons:
+
+- **Need.** Without it, a HEIC does not decode on a machine without a GPU, nor
+  where the GPU does not take the stream, such as the 4:2:2 `.HIF` files of Sony
+  cameras.
+- **License and patents.** rawshift neither links nor distributes FFmpeg or any
+  HEVC decoder. Whoever installs FFmpeg chooses the build and its terms.
+- **Portability.** Nothing is needed at build time. A machine without FFmpeg gets
+  an error that says so, as with libva.
+
+What it covers:
+
+| | |
+| --- | --- |
+| Targets | 64-bit linux-gnu. On others the feature compiles and reports that no decoder is available |
+| FFmpeg versions | 7, 8, and 9 (`libavcodec` 61, 62, and 63). The layout of FFmpeg's structures changes between major versions, so any other is refused. With several installed, the newest that has the codec is used |
+| Codecs | HEVC, for HEIC. Video does not use it yet |
+| Streams | 8 to 16 bits, monochrome, 4:2:0, 4:2:2, and 4:4:4, as far as the installed FFmpeg decodes them. An image with two different sequence parameter sets is refused |
+
+- **Order.** With `hw` too, the GPU is offered 8- and 10-bit 4:2:0 pictures first,
+  and FFmpeg gets those that the GPU does not take or fails on. Every other kind
+  goes to FFmpeg first, because rawshift has never run one on a real GPU.
+- **Damaged files.** A picture FFmpeg finds an error in is refused. The `ffmpeg`
+  command line conceals errors instead. A file that ends before its picture data
+  does is always refused. Two kinds of damage inside a complete file can go
+  unnoticed by FFmpeg. A picture with a whole slice missing decodes with that
+  area blank. One with a slice cut short can decode with wrong pixels after the
+  cut, unless the encoder wrote entry points for the rows of blocks (wavefront
+  parallel processing).
+- **Untrusted files.** The size is held to `DecodeLimits` before FFmpeg gets the
+  picture. That does not rule out a memory error inside FFmpeg, whose decoder is
+  written in C and assembly, so keep it up to date.
+- **Distributions.** Some leave HEVC out of their FFmpeg package. On Fedora, the
+  `ffmpeg` package of RPM Fusion has it.
+
 ### Behavior without a hardware decoder
 
 Container parsing, metadata, and auxiliary-image enumeration always work on
 every target, and AVIF pixels decode in software, except streams that use intra
-block copy or film grain, which fail with `RawError::Unsupported`. HEIC pixel
-decode without a compiled-in, runtime-probed backend fails with the matchable
-`RawError::HwDecoderUnavailable`; hardware capability is exposed honestly via
-`heic_hw_decode_available()` / `avif_hw_decode_available()`.
+block copy or film grain, which fail with `RawError::Unsupported`. HEIC pixels
+decode through the system's FFmpeg with `libav`. Where neither it nor a GPU takes
+the image, decode fails with the matchable `RawError::HwDecoderUnavailable`, whose
+reason says what each of them lacks. `heic_decode_available()` reports whether
+either is there, and `heic_hw_decode_available()` / `avif_hw_decode_available()`
+report hardware alone.
 
 For video, container parsing, track enumeration, timeline, and metadata always
 work on every target, including `wasm32` and `musl` where no hardware decoder can
@@ -172,8 +218,8 @@ software or a hardware decoder refuses it.
 
 `RawError::is_unsupported()` is true for a file this build or machine has no
 decoder for: `RawError::HwDecoderUnavailable`, which includes a HEIC whose
-stream the hardware does not take (4:2:2, 4:4:4, over 10 bits, scaling lists),
-and `RawError::Unsupported` for a codec, compression, or coding tool nothing
+stream the hardware does not take (4:2:2, 4:4:4, over 10 bits, scaling lists)
+on a machine without FFmpeg, and `RawError::Unsupported` for a codec, compression, or coding tool nothing
 here decodes, such as LZW in a DNG. It is false for a malformed file and
 for a refused budget.
 
@@ -248,7 +294,7 @@ read, and CR2, NEF, and RAF keep the masked borders in the picture ([#176]).
 | ARW, CR2, DNG, NEF, RAF | Camera files, compared with an independent decoder. [Camera RAW](#camera-raw) lists each one |
 | CR3, CRW | Detection and metadata, on camera files |
 | JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with gamut's encoders. No corpus from other encoders |
-| HEIC | Container, metadata, and auxiliary images, on synthetic files. **Pixel decode was not run**, because it needs a GPU |
+| HEIC | Container, metadata, and auxiliary images, on synthetic files. Pixels through FFmpeg 7, 8, and 9, equal to what its command line decodes: single images and grids, 8 and 10 bits, 4:2:0 and 4:2:2, with and without scaling lists, all encoded by libx265. No camera file. **Pixel decode on a GPU was not run** |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
 | Video containers | MP4, MOV, MKV, and WebM files that the tests build in memory. Further MP4 and MOV tests, fragmented files among them, generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
 | Video decode | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU |

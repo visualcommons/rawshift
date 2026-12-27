@@ -1,0 +1,24 @@
+[package]
+name = "rawshift-libav"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Software decode for rawshift through the FFmpeg already installed on a Linux system"
+documentation = "https://docs.rs/rawshift-libav"
+keywords = ["hevc", "ffmpeg", "libavcodec", "decode", "heic"]
+categories = ["multimedia::images", "multimedia::video"]
+readme = "README.md"
+
+[dependencies]
+# ChromaSubsampling, the shared colour-signal vocabulary.
+gamut-color = { workspace = true }
+# DecodeLimits and Cicp.
+gamut-core  = { workspace = true }
+thiserror   = { workspace = true }
+
+# FFmpeg is opened at run time and never linked. Other targets compile a stub.
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))'.dependencies]
+libloading = "0.8"

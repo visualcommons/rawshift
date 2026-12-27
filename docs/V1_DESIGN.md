@@ -13,7 +13,7 @@ gamut is consumed as versioned crates.io dependencies managed in the workspace
 ## Workspace layout
 
 ```
-rawshift/                      facade — features: image (default), video, serde, hw, hw-*, full
+rawshift/                      facade — features: image (default), video, serde, hw, hw-*, libav, full
 ├── crates/rawshift-core       #![forbid(unsafe_code)]; deps: gamut-core, gamut-color, serde(opt)
 ├── crates/rawshift-image-core shared image/error/capability contracts
 ├── crates/rawshift-image      compatibility aggregator plus processing, transforms, and camera data
@@ -22,6 +22,7 @@ rawshift/                      facade — features: image (default), video, serd
 │                              focused support shared by the format leaves
 ├── crates/rawshift-hwdec      all platform FFI; hardware decode of HEVC + AV1 stills and of
 │                              HEVC sequences (VideoToolbox / libva / NDK MediaCodec)
+├── crates/rawshift-libav      all FFmpeg FFI; software decode through the system's FFmpeg
 ├── crates/rawshift-video      video aggregator: open, tracks, metadata, frames
 └── crates/rawshift-video-{core,isobmff,matroska,avi,mxf,hwdec}
                                shared video types, one leaf per container family, and the
@@ -86,7 +87,7 @@ pub struct RgbImage { buf: ImageBuf<Rgb16>, color: ColorDescription,
   hand-maintained pinned versions. The HEIC entry reports the
   container/pipeline decoder (always compiled with the feature); whether the
   codestream can be decoded on this machine is runtime-conditional — probe
-  with `heic_hw_decode_available()`. AVIF always decodes in software;
+  with `heic_decode_available()`. AVIF always decodes in software;
   `avif_hw_decode_available()` reports whether hardware is tried first.
 
 Options are **format-keyed** (the backend-selection axis is gone — gamut is
@@ -114,7 +115,7 @@ rawshift-owned mirrors of committed gamut knobs; see the tables below.
 | JXL | ✅ (pure Rust) | gamut-jxl |
 | TIFF | ✅ (1/8/16-bit, 4-bit grey, JPEG) | gamut-tiff |
 | AVIF | ✅ software, hardware first under `hw` | gamut-avif, plus rawshift-hwdec AV1 under `hw` |
-| HEIC | ✅ hardware | gamut-heic container + rawshift-hwdec HEVC |
+| HEIC | ✅ hardware under `hw`, the system's FFmpeg under `libav` | gamut-heic container + rawshift-hwdec or rawshift-libav HEVC |
 | DNG | ✅ | gamut-dng |
 | GIF / SVG / PPM | ✅ | `gif` / `resvg` / `zune-ppm` (permanent exceptions) |
 | APV | detect-only | magic bytes |
@@ -126,7 +127,7 @@ rawshift-owned mirrors of committed gamut knobs; see the tables below.
 Defaults: `jpeg, png, webp, jxl, gif, tiff, ppm`. `<format>` selects
 `<format>-decode`. Bundles: `raw-stabilizing` (arw,
 cr2, dng, nef, raf), `raw-incomplete` (cr3, crw), `experimental`, `serde`, and
-`full` = all formats + serde + experimental + `hw`.
+`full` = all formats + serde + experimental + `hw` + `libav`.
 
 Hardware backends are **verified feature flags**:
 
@@ -136,9 +137,12 @@ Hardware backends are **verified feature flags**:
   warning and compiles the stub.
 - `hw-videotoolbox` / `hw-vaapi` / `hw-mediacodec` — pin one explicit
   backend; **`compile_error!` on any other target.**
-- `heic` without any hw feature = container/metadata-only build (valid; pixel
-  decode returns `HwDecoderUnavailable`). `avif` without one decodes in
-  software.
+- `heic` without any hw feature or `libav` = container/metadata-only build
+  (valid; pixel decode returns `HwDecoderUnavailable`). `avif` without one
+  decodes in software.
+
+`libav` opens the system's FFmpeg at run time. It is off by default, works on
+64-bit linux-gnu, and compiles a stub on every other target.
 
 CI compiles the invalid combinations expecting failure and `full` on every
 tier-1 target expecting success. Deleted feature axes: the per-implementation
@@ -173,7 +177,8 @@ pub fn video_decoder(config: VideoConfig<'_>) -> Result<Box<dyn HwVideoDecoder>,
 pub fn available_video_codecs() -> &'static [HwCodec];
 ```
 
-- HEIC: gamut-heic parses the container → hwdec
+- HEIC: gamut-heic parses the container → hwdec or
+  [rawshift-libav](#software-decode-through-ffmpeg-rawshift-libav)
   decodes items → tile stitch + irot/imir/clap in safe Rust → YCbCr→RGB via
   gamut-color CICP → `RgbImage`.
 - AVIF: same pipeline: gamut-avif parses the
@@ -183,6 +188,32 @@ pub fn available_video_codecs() -> &'static [HwCodec];
 - Safety: all platform unsafe lives in this crate;
   `#![deny(unsafe_op_in_unsafe_fn)]`; safe public items; VAAPI is dlopen'd.
 - Platform/API commitments and exclusion justifications: [SUPPORT.md](./SUPPORT.md).
+
+## Software decode through FFmpeg (rawshift-libav)
+
+```rust
+#[non_exhaustive] pub enum Codec { Hevc }
+pub fn probe(codec: Codec) -> Result<LibavVersion, LibavError>;
+impl Decoder {
+    pub fn open(codec: Codec, extradata: &[u8], limits: DecodeLimits) -> Result<Self, LibavError>;
+    /* send_packet(data, pts) / receive_frame / flush / reset */
+}
+pub struct Frame { /* width, height, bit_depth, chroma, colour (Cicp), pts, planes: [Vec<u16>; 3] */ }
+```
+
+- The interface does not depend on the codec and handles sequences, so that video
+  can use it later.
+- FFmpeg has no stable structure layout across major versions. The crate declares the
+  leading fields it reads for each version it knows, tests their offsets, and refuses
+  every other version.
+- `extradata` has to state the picture size, which is held to the limits before FFmpeg
+  gets a packet.
+- gamut-heic asks a backend once whether it takes a stream, before the backend sees the
+  picture. rawshift-image-heic therefore gives it one backend, which tries the GPU and
+  FFmpeg itself, in the order that [SUPPORT.md](./SUPPORT.md#ffmpeg-installed-on-the-system)
+  gives.
+- Safety: all FFmpeg unsafe lives in this crate; `#![deny(unsafe_op_in_unsafe_fn)]`;
+  safe public items; both libraries are dlopen'd and stay open.
 
 ## TIFF parser
 

@@ -225,8 +225,8 @@ cargo test --features=heic --test heic_aux
 # silently when no hardware decoder is present.
 mise run test:hw
 
-# ...or the end-to-end half on its own:
-cargo test --features=full --test heic_hw_decode --test avif_hw_decode
+# ...or the end-to-end half on its own. Not `full`: the HEIC tests skip with its `libav`.
+cargo test -p rawshift-image --features heic,avif,hw --test heic_hw_decode --test avif_hw_decode
 
 # With specific features
 cargo test --features=full

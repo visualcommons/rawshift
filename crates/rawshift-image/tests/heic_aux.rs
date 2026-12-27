@@ -2,11 +2,11 @@
 //!
 //! These exercise the `HeicFile` API on gamut-heic. Container parsing,
 //! metadata extraction, and auxiliary-image enumeration are **backend-less**
-//! — they must pass with no hardware HEVC decoder at all. Pixel decode
-//! adapts to the build: with a usable rawshift-hwdec backend (VAAPI, #29) it
-//! must really decode; without one it must report the matchable
-//! `RawError::HwDecoderUnavailable`. The dedicated hardware end-to-end
-//! assertions live in `heic_hw_decode.rs`.
+//! — they must pass with no HEVC decoder at all. Pixel decode adapts to the
+//! build and the machine: with a GPU or a system FFmpeg that decodes HEVC it
+//! must really decode; without either it must report the matchable
+//! `RawError::HwDecoderUnavailable`. The end-to-end assertions live in
+//! `heic_hw_decode.rs` and `heic_libav_decode.rs`.
 //!
 //! Two fixture sources:
 //! - A synthetic HEIF container (built with gamut-isobmff) that always runs.
@@ -15,7 +15,7 @@
 
 use rawshift_image::core::MetadataNamespace;
 use rawshift_image::error::RawError;
-use rawshift_image::formats::{HeicAuxKind, HeicFile, heic_hw_decode_available};
+use rawshift_image::formats::{HeicAuxKind, HeicFile, heic_decode_available};
 use std::path::PathBuf;
 
 // ── fixture sources ──────────────────────────────────────────────────────────
@@ -161,22 +161,24 @@ fn synthetic_heic_metadata_backend_less() {
     assert!(md.image.bit_depth >= 8, "bit depth must be populated");
 }
 
-/// Until a rawshift-hwdec platform backend lands, pixel decode reports
-/// `HwDecoderUnavailable` — an explicit assertion of the accepted state, not
-/// a skipped test. When #29 lands on a machine with a usable VAAPI driver,
-/// `heic_hw_decode_available()` flips and this test must be updated to assert
-/// real decode.
+/// Without a decoder, pixel decode reports `HwDecoderUnavailable` and says what
+/// is missing. With one, the made-up stream is a malformed file.
 #[test]
 fn synthetic_heic_pixel_decode_reports_unavailable_without_backend() {
     let file = HeicFile::open(synthetic_heic()).expect("open synthetic HEIC");
-    if heic_hw_decode_available() {
-        eprintln!("hardware HEVC decoder available; unavailability assertions do not apply");
+    if heic_decode_available() {
+        let err = file.decode_primary().unwrap_err();
+        assert!(matches!(err, RawError::Format(_)), "got: {err}");
         return;
     }
     let err = file.decode_primary().unwrap_err();
     assert!(
-        matches!(err, RawError::HwDecoderUnavailable { codec: "HEVC", .. }),
-        "expected HwDecoderUnavailable, got: {err}"
+        matches!(
+            &err,
+            RawError::HwDecoderUnavailable { codec: "HEVC", reason }
+                if reason.contains("hardware: ") && reason.contains("FFmpeg: ")
+        ),
+        "expected HwDecoderUnavailable with both reasons, got: {err}"
     );
     for aux in file.aux_images() {
         let err = file.decode_aux(aux).unwrap_err();
@@ -223,8 +225,8 @@ fn heic_fixture_metadata_carries_container_facts() {
 fn heic_fixture_pixel_decode_matches_advertised_availability() {
     let data = heic_or_skip!();
     let file = HeicFile::open(data).expect("open HEIC");
-    if heic_hw_decode_available() {
-        // A backend exists (post-#29): decode must actually work.
+    if heic_decode_available() {
+        // A decoder exists, so decode must actually work.
         let img = file.decode_primary().expect("decode primary");
         assert!(img.width() > 0 && img.height() > 0);
         assert_eq!(
@@ -232,7 +234,6 @@ fn heic_fixture_pixel_decode_matches_advertised_availability() {
             img.width() as usize * img.height() as usize * 3
         );
     } else {
-        // Accepted state until a platform backend lands.
         let err = file.decode_primary().unwrap_err();
         assert!(
             matches!(err, RawError::HwDecoderUnavailable { codec: "HEVC", .. }),
@@ -255,11 +256,11 @@ fn heic_fixture_thumbnail_agrees_with_aux_listing() {
             thumb.is_some(),
             "thumbnail() must agree with the aux_images() listing"
         ),
-        // Without a hardware backend the listing may know a thumbnail exists
+        // Without a decoder the listing may know a thumbnail exists
         // while decoding it is unavailable.
         Err(RawError::HwDecoderUnavailable { .. }) => {
             assert!(has_thumb, "unavailability implies a thumbnail was listed");
-            assert!(!heic_hw_decode_available());
+            assert!(!heic_decode_available());
         }
         Err(other) => panic!("unexpected thumbnail error: {other}"),
     }

@@ -44,7 +44,8 @@ a goal.
 - 2- and 32-bit and floating-point TIFFs, 4-bit ones other than grey, and YCbCr ones
   that are not JPEG-compressed are `Unsupported`.
 - `ImageMetadata` and `ArwMetadata` have new public fields. Code that lists every field has to add them.
-- HEIC pixels need a hardware HEVC decoder. libheif is gone.
+- HEIC pixels need a hardware HEVC decoder or, with the `libav` feature on Linux, an
+  installed FFmpeg. libheif is gone.
 
 **Speed.** Compared with the commit before the upgrade to the 2026-12-25 gamut
 release, on one machine. `docs/BENCHMARKS.md` has the measurements.
@@ -59,9 +60,11 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 
 **Not verified**
 
-- HEIC pixel decode on Linux and the VAAPI decoder: no GPU was available. The
+- HEIC pixel decode on a GPU, and the VAAPI decoder: no GPU was available. The
   containers, metadata, and the code around the decoders are tested. MediaCodec has no
   implementation yet.
+- HEIC pixel decode through FFmpeg on camera files, and on `aarch64`. It is tested on
+  `x86_64`, on images made with libx265.
 - The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
   on an M3 Pro; the size limits, error kinds, and session handling changed since were not
   run on a Mac.
@@ -102,9 +105,8 @@ into the `rawshift` facade behind a new `video` feature. Seven crates make it up
   `hw_decode_available()` reports capability up front.
 
 No software H.264 or HEVC decoder ships with rawshift, and FFmpeg/libav is
-neither linked nor bundled: `docs/SUPPORT.md` records why. Using a decoder
-already installed on the system is
-[#148](https://github.com/visualcommons/rawshift/issues/148).
+neither linked nor bundled: `docs/SUPPORT.md` records why. HEIC can use an FFmpeg
+already installed on the system, and video does not yet.
 
 Video is outside gamut's charter — gamut states it "will not grow video
 primitives" — so `AGENTS.md` now carves video out of the Upstream-First
@@ -331,9 +333,9 @@ rawshift decodes. It no longer writes any format, and needs no C++ toolchain.
   libheif. `DecodeOptions::HeicLibheif` → `Heic(HeicDecodeConfig)` (codec id
   `heic/gamut`); new `HeicFile` API and `heic_hw_decode_available()`.
   Container/metadata/auxiliary enumeration are backend-less; pixel decode
-  needs a hardware HEVC decoder (`hw`/`hw-*`) and reports
-  `RawError::HwDecoderUnavailable` without one. 10-bit images are presented
-  at 16 bits per sample.
+  needs a hardware HEVC decoder (`hw`/`hw-*`) or the system's FFmpeg (`libav`)
+  and reports `RawError::HwDecoderUnavailable` without either. 10-bit images are
+  presented at 16 bits per sample.
 - **DNG** → gamut-dng: uncompressed, Deflate, lossless JPEG,
   and DNG 1.7 JPEG XL (iPhone ProRAW) raw data all decode through gamut. DNG 1.7 JXL raw data reports decoded bit depth 16
   (full-range, reference-SDK semantics).
@@ -412,6 +414,14 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
 
 ### Added
 
+- *(image)* HEIC decodes without a GPU, with the new `libav` feature, through FFmpeg 7, 8,
+  or 9 where it is installed on a 64-bit linux-gnu system
+  ([#154](https://github.com/visualcommons/rawshift/issues/154)). FFmpeg is opened at run
+  time by the new crate `rawshift-libav`, and neither linked nor bundled. The feature is
+  off by default and part of `full`. With `hw` too, FFmpeg takes the images that the GPU
+  does not, such as 4:2:2 ones. `formats::heic_decode_available()` reports whether either
+  is there. The reason in `RawError::HwDecoderUnavailable` says what each of them lacks,
+  and its message now begins "no hardware decoder available for HEVC, nor a software one".
 - `transforms::convert_hdr_to_srgb` tone maps a PQ or HLG `RgbImage` into sRGB, with
   the BT.2390 EETF from gamut-tonemap. `HdrToSrgbOptions` sets the peak luminance of
   the content (default 1000 cd/m²) and the luminance of sRGB white (default
@@ -505,7 +515,8 @@ hung off them:
 
 - **AVIF** and **HEIC** images whose only colour box is an ICC profile decode. They
   were `Unsupported`. The YCbCr matrix and range of an AVIF come from its AV1 stream.
-  A HEIC takes the range of the decoded surface and the BT.601 matrix.
+  A HEIC takes the matrix and range of its HEVC stream when FFmpeg decodes it, and the
+  range of the decoded surface with the BT.601 matrix when a GPU does.
 - A full-range **HEIC** without an `nclx` box keeps its contrast. Its samples were
   read as limited range.
 - **CR2** lays components out along the row and puts slices side by side. Files

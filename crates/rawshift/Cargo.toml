@@ -43,9 +43,12 @@ hw              = ["rawshift-image?/hw", "rawshift-video?/hw"]
 hw-videotoolbox = ["rawshift-image?/hw-videotoolbox", "rawshift-video?/hw-videotoolbox"]
 hw-vaapi        = ["rawshift-image?/hw-vaapi", "rawshift-video?/hw-vaapi"]
 hw-mediacodec   = ["rawshift-image?/hw-mediacodec", "rawshift-video?/hw-mediacodec"]
+# HEIC decode through the FFmpeg installed on the system. No effect outside 64-bit
+# linux-gnu, or without `image`.
+libav = ["rawshift-image?/libav"]
 # Everything: every image format, every video container and codec, serde, and
-# hardware decode (`hw` is listed explicitly so the facade's own flag is
-# active, matching the design contract `full` = all formats + serde +
-# experimental + `hw`; the child crates' `full` already enable it
+# hardware and FFmpeg decode (`hw` and `libav` are listed explicitly so the
+# facade's own flags are active, matching the design contract `full` = all
+# formats + serde + experimental + `hw` + `libav`; the child crates' `full` already enable it
 # transitively).
-full = ["image", "rawshift-image/full", "video", "serde", "hw"]
+full = ["image", "rawshift-image/full", "video", "serde", "hw", "libav"]

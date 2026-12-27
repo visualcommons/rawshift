@@ -112,12 +112,24 @@ run = [
 # CI cannot run this: hosted runners have no dependable hardware decoder, and
 # every hardware test skips without one. It is the maintainer's pre-release gate
 # instead; see "Pre-release hardware verification" in DEVELOPMENT.md. Tests that
-# skip say so on stderr, so read the output, not only the exit code.
+# skip say so on stderr, so read the output, not only the exit code. Not `full`,
+# because its `libav` lets FFmpeg decode a HEIC that the hardware fails on.
 [tasks."test:hw"]
 description = "Test hardware decode on this machine's real decoder (pre-release gate)"
 run = [
   "cargo test -p rawshift-hwdec --features hw -- --nocapture --test-threads=1",
-  "cargo test -p rawshift-image --features full --test heic_hw_decode --test avif_hw_decode -- --nocapture",
+  "cargo test -p rawshift-image --features heic,avif,hw --test heic_hw_decode --test avif_hw_decode -- --nocapture",
+]
+
+# RAWSHIFT_REQUIRE_LIBAV makes a test fail, not skip, without a supported FFmpeg that
+# decodes HEVC and an `ffmpeg` program with libx265. Set it to a major version of
+# libavcodec, as CI does, to require that one.
+[tasks."test:libav"]
+description = "Test HEVC decode through this system's FFmpeg against its command line"
+env = { RAWSHIFT_REQUIRE_LIBAV = "{{ get_env(name='RAWSHIFT_REQUIRE_LIBAV', default='any') }}" }
+run = [
+  "cargo test -p rawshift-libav",
+  "cargo test -p rawshift-image --no-default-features --features heic,libav --test heic_libav_decode --test heic_aux",
 ]
 
 [tasks."coverage-report"]
@@ -265,6 +277,10 @@ cargo check -p rawshift-image --no-default-features --features hw --target aarch
 # The VideoToolbox backend must not reference the macOS-only decoder keys on iOS.
 cargo check -p rawshift-image --no-default-features --features hw --target aarch64-apple-ios
 cargo check -p rawshift-image --no-default-features --features hw --target x86_64-unknown-linux-musl
+# `libav` is valid everywhere too, because `full` includes it. Off 64-bit linux-gnu it
+# compiles a stub without the FFmpeg bindings.
+cargo check -p rawshift-image --no-default-features --features heic,libav --target aarch64-apple-darwin
+cargo check -p rawshift-image --no-default-features --features heic,libav --target x86_64-unknown-linux-musl
 """
 
 # The MSRV is read from Cargo.toml and never repeated here. It is invoked as

@@ -58,7 +58,9 @@ pub use crate::formats::{RawFile, RawFormat};
 pub use crate::formats::{AvifAuxImage, AvifAuxKind, AvifFile, avif_hw_decode_available};
 
 #[cfg(feature = "heic-decode")]
-pub use crate::formats::{HeicAuxImage, HeicAuxKind, HeicFile, heic_hw_decode_available};
+pub use crate::formats::{
+    HeicAuxImage, HeicAuxKind, HeicFile, heic_decode_available, heic_hw_decode_available,
+};
 
 #[cfg(feature = "dng-decode")]
 pub use crate::formats::{DngChunks, DngContainer, DngFile, DngImageLayout};

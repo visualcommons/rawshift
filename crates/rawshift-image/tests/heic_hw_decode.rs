@@ -8,6 +8,10 @@
 //! while a machine with a working VAAPI/VideoToolbox/MediaCodec driver
 //! asserts real pixels.
 //!
+//! They also skip in a build with the `libav` feature, where FFmpeg would decode
+//! what the GPU fails on and hide the failure. `mise run test:hw` builds them
+//! without it.
+//!
 //! Fixture: `test_data/standard/heic/test_64x64.heic` (locally generated,
 //! gitignored). Regenerate with libheif + ffmpeg:
 //!
@@ -29,6 +33,13 @@ fn fixture_path() -> PathBuf {
 
 macro_rules! hw_fixture_or_skip {
     () => {{
+        if cfg!(feature = "libav") {
+            eprintln!(
+                "Skipping HEIC hardware decode test: with the `libav` feature, \
+                 FFmpeg would hide a failure of the GPU"
+            );
+            return;
+        }
         let path = fixture_path();
         let Ok(data) = std::fs::read(&path) else {
             eprintln!(

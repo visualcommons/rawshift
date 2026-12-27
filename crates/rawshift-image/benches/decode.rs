@@ -4,10 +4,11 @@
 //! - RAW data-structure primitives (creation, pixel access),
 //! - the gamut-backed standard codecs (JPEG/PNG/WebP/TIFF decode of a synthetic
 //!   image, encoded with gamut before the measurement starts),
-//! - hardware HEIC/AVIF still decode (`hw` feature). The hardware benches
-//!   generate their fixtures locally with `heif-enc` / `avifenc` and skip
-//!   cleanly when the tool is not installed or no hardware decoder is usable
-//!   at runtime, so `cargo bench` stays green on GPU-less machines and CI.
+//! - hardware HEIC/AVIF still decode (`hw` feature), and HEIC decode through the
+//!   system's FFmpeg (`libav` feature). These benches generate their fixtures
+//!   locally with `heif-enc` / `avifenc` and skip cleanly when the tool is not
+//!   installed or no such decoder is usable at runtime, so `cargo bench` stays
+//!   green on machines and CI without them.
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use gamut_core::{EncodeImage, ImageRef, Rgb8};
@@ -130,14 +131,17 @@ fn bench_tiff_codec(c: &mut Criterion) {
 #[cfg(not(feature = "tiff-decode"))]
 fn bench_tiff_codec(_c: &mut Criterion) {}
 
-// ── Hardware HEIC/AVIF decode (`hw` feature) ─────────────────────────────────
+// ── HEIC/AVIF decode (`hw` and `libav` features) ─────────────────────────────
 
-/// Local fixture generation for the hardware benches: a synthetic Y4M pushed
+/// Local fixture generation for these benches: a synthetic Y4M pushed
 /// through an external encoder CLI (`heif-enc` / `avifenc`). Everything lands
 /// in a per-process temp dir; nothing is committed and nothing needs human
 /// sourcing.
-#[cfg(all(feature = "hw", any(feature = "heic-decode", feature = "avif-decode")))]
-mod hw_fixtures {
+#[cfg(any(
+    all(feature = "hw", any(feature = "heic-decode", feature = "avif-decode")),
+    all(feature = "libav", feature = "heic-decode"),
+))]
+mod fixtures {
     use std::path::Path;
     use std::process::Command;
 
@@ -180,52 +184,57 @@ mod hw_fixtures {
             Ok(out) if out.status.success() => std::fs::read(&out_path).ok(),
             Ok(out) => {
                 eprintln!(
-                    "Skipping {ext} hardware decode bench: {tool} failed: {}",
+                    "Skipping {ext} decode bench: {tool} failed: {}",
                     String::from_utf8_lossy(&out.stderr)
                 );
                 None
             }
             Err(_) => {
-                eprintln!("Skipping {ext} hardware decode bench: {tool} not installed");
+                eprintln!("Skipping {ext} decode bench: {tool} not installed");
                 None
             }
         }
     }
 }
 
-#[cfg(all(feature = "hw", feature = "heic-decode"))]
-fn bench_heic_hw_decode(c: &mut Criterion) {
-    use rawshift_image::formats::{HeicFile, heic_hw_decode_available};
+/// Times the decoder that is offered the picture first: the GPU where there is
+/// one, or else FFmpeg. To time FFmpeg on a machine with a GPU, build without `hw`.
+#[cfg(all(any(feature = "hw", feature = "libav"), feature = "heic-decode"))]
+fn bench_heic_decode(c: &mut Criterion) {
+    use rawshift_image::formats::{HeicFile, heic_decode_available, heic_hw_decode_available};
 
-    if !heic_hw_decode_available() {
-        eprintln!(
-            "Skipping HEIC hardware decode bench: no hardware HEVC decoder usable at runtime"
-        );
+    if !heic_decode_available() {
+        eprintln!("Skipping HEIC decode bench: no HEVC decoder usable at runtime");
         return;
     }
-    let Some(data) = hw_fixtures::encode_synthetic("heif-enc", &[], "heic", 512, 512) else {
+    let Some(data) = fixtures::encode_synthetic("heif-enc", &[], "heic", 512, 512) else {
         return;
     };
     let file = match HeicFile::open(data) {
         Ok(file) => file,
         Err(err) => {
-            eprintln!("Skipping HEIC hardware decode bench: container rejected: {err}");
+            eprintln!("Skipping HEIC decode bench: container rejected: {err}");
             return;
         }
     };
     // One probe decode: drivers can advertise support yet reject the stream —
     // skip instead of panicking mid-benchmark.
     if let Err(err) = file.decode_primary() {
-        eprintln!("Skipping HEIC hardware decode bench: probe decode failed: {err}");
+        eprintln!("Skipping HEIC decode bench: probe decode failed: {err}");
         return;
     }
-    c.bench_function("heic_hw_decode_primary_512x512", |b| {
-        b.iter(|| file.decode_primary().expect("hardware decode HEIC primary"));
+    let name = if heic_hw_decode_available() {
+        "heic_hw_decode_primary_512x512"
+    } else {
+        "heic_libav_decode_primary_512x512"
+    };
+    c.bench_function(name, |b| {
+        b.iter(|| file.decode_primary().expect("decode HEIC primary"));
     });
 }
 
-#[cfg(not(all(feature = "hw", feature = "heic-decode")))]
-fn bench_heic_hw_decode(_c: &mut Criterion) {}
+#[cfg(not(all(any(feature = "hw", feature = "libav"), feature = "heic-decode")))]
+fn bench_heic_decode(_c: &mut Criterion) {}
 
 #[cfg(all(feature = "hw", feature = "avif-decode"))]
 fn bench_avif_hw_decode(c: &mut Criterion) {
@@ -235,8 +244,7 @@ fn bench_avif_hw_decode(c: &mut Criterion) {
         eprintln!("Skipping AVIF hardware decode bench: no hardware AV1 decoder usable at runtime");
         return;
     }
-    let Some(data) = hw_fixtures::encode_synthetic("avifenc", &["-s", "8"], "avif", 512, 512)
-    else {
+    let Some(data) = fixtures::encode_synthetic("avifenc", &["-s", "8"], "avif", 512, 512) else {
         return;
     };
     let file = match AvifFile::open(data) {
@@ -266,7 +274,7 @@ criterion_group!(
     bench_png_codec,
     bench_webp_codec,
     bench_tiff_codec,
-    bench_heic_hw_decode,
+    bench_heic_decode,
     bench_avif_hw_decode
 );
 criterion_main!(benches);

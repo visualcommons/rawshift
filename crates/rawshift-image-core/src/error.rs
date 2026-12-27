@@ -78,19 +78,22 @@ pub enum RawError {
         source: gamut_core::Error,
     },
 
-    /// Pixel decode was requested for a codec only hardware decodes
-    /// (HEVC/HEIC) but no hardware decoder is available — none compiled in
-    /// (build without `hw`/`hw-*`), the target has no hardware decode API
-    /// (see `docs/SUPPORT.md`), the runtime probe failed, or the hardware does
-    /// not decode this stream's profile, coding tools, or size.
+    /// Pixel decode was requested for a codec that rawshift has no decoder of
+    /// its own for (HEVC/HEIC), and none on this machine takes the stream.
+    ///
+    /// Such a codec is decoded by the GPU (`hw`/`hw-*`) or by the FFmpeg
+    /// installed on the system (`libav`). Each may be left out of the build, not
+    /// exist on the target (see `docs/SUPPORT.md`), be missing on the machine, or
+    /// not decode this stream's profile, coding tools, or size. The reason says
+    /// which it is for both.
     ///
     /// Container parsing, metadata, and auxiliary-image enumeration always
     /// work regardless; only pixel decode fails with this error. Probe
-    /// availability up front with `formats::heic_hw_decode_available()`
+    /// availability up front with `formats::heic_decode_available()`
     /// (requires the `heic` feature).
-    #[error("no hardware decoder available for {codec}: {reason}")]
+    #[error("no hardware decoder available for {codec}, nor a software one: {reason}")]
     HwDecoderUnavailable {
-        /// The codec that needed a hardware decoder (e.g. `"HEVC"`).
+        /// The codec that needed a decoder (e.g. `"HEVC"`).
         codec: &'static str,
         /// Why no decoder is available.
         reason: String,

@@ -6,26 +6,34 @@
 //! `clap`/`irot`/`imir` transforms. The HEVC codestream itself is decoded
 //! through gamut-heic's pluggable
 //! [`HevcCodestreamDecoder`](gamut_heic::HevcCodestreamDecoder) seam, which
-//! rawshift plugs with a [`rawshift-hwdec`] hardware decoder when the `hw`
-//! feature is enabled.
+//! rawshift plugs with up to two decoders:
+//!
+//! - the GPU, through [`rawshift-hwdec`], with the `hw` feature;
+//! - the FFmpeg installed on the system, through [`rawshift-libav`], with the
+//!   `libav` feature. This works on 64-bit linux-gnu only.
+//!
+//! With both, the GPU is offered each coded picture first, and FFmpeg gets those the
+//! GPU does not take or fails on. A picture other than 8- or 10-bit 4:2:0 goes to
+//! FFmpeg first, because rawshift has never run such a stream on a real GPU.
 //!
 //! **Container parsing, metadata, and auxiliary-image enumeration always work
-//! with no hardware backend at all.** Only pixel decode
+//! with no decoder at all.** Only pixel decode
 //! ([`decode_primary`](HeicFile::decode_primary) /
 //! [`decode_aux`](HeicFile::decode_aux) / [`thumbnail`](HeicFile::thumbnail))
-//! needs a hardware HEVC decoder; without one it fails with the matchable
+//! needs an HEVC decoder; without one it fails with the matchable
 //! [`RawError::HwDecoderUnavailable`]. Probe up front with
-//! [`heic_hw_decode_available`].
+//! [`heic_decode_available`].
 //!
 //! An image with no `nclx` colour box, such as one whose only colour box is an ICC
-//! profile, is converted to RGB with the range the decoder reports and the BT.601
-//! matrix.
+//! profile, is converted to RGB with the range the decoder reports. FFmpeg also
+//! reports the matrix the codestream states. Without that, it is BT.601.
 //!
 //! HEIC is also reachable through the generic standard-format API
 //! ([`decode_standard_image`](crate::formats::decode_standard_image)); use
 //! [`HeicFile`] when you need the auxiliary images or richer metadata.
 //!
 //! [`rawshift-hwdec`]: https://docs.rs/rawshift-hwdec
+//! [`rawshift-libav`]: https://docs.rs/rawshift-libav
 
 use gamut_core::DecodeLimits;
 use gamut_heic::{HeifContainer, HeifImage, HeifItem, HevcConfig};
@@ -53,7 +61,7 @@ fn heic_err(context: &'static str, source: gamut_core::Error) -> RawError {
     }
 }
 /// The [`RawError::HwDecoderUnavailable`] for HEVC with `reason`.
-fn hw_unavailable(reason: &str) -> RawError {
+fn decoder_unavailable(reason: &str) -> RawError {
     RawError::HwDecoderUnavailable {
         codec: HEVC,
         reason: reason.to_string(),
@@ -96,18 +104,16 @@ pub struct HeicAuxImage {
 ///
 /// Construct with [`HeicFile::open`]. Opening only parses the container
 /// (cheap) — the auxiliary-image table and all metadata are available with no
-/// hardware backend. The CPU/hardware-heavy HEVC decode happens in
+/// decoder. The heavy HEVC decode happens in
 /// [`decode_primary`](Self::decode_primary) and
-/// [`decode_aux`](Self::decode_aux), and requires a hardware HEVC decoder
-/// (the `hw` feature + a platform backend; see [`heic_hw_decode_available`]).
+/// [`decode_aux`](Self::decode_aux), and requires an HEVC decoder (the `hw` or
+/// `libav` feature and a GPU or FFmpeg; see [`heic_decode_available`]).
 #[derive(Debug, Clone)]
 pub struct HeicFile {
     image: HeifImage,
     aux: Vec<HeicAuxImage>,
     /// The C2PA manifest store, which is a top-level box and not part of `image`.
     c2pa: Option<Vec<u8>>,
-    /// Read only where there is a decoder to hold to it.
-    #[cfg_attr(not(feature = "hw"), allow(dead_code))]
     limits: DecodeLimits,
 }
 
@@ -153,8 +159,8 @@ impl HeicFile {
     /// 16-bit range.
     ///
     /// # Errors
-    /// Returns [`RawError::HwDecoderUnavailable`] when no hardware HEVC
-    /// decoder is available (probe with [`heic_hw_decode_available`]),
+    /// Returns [`RawError::HwDecoderUnavailable`] when no HEVC decoder is
+    /// available (probe with [`heic_decode_available`]) or none takes the image,
     /// [`RawError::Format`] for a malformed image, [`RawError::Unsupported`]
     /// for a feature the pipeline does not handle, and
     /// [`RawError::LimitExceeded`] for an image past the
@@ -166,7 +172,7 @@ impl HeicFile {
     /// Extract embedded EXIF/XMP/ICC and full typed metadata, and the C2PA
     /// manifest store.
     ///
-    /// Works with no hardware backend.
+    /// Works with no decoder.
     pub fn metadata(&self) -> ImageMetadata {
         ImageMetadata {
             c2pa: self.c2pa.clone(),
@@ -176,7 +182,7 @@ impl HeicFile {
 
     /// All auxiliary images (thumbnails, depth maps, HDR gain maps,
     /// alpha/auxiliary). Enumerated at [`open`](Self::open) time with no
-    /// hardware backend.
+    /// decoder.
     pub fn aux_images(&self) -> &[HeicAuxImage] {
         &self.aux
     }
@@ -212,35 +218,31 @@ impl HeicFile {
         Ok(image)
     }
 
-    /// Decode one item through the hardware HEVC decoder.
-    #[cfg(feature = "hw")]
+    /// Decode one item through whichever HEVC decoder takes it.
     fn decode_pixels(&self, id: u32) -> RawResult<RgbImage> {
-        let Some(decoder) = rawshift_hwdec::decoder(rawshift_hwdec::HwCodec::Hevc) else {
-            return Err(hw_unavailable(
-                "no hardware HEVC decode backend is compiled in or usable at runtime \
-                 on this target (see docs/SUPPORT.md)",
-            ));
-        };
-        hw::decode_item(&self.image, id, decoder, self.limits)
-    }
-
-    /// Without the `hw` feature there is no decoder to route to: pixel decode
-    /// is honestly unavailable (container/metadata paths above still work).
-    #[cfg(not(feature = "hw"))]
-    fn decode_pixels(&self, _id: u32) -> RawResult<RgbImage> {
-        Err(hw_unavailable(
-            "rawshift was built without the `hw` feature; HEIC pixel decode requires \
-             a hardware HEVC decoder (rawshift-hwdec)",
-        ))
+        pipeline::decode_item(&self.image, id, Decoders::available(), self.limits)
     }
 }
 
-/// Whether HEIC pixel decode can work in this build on this machine: a
-/// hardware HEVC decoder is compiled in (`hw`/`hw-*` feature) **and** usable
-/// at runtime.
+/// Whether HEIC pixel decode can work in this build on this machine: with a
+/// hardware decoder (see [`heic_hw_decode_available`]), or with the `libav`
+/// feature and an installed FFmpeg that decodes HEVC.
 ///
-/// Container parsing, metadata, and auxiliary-image enumeration do not depend
-/// on this — they always work.
+/// A decoder may still not take a certain image. Decoding that image then fails
+/// with [`RawError::HwDecoderUnavailable`], whose `reason` says what each decoder
+/// lacks. Container parsing, metadata, and auxiliary-image enumeration do not
+/// depend on this — they always work.
+#[must_use]
+pub fn heic_decode_available() -> bool {
+    let decoders = Decoders::available();
+    decoders.hardware.is_ok() || decoders.software.is_ok()
+}
+
+/// Whether a hardware HEVC decoder is compiled in (`hw`/`hw-*` feature) **and**
+/// usable at runtime.
+///
+/// Pixels can decode without one, through FFmpeg: [`heic_decode_available`] covers
+/// both.
 #[must_use]
 pub fn heic_hw_decode_available() -> bool {
     #[cfg(feature = "hw")]
@@ -481,6 +483,177 @@ fn metadata_from_image(image: &HeifImage) -> ImageMetadata {
     md
 }
 
+// ── decoder selection ────────────────────────────────────────────────────────
+
+use pipeline::Decoders;
+
+/// The decode pipeline of gamut-heic over the HEVC decoders rawshift has.
+mod pipeline {
+    use std::sync::{Arc, Mutex};
+
+    use gamut_codec_abi::Registry;
+    use gamut_core::convert::{AlphaPolicy, ConvertPolicy, convert};
+    use gamut_core::{Error as GamutError, ImageBuf, Result as GamutResult, Rgb16};
+    use gamut_heic::{
+        ChromaSubsampling, ChromaUpsampling, DecodeLimits, DecodeOptions, DecodedFrame, HeifImage,
+        Hevc, HevcCodestreamDecoder, HevcConfig,
+    };
+
+    use rawshift_image_core::{RawResult, RgbImage};
+
+    /// The message of a decoder's error for a stream it does not take.
+    const UNAVAILABLE: &str = "HEIC: no HEVC decoder takes the stream";
+
+    /// The message of a decoder's error for a picture past the caller's limits.
+    /// [`RawError::gamut_decode`] reads the wording as a refused budget.
+    ///
+    /// [`RawError::gamut_decode`]: rawshift_image_core::RawError::gamut_decode
+    const LIMIT: &str = "HEIC: the coded picture exceeds the configured limit";
+
+    /// The error with which a decoder passes a stream on. It says nothing against the
+    /// stream.
+    pub(super) fn unavailable(reason: impl Into<String>) -> GamutError {
+        GamutError::unsupported(env!("CARGO_PKG_NAME"), UNAVAILABLE).with_detail(reason.into())
+    }
+
+    /// The error for a picture past the caller's limits.
+    #[cfg(any(feature = "hw", feature = "libav", test))]
+    pub(super) fn past_limit(reason: impl Into<String>) -> GamutError {
+        GamutError::unsupported(env!("CARGO_PKG_NAME"), LIMIT).with_detail(reason.into())
+    }
+
+    /// Decode one item, handing each coded picture to `decoders`.
+    pub(super) fn decode_item(
+        image: &HeifImage,
+        id: u32,
+        decoders: Decoders,
+        limits: DecodeLimits,
+    ) -> RawResult<RgbImage> {
+        if let (Err(hardware), Err(software)) = (&decoders.hardware, &decoders.software) {
+            return Err(super::decoder_unavailable(&format!(
+                "{HARDWARE}: {hardware}; {SOFTWARE}: {software}"
+            )));
+        }
+        let image = decode_rgb16(image, id, decoders, limits).map_err(|error| {
+            if error.static_message() == Some(UNAVAILABLE) {
+                super::decoder_unavailable(error.detail().unwrap_or(UNAVAILABLE))
+            } else {
+                super::heic_err("failed to decode HEIC image", error)
+            }
+        })?;
+        RgbImage::new(image.width(), image.height(), image.into_samples())
+    }
+
+    fn decode_rgb16(
+        image: &HeifImage,
+        id: u32,
+        decoders: Decoders,
+        limits: DecodeLimits,
+    ) -> GamutResult<ImageBuf<Rgb16>> {
+        let mut backends: Registry<dyn HevcCodestreamDecoder + Send> = Registry::new();
+        backends.push(Arc::new(Mutex::new(decoders)));
+        // Presented as libheif does (gamut-heic's own default): nearest
+        // chroma, and premultiplied colour left as coded.
+        let options = DecodeOptions::default()
+            .with_limits(limits)
+            .with_chroma_upsampling(ChromaUpsampling::Nearest)
+            .with_unpremultiply(false);
+        let rgba = image.decode_item_rgba16::<Hevc>(id, &backends, options)?;
+        convert(
+            rgba.as_ref(),
+            ConvertPolicy::lossless().with_alpha(AlphaPolicy::Drop),
+        )
+    }
+
+    /// One HEVC decoder.
+    pub(super) type Backend = Box<dyn HevcCodestreamDecoder + Send>;
+
+    const HARDWARE: &str = "hardware";
+    const SOFTWARE: &str = "FFmpeg";
+
+    /// The HEVC decoders of this build on this machine. In place of a missing one is
+    /// the reason it is missing.
+    ///
+    /// They are one backend to gamut-heic and not two, because it asks a backend only
+    /// once whether it takes a stream, before the backend has seen the picture.
+    pub(super) struct Decoders {
+        pub(super) hardware: Result<Backend, String>,
+        pub(super) software: Result<Backend, String>,
+    }
+
+    impl Decoders {
+        pub(super) fn available() -> Self {
+            #[cfg(feature = "hw")]
+            let hardware = super::hw::backend();
+            #[cfg(not(feature = "hw"))]
+            let hardware = Err("rawshift was built without the `hw` feature".to_string());
+            #[cfg(feature = "libav")]
+            let software = super::libav::backend();
+            #[cfg(not(feature = "libav"))]
+            let software = Err("rawshift was built without the `libav` feature".to_string());
+            Self { hardware, software }
+        }
+    }
+
+    /// Whether rawshift has decoded streams of this kind on a real GPU: 8- and 10-bit
+    /// 4:2:0, on an AMD one. For any other kind, a hardware decoder that accepts the
+    /// stream and returns a wrong picture would go unnoticed.
+    fn proven_on_hardware(config: &HevcConfig) -> bool {
+        config.chroma_subsampling() == ChromaSubsampling::Cs420
+            && matches!(config.bit_depth_luma(), 8 | 10)
+            && config.bit_depth_chroma() == config.bit_depth_luma()
+    }
+
+    impl HevcCodestreamDecoder for Decoders {
+        /// Accepts every stream: nothing else decodes HEVC, so the refusal of the
+        /// decoders is the most precise error a caller can get.
+        fn supports(&mut self, _config: &HevcConfig) -> bool {
+            true
+        }
+
+        fn decode_still(
+            &mut self,
+            config: &HevcConfig,
+            payload: &[u8],
+            limits: DecodeLimits,
+        ) -> GamutResult<DecodedFrame> {
+            let mut order = [
+                (HARDWARE, &mut self.hardware),
+                (SOFTWARE, &mut self.software),
+            ];
+            if !proven_on_hardware(config) {
+                order.reverse();
+            }
+            let mut reasons = Vec::new();
+            let mut hardware_failure = None;
+            for (name, decoder) in order {
+                let decoder = match decoder {
+                    Ok(decoder) => decoder,
+                    Err(reason) => {
+                        reasons.push(format!("{name}: {reason}"));
+                        continue;
+                    }
+                };
+                let error = match decoder.decode_still(config, payload, limits) {
+                    Ok(frame) => return Ok(frame),
+                    Err(error) => error,
+                };
+                if error.static_message() == Some(UNAVAILABLE) {
+                    let reason = error.detail().unwrap_or(UNAVAILABLE);
+                    reasons.push(format!("{name}: {reason}"));
+                } else if name == SOFTWARE || error.static_message() == Some(LIMIT) {
+                    return Err(error);
+                } else {
+                    // The driver may be at fault and not the stream, which FFmpeg can
+                    // tell apart.
+                    hardware_failure = Some(error);
+                }
+            }
+            Err(hardware_failure.unwrap_or_else(|| unavailable(reasons.join("; "))))
+        }
+    }
+}
+
 // ── rawshift-hwdec adapter ───────────────────────────────────────────────────
 
 /// The adapter that plugs a [`rawshift_hwdec::HwStillDecoder`] into
@@ -496,73 +669,36 @@ fn metadata_from_image(image: &HeifImage) -> ImageMetadata {
 /// **no** platform code — that lives exclusively in rawshift-hwdec.
 #[cfg(feature = "hw")]
 mod hw {
-    use std::sync::{Arc, Mutex};
-
-    use gamut_codec_abi::Registry;
-    use gamut_core::convert::{AlphaPolicy, ConvertPolicy, convert};
-    use gamut_core::{Cicp, Error as GamutError, ImageBuf, Result as GamutResult, Rgb16};
+    use gamut_core::{Cicp, Error as GamutError, Result as GamutResult};
     use gamut_heic::{
-        ChromaSubsampling, ChromaUpsampling, DecodeLimits, DecodeOptions,
-        DecodedFrame as PlanarFrame, Dimensions, HeifImage, Hevc, HevcCodestreamDecoder,
-        HevcConfig,
+        ChromaSubsampling, DecodeLimits, DecodedFrame as PlanarFrame, Dimensions,
+        HevcCodestreamDecoder, HevcConfig,
     };
     use rawshift_hwdec::{
-        CodecConfig, ColorRange, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder,
+        CodecConfig, ColorRange, DecodedFrame as HwFrame, HwCodec, HwDecodeError, HwStillDecoder,
         PixelFormat, StillDecodeRequest,
     };
 
     use rawshift_image_core::hw_planes::{
         deinterleave_8, deinterleave_16, read_plane_8, read_plane_16,
     };
-    use rawshift_image_core::{RawResult, RgbImage};
 
-    /// The message of the error [`HwHevcAdapter`] returns when the hardware
-    /// turns out not to take the stream, which [`decode_item`] recognises.
-    const HW_UNAVAILABLE: &str = "HEIC: hardware HEVC decoder unavailable";
+    use super::pipeline::{Backend, past_limit, unavailable};
 
-    /// The message of the error [`HwHevcAdapter`] returns when the coded picture
-    /// is past the caller's limits. [`RawError::gamut_decode`] reads the wording
-    /// as a refused budget.
-    ///
-    /// [`RawError::gamut_decode`]: rawshift_image_core::RawError::gamut_decode
-    const HW_LIMIT: &str = "HEIC: the coded picture exceeds the configured limit";
-
-    /// Decode one item through `decoder`, the only HEVC decoder there is.
-    pub(super) fn decode_item(
-        image: &HeifImage,
-        id: u32,
-        decoder: Box<dyn HwStillDecoder>,
-        limits: DecodeLimits,
-    ) -> RawResult<RgbImage> {
-        let image = decode_rgb16(image, id, decoder, limits).map_err(|error| {
-            if error.static_message() == Some(HW_UNAVAILABLE) {
-                super::hw_unavailable(error.detail().unwrap_or(HW_UNAVAILABLE))
-            } else {
-                super::heic_err("failed to decode HEIC image", error)
-            }
-        })?;
-        RgbImage::new(image.width(), image.height(), image.into_samples())
+    /// The hardware decoder of this machine, or why there is none.
+    pub(super) fn backend() -> Result<Backend, String> {
+        rawshift_hwdec::decoder(HwCodec::Hevc)
+            .map(adapt)
+            .ok_or_else(|| {
+                "no HEVC decode backend is compiled in or usable at runtime on this target \
+                 (see docs/SUPPORT.md)"
+                    .to_string()
+            })
     }
 
-    fn decode_rgb16(
-        image: &HeifImage,
-        id: u32,
-        decoder: Box<dyn HwStillDecoder>,
-        limits: DecodeLimits,
-    ) -> GamutResult<ImageBuf<Rgb16>> {
-        let mut backends: Registry<dyn HevcCodestreamDecoder + Send> = Registry::new();
-        backends.push(Arc::new(Mutex::new(HwHevcAdapter { inner: decoder })));
-        // Presented as libheif does (gamut-heic's own default): nearest
-        // chroma, and premultiplied colour left as coded.
-        let options = DecodeOptions::default()
-            .with_limits(limits)
-            .with_chroma_upsampling(ChromaUpsampling::Nearest)
-            .with_unpremultiply(false);
-        let rgba = image.decode_item_rgba16::<Hevc>(id, &backends, options)?;
-        convert(
-            rgba.as_ref(),
-            ConvertPolicy::lossless().with_alpha(AlphaPolicy::Drop),
-        )
+    /// `decoder` as one gamut-heic can use.
+    pub(super) fn adapt(decoder: Box<dyn HwStillDecoder>) -> Backend {
+        Box::new(HwHevcAdapter { inner: decoder })
     }
 
     /// An [`HevcCodestreamDecoder`] over a hardware [`HwStillDecoder`].
@@ -571,8 +707,8 @@ mod hw {
     }
 
     impl HevcCodestreamDecoder for HwHevcAdapter {
-        /// Accepts every stream: nothing else decodes HEVC, so the hardware's
-        /// own refusal is the most precise error a caller can get.
+        /// Accepts every stream: the hardware's own refusal is the most precise
+        /// error a caller can get.
         fn supports(&mut self, _config: &HevcConfig) -> bool {
             true
         }
@@ -598,14 +734,9 @@ mod hw {
             match self.inner.decode_still(&request) {
                 Ok(frame) => Ok(hw_frame_to_planar(&frame, config.chroma_subsampling())?
                     .with_colour(reported_colour(&frame))),
-                Err(HwDecodeError::Unavailable { reason, .. }) => Err(GamutError::unsupported(
-                    env!("CARGO_PKG_NAME"),
-                    HW_UNAVAILABLE,
-                )
-                .with_detail(reason)),
+                Err(HwDecodeError::Unavailable { reason, .. }) => Err(unavailable(reason)),
                 Err(error @ HwDecodeError::LimitExceeded { .. }) => {
-                    Err(GamutError::unsupported(env!("CARGO_PKG_NAME"), HW_LIMIT)
-                        .with_detail(error.to_string()))
+                    Err(past_limit(error.to_string()))
                 }
                 Err(error) => Err(GamutError::invalid_input(
                     env!("CARGO_PKG_NAME"),
@@ -775,6 +906,133 @@ mod hw {
         };
 
         PlanarFrame::new(dimensions, bit_depth, ChromaSubsampling::Cs420, y, cb, cr)
+    }
+}
+
+// ── rawshift-libav adapter ───────────────────────────────────────────────────
+
+/// The adapter that plugs the system's FFmpeg into gamut-heic's
+/// [`HevcCodestreamDecoder`](gamut_heic::HevcCodestreamDecoder) seam. All FFI is in
+/// rawshift-libav.
+#[cfg(feature = "libav")]
+mod libav {
+    use gamut_core::{Error as GamutError, Result as GamutResult};
+    use gamut_heic::{
+        DecodeLimits, DecodedFrame, Dimensions, HevcCodestreamDecoder, HevcConfig, NalHeader,
+        NalUnitType, iter_nal_units,
+    };
+    use rawshift_libav::{Codec, Decoder, LibavError};
+
+    use super::pipeline::{Backend, past_limit, unavailable};
+
+    /// The FFmpeg of this machine, or why there is none.
+    pub(super) fn backend() -> Result<Backend, String> {
+        match rawshift_libav::probe(Codec::Hevc) {
+            Ok(_) => Ok(Box::new(LibavAdapter)),
+            Err(LibavError::Unavailable { reason, .. }) => Err(reason),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
+    /// Opens a decoder per coded picture. The tiles of a grid may each have their own
+    /// parameter sets.
+    struct LibavAdapter;
+
+    impl HevcCodestreamDecoder for LibavAdapter {
+        /// Accepts every stream: FFmpeg's own refusal is the most precise error a
+        /// caller can get.
+        fn supports(&mut self, _config: &HevcConfig) -> bool {
+            true
+        }
+
+        fn decode_still(
+            &mut self,
+            config: &HevcConfig,
+            payload: &[u8],
+            limits: DecodeLimits,
+        ) -> GamutResult<DecodedFrame> {
+            let stream = start_coded(config, payload)?;
+            let mut decoder =
+                Decoder::open(Codec::Hevc, &stream.parameter_sets, limits).map_err(lift)?;
+            decoder.send_packet(&stream.picture, None).map_err(lift)?;
+            decoder.flush().map_err(lift)?;
+            let frame = decoder
+                .receive_frame()
+                .map_err(lift)?
+                .ok_or_else(|| invalid("HEIC: the coded item holds no picture"))?;
+
+            let dimensions = Dimensions::new(frame.width(), frame.height())?;
+            let (bit_depth, chroma, colour) = (frame.bit_depth(), frame.chroma(), frame.colour());
+            let [y, cb, cr] = frame.into_planes();
+            Ok(DecodedFrame::new(dimensions, bit_depth, chroma, y, cb, cr)?.with_colour(colour))
+        }
+    }
+
+    /// A coded picture with start codes, apart from its parameter sets.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct StartCoded {
+        pub(super) parameter_sets: Vec<u8>,
+        pub(super) picture: Vec<u8>,
+    }
+
+    /// Splits a coded item into what configures the decoder and what it decodes. The
+    /// parameter sets of an `hev1` item are among its pictures and move to the others.
+    ///
+    /// That way the decoder checks the size before it gets the picture. It checks only
+    /// one, so an item with two different sequence parameter sets is not taken. A still
+    /// image needs one.
+    ///
+    /// FFmpeg splits the stream at start codes, so a NAL unit with one inside could hide
+    /// another. HEVC does not allow that, and the image is refused as malformed. A unit
+    /// is what its own header says, whatever array of the record it is in.
+    pub(super) fn start_coded(config: &HevcConfig, payload: &[u8]) -> GamutResult<StartCoded> {
+        let mut parameter_sets = Vec::new();
+        let mut picture = Vec::with_capacity(payload.len());
+        let mut sps: Vec<&[u8]> = Vec::new();
+        let units = config.arrays.iter().flat_map(|array| &array.nal_units);
+        let mut configured: Vec<&[u8]> = units.map(Vec::as_slice).collect();
+        // By the type in the header: a set comes after those it refers to.
+        configured.sort_by_key(|nal| nal.first().map(|byte| byte & 0x7E));
+        let configured = configured.into_iter().map(|nal| (true, Ok(nal)));
+        let coded = iter_nal_units(payload, config.nal_length_size()).map(|nal| (false, nal));
+        for (in_record, nal) in configured.chain(coded) {
+            let nal = nal?;
+            if nal.windows(3).any(|bytes| bytes == [0, 0, 1]) {
+                return Err(invalid("HEIC: a NAL unit contains a start code"));
+            }
+            let unit_type = NalHeader::parse(nal)?.unit_type;
+            let out = if in_record || unit_type.is_parameter_set() {
+                &mut parameter_sets
+            } else {
+                &mut picture
+            };
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nal);
+            if unit_type == NalUnitType::Sps {
+                sps.push(nal);
+            }
+        }
+        if sps.windows(2).any(|pair| pair[0] != pair[1]) {
+            return Err(unavailable(
+                "the image has more than one sequence parameter set",
+            ));
+        }
+        Ok(StartCoded {
+            parameter_sets,
+            picture,
+        })
+    }
+
+    fn invalid(message: &'static str) -> GamutError {
+        GamutError::invalid_input(env!("CARGO_PKG_NAME"), message)
+    }
+
+    fn lift(error: LibavError) -> GamutError {
+        match error {
+            LibavError::Unavailable { reason, .. } => unavailable(reason),
+            LibavError::LimitExceeded { .. } => past_limit(error.to_string()),
+            _ => invalid("HEIC: HEVC decode through FFmpeg failed").with_detail(error.to_string()),
+        }
     }
 }
 
@@ -1080,16 +1338,16 @@ mod tests {
     }
 
     /// Pixel decode of the synthetic container is honest about the build and
-    /// machine: without a usable hardware backend it reports the matchable
-    /// `HwDecoderUnavailable`; with one (VAAPI, #29) the synthetic stream —
+    /// machine: without a usable decoder it reports the matchable
+    /// `HwDecoderUnavailable`; with one the synthetic stream —
     /// whose `hvcC` carries no parameter sets — is rejected by the real
     /// decoder as malformed, **not** as "unavailable". Enumeration/metadata
     /// keep working either way.
     #[test]
-    fn pixel_decode_reports_hw_decoder_unavailable() {
+    fn pixel_decode_reports_decoder_unavailable() {
         let file = HeicFile::open(synthetic_heic()).expect("open synthetic HEIC");
         let err = file.decode_primary().unwrap_err();
-        if heic_hw_decode_available() {
+        if heic_decode_available() {
             assert!(
                 matches!(err, RawError::Format(_)),
                 "a real decoder must reject the synthetic stream as malformed, got: {err}"
@@ -1097,8 +1355,12 @@ mod tests {
             return;
         }
         assert!(
-            matches!(err, RawError::HwDecoderUnavailable { codec: "HEVC", .. }),
-            "expected HwDecoderUnavailable, got: {err}"
+            matches!(
+                &err,
+                RawError::HwDecoderUnavailable { codec: "HEVC", reason }
+                    if reason.contains("hardware: ") && reason.contains("FFmpeg: ")
+            ),
+            "expected HwDecoderUnavailable with both reasons, got: {err}"
         );
         let thumb = file
             .aux_images()
@@ -1110,6 +1372,286 @@ mod tests {
         assert!(matches!(err, RawError::HwDecoderUnavailable { .. }));
     }
 
+    // ── decoder selection ───────────────────────────────────────────────────
+
+    mod selection {
+        use std::sync::{Arc, Mutex};
+
+        use super::super::pipeline::{self, Backend, Decoders};
+        use super::*;
+        use gamut_core::Error as GamutError;
+        use gamut_heic::{ChromaSubsampling, DecodedFrame, Dimensions, HevcCodestreamDecoder};
+
+        type Answer = fn() -> gamut_core::Result<DecodedFrame>;
+
+        fn picture() -> gamut_core::Result<DecodedFrame> {
+            let (y, chroma) = (vec![81; 4], vec![128]);
+            let size = Dimensions::new(2, 2)?;
+            DecodedFrame::new(size, 8, ChromaSubsampling::Cs420, y, chroma.clone(), chroma)
+        }
+        fn declines() -> gamut_core::Result<DecodedFrame> {
+            Err(pipeline::unavailable("not this stream"))
+        }
+        fn too_large() -> gamut_core::Result<DecodedFrame> {
+            Err(pipeline::past_limit("4000x3000"))
+        }
+        fn fails() -> gamut_core::Result<DecodedFrame> {
+            Err(GamutError::invalid_input("test", "it failed"))
+        }
+
+        struct Fake {
+            name: &'static str,
+            answer: Answer,
+            asked: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl HevcCodestreamDecoder for Fake {
+            fn supports(&mut self, _: &HevcConfig) -> bool {
+                true
+            }
+            fn decode_still(
+                &mut self,
+                _: &HevcConfig,
+                _: &[u8],
+                _: DecodeLimits,
+            ) -> gamut_core::Result<DecodedFrame> {
+                self.asked.lock().unwrap().push(self.name);
+                (self.answer)()
+            }
+        }
+
+        /// Decodes the primary image under `hvcc` with two decoders that answer as
+        /// given, and returns the result and the decoders that were asked, in order.
+        fn decode(
+            hvcc: Vec<u8>,
+            hardware: Option<Answer>,
+            software: Option<Answer>,
+        ) -> (RawResult<RgbImage>, Vec<&'static str>) {
+            let mut image = IsoBmffImage::parse(&synthetic_heic()).unwrap();
+            let config = image.items[0]
+                .properties
+                .iter_mut()
+                .find(|p| matches!(*p.kind, PropertyKind::CodecConfiguration { .. }));
+            *config.unwrap() = Property::new(
+                true,
+                PropertyKind::CodecConfiguration {
+                    kind: *b"hvcC",
+                    data: hvcc,
+                },
+            );
+            // The alpha image would be decoded too.
+            image.items.retain(|item| item.id == 1);
+            let file = HeicFile::open(image.to_bytes().unwrap()).unwrap();
+            let asked = Arc::new(Mutex::new(Vec::new()));
+            let backend = |name, answer: Option<Answer>| -> Result<Backend, String> {
+                let asked = Arc::clone(&asked);
+                let answer = answer.ok_or_else(|| format!("no {name}"))?;
+                Ok(Box::new(Fake {
+                    name,
+                    answer,
+                    asked,
+                }))
+            };
+            let decoders = Decoders {
+                hardware: backend("gpu", hardware),
+                software: backend("ffmpeg", software),
+            };
+            let result = pipeline::decode_item(&file.image, 1, decoders, DecodeLimits::new());
+            let asked = asked.lock().unwrap().clone();
+            (result, asked)
+        }
+
+        /// As [`minimal_hvcc`], for another chroma format and depth.
+        fn hvcc(chroma_format_idc: u8, bit_depth: u8) -> Vec<u8> {
+            let mut record = minimal_hvcc();
+            record[16] = chroma_format_idc;
+            record[17] = bit_depth - 8;
+            record[18] = bit_depth - 8;
+            record
+        }
+
+        #[test]
+        fn kinds_never_run_on_a_gpu_go_to_ffmpeg_first() {
+            for (chroma, depth, first) in [
+                (1, 8, "gpu"),
+                (1, 10, "gpu"),
+                (0, 8, "ffmpeg"),
+                (1, 12, "ffmpeg"),
+                (2, 8, "ffmpeg"),
+                (2, 10, "ffmpeg"),
+                (3, 8, "ffmpeg"),
+            ] {
+                let (result, asked) = decode(hvcc(chroma, depth), Some(picture), Some(picture));
+                assert!(result.is_ok());
+                assert_eq!(asked, [first], "chroma format {chroma}, {depth} bits");
+            }
+        }
+
+        #[test]
+        fn the_next_decoder_gets_what_the_first_does_not_take() {
+            let (result, asked) = decode(hvcc(1, 8), Some(declines), Some(picture));
+            assert!(result.is_ok());
+            assert_eq!(asked, ["gpu", "ffmpeg"]);
+            let (result, asked) = decode(hvcc(2, 10), Some(picture), Some(declines));
+            assert!(result.is_ok());
+            assert_eq!(asked, ["ffmpeg", "gpu"]);
+            // One that is not there is passed over.
+            let (result, asked) = decode(hvcc(1, 8), None, Some(picture));
+            assert!(result.is_ok());
+            assert_eq!(asked, ["ffmpeg"]);
+            let (result, asked) = decode(hvcc(2, 10), Some(picture), None);
+            assert!(result.is_ok());
+            assert_eq!(asked, ["gpu"]);
+        }
+
+        #[test]
+        fn ffmpeg_has_the_last_word_on_a_stream_the_gpu_fails_on() {
+            let (result, _) = decode(hvcc(1, 8), Some(fails), Some(picture));
+            assert!(result.is_ok());
+            let (result, asked) = decode(hvcc(1, 8), Some(fails), Some(fails));
+            assert!(matches!(result, Err(RawError::Format(_))));
+            assert_eq!(asked, ["gpu", "ffmpeg"]);
+            // Without FFmpeg's word, the GPU's failure is the answer.
+            let (result, _) = decode(hvcc(1, 8), Some(fails), None);
+            assert!(matches!(result, Err(RawError::Format(_))));
+            let (result, _) = decode(hvcc(1, 8), Some(fails), Some(declines));
+            assert!(matches!(result, Err(RawError::Format(_))));
+            // FFmpeg's failure is final: an unproven GPU path does not overrule it.
+            let (result, asked) = decode(hvcc(2, 8), Some(picture), Some(fails));
+            assert!(matches!(result, Err(RawError::Format(_))));
+            assert_eq!(asked, ["ffmpeg"]);
+        }
+
+        #[test]
+        fn a_refused_budget_is_not_offered_again() {
+            for chroma in [1, 2] {
+                let (result, asked) = decode(hvcc(chroma, 8), Some(too_large), Some(too_large));
+                assert!(matches!(result, Err(RawError::LimitExceeded { .. })));
+                assert_eq!(asked.len(), 1);
+            }
+        }
+
+        #[test]
+        fn the_error_names_what_each_decoder_lacks() {
+            for (hardware, software, expected) in [
+                (None, None, "hardware: no gpu; FFmpeg: no ffmpeg"),
+                (
+                    Some(declines as Answer),
+                    None,
+                    "hardware: not this stream; FFmpeg: no ffmpeg",
+                ),
+                (
+                    Some(declines),
+                    Some(declines as Answer),
+                    "hardware: not this stream; FFmpeg: not this stream",
+                ),
+            ] {
+                let (result, _) = decode(hvcc(1, 8), hardware, software);
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(
+                        &error,
+                        RawError::HwDecoderUnavailable { codec: "HEVC", reason }
+                            if reason == expected
+                    ),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    // ── FFmpeg adapter ──────────────────────────────────────────────────────
+
+    #[cfg(feature = "libav")]
+    mod libav_adapter {
+        use super::super::libav::{StartCoded, start_coded};
+        use super::*;
+
+        /// A record with the VPS `40 01 AA` and `sps`.
+        fn config(sps: &[u8]) -> HevcConfig {
+            let mut raw = minimal_hvcc();
+            raw[22] = 2;
+            raw.extend_from_slice(&[0x80 | 32, 0, 1, 0, 3, 0x40, 0x01, 0xAA]);
+            raw.extend_from_slice(&[0x80 | 33, 0, 1, 0, sps.len() as u8]);
+            raw.extend_from_slice(sps);
+            HevcConfig::parse(&raw).unwrap()
+        }
+
+        fn item(nals: &[&[u8]]) -> Vec<u8> {
+            nals.iter()
+                .flat_map(|nal| [&(nal.len() as u32).to_be_bytes(), *nal].concat())
+                .collect()
+        }
+
+        const SPS: &[u8] = &[0x42, 0x01, 0x55];
+        const PPS: &[u8] = &[0x44, 0x01, 0x66];
+        const SLICE: &[u8] = &[0x26, 0x01, 0xDD];
+
+        #[test]
+        fn parameter_sets_in_the_picture_move_to_the_configuration() {
+            let split = start_coded(&config(SPS), &item(&[SPS, PPS, SLICE])).unwrap();
+            let start = [0, 0, 0, 1];
+            let sets = [&start, &[0x40, 0x01, 0xAA][..], &start, SPS, &start, SPS];
+            assert_eq!(
+                split,
+                StartCoded {
+                    parameter_sets: [&sets.concat()[..], &start, PPS].concat(),
+                    picture: [&start, SLICE].concat(),
+                }
+            );
+        }
+
+        /// The size of only one sequence parameter set is checked, so a second one could
+        /// hide a picture past the limits.
+        #[test]
+        fn a_second_sequence_parameter_set_is_not_taken() {
+            let other: &[u8] = &[0x42, 0x01, 0x56];
+            let error = start_coded(&config(SPS), &item(&[other, SLICE])).unwrap_err();
+            assert!(error.to_string().contains("sequence parameter set"));
+            assert!(start_coded(&config(SPS), &[0, 0, 0, 9, 1]).is_err());
+        }
+
+        /// FFmpeg reads each set on its own, and needs the ones it refers to by then.
+        #[test]
+        fn the_sets_of_a_record_are_put_in_order() {
+            let ordered = config(SPS);
+            let mut reversed = ordered.clone();
+            reversed.arrays.reverse();
+            let item = item(&[SLICE]);
+            assert_eq!(
+                start_coded(&reversed, &item).unwrap(),
+                start_coded(&ordered, &item).unwrap()
+            );
+        }
+
+        /// A record can claim that an array holds something else than it does.
+        #[test]
+        fn a_sequence_parameter_set_in_the_wrong_array_is_counted() {
+            let mut config = config(SPS);
+            config.arrays[0].nal_units[0] = vec![0x42, 0x01, 0x56];
+            let error = start_coded(&config, &item(&[SLICE])).unwrap_err();
+            assert!(error.to_string().contains("sequence parameter set"));
+        }
+
+        /// FFmpeg would split such a unit in two and read the second as any other.
+        #[test]
+        fn a_start_code_inside_a_unit_is_refused() {
+            let hiding = |nal: &[u8]| [nal, &[0, 0, 1], &[0x42, 0x01, 0x56]].concat();
+            for (config, item) in [
+                (config(SPS), item(&[&hiding(SLICE)])),
+                (config(SPS), item(&[&hiding(PPS), SLICE])),
+                (config(&hiding(SPS)), item(&[SLICE])),
+            ] {
+                let error = start_coded(&config, &item).unwrap_err();
+                assert!(error.to_string().contains("start code"), "{error}");
+            }
+
+            // Zeros at the end of a unit join the start code that follows, and hide nothing.
+            let padded = [SLICE, &[0, 0]].concat();
+            assert!(start_coded(&config(SPS), &item(&[&padded, SLICE])).is_ok());
+        }
+    }
+
     // ── hardware adapter (compiled with the `hw` feature; exercised with a
     //    synthetic in-process decoder so #29's real backend plugs into an
     //    already-tested path) ─────────────────────────────────────────────────
@@ -1117,6 +1659,7 @@ mod tests {
     #[cfg(feature = "hw")]
     mod hw_adapter {
         use super::super::hw::{self, hvcc_bytes, hw_frame_to_planar};
+        use super::super::pipeline::{self, Decoders};
         use super::*;
         use gamut_color::{ColorRange, bt601_ycbcr_to_rgb};
         use gamut_heic::{ChromaSubsampling, HevcConfig};
@@ -1124,6 +1667,20 @@ mod tests {
             CodecConfig, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder, PixelFormat,
             Plane, StillDecodeRequest,
         };
+
+        /// Decodes with `decoder` as the only decoder there is.
+        fn decode_item(
+            image: &HeifImage,
+            id: u32,
+            decoder: Box<dyn HwStillDecoder>,
+            limits: DecodeLimits,
+        ) -> RawResult<RgbImage> {
+            let decoders = Decoders {
+                hardware: Ok(hw::adapt(decoder)),
+                software: Err("not in this test".to_string()),
+            };
+            pipeline::decode_item(image, id, decoders, limits)
+        }
 
         #[test]
         fn hvcc_round_trips_through_the_serializer() {
@@ -1299,7 +1856,7 @@ mod tests {
             let (y, cb, cr) = (81u8, 90u8, 240u8);
             let file = HeicFile::open(synthetic_heic()).unwrap();
             let decoder = Box::new(FakeHevcDecoder { y, cb, cr });
-            let rgb = hw::decode_item(&file.image, 1, decoder, DecodeLimits::new())
+            let rgb = decode_item(&file.image, 1, decoder, DecodeLimits::new())
                 .expect("decode through the adapter");
 
             // No `colr` in the synthetic container → gamut-heic's documented
@@ -1329,7 +1886,7 @@ mod tests {
             let decode = |boxes, surface| {
                 let file = HeicFile::open(with_colr(&synthetic_heic(), 1, boxes)).unwrap();
                 let decoder = Box::new(Ranged(surface));
-                hw::decode_item(&file.image, 1, decoder, DecodeLimits::new())
+                decode_item(&file.image, 1, decoder, DecodeLimits::new())
                     .expect("decode")
                     .data()[..3]
                     .to_vec()
@@ -1382,11 +1939,11 @@ mod tests {
             }
             let file = HeicFile::open(synthetic_heic()).unwrap();
             let limits = DecodeLimits::new().with_max_pixels(4);
-            hw::decode_item(&file.image, 1, Box::new(Expecting(limits)), limits).unwrap();
+            decode_item(&file.image, 1, Box::new(Expecting(limits)), limits).unwrap();
 
             // A container size past the budget never reaches the hardware.
             let unreachable = Failing(|_| panic!("the image must be refused first"));
-            let err = hw::decode_item(
+            let err = decode_item(
                 &file.image,
                 1,
                 Box::new(unreachable),
@@ -1410,7 +1967,7 @@ mod tests {
             }
             let file = HeicFile::open(synthetic_heic()).unwrap();
             let limits = DecodeLimits::new().with_max_pixels(4);
-            let err = hw::decode_item(&file.image, 1, Box::new(Oversized), limits).unwrap_err();
+            let err = decode_item(&file.image, 1, Box::new(Oversized), limits).unwrap_err();
             assert!(matches!(err, RawError::LimitExceeded { .. }), "got: {err}");
         }
 
@@ -1420,7 +1977,7 @@ mod tests {
         fn adapter_failures_map_to_rich_errors() {
             let file = HeicFile::open(synthetic_heic()).unwrap();
             let decode = |decoder| {
-                hw::decode_item(&file.image, 1, Box::new(decoder), DecodeLimits::new()).unwrap_err()
+                decode_item(&file.image, 1, Box::new(decoder), DecodeLimits::new()).unwrap_err()
             };
 
             let err = decode(Failing(|codec| HwDecodeError::Decode {
@@ -1441,7 +1998,7 @@ mod tests {
                 matches!(
                     &err,
                     RawError::HwDecoderUnavailable { codec: "HEVC", reason }
-                        if reason == "the driver lacks Main10"
+                        if reason.contains("hardware: the driver lacks Main10")
                 ),
                 "got: {err}"
             );

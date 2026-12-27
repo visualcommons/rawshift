@@ -4,6 +4,7 @@ members = [
     "crates/rawshift",
     "crates/rawshift-core",
     "crates/rawshift-hwdec",
+    "crates/rawshift-libav",
     "crates/rawshift-image",
     "crates/rawshift-image-core",
     "crates/rawshift-image-metadata",
@@ -101,9 +102,10 @@ tracing   = "0.1"
 rayon     = "1.11.0"
 serde     = { version = "1.0", features = ["derive"] }
 # Internal crates — referenced by path within the workspace, version pinned for
-# eventual publishing (publish order: core → hwdec → image/video → rawshift).
+# eventual publishing (publish order: core → hwdec, libav → image/video → rawshift).
 rawshift-core  = { path = "crates/rawshift-core", version = "0.1.1" }
 rawshift-hwdec = { path = "crates/rawshift-hwdec", version = "0.1.1" }
+rawshift-libav = { path = "crates/rawshift-libav", version = "0.1.1" }
 rawshift-image = { path = "crates/rawshift-image", version = "0.1.1" }
 rawshift-image-core = { path = "crates/rawshift-image-core", version = "0.1.1" }
 rawshift-image-metadata = { path = "crates/rawshift-image-metadata", version = "0.1.1" }

@@ -17,7 +17,7 @@ Image processing is messy and no single library could do it all (e.g., accurate 
 rawshift is both a wrapper for image and video decoding needs, as well as implementations for various (often proprietary) RAW formats validated against specific camera bodies.
 
 The key priorities in order are:
-- **Porting and stabilizing capabilities into Rust:** Most codecs, AV1 still images included, are now pure Rust through [gamut](https://github.com/visualcommons/gamut). HEVC (HEIC) pixels are decoded only by platform hardware decoders. It is unreasonable to port everything in the short term and it is equally important to actively avoid implementations that are vibe-coded or that have dubious code licensing. The goal is to eventually support portable Rust equivalents that have the same features and performance characteristics of the benchmark implementations.
+- **Porting and stabilizing capabilities into Rust:** Most codecs, AV1 still images included, are now pure Rust through [gamut](https://github.com/visualcommons/gamut). HEVC (HEIC) pixels are decoded only by platform hardware decoders or, on Linux, by the FFmpeg installed on the system. It is unreasonable to port everything in the short term and it is equally important to actively avoid implementations that are vibe-coded or that have dubious code licensing. The goal is to eventually support portable Rust equivalents that have the same features and performance characteristics of the benchmark implementations.
 - **Output Quality:** Porting to Rust expands our test coverage and allows us to contribute to dependent libraries for feature parity. We validate these improvements by testing decoding against our camera database.
 - **Performance:** Given mature and feature-complete libraries, we optimize the cost of common operations for various tasks end-to-end (e.g. thumbnailing, RAW development, metadata reading)
 
@@ -96,6 +96,7 @@ rawshift is a Cargo workspace:
 | `rawshift-image-{metadata,ifd,ljpeg}`                 | Focused support crates shared by format leaves; applications normally use them transitively.                    |
 | [`rawshift-video`](./crates/rawshift-video/README.md) | Video containers, tracks, timelines, metadata, and hardware frame decode (see [Video](#video)).                  |
 | `rawshift-video-{core,isobmff,matroska,avi,mxf,hwdec}` | Focused crates behind `rawshift-video`; applications normally use them transitively.                          |
+| [`rawshift-libav`](./crates/rawshift-libav/README.md) | HEVC decode through the FFmpeg installed on a Linux system. `rawshift-image` uses it for HEIC with `libav`.      |
 | [`rawshift-core`](./crates/rawshift-core/README.md)   | Shared types — geometry, codec descriptors, the metadata model. Charter is documented on the crate.              |
 
 ## Feature Flags
@@ -108,10 +109,14 @@ The `rawshift` facade deliberately exposes only coarse features:
 - `video` — video support (`rawshift-video` with every container and codec).
 - `serde` — `Serialize`/`Deserialize` for metadata and option types.
 - `hw`, `hw-videotoolbox`, `hw-vaapi`, `hw-mediacodec` — hardware decode
-  (required for HEIC and video; tried before software for AVIF) via `rawshift-hwdec`; `hw` picks the
+  (required for video, and for HEIC without `libav`; tried before software for AVIF) via
+  `rawshift-hwdec`; `hw` picks the
   native backend for the compile target, the `hw-*` flags pin one explicitly
   and fail the compile elsewhere (see [docs/SUPPORT.md](./docs/SUPPORT.md)).
-- `full` — every image format, `video`, `serde`, and `hw`.
+- `libav` — HEIC decode without a GPU, through FFmpeg 7, 8, or 9 where it is installed on
+  a 64-bit linux-gnu system. FFmpeg is opened at run time, and neither linked nor bundled
+  (see [docs/SUPPORT.md](./docs/SUPPORT.md#ffmpeg-installed-on-the-system)).
+- `full` — every image format, `video`, `serde`, `hw`, and `libav`.
 
 The facade does **not** re-export per-format flags. Cargo cannot forward a child
 crate's features, so re-listing them would be duplicated, rot-prone state — and
