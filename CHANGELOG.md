@@ -52,9 +52,10 @@ a goal.
 release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 
 - Faster: JPEG decode (about 3 times) and PNG encode (1.3 to 4 times).
-- Slower: 8-bit Deflate and uncompressed TIFF decode (about 2 times), lossless WebP
-  encode (about 1.6 times), lossless AVIF encode (about 1.5 times), and lossless WebP
-  decode (about 1.3 times).
+- Slower: lossy WebP encode at the new default effort (about 3.6 times, measured with
+  gamut-webp 1.0.0), 8-bit Deflate and uncompressed TIFF decode (about 2 times), lossless
+  WebP encode (about 1.6 times), lossless AVIF encode (about 1.5 times), and lossless
+  WebP decode (about 1.3 times).
 - LZW TIFF decode was about 6 times slower with gamut-tiff 2.0.0. With the gamut commit
   that `Cargo.toml` pins, it is as fast as before the upgrade, within the noise.
 - Conversion from linear sRGB to sRGB now uses every core, and is about 10 times faster
