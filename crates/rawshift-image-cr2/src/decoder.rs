@@ -51,6 +51,9 @@ const RAW_IFD: usize = 3;
 /// followed by one of width `last`.
 const TAG_CR2_SLICE: u16 = 0xC640;
 
+/// Tag ID for the colours of the first 2x2 block of the sensor, as a number.
+const TAG_CR2_CFA_PATTERN: u16 = 0xC5E0;
+
 fn cr2_error(message: impl Into<String>) -> RawError {
     RawError::Format(FormatError::Cr2(message.into()))
 }
@@ -319,13 +322,14 @@ impl<R: Read + Seek> Cr2File<R> {
             ),
         };
 
-        // Extract CFA pattern (Canon cameras typically use RGGB)
-        let cfa_pattern = raw_ifd
-            .get(tags::CFA_PATTERN)
-            .and_then(Value::as_bytes)
-            .filter(|bytes| bytes.len() >= 4)
-            .and_then(|bytes| CfaPattern::from_array([bytes[0], bytes[1], bytes[2], bytes[3]]))
-            .unwrap_or(CfaPattern::Rggb);
+        // The masked border can have an odd number of rows, so not every body starts
+        // with red. Without the tag, assume that it does.
+        let cfa_pattern = match ifd::first_u32(raw_ifd, TAG_CR2_CFA_PATTERN) {
+            Some(2) => CfaPattern::Bggr,
+            Some(3) => CfaPattern::Gbrg,
+            Some(4) => CfaPattern::Grbg,
+            _ => CfaPattern::Rggb,
+        };
 
         // Use full sensor size as active area (CR2 doesn't typically have an ActiveArea tag)
         let active_area = Rect::new(Point::ORIGIN, sensor_size);
@@ -878,6 +882,24 @@ mod tests {
                 assert_eq!(raw.data, image);
             }
         }
+    }
+
+    #[test]
+    fn the_colour_pattern_comes_from_the_raw_ifd() {
+        let samples = image(32);
+        let pattern = |number: Option<u32>| {
+            let data = build_cr2(&encode_ljpeg(2, 4, &samples), |raw| {
+                if let Some(number) = number {
+                    raw.set(TAG_CR2_CFA_PATTERN, Value::Long(vec![number]));
+                }
+            });
+            open(data).unwrap().decode_raw().unwrap().cfa_pattern()
+        };
+        assert_eq!(pattern(None), CfaPattern::Rggb);
+        assert_eq!(pattern(Some(1)), CfaPattern::Rggb);
+        assert_eq!(pattern(Some(2)), CfaPattern::Bggr);
+        assert_eq!(pattern(Some(3)), CfaPattern::Gbrg);
+        assert_eq!(pattern(Some(4)), CfaPattern::Grbg);
     }
 
     /// The EOS 5D Mark IV arrangement: a JPEG line is two sensor rows.

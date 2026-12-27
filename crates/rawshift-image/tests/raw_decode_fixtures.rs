@@ -343,6 +343,11 @@ fn assert_matches_libraw(path: &str, format: &str) {
         .decode_raw()
         .unwrap_or_else(|error| panic!("{path}: {error}"));
     assert_sensor(path, image.size(), image.bit_depth(), &gt);
+    let cfa_pattern = match image.xtrans_pattern() {
+        Some(_) => None,
+        None => Some(image.cfa_pattern().to_array().to_vec()),
+    };
+    assert_eq!(cfa_pattern, gt.primary_raw_frame.cfa_pattern, "{path}");
     let bytes: Vec<u8> = image.data.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
         format!("{:x}", Sha256::digest(&bytes)),

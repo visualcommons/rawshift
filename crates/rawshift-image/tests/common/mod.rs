@@ -42,6 +42,9 @@ pub struct RawFrameInfo {
     pub height: u32,
     pub bit_depth: u8,
     pub compression: u16,
+    /// Colours of the first 2x2 block, or `None` for X-Trans and demosaiced data.
+    #[serde(default)]
+    pub cfa_pattern: Option<Vec<u8>>,
 }
 
 /// Camera information.
