@@ -10,6 +10,7 @@
     feature = "avif-decode",
     feature = "arw-decode",
     feature = "cr2-decode",
+    feature = "cr3-decode",
     feature = "nef-decode"
 ))]
 
@@ -927,6 +928,131 @@ mod tiff_raw {
                 decode::<Cr2>(MIB, &data, limits),
                 Err(RawError::Format(_))
             ));
+        }
+    }
+}
+
+#[cfg(feature = "cr3-decode")]
+mod cr3 {
+    use rawshift_image_core::ImageDecoder;
+    use rawshift_image_cr3::Cr3;
+
+    use super::*;
+
+    fn make_box(ty: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = (8 + body.len()) as u32;
+        [&size.to_be_bytes(), &ty[..], body].concat()
+    }
+
+    /// The body of a box that starts with a version and flags of 0.
+    fn fields(values: &[u32]) -> Vec<u8> {
+        let values = values.iter().flat_map(|value| value.to_be_bytes());
+        [0; 4].into_iter().chain(values).collect()
+    }
+
+    /// A CR3 whose one track states `width` x `height` samples in one tile, transformed
+    /// `levels` times, and `size` bytes of data at the end of the file, which holds `data`.
+    fn cr3((width, height): (u32, u32), levels: u8, size: u32, data: &[u8]) -> Vec<u8> {
+        let mut cmp1 = vec![0, 0, 0, 0, 1, 0, 0, 0];
+        for side in [width, height, width, height] {
+            cmp1.extend(side.to_be_bytes());
+        }
+        // 14 bits, four planes, the levels, and the size of the header.
+        cmp1.extend([14, 0x40, levels, 0]);
+        cmp1.extend((header_size(levels) as u32).to_be_bytes());
+        let build = |offset: usize| {
+            let entry = [vec![0; 82], make_box(b"CMP1", &cmp1)].concat();
+            let stsd = [fields(&[1]), make_box(b"CRAW", &entry)].concat();
+            let stbl = [
+                make_box(b"stsd", &stsd),
+                make_box(b"stsz", &fields(&[size, 1])),
+                make_box(b"stco", &fields(&[1, offset as u32])),
+            ]
+            .concat();
+            let minf = make_box(b"minf", &make_box(b"stbl", &stbl));
+            let trak = make_box(b"trak", &make_box(b"mdia", &minf));
+            let ftyp = make_box(b"ftyp", b"crx \0\0\0\x01crx isom");
+            [ftyp, make_box(b"moov", &trak)].concat()
+        };
+        let mut file = build(build(0).len());
+        file.extend(data);
+        file
+    }
+
+    fn subbands(levels: u8) -> usize {
+        3 * usize::from(levels) + 1
+    }
+
+    /// The header of one tile with four planes.
+    fn header_size(levels: u8) -> usize {
+        12 + 4 * (12 + 12 * subbands(levels))
+    }
+
+    /// Sensor data with `subband` bytes for each subband. All bits are set, which reads as
+    /// runs of 0, and that is the middle of the range.
+    fn flat(levels: u8, subband: usize) -> Vec<u8> {
+        let plane = subband * subbands(levels);
+        let record = |marker: u16, size: usize, fields: u32| {
+            let marker = u32::from(marker) << 16 | 8;
+            [marker, size as u32, fields]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+        };
+        let mut data: Vec<u8> = record(0xFF01, 4 * plane, 0).collect();
+        for index in 0..4 {
+            data.extend(record(0xFF02, plane, index << 28 | 1 << 27));
+            for band in 0..subbands(levels) as u32 {
+                data.extend(record(0xFF03, subband, band << 28));
+            }
+        }
+        assert_eq!(data.len(), header_size(levels));
+        data.resize(data.len() + 4 * plane, 0xFF);
+        data
+    }
+
+    #[test]
+    fn the_image_size_does_not_size_the_output() {
+        let limits = DecodeLimits::new();
+        let data = flat(0, 8);
+        let size = data.len() as u32;
+        let huge = cr3((65_534, 65_534), 0, size, &data);
+        let error = within(MIB, || Cr3::decode(&huge, &limits)).unwrap_err();
+        assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+
+        // Within the budget, the data ends in the first rows. They take a few rows of
+        // memory, and the image would take 512 MiB.
+        let large = cr3((16_384, 16_384), 0, size, &data);
+        let error = within(8 * MIB, || Cr3::decode(&large, &limits)).unwrap_err();
+        assert!(matches!(error, RawError::Format(_)), "{error}");
+    }
+
+    #[test]
+    fn a_stated_data_size_does_not_size_a_buffer() {
+        let data = cr3((2048, 1024), 0, u32::MAX, &flat(0, 8));
+        let error = within(MIB, || Cr3::decode(&data, &DecodeLimits::new())).unwrap_err();
+        assert!(matches!(error, RawError::Parse(_)), "{error}");
+    }
+
+    /// A few KiB that do hold 2048 x 1024 samples, which take 4 MiB.
+    #[test]
+    fn data_that_expands_is_held_to_the_budget() {
+        for (levels, subband) in [(0, 8 << 10), (3, 4 << 10)] {
+            let data = flat(levels, subband);
+            let file = cr3((2048, 1024), levels, data.len() as u32, &data);
+            let decode = |limits| Cr3::decode(&file, &limits);
+            for limits in [
+                DecodeLimits::new().with_max_pixels(1_000_000),
+                DecodeLimits::new().with_max_image_bytes(4 * MIB),
+            ] {
+                let error = within(MIB, || decode(limits)).unwrap_err();
+                assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+            }
+            // The budget holds all that the decoder takes, rows and tables included.
+            let budget = 5 * MIB;
+            let limits = DecodeLimits::new().with_max_image_bytes(budget);
+            let image = within(budget, || decode(limits)).unwrap();
+            assert_eq!((image.width(), image.height()), (2048, 1024));
+            assert!(image.data.iter().all(|sample| *sample == 1 << 13));
         }
     }
 }

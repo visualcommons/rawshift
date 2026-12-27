@@ -225,7 +225,7 @@ on a machine without FFmpeg, and `RawError::Unsupported` for a codec, compressio
 here decodes, such as LZW in a DNG. It is false for a malformed file and
 for a refused budget.
 
-`ArwFile`, `Cr2File`, `NefFile`, and `RafFile` hold `decode_raw` to a
+`ArwFile`, `Cr2File`, `Cr3File`, `NefFile`, and `RafFile` hold `decode_raw` to a
 `DecodeLimits` budget, set through `with_limits`.
 
 ## Camera RAW
@@ -243,6 +243,9 @@ LibRaw 0.22.3 unless the table names another one.
 | ARW | ARW 2 lossy | Sony ILCE-7M4 `ILCE-7M4_DSC06681.ARW` |
 | CR2 | Lossless JPEG of two components, in slices | Canon EOS 80D `EOS_80D_RAW.CR2` |
 | CR2 | Lossless JPEG of four components, in slices | Canon EOS 5D Mark II `EOS_5D_Mark_II_RAW.CR2` |
+| CR3 | RAW (lossless), in one tile or two | Canon EOS R6 `EOS_R6_RAW.CR3`; Canon EOS M50 `EOS_M50_RAW.CR3` |
+| CR3 | C-RAW (lossy), codec version `0x100` | Canon EOS M50 `EOS_M50_CRAW.CR3` |
+| CR3 | C-RAW (lossy), codec version `0x200`, in 1.6x crop mode | Canon EOS R6 `EOS_R6_CRAW_crop.CR3` |
 | DNG | Demosaiced (LinearRaw), lossless JPEG | Apple iPhone 12 Pro `iPhone_12_Pro.DNG` (ProRAW) |
 | DNG | Demosaiced (LinearRaw), JPEG XL | Samsung SM-S901E `SM-S901E_JXL.DNG`, compared with libjxl's `djxl` 0.11.2 |
 | NEF | Unpacked, one sample per 16 bits | Nikon D300 `D300_14bit_uncompressed.NEF` |
@@ -260,13 +263,20 @@ are not claimed as supported:
 
 - CR2 of one component, or without slices. NEF unpacked in a little-endian file. RAF
   unpacked from a Bayer sensor or in a big-endian file. Synthetic files test them.
+- The first picture of a Dual Pixel CR3, which is the normal one. The second is not
+  readable. This and other bodies were [compared once](../references/canon-cr3/README.md#rawshift-today)
+  with LibRaw, on 86 files that CI does not have.
+- CR3 that starts with green or blue, or with 9 to 13 bits, and the first frame of a CR3 track
+  with several. No such file was found. Synthetic files test the colour patterns.
 - DNG with a CFA mosaic, and DNG with uncompressed, Deflate, or lossy JPEG data. gamut
   decodes them.
 
 Everything else is refused, and the metadata stays readable:
 
-- **CR3** ([#157]) and **CRW** ([#158]) have no pixel decode. Detection and metadata are
-  tested on files from the Canon EOS M50, R6, D30, and 10D and the PowerShot G5 and G6.
+- **CRW** ([#158]) has no pixel decode. Detection and metadata are tested on files from the
+  Canon EOS D30 and 10D and the PowerShot G5 and G6.
+- **CR3:** RAW burst, for which no sample file was found, and
+  [variants of the codec](../references/canon-cr3/README.md#rawshift-today) that no file uses.
 - **CR2:** sRaw and mRaw, which hold YCbCr. `EOS_5D_Mark_II_sRAW1.CR2` proves that such a
   file opens and is refused.
 - **NEF:** sNEF, High Efficiency, lossy files that switch to a second Huffman table,
@@ -275,8 +285,7 @@ Everything else is refused, and the metadata stays readable:
   ([#177]), compressed data of 12 or 16 bits, sensor data of two frames, and Super CCD
   sensors.
 
-The error is `RawError::Unsupported`, except for CR3, where it reads as a malformed file
-([#165]). A CR2 of another compression whose IFD3 states no size fails to open with
+The error is `RawError::Unsupported`. A CR2 of another compression whose IFD3 states no size fails to open with
 `RawError::Unsupported`.
 
 The picture is the image area that the file states, and black and white are the levels it
@@ -285,17 +294,16 @@ states. No model table fills in for a file that states none:
 | Format | Image area | Black | White |
 | --- | --- | --- | --- |
 | CR2 | Stated | Stated, or 0 (PowerShot G9) | Stated, or the highest value of the bit depth (EOS 40D, PowerShot G9, and older) |
+| CR3 | Stated | Stated | Stated |
 | NEF | Stated by the Z 6, or the full sensor. The D300 keeps 32 masked columns on the right | Stated by the Z 6, or 0 | Highest value of the bit depth |
 | RAF | Stated | Stated | Highest value of the bit depth |
 
-`raw_decode_fixtures` compares the areas, and the CR2 levels, with ExifTool and LibRaw
-0.22.3 on the CR2, NEF, and RAF files above. For X-Trans, LibRaw starts the area at the next
+`raw_decode_fixtures` compares the areas, and the CR2 and CR3 levels, with ExifTool and LibRaw
+0.22.3 on CR2, CR3, NEF, and RAF files above. For X-Trans, LibRaw starts the area at the next
 multiple of 6, and rawshift keeps the stated start. Finding the missing values is [#191].
 
 [rawshift-test-fixtures]: https://github.com/visualcommons/rawshift-test-fixtures
-[#157]: https://github.com/visualcommons/rawshift/issues/157
 [#158]: https://github.com/visualcommons/rawshift/issues/158
-[#165]: https://github.com/visualcommons/rawshift/issues/165
 [#177]: https://github.com/visualcommons/rawshift/issues/177
 [#191]: https://github.com/visualcommons/rawshift/issues/191
 
@@ -303,8 +311,8 @@ multiple of 6, and rawshift keeps the stated start. Finding the missing values i
 
 | Area | Evidence |
 | --- | --- |
-| ARW, CR2, DNG, NEF, RAF | Camera files, compared with an independent decoder. [Camera RAW](#camera-raw) lists each one |
-| CR3, CRW | Detection and metadata, on camera files |
+| ARW, CR2, CR3, DNG, NEF, RAF | Camera files, compared with an independent decoder. [Camera RAW](#camera-raw) lists each one |
+| CRW | Detection and metadata, on camera files |
 | JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with gamut's encoders. No corpus from other encoders |
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. Pixels through FFmpeg 7, 8, and 9, equal to what its command line decodes: single images and grids, 8 and 10 bits, 4:2:0 and 4:2:2, with and without scaling lists, all encoded by libx265. No camera file. **Pixel decode on a GPU was not run** |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |

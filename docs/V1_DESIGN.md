@@ -119,14 +119,14 @@ rawshift-owned mirrors of committed gamut knobs; see the tables below.
 | DNG | ✅ | gamut-dng |
 | GIF / SVG / PPM | ✅ | `gif` / `resvg` / `zune-ppm` (permanent exceptions) |
 | APV | detect-only | magic bytes |
-| ARW / CR2 / NEF / RAF | ✅ (in-repo; the storage variants in [SUPPORT.md](./SUPPORT.md#camera-raw)) | gamut-ifd engine + rawshift tag catalogue |
-| CR3 / CRW | metadata only | gamut-isobmff + gamut-ifd (CR3); in-repo CIFF reader (CRW) |
+| ARW / CR2 / CR3 / NEF / RAF | ✅ (in-repo; the storage variants in [SUPPORT.md](./SUPPORT.md#camera-raw)) | gamut-ifd engine + rawshift tag catalogue; gamut-isobmff boxes (CR3) |
+| CRW | metadata only | in-repo CIFF reader |
 
 ## Feature flags & compile boundaries
 
 Defaults: `jpeg, png, webp, jxl, gif, tiff, ppm`. `<format>` selects
 `<format>-decode`. Bundles: `raw-stabilizing` (arw,
-cr2, dng, nef, raf), `raw-incomplete` (cr3, crw), `experimental`, `serde`, and
+cr2, cr3, dng, nef, raf), `raw-incomplete` (crw), `experimental`, `serde`, and
 `full` = all formats + serde + experimental + `hw` + `libav`.
 
 Hardware backends are **verified feature flags**:

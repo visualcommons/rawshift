@@ -18,6 +18,7 @@ a goal.
 **New**
 
 - AVIF decodes in software on every target, at 8, 10, and 12 bits.
+- Canon CR3 files decode: lossless RAW and lossy C-RAW.
 - Uncompressed and lossy Sony ARW files decode, and the lens correction arrays of
   an ARW are readable.
 - Images keep the colour space of their file through decode. Display P3
@@ -35,7 +36,7 @@ a goal.
 - `DecodeOptions` names formats, not libraries.
 - A decoded image is no longer always tagged `SRGB`.
 - `Demosaic::demosaic` returns a `Result`.
-- The `ImageDecoder` options of ARW, CR2, DNG, NEF, and RAF are `DecodeLimits`, and
+- The `ImageDecoder` options of ARW, CR2, CR3, DNG, NEF, and RAF are `DecodeLimits`, and
   those of AVIF and HEIC are config types that hold one. In earlier commits on
   `master` they were `()`.
 - `RawError` has the new variants `Gamut`, `HwDecoderUnavailable`,
@@ -271,8 +272,16 @@ rawshift decodes. It no longer writes any format, and needs no C++ toolchain.
 
 #### RAW storage variants
 
-- The `raw-stabilizing` feature now includes `cr2`, `nef`, and `raf`, whose sensor values
-  match LibRaw on camera files. `raw-incomplete` is `cr3` and `crw`.
+- The `raw-stabilizing` feature now includes `cr2`, `cr3`, `nef`, and `raf`, whose sensor
+  values match LibRaw on camera files. `raw-incomplete` is `crw` alone.
+- CR3 sensor data decodes: lossless RAW and lossy C-RAW, in full-frame and cropped modes, and
+  the normal picture of a Dual Pixel RAW. RAW burst is `RawError::Unsupported`. Every
+  CR3 used to fail as a malformed file.
+- `Cr3Metadata` has the new fields `active_area`, `black_levels`, and `white_level`, all
+  read from the file. `sensor_size` is now the whole sensor with its masked borders, where it
+  was the size of the picture on some bodies, and `raw_data_size` is that of the first frame.
+- `Cr3File::with_limits` holds a decode to `DecodeLimits`, which are now the
+  `ImageDecoder` options of `Cr3` instead of `()`.
 - NEF `Compression` 34713 and 6 are no longer handed to the lossless JPEG decoder.
   Small and High Efficiency NEFs, CR2 sRaw and mRaw, compressed Bayer, two-frame, and
   Super CCD RAFs, and layouts without a sample file are `RawError::Unsupported`.

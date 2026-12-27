@@ -224,18 +224,22 @@ pub(crate) fn decode(config: &Config, data: &[u8]) -> RawResult<Vec<u16>> {
     }
 
     let width = config.width as usize;
-    let mut image = vec![0u16; width * config.height as usize];
+    let mut image = Vec::new();
     let middle = 1 << (config.bit_depth - 1);
     let highest = (1 << config.bit_depth) - 1;
-    for batch in image.chunks_mut(2 * width * BATCH_ROWS) {
-        let rows = batch.len() / (2 * width);
+    for start in (0..height).step_by(BATCH_ROWS) {
+        let rows = BATCH_ROWS.min(height - start);
         units.par_iter_mut().try_for_each(|unit| {
             unit.batch
                 .chunks_exact_mut(unit.width)
                 .take(rows)
                 .try_for_each(|row| unit.rows.next(row))
         })?;
-        batch
+        // Only now, so that data which holds nothing takes no image.
+        if image.is_empty() {
+            image = vec![0u16; width * config.height as usize];
+        }
+        image[2 * width * start..][..2 * width * rows]
             .par_chunks_exact_mut(width)
             .enumerate()
             .for_each(|(y, output)| {
