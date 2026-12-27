@@ -78,7 +78,7 @@ undefined bytes.
 - **Scale:** the levels are on the scale of 14 bits, also in a 12-bit file. The
   exceptions are black in version -3, in version 1, and in the layout of 653 values,
   which is on the scale of the samples. The 12-bit files [listed below](#rawshift-today)
-  show this: scaled so, black is within 1 of the mean of their masked columns. The
+  show this: scaled so, black is within 2 of the mean of their masked columns. The
   PowerShot S120 is left out, because its left border holds some light.
 
 ## Sensor data
@@ -143,13 +143,14 @@ file match [LibRaw] 0.22.3. An sRaw1 file of the EOS 5D Mark II opens and is ref
 
 The levels and image areas of the EOS 5D Mark II and 80D files are tested against ExifTool
 and LibRaw 0.22.3. For 25 more files the values were compared once, and are not tested,
-because the files are not published as fixtures. Black and white equal what ExifTool
-reads, scaled as above, and the areas are the borders it reads. They are entries of
-[raw.pixls.us][pixls], CC0 unless noted:
+because the files are not published as fixtures. The areas are the borders that ExifTool
+reads, and black and white equal its values, scaled as above. It reads no levels for
+versions 2 and 3 and the layout of 653 values, whose black equals LibRaw's instead. The
+files are entries of [raw.pixls.us][pixls], CC0 unless noted:
 
 | Version | Bodies (entry) |
 | --- | --- |
-| None, 653 values | EOS-1Ds Mark II (135, CC BY-NC-SA), compared with LibRaw, as ExifTool reads no levels |
+| None, 653 values | EOS-1Ds Mark II (135, CC BY-NC-SA) |
 | 1 | EOS 5D (1346), 400D (1764), EOS-1D Mark II N (1781) |
 | 2, 3 | EOS-1D Mark III (2037), 40D (2101) |
 | 5 | EOS 450D (1353), 1000D (1616) |
@@ -162,7 +163,7 @@ reads, scaled as above, and the areas are the borders it reads. They are entries
 | -4 | EOS M100 (3531) |
 | No levels | EOS 20D (1018), 350D (1230), PowerShot G9 (760): areas only |
 
-Versions 4 and 12 follow the sources alone.
+Versions 4 and 12 follow the sources alone. The EOS 80D has version 13.
 
 ## Open questions
 
