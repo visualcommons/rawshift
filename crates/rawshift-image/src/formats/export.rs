@@ -309,20 +309,19 @@ pub struct WebpEncodeConfig {
     pub quality: u8,
     /// Search effort, `0` (fastest) ..= `6` (slowest, smallest files); maps onto
     /// gamut-webp's effort levels, which are libwebp's `method`. Anything else
-    /// is an encode error. Default: `0` in both modes.
+    /// is an encode error. Default: `4` for [`lossy`](Self::lossy), `0` for
+    /// [`lossless`](Self::lossless).
     ///
-    /// **Lossy.** Only `0` encodes every image. The other levels write prediction
-    /// modes into a part of the file that holds at most 512 KiB, and fail with
-    /// [`EncodeError::Encoding`](crate::error::EncodeError::Encoding) when a large,
-    /// detailed image does not fit. A 26-megapixel photograph can fail at every
-    /// level from `1` to `6`, and at `1` to `3` even at quality 75. Photographs of
-    /// up to 14 megapixels encoded at each level tried, `0` to `4`. For those, `4`
-    /// writes files about 40% smaller than `0` at a similar quality, in about four
-    /// times the time.
+    /// Changing `mode` on an existing config keeps its effort, so start a lossless
+    /// config from [`lossless`](Self::lossless).
     ///
-    /// **Lossless.** The pixels are exact at every level, and no size limit
-    /// applies. On photographs, `4` saves less than 1% over `0` and takes more than
-    /// ten times as long. Images with flat or repeating content can gain more.
+    /// **Lossy.** Every level encodes every image. On photographs at quality 75, `4`
+    /// writes files 34 to 42% smaller than `0` at a similar quality, in about 3 to 4
+    /// times the time. `6` saves another 2 to 5%.
+    ///
+    /// **Lossless.** The pixels are exact at every level. On photographs, `4` saves
+    /// 1.5 to 6% over `0` and takes more than 20 times as long. Images with flat or
+    /// repeating content can gain more.
     ///
     /// `docs/BENCHMARKS.md` in the repository has the measurements.
     pub effort: u8,
@@ -335,7 +334,7 @@ impl WebpEncodeConfig {
             common: CommonEncodeOptions::default(),
             mode: WebPMode::Lossy,
             quality: 75,
-            effort: 0,
+            effort: 4,
         }
     }
 
@@ -343,6 +342,7 @@ impl WebpEncodeConfig {
     pub fn lossless() -> Self {
         Self {
             mode: WebPMode::Lossless,
+            effort: 0,
             ..Self::lossy()
         }
     }

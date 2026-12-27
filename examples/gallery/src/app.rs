@@ -19,7 +19,7 @@ use iced::{Alignment, Element, Fill, Length, Task, Theme};
 
 use rawshift_image::formats::export::{
     BitDepth, JpegSubsampling, PngCompressionLevel, PngFilterStrategy, PngFilterType,
-    TiffCompression, WebPMode,
+    TiffCompression, WebPMode, WebpEncodeConfig,
 };
 
 use crate::pipeline::{self, RawSettings, Source, Variant};
@@ -776,7 +776,17 @@ fn apply_edit(config: &mut FormatConfig, edit: ConfigEdit) {
         (FormatConfig::Jpeg(cfg), ConfigEdit::JpegSubsampling(v)) => cfg.subsampling = v,
         (FormatConfig::Jpeg(cfg), ConfigEdit::JpegProgressive(v)) => cfg.progressive = v,
         (FormatConfig::Jpeg(cfg), ConfigEdit::JpegRestart(v)) => cfg.restart_interval = v,
-        (FormatConfig::WebP(cfg), ConfigEdit::WebpMode(v)) => cfg.mode = v,
+        (FormatConfig::WebP(cfg), ConfigEdit::WebpMode(v)) => {
+            // The two modes have different default efforts, and the lossy one is
+            // over 20 times slower than the lossless one in lossless mode.
+            if cfg.mode != v {
+                cfg.effort = match v {
+                    WebPMode::Lossy => WebpEncodeConfig::lossy().effort,
+                    WebPMode::Lossless => WebpEncodeConfig::lossless().effort,
+                };
+            }
+            cfg.mode = v;
+        }
         (FormatConfig::WebP(cfg), ConfigEdit::WebpQuality(v)) => cfg.quality = v,
         (FormatConfig::WebP(cfg), ConfigEdit::WebpEffort(v)) => cfg.effort = v,
         (FormatConfig::Avif(cfg), ConfigEdit::AvifLossless(v)) => cfg.lossless = v,
@@ -880,6 +890,24 @@ mod tests {
         let before = config.clone();
         apply_edit(&mut config, ConfigEdit::JpegQuality(1));
         assert_eq!(config, before);
+    }
+
+    #[test]
+    fn changing_the_webp_mode_takes_its_default_effort() {
+        let mut config = FormatConfig::WebP(WebpEncodeConfig::lossy());
+        apply_edit(&mut config, ConfigEdit::WebpMode(WebPMode::Lossless));
+        assert_eq!(config, FormatConfig::WebP(WebpEncodeConfig::lossless()));
+
+        // An effort chosen in a mode stays while the mode does.
+        apply_edit(&mut config, ConfigEdit::WebpEffort(2));
+        apply_edit(&mut config, ConfigEdit::WebpMode(WebPMode::Lossless));
+        let FormatConfig::WebP(cfg) = &config else {
+            panic!("variant changed");
+        };
+        assert_eq!(cfg.effort, 2);
+
+        apply_edit(&mut config, ConfigEdit::WebpMode(WebPMode::Lossy));
+        assert_eq!(config, FormatConfig::WebP(WebpEncodeConfig::lossy()));
     }
 
     #[test]

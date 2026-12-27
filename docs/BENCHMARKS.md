@@ -103,8 +103,8 @@ What is slower, and why:
   of the added time is widening the samples to 16 bits.
 - **WebP encoding** ([#131](https://github.com/visualcommons/rawshift/issues/131)).
   gamut-webp 1.0 searches harder by default, and at `5dd94e0` rawshift used that
-  default. It has since moved to effort 0, so the WebP encoding rows here no longer
-  describe it: see [WebP effort](#webp-effort).
+  default. Its lossless default has since moved to effort 0, and gamut-webp has changed,
+  so the WebP encoding rows here no longer describe it: see [WebP effort](#webp-effort).
 - **Linear sRGB to sRGB** ([#133](https://github.com/visualcommons/rawshift/issues/133)).
   At `5dd94e0` the conversion ran a matrix in double precision for every pixel, on
   every core. It has since moved to a lookup table, so this row no longer describes it:
@@ -143,62 +143,82 @@ pages at that size, so it does not measure throughput.
 
 ### WebP effort
 
-`WebpEncodeConfig::effort` is 0 by default in both modes. gamut-webp's own default is
-4. These measurements, on the same machine, are why.
+`WebpEncodeConfig::effort` is 4 by default for lossy, as in gamut-webp, and 0 for
+lossless. These measurements are why.
 
-The input is the five camera files that `fixtures.json` pins, developed with the default
-`ProcessingOptions` and cut to 8 bits. A temporary program, not in the repository, called
-gamut-webp 1.0.0 directly in the `test` profile. SSIM is the mean over 8×8 blocks of
-luma, against the 8-bit input.
+Measured on 2026-12-26 on the same machine, with other work on it, with gamut-webp from
+gamut `e470288`. The input is the five camera files that `fixtures.json` pins, developed
+with the default `ProcessingOptions` and cut to 8 bits. A temporary program, not in the
+repository, called gamut-webp directly in the `test` profile. SSIM is the mean over 8×8
+blocks of luma, against the 8-bit input.
 
-**Lossy: does it encode?** Each whole photograph at qualities 75, 90, 95, and 100.
-"Fails" is the error `control partition exceeds the frame tag's 19-bit size field`.
+**Lossy: does it encode?** Yes, at every effort. With gamut-webp 1.0.0, both photographs
+of 26 megapixels failed at quality 95 and effort 4, and a 6000×4000 frame of noise failed
+at quality 95 and every effort from 1 to 6
+([gamut#1390](https://github.com/visualcommons/gamut/issues/1390)). Now all five whole
+photographs encode at qualities 75, 90, 95, and 100 and efforts 0 to 6, and the noise does
+at quality 95 and efforts 0 to 6.
 
-| Photograph | Megapixels | Effort 0 | Effort 1 | Efforts 2 and 3 | Effort 4 |
-|---|---:|---|---|---|---|
-| `iPhone_12_Pro` | 12 | encodes | encodes | encodes | encodes |
-| `ILCE-7M4_DSC06678` | 14 | encodes | encodes | encodes | encodes |
-| `ILCE-7M4_DSC06681` | 14 | encodes | encodes | encodes | encodes |
-| `_JIC7790` | 26 | encodes | encodes | fails at all four | fails at 95 |
-| `_JIC7792` | 26 | encodes | fails at all four | fails at all four | fails at 90, 95, and 100 |
+**Lossy: what does it cost?** Size in bytes and SSIM at quality 75. Effort 5 wrote files
+of the same size as effort 4 at every quality.
 
-Efforts 5 and 6 were tried on the last two only, and failed at quality 95 on both. A
-6000×4000 frame of noise at quality 95 fails at every effort from 1 to 6. Only effort 0
-cannot fail this way, so only it can be the default.
+| Photograph | Effort 0 | Effort 1 | Effort 3 | Effort 4 | Effort 6 | Effort 4 over 0 |
+|---|---:|---:|---:|---:|---:|---:|
+| `iPhone_12_Pro` | 1508352 (0.9705) | 1179364 (0.9708) | 1018024 (0.9697) | 867888 (0.9696) | 821256 (0.9686) | 0.58 |
+| `ILCE-7M4_DSC06678` | 1847600 (0.9511) | 1469392 (0.9520) | 1354172 (0.9533) | 1087592 (0.9513) | 1063838 (0.9513) | 0.59 |
+| `ILCE-7M4_DSC06681` | 2049742 (0.9523) | 1609198 (0.9530) | 1482890 (0.9538) | 1207308 (0.9529) | 1172600 (0.9524) | 0.59 |
+| `_JIC7790` | 2798364 (0.9574) | 2390766 (0.9576) | 2266526 (0.9593) | 1836162 (0.9574) | 1800926 (0.9576) | 0.66 |
+| `_JIC7792` | 3382556 (0.9555) | 2961308 (0.9553) | 2667122 (0.9553) | 2217446 (0.9552) | 2174422 (0.9551) | 0.66 |
 
-**Lossy: what does it cost?** Size in bytes and SSIM at quality 75:
+And at quality 95, where the encoder now replaces some prediction modes of the last two:
 
-| Photograph | Effort 0 | Effort 1 | Effort 4 | Effort 0 over 4 |
-|---|---:|---:|---:|---:|
-| `iPhone_12_Pro` | 1508352 (0.9703) | 1179364 (0.9706) | 867888 (0.9694) | 1.74 |
-| `ILCE-7M4_DSC06678` | 1847600 (0.9510) | 1469392 (0.9519) | 1087592 (0.9511) | 1.70 |
-| `ILCE-7M4_DSC06681` | 2049742 (0.9522) | 1609198 (0.9529) | 1207308 (0.9526) | 1.70 |
-| `_JIC7790` | 2798364 (0.9572) | 2390766 (0.9575) | 1836162 (0.9571) | 1.52 |
-| `_JIC7792` | 3382556 (0.9554) | fails | 2217446 (0.9551) | 1.53 |
+| Photograph | Effort 0 | Effort 1 | Effort 3 | Effort 4 | Effort 6 | Effort 4 over 0 |
+|---|---:|---:|---:|---:|---:|---:|
+| `iPhone_12_Pro` | 6260172 (0.9904) | 4883348 (0.9904) | 3400580 (0.9898) | 3023932 (0.9910) | 2837668 (0.9906) | 0.48 |
+| `ILCE-7M4_DSC06678` | 7890892 (0.9881) | 6313986 (0.9879) | 4846580 (0.9876) | 4419334 (0.9896) | 4156776 (0.9889) | 0.56 |
+| `ILCE-7M4_DSC06681` | 8150306 (0.9871) | 6376992 (0.9869) | 5037250 (0.9881) | 4607902 (0.9901) | 4348450 (0.9894) | 0.57 |
+| `_JIC7790` | 11749400 (0.9891) | 9688396 (0.9891) | 7535818 (0.9888) | 6917916 (0.9905) | 6532488 (0.9901) | 0.59 |
+| `_JIC7792` | 13252598 (0.9896) | 10759886 (0.9894) | 8429064 (0.9903) | 7669266 (0.9916) | 7341960 (0.9914) | 0.58 |
 
-On one core, best of three, effort 0 took 0.94 s and effort 4 took 3.78 s for
-`ILCE-7M4_DSC06678`; for `_JIC7790` they took 1.93 s and 6.37 s. Before the upgrade,
-with gamut-webp 0.3.1, `_JIC7790` was 2065552 bytes at quality 75 and 7062502 at 95.
-At effort 0 it is 2798364 and 11749400. The quality curve changed between the
-versions, and the SSIM of the older files was not measured.
+Time in seconds on one core, best of three:
+
+| Photograph | Quality | Effort 0 | Effort 1 | Effort 3 | Effort 4 | Effort 6 |
+|---|---:|---:|---:|---:|---:|---:|
+| `ILCE-7M4_DSC06678` | 75 | 1.21 | 1.59 | 1.23 | 4.30 | 6.13 |
+| `ILCE-7M4_DSC06678` | 95 | 2.35 | 2.21 | 2.44 | 6.12 | 10.2 |
+| `_JIC7790` | 75 | 2.85 | 2.92 | 5.71 | 11.4 | 12.1 |
+| `_JIC7790` | 95 | 3.91 | 4.16 | 6.38 | 16.6 | 24.9 |
+
+Other work ran on the machine, so read only the large differences. Another run of the
+first row took up to about twice as long.
+
+Effort 4 is the default because it saves 34 to 42% over effort 0 at quality 75, and 41 to
+52% at 95, for a similar SSIM. Files of effort 3 are 17 to 25% larger at quality 75.
+Effort 6 saves another 2 to 6%.
+
+Before the upgrade, with gamut-webp 0.3.1, `_JIC7790` was 2065552 bytes at quality 75 and
+7062502 at 95. At effort 4 it is 1836162 and 6917916. The quality curve changed between
+the versions, and the SSIM of the older files was not measured.
 
 **Lossless.** The central 1024×1024 pixels of `_JIC7790` on one core, best of three:
 
 | Effort | Time (ms) | Size (bytes) |
 |---:|---:|---:|
-| 0 | 341 | 1468324 |
-| 1 | 1076 | 1468324 |
-| 2 | 1972 | 1468316 |
-| 3 | 3756 | 1462244 |
-| 4 | 4813 | 1462244 |
-| 5 | 5757 | 1412810 |
-| 6 | 8243 | 1412810 |
+| 0 | 222 | 1468306 |
+| 1 | 1321 | 1463926 |
+| 2 | 3244 | 1453662 |
+| 3 | 5393 | 1453662 |
+| 4 | 8555 | 1428202 |
+| 5 | 11927 | 1412794 |
+| 6 | 18609 | 1412794 |
 
-Over the central 2048×2048 pixels of all five photographs, effort 4 saved 0.3 to 0.6%
-over effort 0 and effort 6 saved 0.9 to 3.2%. Whole, `_JIC7790` took 7.4 s at effort 0
-and 22.7 s at effort 1, for the same size. The synthetic image of the tables above gains
-more: 605758 bytes in 348 ms at effort 0, against 566362 in 6805 ms at 4. Before the
-upgrade it took 211 ms.
+Over the central 1024×1024 pixels of all five photographs, effort 4 saved 1.5 to 2.7%
+over effort 0 on the Sony files and 6.1% on `iPhone_12_Pro`, and effort 6 saved 2.8 to
+7.4%. Effort 4 took more than 20 times as long as effort 0 on every one, so 0 stays the
+default.
+
+The synthetic image of the tables above gained more with gamut-webp 1.0.0: 605758 bytes in
+348 ms at effort 0, against 566362 in 6805 ms at 4. It was not measured again.
 
 ### Linear sRGB to sRGB
 

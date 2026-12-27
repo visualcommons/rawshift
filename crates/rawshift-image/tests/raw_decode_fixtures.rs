@@ -159,9 +159,9 @@ fn arw_default_development_keeps_highlights() {
     }
 }
 
-/// These photographs are detailed and large enough to overflow the size field that
-/// only WebP effort 0 never fills: the first at efforts 2 to 6 and this quality, the
-/// second at 1 to 6.
+/// At the default effort and this quality, the 4x4 prediction modes of both photographs
+/// outgrow the 19-bit size field of VP8's control partition, so the encoder has to
+/// replace some of them.
 #[cfg(feature = "webp-encode")]
 #[test]
 fn arw_exports_to_lossy_webp_at_high_quality() {

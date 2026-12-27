@@ -525,8 +525,9 @@ mod webp_tests {
         }
     }
 
-    /// At every effort but 0, this frame overflows the 19-bit size field of VP8's
-    /// control partition.
+    /// At every effort but 0, the 4x4 prediction modes of this frame outgrow the
+    /// 19-bit size field of VP8's control partition, so the encoder has to replace
+    /// some of them.
     #[test]
     fn test_webp_large_detailed_frame_at_high_quality() {
         let (width, height) = (6000, 4000);
@@ -1321,7 +1322,7 @@ mod encode_options_tests {
     fn test_webp_config_defaults() {
         let cfg = WebpEncodeConfig::default();
         assert_eq!(cfg.mode, WebPMode::Lossy, "WebP default mode is Lossy");
-        assert_eq!(cfg.effort, 0);
+        assert_eq!(cfg.effort, 4);
         assert_eq!(WebpEncodeConfig::lossless().effort, 0);
         assert_eq!(cfg.quality, 75);
     }
