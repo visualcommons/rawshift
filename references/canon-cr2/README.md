@@ -179,7 +179,7 @@ Versions 4 and 12 follow the sources alone. The EOS 80D has version 13.
 | CR2-3 | Is there a rule for the per-body sRaw conversion? | Open | rawspeed selects a variant by model. A metadata field that predicts it is not known. |
 | CR2-4 | Do all bodies store the ColorData levels at 14-bit scale? | Resolved | No, see [Levels](#levels). Settled with the masked pixels of 12-bit files. |
 | CR2-6 | Do the four black levels follow the colours or the positions of the first 2x2 block? | Open | [LibRaw] assigns them by colour and [rawspeed] by position. It matters only where the sensor does not start with red. The values differ by at most 3 in the files seen of such bodies, and the masked pixels of the EOS 5D Mark II and 7D do not decide it. rawshift follows LibRaw. |
-| CR2-7 | Does the MakerNote of the PowerShot G9 state black? | Open | Tag `0x002a`, which neither ExifTool nor LibRaw reads, holds 128 six times from byte `0x1a0` of the file [listed above](#rawshift-today), and the mean of its masked columns is 128 to 129. One file does not show that it is the black level. |
+| CR2-7 | Does the MakerNote of the PowerShot G9 state black? | Open | Tag `0x002a`, which neither ExifTool nor LibRaw reads, holds 128 six times from byte `0x1a0` of its value, as 32-bit numbers, in the file [listed above](#rawshift-today), and the mean of its masked columns is 128 to 129. One file does not show that it is the black level. |
 | CR2-5 | How is Original Decision Data (`0x0083`) computed? | Out of scope | It authenticates files and does not affect the image. |
 
 ## Sources
