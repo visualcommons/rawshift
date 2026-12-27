@@ -17,7 +17,7 @@
 //! bits explicitly (first-declared C bit-field occupies the least significant
 //! bits on all Linux ABIs this crate targets, per the System V psABI).
 
-#![allow(non_snake_case, non_camel_case_types, dead_code)]
+#![allow(non_snake_case, non_camel_case_types)]
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::sync::OnceLock;
@@ -57,7 +57,6 @@ pub const VA_ENTRYPOINT_VLD: VAEntrypoint = 1;
 
 // VABufferType values (va.h).
 pub const VA_PICTURE_PARAMETER_BUFFER_TYPE: VABufferType = 0;
-pub const VA_IQ_MATRIX_BUFFER_TYPE: VABufferType = 1;
 pub const VA_SLICE_PARAMETER_BUFFER_TYPE: VABufferType = 4;
 pub const VA_SLICE_DATA_BUFFER_TYPE: VABufferType = 5;
 

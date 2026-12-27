@@ -71,7 +71,6 @@ fn sample_metadata() -> ImageMetadata {
 }
 
 /// Assert `read` carries every value of [`sample_metadata`].
-#[allow(dead_code)]
 fn assert_sample_metadata(read: &ImageMetadata) {
     let written = sample_metadata();
     assert_eq!(read.camera.make, written.camera.make);
