@@ -17,6 +17,7 @@ gamut-codec-abi = { workspace = true }
 gamut-core = { workspace = true }
 gamut-isobmff = { workspace = true }
 rawshift-hwdec = { workspace = true, optional = true }
+rawshift-libav = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 
 [features]
@@ -27,6 +28,8 @@ hw = ["dep:rawshift-hwdec", "rawshift-hwdec/hw", "rawshift-image-core/hw-planes"
 hw-videotoolbox = ["hw", "rawshift-hwdec/videotoolbox"]
 hw-vaapi = ["hw", "rawshift-hwdec/vaapi"]
 hw-mediacodec = ["hw", "rawshift-hwdec/mediacodec"]
+# HEVC through the FFmpeg installed on the system, on 64-bit linux-gnu.
+libav = ["dep:rawshift-libav"]
 
 [dev-dependencies]
 gamut-color = { workspace = true }

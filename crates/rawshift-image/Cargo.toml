@@ -84,8 +84,8 @@ gamut-jpeg     = { workspace = true, optional = true }
 # enumeration, grid/iden/iovl derivation, colour conversion, and the
 # clap/irot/imir transforms. The HEVC codestream itself is decoded through the
 # pluggable HevcDecoder seam, which rawshift plugs with a rawshift-hwdec
-# hardware decoder (the `hw` feature). Container and metadata paths work with
-# no hardware backend at all.
+# hardware decoder (the `hw` feature) and the system's FFmpeg (the `libav`
+# feature). Container and metadata paths work with no decoder at all.
 gamut-heic     = { workspace = true, optional = true }
 # rawshift-hwdec provides hardware HEVC/AV1 still-frame decode. Optional and
 # pulled only by the `hw`/`hw-*` features: without it AVIF decodes in software
@@ -153,7 +153,7 @@ default = ["jpeg", "png", "webp", "jxl-decode", "gif-decode", "tiff", "ppm-decod
 
 # ── Tier 1: bundle features ───────────────────────────────────────────────────
 full = ["jpeg", "png", "webp", "jxl", "gif", "tiff", "avif", "heic", "svg", "ppm",
-        "serde", "experimental", "hw"]
+        "serde", "experimental", "hw", "libav"]
 experimental    = ["raw-stabilizing", "raw-incomplete"]
 raw-stabilizing = ["arw", "cr2", "dng", "nef", "raf"]  # sensor data proven on camera files
 raw-incomplete  = ["cr3", "crw"]                       # metadata only
@@ -236,7 +236,7 @@ avif-decode = ["dep:gamut-avif", "exif", "rawshift-image-avif/decode"]
 avif-encode = ["dep:gamut-avif", "exif", "rawshift-image-avif/encode"]
 # HEIC decode is backed directly by gamut-heic (no tier-4 layer): container
 # parsing, metadata, and auxiliary-image enumeration always work; pixel decode
-# additionally needs a hardware HEVC decoder (`hw`/`hw-*`, see below) and
+# additionally needs an HEVC decoder (`hw`/`hw-*` or `libav`, see below) and
 # reports `RawError::HwDecoderUnavailable` without one. `exif` supplies the
 # parser for the container's Exif item.
 heic-decode = ["dep:gamut-heic", "exif", "rawshift-image-heic/decode"]
@@ -294,13 +294,19 @@ exif          = ["dep:gamut-exif", "dep:gamut-metadata", "dep:gamut-xmp", "rawsh
 #            (build-script warning + no-backend stub on targets with no
 #            hardware decode API).
 #   `hw-*` — pin one explicit backend; `compile_error!` on any other target.
-# Without any of them, AVIF decodes in software and `heic` is a valid
+# Without any of them or `libav`, AVIF decodes in software and `heic` is a valid
 # container/metadata-only build whose pixel decode returns
 # `RawError::HwDecoderUnavailable`.
 hw              = ["dep:rawshift-hwdec", "rawshift-hwdec/hw", "rawshift-image-avif/hw", "rawshift-image-heic/hw"]
 hw-videotoolbox = ["hw", "rawshift-hwdec/videotoolbox", "rawshift-image-avif/hw-videotoolbox", "rawshift-image-heic/hw-videotoolbox"]
 hw-vaapi        = ["hw", "rawshift-hwdec/vaapi", "rawshift-image-avif/hw-vaapi", "rawshift-image-heic/hw-vaapi"]
 hw-mediacodec   = ["hw", "rawshift-hwdec/mediacodec", "rawshift-image-avif/hw-mediacodec", "rawshift-image-heic/hw-mediacodec"]
+# Software HEVC decode (for HEIC) through the FFmpeg already installed on the
+# machine, opened at run time by rawshift-libav. Nothing is linked or bundled.
+# It works on 64-bit linux-gnu and compiles to a stub on every other target.
+# With `hw` too, the GPU is offered each picture of a kind it has been proven on
+# first. docs/SUPPORT.md has the policy.
+libav           = ["rawshift-image-heic/libav"]
 
 [[bench]]
 name = "decode"
@@ -353,6 +359,10 @@ required-features = ["experimental"]
 [[test]]
 name = "heic_aux"
 required-features = ["heic"]
+
+[[test]]
+name = "heic_libav_decode"
+required-features = ["heic", "libav"]
 
 [[test]]
 name = "ifd_decoder_tests"

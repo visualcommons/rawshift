@@ -187,8 +187,8 @@ fn stills_match_the_command_line() {
             assert_eq!((frame.width(), frame.height()), (130, 98));
             assert!(raw(frame) == expected, "{pix_fmt} {x265}: samples differ");
 
-            // The same with the parameter sets in the packet.
-            let whole = decode(&[], &[stream], DecodeLimits::new()).unwrap();
+            // The same with the parameter sets in the packet too.
+            let whole = decode(&extradata, &[stream], DecodeLimits::new()).unwrap();
             assert!(whole[0].planes() == frame.planes(), "{pix_fmt} {x265}");
         }
     }
@@ -209,8 +209,6 @@ fn a_crop_at_the_left_edge_is_exact() {
         &stream,
     );
     let (extradata, pictures) = split(&stream);
-    let decoder = Decoder::open(Codec::Hevc, &extradata, DecodeLimits::new()).unwrap();
-    assert_eq!(decoder.coded_size(), Some((128, 64)));
     let frames = decode(&extradata, &pictures, DecodeLimits::new()).unwrap();
     assert_eq!((frames[0].width(), frames[0].height()), (122, 62));
     assert!(raw(&frames[0]) == reference(&stream, "yuv420p"));
@@ -252,8 +250,8 @@ fn colour_comes_from_the_stream() {
         return;
     }
     let colour = |x265: &str| {
-        let stream = encode("yuv420p", "64x64", "1", x265);
-        decode(&[], &[stream], DecodeLimits::new()).unwrap()[0].colour()
+        let (extradata, pictures) = split(&encode("yuv420p", "64x64", "1", x265));
+        decode(&extradata, &pictures, DecodeLimits::new()).unwrap()[0].colour()
     };
     let stated = colour("range=full:colorprim=smpte432:transfer=iec61966-2-1:colormatrix=bt709");
     assert!(stated.full_range);
@@ -302,15 +300,20 @@ fn limits_hold_before_a_picture_is_decoded() {
         ],
         &stream,
     );
-    let (extradata, _) = split(&stream);
+    let (cropped, _) = split(&stream);
     let small = limits.with_max_pixels(16 * 16);
-    let error = Decoder::open(Codec::Hevc, &extradata, small).unwrap_err();
+    let error = Decoder::open(Codec::Hevc, &cropped, small).unwrap_err();
     assert!(
         matches!(&error, LibavError::LimitExceeded { reason, .. } if reason.contains("1024x1024")),
         "{error}"
     );
-    // Without a configuration the size is only in the packet, and FFmpeg refuses it.
-    assert!(decode(&[], &[stream], small).is_err());
+
+    // Nor does a packet that brings its own, larger size get past them.
+    let large = encode("yuv420p", "512x512", "1", "keyint=1");
+    assert!(decode(&extradata, &[large], exact).is_err());
+    // Without a configuration there is no size to check.
+    let error = Decoder::open(Codec::Hevc, &[], limits).unwrap_err();
+    assert!(matches!(error, LibavError::Decode { .. }), "{error}");
 }
 
 /// No input may crash the process or return a picture past the limits.

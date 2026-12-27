@@ -27,7 +27,8 @@ depend on this crate directly.
 - `Decoder` takes coded packets and returns planar frames at 8 to 16 bits, monochrome,
   4:2:0, 4:2:2, or 4:4:4. The interface does not depend on the codec. HEVC is the only one
   offered so far.
-- Pictures are held to the caller's `DecodeLimits` before FFmpeg allocates them.
+- The size the stream configuration states is held to the caller's `DecodeLimits` before
+  FFmpeg allocates a picture.
 - A stream with errors fails. It is not concealed, as the `ffmpeg` command line does.
 - Each decoder runs on the calling thread and changes no state of the process, the log
   level of FFmpeg included.

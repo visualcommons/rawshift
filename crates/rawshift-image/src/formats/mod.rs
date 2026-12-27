@@ -69,7 +69,9 @@ pub use encode::{
 /// The budget every limit-taking decoder accepts, shared with gamut.
 pub use gamut_core::DecodeLimits;
 #[cfg(feature = "heic-decode")]
-pub use heic::{HeicAuxImage, HeicAuxKind, HeicFile, heic_hw_decode_available};
+pub use heic::{
+    HeicAuxImage, HeicAuxKind, HeicFile, heic_decode_available, heic_hw_decode_available,
+};
 pub use registry::{available_decoders, available_encoders};
 pub use standard::{
     AvifDecodeConfig, DecodeOptions, GifDecodeConfig, HeicDecodeConfig, ImageProbe,

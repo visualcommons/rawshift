@@ -226,7 +226,9 @@ mod tests {
         let opened = Decoder::open(Codec::Hevc, &[], DecodeLimits::new());
         match probe(Codec::Hevc) {
             Ok(version) => {
-                assert!(opened.is_ok(), "{version} is available but does not open");
+                // It has a decoder, which wants parameter sets.
+                let refused = matches!(opened, Err(LibavError::Decode { .. }));
+                assert!(refused, "{version}: {opened:?}");
             }
             Err(LibavError::Unavailable { codec, reason }) => {
                 assert_eq!(codec, Codec::Hevc);

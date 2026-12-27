@@ -1575,6 +1575,7 @@ dependencies = [
  "rawshift-hwdec",
  "rawshift-image-core",
  "rawshift-image-metadata",
+ "rawshift-libav",
  "serde",
 ]
 

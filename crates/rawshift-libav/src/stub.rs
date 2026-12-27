@@ -34,12 +34,6 @@ impl Decoder {
         Err(unavailable(codec))
     }
 
-    /// The size the stream's configuration codes pictures at.
-    #[must_use]
-    pub fn coded_size(&self) -> Option<(u32, u32)> {
-        match self.0 {}
-    }
-
     /// Submits one coded picture.
     ///
     /// # Errors

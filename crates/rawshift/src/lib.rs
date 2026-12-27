@@ -51,7 +51,8 @@
 //! ## Feature flags
 //!
 //! This facade exposes only `image`, `video`, `serde`, the hardware-decode
-//! flags (`hw`, `hw-videotoolbox`, `hw-vaapi`, `hw-mediacodec`), and `full`.
+//! flags (`hw`, `hw-videotoolbox`, `hw-vaapi`, `hw-mediacodec`), `libav` (HEIC
+//! decode through the FFmpeg installed on a Linux system), and `full`.
 //! It does **not** surface per-format flags — Cargo cannot auto-forward a
 //! child crate's features, so re-listing them here would be duplicated,
 //! rot-prone state. For fine-grained control (individual formats, containers,

@@ -21,6 +21,11 @@ pub const NO_PTS: i64 = i64::MIN;
 /// `AVCOL_RANGE_JPEG`: full range.
 pub const RANGE_FULL: c_int = 2;
 
+/// Raises the level of every message past `AV_LOG_TRACE`, which is 56 and the most a
+/// process can ask for. The sum has to fit in a byte, because FFmpeg reads the rest of a
+/// level as a colour.
+pub const LOG_NOTHING: c_int = 128;
+
 /// `AVERROR(EAGAIN)`.
 pub const AGAIN: c_int = -11;
 /// `AVERROR_EOF`.

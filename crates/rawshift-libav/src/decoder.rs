@@ -31,7 +31,9 @@ fn find_api(codec: Codec) -> Result<&'static Api, LibavError> {
 /// one, [`flush`](Self::flush) and take the rest.
 ///
 /// Decoding is strict: a stream FFmpeg finds an error in fails, where the `ffmpeg`
-/// command line would conceal it. It uses the calling thread only, and prints nothing.
+/// command line would conceal it. It uses the calling thread only. It keeps FFmpeg from
+/// printing, except for one message about a picture of an impossible size, which FFmpeg
+/// does not tie to a decoder.
 pub struct Decoder {
     api: &'static Api,
     codec: Codec,
@@ -52,15 +54,18 @@ impl Decoder {
     /// `extradata` is the configuration the container stores apart from the pictures. For
     /// HEVC that is the parameter sets, either as an `hvcC` record, in which case packets
     /// are length-prefixed NAL units, or with start codes, in which case packets have them
-    /// too. It may be empty when the packets carry everything.
+    /// too.
     ///
-    /// Every picture is held to `limits` before FFmpeg allocates memory for it.
+    /// It has to state the picture size, which is held to `limits` before FFmpeg allocates
+    /// memory for a picture. A later packet can still bring parameter sets with another
+    /// size. FFmpeg holds that one to the number of pixels in `limits` as well, but only
+    /// after cropping, so take parameter sets out of the packets of an untrusted file.
     ///
     /// # Errors
     ///
     /// [`LibavError::Unavailable`] as for [`probe`], or for a stream in a format this crate
     /// does not return. [`LibavError::LimitExceeded`] when `extradata` states a size past
-    /// `limits`, and [`LibavError::Decode`] when it is malformed.
+    /// `limits`, and [`LibavError::Decode`] when it is malformed or states none.
     pub fn open(codec: Codec, extradata: &[u8], limits: DecodeLimits) -> Result<Self, LibavError> {
         let api = find_api(codec)?;
         let av_codec = api.find_decoder(codec);
@@ -97,31 +102,17 @@ impl Decoder {
         // SAFETY: `context` is live, and not open yet, so its public fields may be written.
         // It takes ownership of `extradata`, which was allocated by `av_mallocz` with
         // padding after `extradata_size` bytes, and frees it in `avcodec_free_context`.
-        // A log level offset past every level keeps this context silent without changing
-        // the log level of the process.
+        // The log level offset keeps this context silent without changing the log level of
+        // the process.
         let opened = unsafe {
             (*this.context).extradata = extradata_copy;
             (*this.context).extradata_size = extradata.len() as c_int;
-            (*this.context).log_level_offset = 1 << 16;
+            (*this.context).log_level_offset = sys::LOG_NOTHING;
             (api.avcodec_open2)(this.context, av_codec, ptr::null_mut())
         };
         this.check(opened, "the stream configuration was refused")?;
         this.check_configured_size()?;
         Ok(this)
-    }
-
-    /// The width and height the stream's configuration codes pictures at, before cropping.
-    ///
-    /// `None` when the configuration states no size. Then the first packet does, and only
-    /// the number of pixels is held to the limits before FFmpeg allocates.
-    #[must_use]
-    pub fn coded_size(&self) -> Option<(u32, u32)> {
-        let params = self.stream_params();
-        let size = (
-            u32::try_from(params.coded_width).ok()?,
-            u32::try_from(params.coded_height).ok()?,
-        );
-        (size.0 > 0 && size.1 > 0).then_some(size)
     }
 
     /// Submits one coded picture. `pts` comes back on the frame it becomes.
@@ -261,10 +252,13 @@ impl Decoder {
     /// Holds the size the configuration states to the limits. FFmpeg has read the
     /// parameter sets by now and has allocated nothing for a picture.
     fn check_configured_size(&self) -> Result<(), LibavError> {
-        let Some((coded_width, coded_height)) = self.coded_size() else {
-            return Ok(());
-        };
         let params = self.stream_params();
+        let (Ok(coded_width @ 1..), Ok(coded_height @ 1..)) = (
+            u32::try_from(params.coded_width),
+            u32::try_from(params.coded_height),
+        ) else {
+            return Err(self.failed("the stream configuration states no picture size"));
+        };
         let layout = self.layout(params.pix_fmt)?;
         let output = |cropped, coded| u32::try_from(cropped).unwrap_or(coded);
         check_size(
