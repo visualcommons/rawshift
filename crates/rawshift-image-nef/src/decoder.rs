@@ -32,6 +32,8 @@ const COMPRESSION_NIKON: u16 = 34713;
 mod maker_tags {
     /// Black levels on the scale of 14 bits.
     pub const BLACK_LEVEL: u16 = 0x003D;
+    /// The part of the sensor that is the picture: left, top, width, and height.
+    pub const CROP_AREA: u16 = 0x0045;
     /// Linearization block of older bodies.
     pub const LINEARIZATION_OLD: u16 = 0x008C;
     pub const COMPRESSION: u16 = 0x0093;
@@ -44,6 +46,8 @@ mod maker_tags {
 struct MakerNote {
     /// Red, green of the red rows, green of the blue rows, and blue.
     black_levels: Option<[u16; 4]>,
+    /// The part of the sensor that is the picture, which older bodies do not state.
+    image_area: Option<Rect>,
     compression: Option<u32>,
     /// The parameters of compressed data, and their byte order.
     linearization: Option<(Vec<u8>, ByteOrder)>,
@@ -69,6 +73,9 @@ impl MakerNote {
         let black_levels = value(tag::BLACK_LEVEL)
             .and_then(|levels| <[u32; 4]>::try_from(levels.as_u32_vec()?).ok())
             .map(|levels| levels.map(|level| level.min(u16::MAX.into()) as u16));
+        let image_area = value(tag::CROP_AREA)
+            .and_then(|area| <[u32; 4]>::try_from(area.as_u32_vec()?).ok())
+            .and_then(|[left, top, width, height]| Rect::from_coords(left, top, width, height));
         let compression = value(tag::COMPRESSION).and_then(|value| value.as_u32());
         let linearization = value(tag::LINEARIZATION)
             .or_else(|| value(tag::LINEARIZATION_OLD))
@@ -76,6 +83,7 @@ impl MakerNote {
         let order = reader.order();
         Some(Self {
             black_levels,
+            image_area,
             compression,
             linearization: linearization.map(|block| (block, order)),
         })
@@ -104,7 +112,8 @@ pub struct NefMetadata {
     pub model: String,
     /// Full sensor dimensions
     pub sensor_size: Dimensions,
-    /// Active/crop area
+    /// The picture without the borders of the sensor, or the full sensor if the file
+    /// states no area that fits it
     pub active_area: Rect,
     /// Bits per sample (typically 12 or 14)
     pub bit_depth: u8,
@@ -275,8 +284,13 @@ impl<R: Read + Seek> NefFile<R> {
             .and_then(|bytes| CfaPattern::from_array([bytes[0], bytes[1], bytes[2], bytes[3]]))
             .unwrap_or(CfaPattern::Rggb);
 
-        // Extract crop/active area (Nikon uses standard TIFF; no DNG tags typically)
-        let active_area = Rect::new(Point::ORIGIN, sensor_size);
+        let active_area = self
+            .maker
+            .image_area
+            .filter(|area| {
+                area.right() <= sensor_size.width() && area.bottom() <= sensor_size.height()
+            })
+            .unwrap_or(Rect::new(Point::ORIGIN, sensor_size));
 
         // Bodies that do not state a black level subtract it themselves.
         let black_levels = self
@@ -836,6 +850,28 @@ mod tests {
             levels_by_position([1, 2, 3, 4], CfaPattern::Gbrg),
             [3, 4, 1, 2]
         );
+    }
+
+    #[test]
+    fn the_image_area_comes_from_the_maker_note() {
+        let area = |crop: Option<&[u16]>| {
+            let crop = crop.map(|crop| (maker_tags::CROP_AREA, Value::Short(crop.to_vec())));
+            let fields: Vec<_> = crop.into_iter().collect();
+            let order = ByteOrder::LittleEndian;
+            let data = build_file(order, (6, 4), 14, 1, &[&[0; 48]], 0, &fields);
+            let image = decode(data).unwrap();
+            assert_eq!((image.width(), image.height()), (6, 4));
+            image.active_area()
+        };
+        let sensor = Rect::from_coords(0, 0, 6, 4).unwrap();
+        assert_eq!(
+            Some(area(Some(&[2, 1, 4, 3]))),
+            Rect::from_coords(2, 1, 4, 3)
+        );
+        assert_eq!(area(None), sensor);
+        for bad in [&[2, 1, 5, 3][..], &[2, 1, 4, 4], &[2, 1, 0, 3], &[2, 1, 4]] {
+            assert_eq!(area(Some(bad)), sensor, "{bad:?}");
+        }
     }
 
     #[test]

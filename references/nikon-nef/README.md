@@ -13,6 +13,7 @@ MakerNote [ExifTool]:
 | Tag | Content |
 | --- | --- |
 | `0x003d` | Black level, u16[4] |
+| `0x0045` | Image area on the sensor, u16[4]: left, top, width, height |
 | `0x008c` / `0x0096` | Linearization table, older / newer location |
 | `0x0093` | NEF compression, below |
 | `0x0097` | Color balance, encrypted on most bodies |
@@ -20,6 +21,11 @@ MakerNote [ExifTool]:
 
 `0x003d` is on the scale of 14 bits, also in a 12-bit file: [LibRaw] and [rawspeed] both
 divide it by 4 there. The D300 has no such tag, and its samples have black at 0.
+
+The Z 6 states an area 8 pixels inside each edge of the sensor data. The D300 states none:
+it has no `0x0045`, and its `0x001b` gives the full 4352x2868. The last 32 columns of its
+files are not picture. Their mean is about 1019 in a 14-bit file, next to a lit scene.
+[LibRaw] leaves them out by a table of sensor sizes.
 
 `0x008c` can hold a block of no use next to `0x0096`: the D300 and Z 6 store one of 578
 bytes, starting with `4930`, even in uncompressed files.
@@ -109,7 +115,7 @@ implementation found. It documents these differences:
 
 ## rawshift today
 
-As of [rawshift#88], in `decoder.rs` and `compressed.rs` of `crates/rawshift-image-nef/src`:
+As of [rawshift#176], in `decoder.rs` and `compressed.rs` of `crates/rawshift-image-nef/src`:
 
 - Decodes one sample per u16, for `Compression` 1 and 34713 alike, when the size
   of the sensor data is width x height x 2. The samples are read in the byte order
@@ -124,10 +130,13 @@ As of [rawshift#88], in `decoder.rs` and `compressed.rs` of `crates/rawshift-ima
 - Returns `Unsupported` for the rest: other versions, the second Huffman table, other
   packed layouts, sNEF, High Efficiency, and strips that do not follow each other. The
   variants that lack only a sample file are [rawshift#177].
-- Does not read the crop, so the picture includes the borders ([rawshift#176]).
+- Takes the image area from `0x0045`. Without it, or if it does not fit the sensor, the
+  area is the full sensor, so a D300 picture keeps the strip on its right
+  ([rawshift#191]).
 
 The sensor values of six D300 files (12 and 14 bits, each uncompressed, lossless, and
-lossy) and two Z 6 files (uncompressed and lossless) match LibRaw 0.22.3.
+lossy) and two Z 6 files (uncompressed and lossless) match LibRaw 0.22.3. So do the image
+area and black level of the Z 6 files.
 
 ## Open questions
 
@@ -137,12 +146,13 @@ lossy) and two Z 6 files (uncompressed and lossless) match LibRaw 0.22.3.
 | NEF-2 | What do the ignored vendor fields in the picture header control? | Open | LibRaw skips several, including one it calls "gains", and rejects interframe coding. |
 | NEF-3 | How much of a standard JPEG XS decoder could be reused? | Open | Entropy coding appears close to the standard. Any JPEG XS work belongs in gamut. |
 | NEF-4 | Does `0x003d` always use the sample bit depth? | Resolved | No, it is on the scale of 14 bits. [LibRaw] and [rawspeed] divide it by 4 for 12-bit files. No published 12-bit sample has the tag. |
+| NEF-6 | Does a D300 file state its image area anywhere? | Open | Not in a field that [ExifTool] names. The strip on the right would have to be found in the samples. |
 | NEF-5 | In which order are the four initial predictors stored? | Open | [LibRaw] takes them row by row, and [rawspeed] column by column. All four are equal in the published samples. rawshift follows LibRaw. |
 
 ## Sources
 
 - [ExifTool], Phil Harvey and contributors: `Nikon.pm`, at `e326221`.
-- [LibRaw], LibRaw LLC, building on dcraw: `src/metadata/tiff.cpp`,
+- [LibRaw], LibRaw LLC, building on dcraw: `src/metadata/tiff.cpp`, `src/metadata/nikon.cpp`,
   `src/decoders/nikonhe.cpp`, and `src/decoders/decoders_libraw.cpp`, at `a8f6488`.
 - [rawspeed], the darktable project: `NefDecoder.cpp` and `NikonDecompressor.cpp`,
   at `e45d109`.
@@ -151,7 +161,7 @@ lossy) and two Z 6 files (uncompressed and lossless) match LibRaw 0.22.3.
 [ExifTool]: https://github.com/exiftool/exiftool/blob/e326221318b6a720bc2009e9594a32975968f3da/lib/Image/ExifTool/Nikon.pm
 [LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
-[rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
 [rawshift#176]: https://github.com/visualcommons/rawshift/issues/176
+[rawshift#191]: https://github.com/visualcommons/rawshift/issues/191
 [rawshift#177]: https://github.com/visualcommons/rawshift/issues/177
 [tico]: https://www.intopix.com/blogs/post/TicoRAW-technology-added-with-High-Efficiency-RAW-recording-of-Nikon-Z-9-flagship-mirrorless-camera

@@ -33,7 +33,7 @@ bytes of data.
 | Tag | Content |
 | --- | --- |
 | `0x0100` | Full sensor size, height first |
-| `0x0110` / `0x0111` | Crop origin / size |
+| `0x0110` / `0x0111` | Image area on the full sensor: origin, top first / size, height first |
 | `0x0121` | RAW image size |
 | `0x0130` | Fuji layout flags. [LibRaw] takes the sensor for a Super CCD, with diagonal rows, if bit 3 of the second byte is clear |
 | `0x0131` | X-Trans colour layout, 36 bytes; present only on X-Trans sensors |
@@ -45,6 +45,12 @@ bytes of data.
 green, and blue, row by row from the corner of the full sensor. The compressed files of
 the X-T2 and X-T4 confirm this: the codec stores a value only where that layout has a pixel
 of the colour.
+
+The image area need not start where the X-Trans layout does. The X-T4 states column 6
+and row 13, and the X-T2 column 16 and row 16 or 21. The layout of `0x0131` counts from the
+corner of the sensor, so its phase in the area follows from the origin. [LibRaw]
+(`src/utils/open.cpp`) moves the origin on to the next multiple of 6 instead, and loses up
+to five rows and columns.
 
 ### Sensor data block
 
@@ -126,7 +132,7 @@ The codec:
 
 ## rawshift today
 
-As of [rawshift#88], in `decoder.rs` and `compressed.rs` of `crates/rawshift-image-raf/src`:
+As of [rawshift#176], in `decoder.rs` and `compressed.rs` of `crates/rawshift-image-raf/src`:
 
 - Reads the sensor data block at `0x64` and its size at `0x68`, and the IFD behind
   `0xf000` if the block has a TIFF structure.
@@ -148,10 +154,13 @@ As of [rawshift#88], in `decoder.rs` and `compressed.rs` of `crates/rawshift-ima
 - Gives each Bayer position its own level from `0x4000`, with the second green in
   the blue rows as in [LibRaw]. X-Trans sensors get the average of the four, because
   black is kept for a 2x2 block.
-- Does not read the crop ([rawshift#176]), white balance, or the second frame.
+- Takes the image area from `0x0110` and `0x0111`, exactly as stated. Without them, or if
+  the area does not fit the sensor, it is the full sensor.
+- Does not read white balance or the second frame.
 
 The sensor values of files from the X-A1 (packed 12 bits), X-T2 (unpacked and lossless),
-and X-T4 (lossless and lossy) match LibRaw 0.22.3.
+and X-T4 (lossless and lossy) match LibRaw 0.22.3. So do their image areas, once the origin
+is moved on to a multiple of 6 for X-Trans as LibRaw does.
 
 ## Open questions
 
@@ -165,7 +174,8 @@ and X-T4 (lossless and lossy) match LibRaw 0.22.3.
 ## Sources
 
 - [ExifTool], Phil Harvey and contributors: `FujiFilm.pm`, at `e326221`.
-- [LibRaw], LibRaw LLC: `src/metadata/identify.cpp`, `src/metadata/fuji.cpp`, and
+- [LibRaw], LibRaw LLC: `src/metadata/identify.cpp`, `src/metadata/fuji.cpp`,
+  `src/utils/open.cpp`, and
   `src/decoders/fuji_compressed.cpp` (Alexey Danilchenko), at `a8f6488`.
 - [rawspeed], the darktable project: `RafDecoder.cpp`, `FujiDecompressor.cpp`, and
   `data/cameras.xml`, at `e45d109`.
@@ -173,6 +183,5 @@ and X-T4 (lossless and lossy) match LibRaw 0.22.3.
 [ExifTool]: https://github.com/exiftool/exiftool/blob/e326221318b6a720bc2009e9594a32975968f3da/lib/Image/ExifTool/FujiFilm.pm
 [LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6
-[rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
 [rawshift#176]: https://github.com/visualcommons/rawshift/issues/176
 [rawshift#177]: https://github.com/visualcommons/rawshift/issues/177

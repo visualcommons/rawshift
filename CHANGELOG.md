@@ -68,9 +68,9 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 - The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
   on an M3 Pro; the size limits, error kinds, and session handling changed since were not
   run on a Mac.
-- CR2, NEF, and RAF pictures: the sensor values match LibRaw, but the masked borders stay
-  in the picture and CR2 black levels are not read
-  ([#176](https://github.com/visualcommons/rawshift/issues/176)).
+- CR2 and NEF pictures of cameras that state no black level or image area, such as the
+  PowerShot G9 and the D300. They keep a black level of 0 or the full sensor
+  ([#191](https://github.com/visualcommons/rawshift/issues/191)).
 - C2PA stores written by a real signer.
 
 ### Added
@@ -278,6 +278,14 @@ rawshift decodes. It no longer writes any format, and needs no C++ toolchain.
   Super CCD RAFs, and layouts without a sample file are `RawError::Unsupported`.
 - NEF black levels come from the MakerNote. A file that states none has a level of 0,
   where it used to be 2% of the sample range.
+- CR2 black and white levels come from the MakerNote. Black was 0, and white was the
+  highest value of the bit depth, which a file that does not state them still gets. White
+  is the end of the linear range (ExifTool's `SpecularWhiteLevel`), so samples above it
+  are clipped.
+- The `active_area` of CR2, NEF, and RAF files is the image area that the file states, and
+  developed pictures have that size. They had the size of the sensor, with its masked
+  borders. The samples of `decode_raw` still cover the sensor.
+- `ImageInfo::default_crop_origin` and `default_crop_size` are set for RAF files.
 - A CRW without SensorInfo and a RAF that states no sensor size are refused, where
   both used to report a fixed size.
 - A RAF whose sensor data block has a TIFF structure that does not locate the
@@ -557,6 +565,8 @@ hung off them:
 - White balance and bad pixel correction on RAW data follow the X-Trans pattern of an
   image that has one. They took the sites of a Bayer sensor, which put the gains on
   the wrong colours and compared sites of different colours.
+- Bilinear demosaicing no longer mixes masked pixels into the edge of a picture whose
+  active area is smaller than the sensor.
 - Bilinear demosaicing keeps the colour of the outermost pixels of the sensor. It
   darkened the last row and column and tinted the first ones.
 - AMaZE, LMMSE, and RCD demosaicing keep the colour of the pixels near the edge of the

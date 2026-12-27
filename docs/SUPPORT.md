@@ -279,15 +279,25 @@ The error is `RawError::Unsupported`, except for CR3, where it reads as a malfor
 ([#165]). A CR2 of another compression whose IFD3 states no size fails to open with
 `RawError::Unsupported`.
 
-Matching sensor values do not make a finished picture. CR2 black and white levels are not
-read, and CR2, NEF, and RAF keep the masked borders in the picture ([#176]).
+The picture is the image area that the file states, and black and white are the levels it
+states. No model table fills in for a file that states none:
+
+| Format | Image area | Black | White |
+| --- | --- | --- | --- |
+| CR2 | Stated | Stated, or 0 (PowerShot G9) | Stated, or the highest value of the bit depth (EOS 40D, PowerShot G9, and older) |
+| NEF | Stated by the Z 6, or the full sensor. The D300 keeps 32 masked columns on the right | Stated by the Z 6, or 0 | Highest value of the bit depth |
+| RAF | Stated | Stated | Highest value of the bit depth |
+
+`raw_decode_fixtures` compares the areas, and the CR2 levels, with ExifTool and LibRaw
+0.22.3 on the CR2, NEF, and RAF files above. For X-Trans, LibRaw starts the area at the next
+multiple of 6, and rawshift keeps the stated start. Finding the missing values is [#191].
 
 [rawshift-test-fixtures]: https://github.com/visualcommons/rawshift-test-fixtures
 [#157]: https://github.com/visualcommons/rawshift/issues/157
 [#158]: https://github.com/visualcommons/rawshift/issues/158
 [#165]: https://github.com/visualcommons/rawshift/issues/165
-[#176]: https://github.com/visualcommons/rawshift/issues/176
 [#177]: https://github.com/visualcommons/rawshift/issues/177
+[#191]: https://github.com/visualcommons/rawshift/issues/191
 
 ## What v0.2.0 was tested on
 

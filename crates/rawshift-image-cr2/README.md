@@ -6,7 +6,11 @@ Canon CR2 decoding for [rawshift](https://github.com/visualcommons/rawshift).
 CR2. Lossless JPEG data of one, two, or four components decodes, with or without
 slices. sRaw and mRaw do not. `with_limits` holds a decode to a memory budget.
 
-The decoded samples match LibRaw on files from a Canon EOS 5D Mark II and 80D.
+The black and white levels and the image area come from the MakerNote. A file that states
+no known black level, such as one of the PowerShot G9, has a level of 0.
+
+The samples, levels, and image area match LibRaw on files from a Canon EOS 5D Mark II and
+80D.
 
 What is known about the format, with sources, is in
 [`references/canon-cr2`](../../references/canon-cr2/README.md). Most applications

@@ -10,9 +10,11 @@
 mod common;
 
 use common::{GroundTruth, load_ground_truth, open_fixture, test_fixture_path};
-use rawshift_image::core::image::Dimensions;
+use rawshift_image::core::image::{Dimensions, Rect};
 use rawshift_image::formats::RawFile;
-use rawshift_image::processing::{BayerAlgorithm, DemosaicMethod, ProcessingOptions};
+use rawshift_image::processing::{
+    BayerAlgorithm, DemosaicMethod, ProcessingOptions, XTransAlgorithm,
+};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::BufReader;
@@ -347,6 +349,173 @@ fn cr2_matches_libraw() {
         "Canon/Canon_EOS_80D/EOS_80D_RAW.CR2",
     ] {
         assert_matches_libraw(path, "CR2");
+    }
+}
+
+/// The expected values are the ones ExifTool reads from the same files, as
+/// `PerChannelBlackLevel` and `SpecularWhiteLevel`. LibRaw 0.22.3 reads the same ones.
+#[test]
+fn cr2_levels() {
+    for (path, black_levels, white_level) in [
+        (
+            // This sensor starts with green and blue, and the file lists red first.
+            "Canon/Canon_EOS_5D_Mark_II/EOS_5D_Mark_II_RAW.CR2",
+            [1023, 1023, 1024, 1024],
+            15312,
+        ),
+        (
+            "Canon/Canon_EOS_80D/EOS_80D_RAW.CR2",
+            [512, 512, 511, 511],
+            11892,
+        ),
+    ] {
+        let Some((mut raw, _)) = open_camera_file(path, "CR2") else {
+            return;
+        };
+        let image = raw.decode_raw().unwrap();
+        assert_eq!(image.black_levels(), &black_levels, "{path}");
+        assert_eq!(image.white_level(), white_level, "{path}");
+    }
+}
+
+/// The area is the one that ExifTool reads from the file, as x, y, width, and height. The
+/// last value is the area of LibRaw 0.22.3 (`raw_inset_crops`), which moves the first
+/// column and row on to the start of a block of the colour pattern.
+#[test]
+fn image_areas_match_libraw() {
+    for (path, format, stated, libraw) in [
+        (
+            "Canon/Canon_EOS_5D_Mark_II/EOS_5D_Mark_II_RAW.CR2",
+            "CR2",
+            (168, 56, 5616, 3744),
+            Some((168, 56, 5616, 3744)),
+        ),
+        (
+            "Canon/Canon_EOS_80D/EOS_80D_RAW.CR2",
+            "CR2",
+            (276, 46, 6000, 4000),
+            Some((276, 46, 6000, 4000)),
+        ),
+        (
+            "NIKON_CORPORATION/NIKON_Z_6/Z_6_14bit_lossless.NEF",
+            "NEF",
+            (8, 8, 6048, 4024),
+            Some((8, 8, 6048, 4024)),
+        ),
+        (
+            "NIKON_CORPORATION/NIKON_Z_6/Z_6_14bit_uncompressed.NEF",
+            "NEF",
+            (8, 8, 6048, 4024),
+            Some((8, 8, 6048, 4024)),
+        ),
+        // The D300 states no area, so this is the full sensor.
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_14bit_lossless.NEF",
+            "NEF",
+            (0, 0, 4352, 2868),
+            None,
+        ),
+        (
+            "FUJIFILM/X-A1/X-A1_12bit_uncompressed.RAF",
+            "RAF",
+            (28, 12, 4896, 3264),
+            Some((28, 12, 4896, 3264)),
+        ),
+        (
+            "FUJIFILM/X-T2/X-T2_uncompressed.RAF",
+            "RAF",
+            (16, 16, 6000, 4000),
+            Some((18, 18, 5998, 3998)),
+        ),
+        (
+            "FUJIFILM/X-T2/X-T2_lossless.RAF",
+            "RAF",
+            (16, 21, 6000, 4000),
+            Some((18, 24, 5998, 3997)),
+        ),
+        (
+            "FUJIFILM/X-T4/X-T4_lossless.RAF",
+            "RAF",
+            (6, 13, 6240, 4160),
+            Some((6, 18, 6240, 4155)),
+        ),
+        (
+            "FUJIFILM/X-T4/X-T4_lossy.RAF",
+            "RAF",
+            (6, 13, 6240, 4160),
+            Some((6, 18, 6240, 4155)),
+        ),
+    ] {
+        let Some((mut raw, _)) = open_camera_file(path, format) else {
+            return;
+        };
+        let image = raw.decode_raw().unwrap();
+        let area = image.active_area();
+        let (x, y, width, height) = stated;
+        assert_eq!(Some(area), Rect::from_coords(x, y, width, height), "{path}");
+        let metadata = raw.metadata().image;
+        assert_eq!(metadata.default_crop_origin, Some((x, y)), "{path}");
+        assert_eq!(metadata.default_crop_size, Some((width, height)), "{path}");
+
+        let block = if image.xtrans_pattern().is_some() {
+            6
+        } else {
+            2
+        };
+        let (left, top) = (x.next_multiple_of(block), y.next_multiple_of(block));
+        let trimmed = (left, top, x + width - left, y + height - top);
+        if let Some(libraw) = libraw {
+            assert_eq!(trimmed, libraw, "{path}");
+        }
+    }
+}
+
+/// Masked columns are at the black level, so an edge that held one would be far darker than
+/// the picture 300 pixels further in.
+#[test]
+fn developed_pictures_have_no_masked_border() {
+    let bayer = DemosaicMethod::Bayer(BayerAlgorithm::Bilinear);
+    let xtrans = DemosaicMethod::XTrans(XTransAlgorithm::Fast);
+    for (path, format, method) in [
+        (
+            "Canon/Canon_EOS_5D_Mark_II/EOS_5D_Mark_II_RAW.CR2",
+            "CR2",
+            bayer,
+        ),
+        ("Canon/Canon_EOS_80D/EOS_80D_RAW.CR2", "CR2", bayer),
+        (
+            "NIKON_CORPORATION/NIKON_Z_6/Z_6_14bit_lossless.NEF",
+            "NEF",
+            bayer,
+        ),
+        ("FUJIFILM/X-A1/X-A1_12bit_uncompressed.RAF", "RAF", bayer),
+        ("FUJIFILM/X-T2/X-T2_lossless.RAF", "RAF", xtrans),
+        ("FUJIFILM/X-T4/X-T4_lossless.RAF", "RAF", xtrans),
+    ] {
+        let Some((mut raw, _)) = open_camera_file(path, format) else {
+            return;
+        };
+        let (width, height) = raw.metadata().image.default_crop_size.unwrap();
+        let options = ProcessingOptions::new().demosaic(method);
+        let picture = raw.process(&options).unwrap();
+        assert_eq!(
+            (picture.width(), picture.height()),
+            (width, height),
+            "{path}"
+        );
+
+        let (width, height) = (width as usize, height as usize);
+        let green = |x: usize, y: usize| f64::from(picture.data()[(y * width + x) * 3 + 1]);
+        let column = |x| (0..height).map(|y| green(x, y)).sum::<f64>() / height as f64;
+        let row = |y| (0..width).map(|x| green(x, y)).sum::<f64>() / width as f64;
+        for (edge, outer, inner) in [
+            ("left", column(0), column(300)),
+            ("right", column(width - 1), column(width - 301)),
+            ("top", row(0), row(300)),
+            ("bottom", row(height - 1), row(height - 301)),
+        ] {
+            assert!(outer > 0.5 * inner, "{path}: {edge} {outer} and {inner}");
+        }
     }
 }
 

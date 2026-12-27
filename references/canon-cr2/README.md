@@ -52,9 +52,38 @@ MakerNote `0x00e0` (SensorInfo), a u16 array holding the sensor width (index 1) 
 height (2), the borders of the image area (5 to 8), and the borders of the masked area
 used for black (9 to 12).
 
+The borders are left, top, right, and bottom. The last two are inside the area, so its
+width is right - left + 1. The area may start on an odd row: row 19 on the EOS 20D and
+350D, 23 on the 400D, 450D, 1000D, and 1100D, and 39 on the 5D. The colour pattern of
+`0xc5e0` counts from the corner of the sensor, not of the area. [LibRaw] starts the area
+one row later there, so that the area starts with a whole 2x2 block.
+
 White balance, black, and white are in MakerNote `0x4001` (ColorData). Its layout
 has many versions, told apart by element count and a version field. [ExifTool]
-documents each one, and `Cr2Decoder.cpp` in [rawspeed] maps versions to offsets.
+documents each one, and `Cr2Decoder.cpp` in [rawspeed] maps versions to offsets. It is
+u16 values, but the PowerShot and EOS M files with versions -3 and -4 declare it as
+undefined bytes.
+
+### Levels
+
+- **Black** is four values. [LibRaw] takes them as red, the green of the red rows, the
+  green of the blue rows, and blue. Only LibRaw's [`canon.cpp`][LibRaw-canon] reads them in
+  the two oldest layouts, and the masked pixels agree. In the layout of 582 values (EOS 20D
+  and 350D) they start at index `0xa6`: 128, 128, 128, and 127 in a 20D file, and 256, 256,
+  257, and 257 in a 350D file. The other layout has 653 values (EOS-1D Mark II and 1Ds
+  Mark II).
+- **The PowerShot G9 has no ColorData.** ExifTool and LibRaw find only white balance in its
+  MakerNote, and LibRaw measures its black from the masked pixels. See `CR2-7`.
+- **White** is one or two values after black, `NormalWhiteLevel` and
+  `SpecularWhiteLevel` in ExifTool. [rawspeed] scales the picture to the second, and
+  LibRaw reports it as the end of the linear range. Sensors go on above it: the EOS 80D
+  sample states 11892 and has clipped pixels at 16383. The versions 1 to 3 and the
+  layouts before them state no white. In version -3, only `SpecularWhiteLevel` is known.
+- **Scale:** the levels are on the scale of 14 bits, also in a 12-bit file. The
+  exceptions are black in version -3, in version 1, and in the layouts of 582 and 653
+  values, which is on the scale of the samples. The 12-bit files
+  [listed below](#rawshift-today) show this: scaled so, black is within 2 of the mean of their masked columns. The
+  PowerShot S120 is left out, because its left border holds some light.
 
 ## Sensor data
 
@@ -95,7 +124,7 @@ the normal picture.
 
 ## rawshift today
 
-As of [rawshift#88], in `crates/rawshift-image-cr2/src/decoder.rs`:
+As of [rawshift#176], in `crates/rawshift-image-cr2/src/decoder.rs`:
 
 - Decodes files with one, two, or four components, taking them as neighbouring
   pixels of a row, and applies `0xc640`. `[0, 0, w]` counts as one slice.
@@ -104,14 +133,42 @@ As of [rawshift#88], in `crates/rawshift-image-cr2/src/decoder.rs`:
   otherwise from the slices or the frame header. The bit depth is the frame's.
 - Returns `Unsupported` for sRaw, mRaw, and a compression other than 6, after
   reading their metadata. With another compression, IFD3 must state the size.
-- Does not read SensorInfo or ColorData. The picture includes the masked borders,
-  and black is 0 without a DNG tag.
+- Takes the image area from SensorInfo, exactly as stated. Without it, or if it does not
+  fit the sensor, the area is the full sensor.
+- Takes black and white from ColorData, with `SpecularWhiteLevel` as white. A file that
+  states no known black, such as one of the PowerShot G9, has black 0
+  ([rawshift#191]). One that states no white has the highest value of its bit depth.
+- Does not apply the aspect ratio set in the camera (MakerNote `0x009a`).
 - Takes the colour pattern from `0xc5e0`, or RGGB without it.
 - Ignores IFD4 of Dual Pixel files.
 
 The sensor values of an EOS 5D Mark II (four components) and an EOS 80D (two components)
 file match [LibRaw] 0.22.3. An sRaw1 file of the EOS 5D Mark II opens and is refused.
-The levels and the image area are [rawshift#176].
+
+The levels and image areas of the EOS 5D Mark II and 80D files are tested against ExifTool
+and LibRaw 0.22.3. For 25 more files the values were compared once, and are not tested,
+because the files are not published as fixtures. The areas are the borders that ExifTool
+reads, and black and white equal its values, scaled as above. It reads no levels for
+versions 2 and 3 and the layouts of 582 and 653 values, whose black equals LibRaw's
+instead. The files are entries of [raw.pixls.us][pixls], CC0 unless noted:
+
+| Version | Bodies (entry) |
+| --- | --- |
+| None, 582 values | EOS 20D (1018), 350D (1230) |
+| None, 653 values | EOS-1Ds Mark II (135, CC BY-NC-SA) |
+| 1 | EOS 5D (1346), 400D (1764), EOS-1D Mark II N (1781) |
+| 2, 3 | EOS-1D Mark III (2037), 40D (2101) |
+| 5 | EOS 450D (1353), 1000D (1616) |
+| 6, 7 | EOS 50D (1792), 500D (911), 7D (131) |
+| 9 | EOS 1100D (1744) |
+| 10 | EOS M (1224), 600D (1280) |
+| 11 | EOS 750D (1982) |
+| 14, 15 | EOS 1300D (1555), 200D (2428) |
+| -3 | PowerShot G1 X (1588), S120 (1694), S95 (1742), G12 (1767) |
+| -4 | EOS M100 (3531) |
+| No ColorData | PowerShot G9 (760): area only |
+
+Versions 4 and 12 follow the sources alone. The EOS 80D has version 13.
 
 ## Open questions
 
@@ -120,7 +177,9 @@ The levels and the image area are [rawshift#176].
 | CR2-1 | What do `0xc5d8`, `0xc5d9`, and `0xc6dc` mean? | Open | Values are nearly constant and no decoder needs them. `0xc5e0` was in this question and is the colour pattern. `0xc6dc` looks like IFD2 dimensions and borders. |
 | CR2-2 | What is `0xc6dd` in Dual Pixel files? | Open | 256 u16 values in IFD4. Not needed for the normal picture. |
 | CR2-3 | Is there a rule for the per-body sRaw conversion? | Open | rawspeed selects a variant by model. A metadata field that predicts it is not known. |
-| CR2-4 | Do all bodies store the ColorData levels at 14-bit scale? | Open | rawspeed rescales some versions for 12-bit bodies. Compare with masked pixels in 12-bit samples. |
+| CR2-4 | Do all bodies store the ColorData levels at 14-bit scale? | Resolved | No, see [Levels](#levels). Settled with the masked pixels of 12-bit files. |
+| CR2-6 | Do the four black levels follow the colours or the positions of the first 2x2 block? | Open | [LibRaw] assigns them by colour and [rawspeed] by position. It matters only where the sensor does not start with red. The values differ by at most 3 in the files seen of such bodies, and the masked pixels of the EOS 5D Mark II and 7D do not decide it. rawshift follows LibRaw. |
+| CR2-7 | Does the MakerNote of the PowerShot G9 state black? | Open | Tag `0x002a`, which neither ExifTool nor LibRaw reads, holds 128 six times from byte `0x1a0` of its value, as 32-bit numbers, in the file [listed above](#rawshift-today), and the mean of its masked columns is 128 to 129. One file does not show that it is the black level. |
 | CR2-5 | How is Original Decision Data (`0x0083`) computed? | Out of scope | It authenticates files and does not affect the image. |
 
 ## Sources
@@ -129,6 +188,8 @@ The levels and the image area are [rawshift#176].
   9 January 2019, CC BY-NC-SA 4.0. His decoder is [libcraw2], at `54caceb`.
 - [ExifTool], Phil Harvey and contributors: `Canon.pm` and `Exif.pm`, at
   `e326221`.
+- [LibRaw], LibRaw LLC: `src/metadata/canon.cpp`, `src/metadata/identify.cpp`, and
+  `src/utils/open.cpp`, at `a8f6488`.
 - [rawspeed], the darktable project: `Cr2Decoder.cpp`, `Cr2Decompressor.h`, and
   `Cr2sRawInterpolator.cpp`, at `e45d109`.
 
@@ -136,6 +197,8 @@ The levels and the image area are [rawshift#176].
 [ExifTool]: https://github.com/exiftool/exiftool/blob/e326221318b6a720bc2009e9594a32975968f3da/lib/Image/ExifTool/Canon.pm
 [libcraw2]: https://github.com/lclevy/libcraw2/tree/54caceb6aa3ec8aff1ae3102a498cb5438a75d74
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
-[rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
 [rawshift#176]: https://github.com/visualcommons/rawshift/issues/176
-[LibRaw]: https://github.com/LibRaw/LibRaw/tree/0.22.3
+[rawshift#191]: https://github.com/visualcommons/rawshift/issues/191
+[LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
+[LibRaw-canon]: https://github.com/LibRaw/LibRaw/blob/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src/metadata/canon.cpp#L1148-L1165
+[pixls]: https://raw.pixls.us/

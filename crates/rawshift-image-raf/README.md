@@ -8,7 +8,9 @@ compressed data and Super CCD do not.
 [`docs/SUPPORT.md`](../../docs/SUPPORT.md#camera-raw) lists the exact variants.
 `with_limits` holds a decode to a memory budget.
 
-The decoded samples match LibRaw on files from a Fujifilm X-A1, X-T2, and X-T4.
+The decoded samples match LibRaw on files from a Fujifilm X-A1, X-T2, and X-T4. The image
+area is the one the file states. LibRaw trims it on X-Trans sensors, to start with a whole
+block of the colour pattern.
 
 What is known about the format, with sources, is in
 [`references/fujifilm-raf`](../../references/fujifilm-raf/README.md). Most
