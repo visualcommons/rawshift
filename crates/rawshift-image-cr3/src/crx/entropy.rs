@@ -131,6 +131,7 @@ impl<'a> Codes<'a> {
         }
         Ok(run)
     }
+
     /// Fails once codes were read from past the end of the data.
     fn check(&self) -> RawResult<()> {
         if self.pump.overrun() {

@@ -277,8 +277,9 @@ rawshift decodes. It no longer writes any format, and needs no C++ toolchain.
 - CR3 sensor data decodes: lossless RAW and lossy C-RAW, in full-frame and cropped modes, and
   the normal picture of a Dual Pixel RAW. RAW burst is `RawError::Unsupported`. Every
   CR3 used to fail as a malformed file.
-- `Cr3Metadata` has the new fields `active_area`, `black_levels`, and `white_level`, all
-  read from the file. `sensor_size` is now the whole sensor with its masked borders, where it
+- `Cr3Metadata` states the image area, the black and white levels, the bit depth, and the
+  colour pattern of the file. They were the full size, 0, the highest value, 14, and mostly
+  RGGB. `sensor_size` is now the whole sensor with its masked borders, where it
   was the size of the picture on some bodies, and `raw_data_size` is that of the first frame.
 - `Cr3File::with_limits` holds a decode to `DecodeLimits`, which are now the
   `ImageDecoder` options of `Cr3` instead of `()`.
