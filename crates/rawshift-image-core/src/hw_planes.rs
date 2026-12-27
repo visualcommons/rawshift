@@ -1,8 +1,7 @@
 //! Shared plane-lifting helpers for the hardware still-decode adapters.
 //!
 //! [`rawshift_hwdec`] surfaces every decoded picture as byte planes with
-//! strides in one of four 4:2:0-container formats (NV12 / P010 / I420 /
-//! I010). Both container adapters — HEIC's `HwHevcAdapter` and AVIF's
+//! strides in one of its [`PixelFormat`](rawshift_hwdec::PixelFormat)s. Both container adapters — HEIC's `HwHevcAdapter` and AVIF's
 //! `HwAv1Adapter` — lift those planes into their gamut pipeline's uniform
 //! `u16` planar frame; the raw plane readers are identical, so they live
 //! here once. The frame *assembly* (which chroma format to present, how a
