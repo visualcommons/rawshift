@@ -72,6 +72,9 @@ pub struct RgbImage { buf: ImageBuf<Rgb16>, color: ColorDescription,
   structured colour encoding. GIF, SVG, and PPM are tagged sRGB.
   `decode_jxl_partial` is gone: gamut-jxl 1.0 decodes truncated streams
   (`JxlDecoder::decode_partial`), but rawshift has no API for it yet.
+- Colour conversion: `convert_to_srgb` takes SDR spaces and refuses PQ and HLG.
+  `convert_hdr_to_srgb(image, &HdrToSrgbOptions { peak_nits, target_nits })` tone maps
+  those two through gamut-tonemap. Decoding never tone maps.
 - Encode: `encode_rgb_image{,_to_vec,_to_writer}(image, metadata, …, options)`.
 - RAW: `RawFile<R>::{open, open_as, format, metadata, thumbnail, decode_raw,
   process, export, is_linear_raw_dng}`; `ProcessingOptions` unchanged.

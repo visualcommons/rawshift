@@ -52,6 +52,7 @@ homepage = "https://github.com/visualcommons/rawshift"
 # added here lazily, as each migration issue starts consuming one.
 gamut-core = "4.0.0"
 gamut-color = "4.0.0"
+gamut-tonemap = "1.1.0"
 gamut-exif = "3.0.0"
 gamut-ifd = "4.0.0"
 gamut-dng = "2.0.0"
@@ -160,6 +161,7 @@ gamut-metadata  = { git = "https://github.com/visualcommons/gamut", rev = "e4702
 gamut-png       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-riff      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-tiff      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
+gamut-tonemap   = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-webp      = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 gamut-xmp       = { git = "https://github.com/visualcommons/gamut", rev = "e470288ed69d5339e906b03316ebf8cf70a1c70a" }
 

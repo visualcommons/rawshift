@@ -23,7 +23,7 @@ a goal.
   an ARW are readable.
 - A JPEG can be repacked as JPEG XL without loss, and TIFF can be written.
 - Images keep the colour space of their file through decode and encode. Display P3
-  and BT.2020 convert to sRGB.
+  and BT.2020 convert to sRGB, and PQ and HLG do through an explicit tone mapping call.
 - Untrusted RAW, TIFF, AVIF, and HEIC files can be held to a memory budget.
 - C2PA manifest stores can be read, and space can be reserved for a signer.
 - Every image format is its own crate, `rawshift-image-*`.
@@ -461,6 +461,10 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
 
 ### Added
 
+- `transforms::convert_hdr_to_srgb` tone maps a PQ or HLG `RgbImage` into sRGB, with
+  the BT.2390 EETF from gamut-tonemap. `HdrToSrgbOptions` sets the peak luminance of
+  the content (default 1000 cd/m²) and the luminance of sRGB white (default
+  203 cd/m²). `convert_to_srgb` still refuses such an image.
 - *(hwdec)* New `rawshift-hwdec` crate: the workspace's hardware still-frame
   decode boundary (HEVC + AV1) with a safe public API (`HwCodec`,
   `HwBackend`, `CodecConfig`/`StillDecodeRequest`, validated `DecodedFrame`,
