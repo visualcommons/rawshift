@@ -155,8 +155,8 @@ default = ["jpeg", "png", "webp", "jxl-decode", "gif-decode", "tiff", "ppm-decod
 full = ["jpeg", "png", "webp", "jxl", "gif", "tiff", "avif", "heic", "svg", "ppm",
         "serde", "experimental", "hw"]
 experimental    = ["raw-stabilizing", "raw-incomplete"]
-raw-stabilizing = ["arw", "dng"]      # RAW formats with fixtures + working decode
-raw-incomplete  = ["cr2", "cr3", "crw", "nef", "raf"]  # missing fixtures/decode
+raw-stabilizing = ["arw", "cr2", "dng", "nef", "raf"]  # sensor data proven on camera files
+raw-incomplete  = ["cr3", "crw"]                       # metadata only
 
 # ── Tier 2: format features (decode + encode for one format) ──────────────────
 jpeg = ["jpeg-decode", "jpeg-encode"]

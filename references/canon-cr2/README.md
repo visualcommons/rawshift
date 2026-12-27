@@ -36,13 +36,21 @@ Tags of IFD3:
 | `0x0111` / `0x0117` | Offset / size of the sensor data |
 | `0xc640` | Slices, u16[3], [described below](#slices) |
 | `0xc6c5` | Image kind: 1 for RAW, 4 for sRaw on the 40D |
-| `0xc5d8`, `0xc5e0` | Unknown, see `CR2-1` |
+| `0xc5e0` | Colours of the first 2x2 block of the sensor, masked borders included: 1 RGGB, 2 BGGR, 3 GBRG, 4 GRBG ([ExifTool], `Exif.pm`) |
+| `0xc5d8` | Unknown, see `CR2-1` |
 
 **IFD3 may have no `ImageWidth` or `ImageLength`.** Clévy's tag list for older
-bodies has neither, while his EOS 5D Mark IV dump has both. The reliable sources
-are the lossless JPEG frame header and MakerNote `0x00e0` (SensorInfo), a u16
-array holding the sensor width (index 1) and height (2), the borders of the image
-area (5 to 8), and the borders of the masked area used for black (9 to 12).
+bodies has neither, while his EOS 5D Mark IV dump has both. The published EOS 5D Mark II
+file has neither, and the EOS 80D file has both.
+
+**The sensor need not start with red.** The EOS 5D Mark II has 3 in `0xc5e0`, and the
+samples agree: its greens are the first and the last pixel of the block. The EOS 80D
+has 1.
+
+Where the size is missing, the sources are the lossless JPEG frame header and
+MakerNote `0x00e0` (SensorInfo), a u16 array holding the sensor width (index 1) and
+height (2), the borders of the image area (5 to 8), and the borders of the masked area
+used for black (9 to 12).
 
 White balance, black, and white are in MakerNote `0x4001` (ColorData). Its layout
 has many versions, told apart by element count and a version field. [ExifTool]
@@ -87,7 +95,7 @@ the normal picture.
 
 ## rawshift today
 
-As of [rawshift#95], in `crates/rawshift-image-cr2/src/decoder.rs`:
+As of [rawshift#88], in `crates/rawshift-image-cr2/src/decoder.rs`:
 
 - Decodes files with one, two, or four components, taking them as neighbouring
   pixels of a row, and applies `0xc640`. `[0, 0, w]` counts as one slice.
@@ -98,16 +106,18 @@ As of [rawshift#95], in `crates/rawshift-image-cr2/src/decoder.rs`:
   reading their metadata. With another compression, IFD3 must state the size.
 - Does not read SensorInfo or ColorData. The picture includes the masked borders,
   and black is 0 without a DNG tag.
+- Takes the colour pattern from `0xc5e0`, or RGGB without it.
 - Ignores IFD4 of Dual Pixel files.
 
-Only synthetic files test this. There is no CR2 sample in the fixtures
-([rawshift#88]).
+The sensor values of an EOS 5D Mark II (four components) and an EOS 80D (two components)
+file match [LibRaw] 0.22.3. An sRaw1 file of the EOS 5D Mark II opens and is refused.
+The levels and the image area are [rawshift#176].
 
 ## Open questions
 
 | ID | Question | Status | Notes |
 | --- | --- | --- | --- |
-| CR2-1 | What do `0xc5d8`, `0xc5e0`, `0xc5d9`, and `0xc6dc` mean? | Open | Values are nearly constant and no decoder needs them. `0xc6dc` looks like IFD2 dimensions and borders. |
+| CR2-1 | What do `0xc5d8`, `0xc5d9`, and `0xc6dc` mean? | Open | Values are nearly constant and no decoder needs them. `0xc5e0` was in this question and is the colour pattern. `0xc6dc` looks like IFD2 dimensions and borders. |
 | CR2-2 | What is `0xc6dd` in Dual Pixel files? | Open | 256 u16 values in IFD4. Not needed for the normal picture. |
 | CR2-3 | Is there a rule for the per-body sRaw conversion? | Open | rawspeed selects a variant by model. A metadata field that predicts it is not known. |
 | CR2-4 | Do all bodies store the ColorData levels at 14-bit scale? | Open | rawspeed rescales some versions for 12-bit bodies. Compare with masked pixels in 12-bit samples. |
@@ -117,7 +127,8 @@ Only synthetic files test this. There is no CR2 sample in the fixtures
 
 - [cr2-page]: Laurent Clévy, "Inside the Canon RAW format version 2", version 0.8,
   9 January 2019, CC BY-NC-SA 4.0. His decoder is [libcraw2], at `54caceb`.
-- [ExifTool], Phil Harvey and contributors: `Canon.pm`, at `e326221`.
+- [ExifTool], Phil Harvey and contributors: `Canon.pm` and `Exif.pm`, at
+  `e326221`.
 - [rawspeed], the darktable project: `Cr2Decoder.cpp`, `Cr2Decompressor.h`, and
   `Cr2sRawInterpolator.cpp`, at `e45d109`.
 
@@ -126,4 +137,5 @@ Only synthetic files test this. There is no CR2 sample in the fixtures
 [libcraw2]: https://github.com/lclevy/libcraw2/tree/54caceb6aa3ec8aff1ae3102a498cb5438a75d74
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
 [rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
-[rawshift#95]: https://github.com/visualcommons/rawshift/issues/95
+[rawshift#176]: https://github.com/visualcommons/rawshift/issues/176
+[LibRaw]: https://github.com/LibRaw/LibRaw/tree/0.22.3

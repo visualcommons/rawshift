@@ -69,8 +69,9 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 - The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
   on an M3 Pro; the size limits, error kinds, and session handling changed since were not
   run on a Mac.
-- CR2, CR3, CRW, NEF, and RAF: tested on synthetic files only
-  ([#88](https://github.com/visualcommons/rawshift/issues/88)).
+- CR2, NEF, and RAF pictures: the sensor values match LibRaw, but the masked borders stay
+  in the picture and CR2 black levels are not read
+  ([#176](https://github.com/visualcommons/rawshift/issues/176)).
 - C2PA stores written by a real signer.
 
 ### Added
@@ -270,9 +271,13 @@ All entries below are **breaking**, grouped by area.
 
 #### RAW storage variants
 
+- The `raw-stabilizing` feature now includes `cr2`, `nef`, and `raf`, whose sensor values
+  match LibRaw on camera files. `raw-incomplete` is `cr3` and `crw`.
 - NEF `Compression` 34713 and 6 are no longer handed to the lossless JPEG decoder.
-  Compressed, packed, and small NEFs, CR2 sRaw and mRaw, and compressed, packed,
-  two-frame, and Super CCD RAFs are `RawError::Unsupported`.
+  Small and High Efficiency NEFs, CR2 sRaw and mRaw, compressed Bayer, two-frame, and
+  Super CCD RAFs, and layouts without a sample file are `RawError::Unsupported`.
+- NEF black levels come from the MakerNote. A file that states none has a level of 0,
+  where it used to be 2% of the sample range.
 - A CRW without SensorInfo and a RAF that states no sensor size are refused, where
   both used to report a fixed size.
 - A RAF whose sensor data block has a TIFF structure that does not locate the
@@ -493,6 +498,12 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   `rawshift-image` work end-to-end on hardware through this backend.
 - *(image)* Uncompressed (`Compression` 1) and lossy (`Compression` 32767, ARW 2)
   Sony ARW files decode, to the same sensor values as LibRaw.
+- *(image)* Nikon NEF files with lossless and lossy compression, and with packed 12- and
+  14-bit samples, decode to the same sensor values as LibRaw.
+- *(image)* Fujifilm RAF files with lossless and lossy compression from X-Trans sensors
+  decode to the same sensor values as LibRaw, and so do packed 12-bit files of the X-A1.
+- *(image)* `BitPump::plain` reads data without JPEG byte stuffing. `HuffmanTable::new`
+  and `HuffmanTable::symbol` build and read a table outside a JPEG stream.
 - *(image)* `ImageMetadata::sony_lens_correction` holds the vignetting, chromatic
   aberration, and distortion arrays of an ARW, with their counts and the mode tags.
   The coefficients are the file's own integers; rawshift does not scale them.
@@ -556,7 +567,8 @@ hung off them:
   read as limited range.
 - **CR2** lays components out along the row and puts slices side by side. Files
   with two components decode, a missing `ImageWidth` no longer makes the preview
-  the raw image, and the size and bit depth come from the JPEG frame.
+  the raw image, and the size and bit depth come from the JPEG frame. The colour
+  pattern comes from the file, so an EOS 5D Mark II no longer has wrong colours.
 - **CRW** files open: the header length was taken for a type field that
   had to be 1. The camera, sensor size, and image area come from the file.
 - **RAF** reads the sensor data block instead of the RAF directory, as

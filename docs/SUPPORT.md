@@ -162,32 +162,75 @@ and `RawError::Unsupported` for a codec, compression, or coding tool nothing
 here decodes, such as LZW in a DNG. It is false for a malformed file and
 for a refused budget.
 
-Of the camera RAW formats with no sample files yet, `decode_raw` reads these
-storage variants. Any other fails with `RawError::Unsupported`, and the metadata
-stays readable. The exception is a CR2 of another compression whose IFD3 states no
-size, which fails to open with the same error:
-
-| Format | Decoded |
-| --- | --- |
-| CR2 | Lossless JPEG of one, two, or four components, with or without slices; not sRaw or mRaw |
-| CRW, CR3 | None |
-| NEF | Unpacked, one sample per 16 bits |
-| RAF | Unpacked, one sample per 16 bits, Bayer and X-Trans; not Super CCD |
-
-These follow the layouts under `references/` and are tested on synthetic files
-only.
-
 `ArwFile`, `Cr2File`, `NefFile`, and `RafFile` hold `decode_raw` to a
 `DecodeLimits` budget, set through `with_limits`.
+
+## Camera RAW
+
+A storage variant is supported when `decode_raw`, or `decode_linear_raw` for a
+demosaiced DNG, gives the same values as an independent decoder, masked borders
+included, on a CC0 camera file that CI decodes. The files are in
+[rawshift-test-fixtures], and `fixtures.json` pins them. The independent decoder is
+LibRaw 0.22.3 unless the table names another one.
+
+| Format | Supported variant | Proven by |
+| --- | --- | --- |
+| ARW | Lossless compressed | Sony ILCE-6700 `_JIC7790.ARW`, `_JIC7792.ARW` |
+| ARW | Uncompressed | Sony ILCE-7M4 `ILCE-7M4_DSC06678.ARW` |
+| ARW | ARW 2 lossy | Sony ILCE-7M4 `ILCE-7M4_DSC06681.ARW` |
+| CR2 | Lossless JPEG of two components, in slices | Canon EOS 80D `EOS_80D_RAW.CR2` |
+| CR2 | Lossless JPEG of four components, in slices | Canon EOS 5D Mark II `EOS_5D_Mark_II_RAW.CR2` |
+| DNG | Demosaiced (LinearRaw), lossless JPEG | Apple iPhone 12 Pro `iPhone_12_Pro.DNG` (ProRAW) |
+| DNG | Demosaiced (LinearRaw), JPEG XL | Samsung SM-S901E `SM-S901E_JXL.DNG`, compared with libjxl's `djxl` 0.11.2 |
+| NEF | Unpacked, one sample per 16 bits | Nikon D300 `D300_14bit_uncompressed.NEF` |
+| NEF | Packed 12 bits, big-endian file | Nikon D300 `D300_12bit_uncompressed.NEF` |
+| NEF | Packed 14 bits, little-endian file | Nikon Z 6 `Z_6_14bit_uncompressed.NEF` |
+| NEF | Lossless compressed, 12 and 14 bits | Nikon D300 `D300_12bit_lossless.NEF`, `D300_14bit_lossless.NEF`; Nikon Z 6 `Z_6_14bit_lossless.NEF` |
+| NEF | Lossy compressed, 12 and 14 bits, with one Huffman table | Nikon D300 `D300_12bit_lossy.NEF`, `D300_14bit_lossy.NEF` |
+| RAF | Unpacked, one sample per 16 bits | Fujifilm X-T2 `X-T2_uncompressed.RAF` (X-Trans) |
+| RAF | Packed 12 bits, on the X-A1 | Fujifilm X-A1 `X-A1_12bit_uncompressed.RAF` (Bayer) |
+| RAF | Lossless compressed, X-Trans | Fujifilm X-T2 `X-T2_lossless.RAF`; Fujifilm X-T4 `X-T4_lossless.RAF` |
+| RAF | Lossy compressed, X-Trans | Fujifilm X-T4 `X-T4_lossy.RAF` |
+
+These variants decode, but no camera file compares them with another decoder, so they
+are not claimed as supported:
+
+- CR2 of one component, or without slices. NEF unpacked in a little-endian file. RAF
+  unpacked from a Bayer sensor or in a big-endian file. Synthetic files test them.
+- DNG with a CFA mosaic, and DNG with uncompressed, Deflate, or lossy JPEG data. gamut
+  decodes them.
+
+Everything else is refused, and the metadata stays readable:
+
+- **CR3** ([#157]) and **CRW** ([#158]) have no pixel decode. Detection and metadata are
+  tested on files from the Canon EOS M50, R6, D30, and 10D and the PowerShot G5 and G6.
+- **CR2:** sRaw and mRaw, which hold YCbCr. `EOS_5D_Mark_II_sRAW1.CR2` proves that such a
+  file opens and is refused.
+- **NEF:** sNEF, High Efficiency, lossy files that switch to a second Huffman table,
+  other versions of the compression, and other packed layouts ([#177]).
+- **RAF:** compressed data of Bayer sensors, packed samples on models other than the X-A1
+  ([#177]), sensor data of two frames, and Super CCD sensors.
+
+The error is `RawError::Unsupported`, except for CR3, where it reads as a malformed file
+([#165]). A CR2 of another compression whose IFD3 states no size fails to open with
+`RawError::Unsupported`.
+
+Matching sensor values do not make a finished picture. CR2 black and white levels are not
+read, and CR2, NEF, and RAF keep the masked borders in the picture ([#176]).
+
+[rawshift-test-fixtures]: https://github.com/visualcommons/rawshift-test-fixtures
+[#157]: https://github.com/visualcommons/rawshift/issues/157
+[#158]: https://github.com/visualcommons/rawshift/issues/158
+[#165]: https://github.com/visualcommons/rawshift/issues/165
+[#176]: https://github.com/visualcommons/rawshift/issues/176
+[#177]: https://github.com/visualcommons/rawshift/issues/177
 
 ## What v0.2.0 was tested on
 
 | Area | Evidence |
 | --- | --- |
-| ARW | Files from a Sony ILCE-6700 and ILCE-7M4. Lossless, uncompressed, and lossy sensor values match LibRaw |
-| DNG | One iPhone 12 Pro ProRAW, whose raw data is lossless JPEG. No camera file with JPEG XL raw data |
-| CR2, NEF, RAF | Synthetic files only |
-| CR3, CRW | Metadata, on synthetic files only |
+| ARW, CR2, DNG, NEF, RAF | Camera files, compared with an independent decoder. [Camera RAW](#camera-raw) lists each one |
+| CR3, CRW | Detection and metadata, on camera files |
 | JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with rawshift's own encoders. No corpus from other encoders |
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. **Pixel decode was not run**, because it needs a GPU |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
@@ -196,9 +239,6 @@ only.
 | VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits, error kinds, and session handling changed since were **not run on a device** |
 | MediaCodec | Not implemented yet ([#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |
 | C2PA | Placeholder stores. No store from a real signer |
-
-[#88](https://github.com/visualcommons/rawshift/issues/88) tracks camera files for the
-remaining RAW formats.
 
 ## C2PA manifest stores
 

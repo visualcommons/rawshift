@@ -42,8 +42,9 @@ bytes of data.
 | `0xc000` | RAFData, a further block that varies by model |
 
 [LibRaw] reads the 36 layout bytes in reverse order, as colours 0 to 2 for red,
-green, and blue, row by row from the corner of the full sensor. This is known from
-one implementation. Check it against a real image.
+green, and blue, row by row from the corner of the full sensor. The compressed files of
+the X-T2 and X-T4 confirm this: the codec stores a value only where that layout has a pixel
+of the colour.
 
 ### Sensor data block
 
@@ -66,7 +67,9 @@ On older models the samples start directly.
 **Uncompressed** samples take 12, 14, or 16 bits. Packing and byte order vary by
 model, and [rawspeed] records them as hints in `data/cameras.xml`. It and [LibRaw]
 infer the packing from the size of the data, and read samples of 16 bits as
-little-endian unless the file is big-endian. Super CCD
+little-endian unless the file is big-endian. The X-A1 packs 12 bits with the lowest bits
+first. For the X-A3, X-A5, X-A7, X-A10, X-T100, X-T200, XF10, and some FinePix models,
+[rawspeed] takes the highest bits of a little-endian 32-bit word first. Super CCD
 sensors are rotated by 45 degrees, and some models store two exposures.
 
 **X-Trans or Bayer** cannot be told from the model prefix. These X-branded
@@ -107,19 +110,23 @@ quantiser byte per block and line, stored block by block. The padding differs
 
 The codec:
 
-- Each block is a vertical strip 768 pixels wide, and is independent of the others.
+- Each block is a vertical strip 768 pixels wide, and is independent of the others. The
+  last one is coded at the full width too.
 - A line covers six sensor rows, for X-Trans and for Bayer.
 - Every colour keeps its own line history. Even positions are predicted by
   interpolation and odd positions by neighbours. In some X-Trans positions an even
   pixel is only interpolated and has no coded difference.
+- The coded rows come in pairs, with their samples interleaved. In each row the odd
+  samples start once five even ones are decoded, because they use both neighbours.
 - Differences use adaptive Golomb coding with 41 contexts chosen from local
   gradients, much like JPEG-LS but not compatible with it.
-- Lossy mode quantises the differences and switches between several sets of
-  gradient tables, using the quantiser byte.
+- Lossy mode quantises the differences in steps of 2q + 1, with the quantiser byte q. In
+  flat areas it uses the smaller steps of up to three fixed quantisers, for q of 0, 1, and
+  2, as far as those are below the q of the line.
 
 ## rawshift today
 
-As of [rawshift#95], in `crates/rawshift-image-raf/src/decoder.rs`:
+As of [rawshift#88], in `decoder.rs` and `compressed.rs` of `crates/rawshift-image-raf/src`:
 
 - Reads the sensor data block at `0x64` and its size at `0x68`, and the IFD behind
   `0xf000` if the block has a TIFF structure.
@@ -127,8 +134,10 @@ As of [rawshift#95], in `crates/rawshift-image-raf/src/decoder.rs`:
   `0x0100`. A file with neither is refused.
 - Decodes one sample per 16 bits, when the data has that size. The byte order is
   that of the TIFF structure, and little-endian without one, as in [rawspeed].
-- Returns `Unsupported` for compressed and packed samples, data of two frames, and
-  Super CCD sensors.
+- Decodes packed 12-bit samples of the X-A1, and lossless and lossy compressed data of
+  X-Trans sensors.
+- Returns `Unsupported` for compressed data of Bayer sensors and packed samples of other
+  models ([rawshift#177]), data of two frames, and Super CCD sensors.
 - Is X-Trans if tag `0x0131` is present, and uses the layout from that tag.
   Other sensors are RGGB, or BGGR on the models that [rawspeed] lists as such.
 - Refuses a file whose block has a TIFF signature but does not give the offset and
@@ -138,10 +147,10 @@ As of [rawshift#95], in `crates/rawshift-image-raf/src/decoder.rs`:
 - Gives each Bayer position its own level from `0x4000`, with the second green in
   the blue rows as in [LibRaw]. X-Trans sensors get the average of the four, because
   black is kept for a 2x2 block.
-- Does not read the crop, white balance, or the second frame.
+- Does not read the crop ([rawshift#176]), white balance, or the second frame.
 
-Only synthetic files test this. There is no RAF sample in the fixtures
-([rawshift#88]).
+The sensor values of files from the X-A1 (packed 12 bits), X-T2 (unpacked and lossless),
+and X-T4 (lossless and lossy) match LibRaw 0.22.3.
 
 ## Open questions
 
@@ -164,4 +173,5 @@ Only synthetic files test this. There is no RAF sample in the fixtures
 [LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6
 [rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
-[rawshift#95]: https://github.com/visualcommons/rawshift/issues/95
+[rawshift#176]: https://github.com/visualcommons/rawshift/issues/176
+[rawshift#177]: https://github.com/visualcommons/rawshift/issues/177

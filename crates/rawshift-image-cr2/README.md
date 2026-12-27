@@ -6,7 +6,7 @@ Canon CR2 decoding for [rawshift](https://github.com/visualcommons/rawshift).
 CR2. Lossless JPEG data of one, two, or four components decodes, with or without
 slices. sRaw and mRaw do not. `with_limits` holds a decode to a memory budget.
 
-The decoder is tested on synthetic files only, not on files from a camera.
+The decoded samples match LibRaw on files from a Canon EOS 5D Mark II and 80D.
 
 What is known about the format, with sources, is in
 [`references/canon-cr2`](../../references/canon-cr2/README.md). Most applications
