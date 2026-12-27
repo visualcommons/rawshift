@@ -1723,6 +1723,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rawshift-video-avi"
+version = "0.1.1"
+dependencies = [
+ "rawshift-core",
+ "rawshift-video-core",
+]
+
+[[package]]
 name = "rawshift-video-core"
 version = "0.1.1"
 dependencies = [
