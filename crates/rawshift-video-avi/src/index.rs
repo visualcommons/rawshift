@@ -210,8 +210,8 @@ fn chunk_index(index: &[u8], out: &mut Vec<Entry>) -> Option<()> {
     Some(())
 }
 
-/// The `idx1` index, or `None` when it is missing, does not match the file, or
-/// covers only a part of it.
+/// The `idx1` index, or `None` when it is missing, does not match the file,
+/// covers only a part of it, or was cut off itself.
 fn idx1<R: Read + Seek>(
     source: &mut Source<R>,
     streams: &[Stream],
@@ -220,7 +220,9 @@ fn idx1<R: Read + Seek>(
     let (Some((body, size)), &[(movi, _)]) = (layout.idx1, layout.movies.as_slice()) else {
         return Ok(None);
     };
-    let size = u64::from(size).min(source.len() - body) as u32;
+    if u64::from(size) > source.len() - body {
+        return Ok(None);
+    }
     let index = source.read(body, size)?;
     let mut entries = index
         .as_chunks::<IDX1_ENTRY>()

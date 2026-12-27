@@ -287,6 +287,59 @@ fn a_damaged_open_dml_index_gives_way_to_a_walk() {
 }
 
 #[test]
+fn an_open_dml_index_that_stops_early_gives_way_to_a_walk() {
+    let mut file = open_dml(|_| {}, false);
+    // The index of indexes is valid, and lists only the first of its two parts.
+    let at = file.windows(4).position(|id| id == b"indx").unwrap();
+    assert_eq!(file[at + 12..at + 16], [2, 0, 0, 0]);
+    file[at + 12] = 1;
+    let mut demuxer = open(file).unwrap();
+    let order: Vec<_> = rest(&mut demuxer).iter().map(|p| (p.1, p.4)).collect();
+    assert_eq!(order, [(0, 0), (1, 1)]);
+}
+
+#[test]
+fn an_index_that_was_cut_off_gives_way_to_a_walk() {
+    let whole = plain(b"XVID");
+    // Between entries, and inside one.
+    for cut in [16, 100] {
+        let mut demuxer = open(whole[..whole.len() - cut].to_vec()).unwrap();
+        assert_eq!(rest(&mut demuxer), expected(&[0]));
+    }
+}
+
+#[test]
+fn a_configuration_record_lets_the_frames_tell_which_are_keyframes() {
+    // Records that state NAL lengths of 4 bytes, then a frame that others need
+    // and one that needs others, by the type in the first byte of the NAL.
+    let avc = [&[1, 100, 0, 30, 0xff][..], &[0; 2]].concat();
+    let mut hevc = vec![1; 23];
+    hevc[21] = 3;
+    hevc[22] = 0;
+    for (code, record, key, delta) in [(b"H264", avc, 0x65, 0x41), (b"HEVC", hevc, 19 << 1, 1 << 1)]
+    {
+        let mut format = words(&[40, 64, 48, 1 | 24 << 16]);
+        format.extend_from_slice(code);
+        format.extend(words(&[0; 5]));
+        format.extend(record);
+        let header = strh(b"vids", 1, 25, 2, 0);
+        let stream = list(b"strl", &[header, chunk(b"strf", &format)]);
+        let frame = |kind| chunk(b"00dc", &[0, 0, 0, 2, kind, 1]);
+        let movi = list(b"movi", &[frame(delta), frame(key)]);
+        // The index has the marks the wrong way round.
+        let mut index = Vec::new();
+        for (flags, offset) in [(KEYFRAME, 4), (0, 18)] {
+            index.extend_from_slice(b"00dc");
+            index.extend(words(&[flags, offset, 6]));
+        }
+        let hdrl = list(b"hdrl", &[stream]);
+        let file = riff(b"AVI ", &[hdrl, movi, chunk(b"idx1", &index)]);
+        let marks: Vec<_> = rest(&mut open(file).unwrap()).iter().map(|p| p.3).collect();
+        assert_eq!(marks, [false, true], "{}", code.escape_ascii());
+    }
+}
+
+#[test]
 fn a_seek_lands_on_a_keyframe_and_takes_the_audio_along() {
     let mut demuxer = open(plain(b"XVID")).unwrap();
     let mut seek = |track, to| {
