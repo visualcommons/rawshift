@@ -418,3 +418,51 @@ fn crw_metadata() {
         assert_sensor(path, metadata.sensor_size, metadata.bit_depth, &gt);
     }
 }
+
+#[test]
+fn nef_uncompressed_matches_libraw() {
+    for name in [
+        "NIKON_D300/D300_12bit_uncompressed",
+        "NIKON_D300/D300_14bit_uncompressed",
+        "NIKON_Z_6/Z_6_14bit_uncompressed",
+    ] {
+        assert_matches_libraw(&format!("NIKON_CORPORATION/{name}.NEF"), "NEF");
+    }
+}
+
+#[test]
+fn nef_lossless_matches_libraw() {
+    for name in [
+        "NIKON_D300/D300_12bit_lossless",
+        "NIKON_D300/D300_14bit_lossless",
+        "NIKON_Z_6/Z_6_14bit_lossless",
+    ] {
+        assert_matches_libraw(&format!("NIKON_CORPORATION/{name}.NEF"), "NEF");
+    }
+}
+
+#[test]
+fn nef_lossy_matches_libraw() {
+    for name in ["NIKON_D300/D300_12bit_lossy", "NIKON_D300/D300_14bit_lossy"] {
+        assert_matches_libraw(&format!("NIKON_CORPORATION/{name}.NEF"), "NEF");
+    }
+}
+
+/// The Z 6 states its black level, and the D300 has subtracted it.
+#[test]
+fn nef_black_levels() {
+    for (name, black_level) in [
+        ("NIKON_D300/D300_14bit_lossless", 0),
+        ("NIKON_Z_6/Z_6_14bit_lossless", 1008),
+    ] {
+        let path = format!("NIKON_CORPORATION/{name}.NEF");
+        let Some((raw, _)) = open_camera_file(&path, "NEF") else {
+            return;
+        };
+        assert_eq!(
+            raw.metadata().image.black_levels,
+            [black_level; 4],
+            "{path}"
+        );
+    }
+}

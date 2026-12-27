@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "decode")]
+mod compressed;
+#[cfg(feature = "decode")]
 mod decoder;
 #[cfg(feature = "decode")]
 pub use decoder::*;
