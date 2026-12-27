@@ -413,7 +413,9 @@ fn malformed_pictures_are_format_errors() {
     if !available() {
         return;
     }
-    let coded = encode(KINDS[0], 1, "ctu=16:slices=2");
+    // x265 starts its rows of blocks at entry points only when it has a thread pool. By
+    // default it has none in a container that blocks the NUMA system calls, as CI's do.
+    let coded = encode(KINDS[0], 1, "ctu=16:slices=2:pools=4");
     let record = || hvcc(coded.kind, &coded.parameter_sets);
     let slices = &coded.pictures[0];
     assert_eq!(slices.len(), 2);
@@ -468,4 +470,29 @@ fn malformed_pictures_are_format_errors() {
     let blank = [r, g, b].map(|sample| u16::from(sample) * 257);
     let last_row = &pixels(&image)[WIDTH * (HEIGHT - 1)..];
     assert!(last_row.iter().all(|&pixel| pixel == blank));
+}
+
+/// FFmpeg notices that a slice is cut short only at the entry point of a later row of
+/// blocks. Without those it decodes on past the end, and does not say so.
+#[test]
+fn a_slice_cut_short_without_entry_points_decodes_down_to_the_cut() {
+    if !available() {
+        return;
+    }
+    let coded = encode(KINDS[0], 1, "ctu=16:slices=1:pools=none");
+    let slice = &coded.pictures[0][0];
+    let half = [slice[..slice.len() / 2].to_vec()];
+    let record = hvcc(coded.kind, &coded.parameter_sets);
+    let item = coded_item(1, b"hvc1", record, length_prefixed(&half));
+    let image = decode_standard_image(&heic(vec![item]), StandardFormat::Heic).unwrap();
+    let expected = default_rgb16(&coded, 0);
+    assert_eq!(pixels(&image)[..WIDTH], expected[..WIDTH]);
+    let last_row = WIDTH * (HEIGHT - 1)..;
+    assert_ne!(pixels(&image)[last_row.clone()], expected[last_row]);
+
+    // A file cut short is refused whatever its stream is like, because its item then ends
+    // past the end of the file.
+    let file = single(&coded);
+    let result = decode_standard_image(&file[..file.len() - 1], StandardFormat::Heic);
+    assert!(matches!(result, Err(RawError::Format(_))));
 }

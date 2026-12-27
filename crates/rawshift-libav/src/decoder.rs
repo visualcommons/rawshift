@@ -33,6 +33,8 @@ fn find_api(codec: Codec) -> Result<&'static Api, LibavError> {
 /// Decoding is strict: a stream FFmpeg finds an error in fails, where the `ffmpeg`
 /// command line would conceal it. FFmpeg does not notice when a whole slice is missing,
 /// though, and its samples are then zero, or those of an earlier picture of the stream.
+/// Nor does it always notice when a slice is cut short: unless the slice has entry points
+/// for its rows of blocks, the samples after the cut are arbitrary.
 ///
 /// It uses the calling thread only. It keeps FFmpeg from
 /// printing, except for one message about a picture of an impossible size, which FFmpeg
