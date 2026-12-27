@@ -3,7 +3,7 @@
 //!
 //! The tests skip on a machine without a supported FFmpeg, an `ffmpeg` program, or
 //! libx265. `RAWSHIFT_REQUIRE_LIBAV` makes them fail instead, which is how CI runs them.
-//! Its value is the major version of libavcodec that has to be the one in use.
+//! Its value is the major version of libavcodec that has to be the one in use, or `any`.
 
 #![cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
 
@@ -16,11 +16,11 @@ use rawshift_libav::{Codec, DecodeLimits, Decoder, Frame, LibavError, probe};
 fn available() -> bool {
     let required = std::env::var("RAWSHIFT_REQUIRE_LIBAV").ok();
     match (probe(Codec::Hevc), &required) {
-        (Ok(version), Some(major)) => {
+        (Ok(version), Some(major)) if major != "any" => {
             assert_eq!(&version.major.to_string(), major, "wrong FFmpeg in use");
         }
         (Err(error), Some(_)) => panic!("RAWSHIFT_REQUIRE_LIBAV is set, but {error}"),
-        (Ok(_), None) => {}
+        (Ok(_), _) => {}
         (Err(error), None) => {
             eprintln!("Skipping FFmpeg decode test: {error}");
             return false;
