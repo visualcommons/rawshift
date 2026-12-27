@@ -833,7 +833,8 @@ mod tests {
             assert_eq!(meta.sensor_size, Dimensions::new(8192, 5464).ok());
             assert_eq!(meta.active_area, Rect::from_coords(0, 0, 8192, 5464));
             assert_eq!(meta.raw_data_offset, expected);
-            assert_eq!(meta.raw_data_size, 7000);
+            // The first of two frames.
+            assert_eq!(meta.raw_data_size, 3000);
         }
     }
 
@@ -853,7 +854,7 @@ mod tests {
         for moov in [make_box(b"moov", &body), large, to_end] {
             let meta = parse(&[padding.clone(), moov]).unwrap();
             assert_eq!(meta.model, "Canon EOS R5");
-            assert_eq!(meta.raw_data_size, 7000);
+            assert_eq!(meta.raw_data_size, 3000);
         }
     }
 
@@ -890,40 +891,283 @@ mod tests {
     fn truncated_box_contents_do_not_panic() {
         let body = make_moov_body(full_box(b"co64", &[1, 0, 512], &[]));
         for len in 0..body.len() {
-            parse_moov(&body[..len]);
+            Moov::parse(&body[..len]).metadata(None);
         }
         let stsd = full_box(b"stsd", &[1], &make_box(b"CRAW", &[0; 28]));
         let stsz = full_box(b"stsz", &[0, u32::MAX, 1, 2], &[]);
         for len in 0..stsd.len() - 8 {
-            assert_eq!(sample_dimensions(&stsd[8..8 + len]), None);
+            let entry = sample_entry(&stsd[8..8 + len]);
+            assert_eq!(entry.as_ref().and_then(picture_size), None);
         }
-        for len in 0..stsz.len() - 8 {
-            total_sample_size(&stsz[8..8 + len]);
+        for len in 0..16 {
+            assert_eq!(first_sample_size(&stsz[8..8 + len]), None);
         }
-        assert_eq!(total_sample_size(&stsz[8..]), Some(3));
+        assert_eq!(first_sample_size(&stsz[8..]), Some(1));
+        let same = full_box(b"stsz", &[7, 2], &[]);
+        assert_eq!(first_sample_size(&same[8..]), Some(7));
+        let none = full_box(b"stsz", &[7, 0], &[]);
+        assert_eq!(first_sample_size(&none[8..]), None);
     }
 
     // -------------------------------------------------------------------------
-    // decode_raw must return Cr3Error (CRX not implemented)
+    // Whole files
     // -------------------------------------------------------------------------
 
+    use crate::crx::Config;
+    use crate::crx::test_encoder::{encode, picture};
+    use gamut_ifd::{ByteOrder, Ifd, TiffFile, Variant};
+    use rawshift_image_ifd::canon::note_tags;
+
+    /// A MakerNote as a TIFF stream of its own.
+    fn note(tag: u16, values: Vec<u16>) -> Vec<u8> {
+        let mut ifd = Ifd::new();
+        ifd.set(tag, Value::Short(values));
+        let file = TiffFile::new(ByteOrder::LittleEndian, Variant::Classic, vec![ifd]);
+        gamut_ifd::write(&file).unwrap()
+    }
+
+    /// ColorData of the EOS R6, with a black level of 512 and a white level of 14008.
+    fn color_data() -> Vec<u16> {
+        let mut data = vec![0; 3656];
+        data[0] = 33;
+        data[0x157..0x15B].copy_from_slice(&[512, 513, 514, 515]);
+        data[0x32B] = 14008;
+        data
+    }
+
+    /// Timed metadata: a time, and then two lists, the second of which has a MakerNote with
+    /// `values` after another one and a directory of another kind.
+    fn timed_metadata(values: Vec<u16>) -> Vec<u8> {
+        let record = |header: &[u8], content: &[u8]| {
+            let size = 4 + header.len() + content.len();
+            [&(size as u32).to_le_bytes(), header, content].concat()
+        };
+        let entry = |tag: u16, tiff: &[u8]| record(&u32::from(tag).to_le_bytes(), tiff);
+        let other = entry(tags::MAKER_NOTE, &note(1, vec![1, 2]));
+        let exif = entry(tags::EXIF_IFD_POINTER, &note(2, vec![1]));
+        let levels = entry(tags::MAKER_NOTE, &note(note_tags::COLOR_DATA, values));
+        [
+            record(&[1, 0, 0, 0, 1, 0, 0, 0], &[0; 12]),
+            record(&[7, 0, 1, 1, 1, 0, 255, 255], &other),
+            record(
+                &[8, 0, 1, 1, 1, 0, 255, 255],
+                &[other.clone(), exif, levels].concat(),
+            ),
+        ]
+        .concat()
+    }
+
+    /// The parts of a file with sensor data, which a test can change.
+    struct TestFile {
+        config: Config,
+        sensor_info: Vec<u16>,
+        image_area: [u16; 4],
+        color_data: Vec<u16>,
+    }
+
+    const SENSOR: (u32, u32) = (96, 64);
+
+    impl TestFile {
+        fn new() -> Self {
+            Self {
+                config: Config::test(0x100, 0, SENSOR.0, SENSOR.1, 48),
+                sensor_info: vec![34, 96, 64, 1, 1, 12, 6, 91, 59, 0, 0, 0, 0],
+                image_area: [12, 6, 91, 59],
+                color_data: color_data(),
+            }
+        }
+
+        fn build(&self) -> (Vec<u16>, Vec<u8>) {
+            let samples = picture(SENSOR.0 as usize, SENSOR.1 as usize);
+            let mut config = self.config.clone();
+            let frame = encode(&mut config, &samples);
+            let small = {
+                let mut config = Config::test(0x100, 0, 48, 48, 48);
+                let mut data = encode(&mut config, &picture(48, 48));
+                // This track has more bytes, but fewer pixels.
+                data.resize(frame.len() + 100, 0);
+                (config, data)
+            };
+            let timed = timed_metadata(self.color_data.clone());
+
+            let track = |entry: Vec<u8>, offset: usize, size: usize| {
+                let stsd = full_box(b"stsd", &[1], &entry);
+                let sizes = full_box(b"stsz", &[size as u32, 1], &[]);
+                let offsets = full_box(b"co64", &[1, 0, offset as u32], &[]);
+                let stbl = make_box(b"stbl", &[stsd, sizes, offsets].concat());
+                make_box(b"trak", &make_box(b"mdia", &make_box(b"minf", &stbl)))
+            };
+            let craw = |config: &Config| {
+                let mut entry = vec![0; SAMPLE_ENTRY_FIELDS];
+                // The picture, which is not the size of the sensor.
+                entry[24..28].copy_from_slice(&[0, 80, 0, 54]);
+                entry.extend(make_box(b"CMP1", &config.cmp1()));
+                let mut area = vec![0; 16];
+                area.extend(self.image_area.iter().flat_map(|side| side.to_be_bytes()));
+                area.resize(48, 0);
+                entry.extend(full_box(b"CDI1", &[], &make_box(b"IAD1", &area)));
+                make_box(b"CRAW", &entry)
+            };
+            let mut canon = make_canon_uuid();
+            canon.extend(make_box(
+                b"CMT3",
+                &note(note_tags::SENSOR_INFO, self.sensor_info.clone()),
+            ));
+            let size = canon.len() as u32;
+            canon[..4].copy_from_slice(&size.to_be_bytes());
+
+            let build = |start: usize| {
+                let (small_at, frame_at) = (start, start + small.1.len());
+                let timed_at = frame_at + frame.len();
+                let ctmd = make_box(b"CTMD", &[0; 20]);
+                let moov = [
+                    canon.clone(),
+                    track(craw(&small.0), small_at, small.1.len()),
+                    track(craw(&config), frame_at, frame.len()),
+                    track(ctmd, timed_at, timed.len()),
+                    // The other half of a Dual Pixel RAW, which is not there.
+                    track(craw(&config), usize::MAX, frame.len()),
+                ];
+                let mut data = make_ftyp_box(b"crx ");
+                data.extend(make_box(b"moov", &moov.concat()));
+                data.extend([0, 0, 0, 0]);
+                data.extend(b"mdat");
+                data
+            };
+            let mut data = build(build(0).len());
+            data.extend([small.1, frame, timed].concat());
+            (samples, data)
+        }
+
+        fn decode(&self) -> RawResult<RawImage> {
+            Cr3File::parse(Cursor::new(self.build().1))?.decode_raw()
+        }
+    }
+
     #[test]
-    fn test_decode_raw_returns_not_implemented() {
-        // Build a minimal valid CR3 structure: ftyp + moov (with empty trak sub-structure)
-        // so parse() succeeds, then decode_raw() should fail with Cr3Error.
-        let ftyp = make_ftyp_box(b"crx ");
+    fn a_file_decodes_with_what_it_states() {
+        let mut file = TestFile::new();
+        for (version, levels, tile) in [(0x100, 0, 48), (0x100, 3, 48), (0x200, 3, 96)] {
+            file.config = Config::test(version, levels, SENSOR.0, SENSOR.1, tile);
+            let (samples, data) = file.build();
+            let mut cr3 = Cr3File::parse(Cursor::new(data)).unwrap();
+            let image = cr3.decode_raw().unwrap();
+            assert_eq!((image.width(), image.height()), SENSOR);
+            assert_eq!(image.data, samples);
+            assert_eq!(Some(image.active_area()), Rect::from_coords(12, 6, 80, 54));
+            assert_eq!(image.black_levels(), &[512, 513, 514, 515]);
+            assert_eq!(image.white_level(), 14008);
+            assert_eq!(image.bit_depth(), 14);
 
-        // An empty moov holds no Canon uuid and no track, neither of which is
-        // required for parse() to succeed.
-        let mut file_data = ftyp;
-        file_data.extend_from_slice(&make_box(b"moov", &[]));
+            let metadata = cr3.metadata().unwrap();
+            assert_eq!(metadata.active_area, Some(image.active_area()));
+            assert_eq!(metadata.sensor_size, Some(image.size()));
+        }
+    }
 
-        let cursor = Cursor::new(file_data);
-        let mut cr3 = Cr3File::parse(cursor).expect("Should parse minimal CR3");
-        let result = cr3.decode_raw();
-        assert!(
-            matches!(result, Err(RawError::Format(FormatError::Cr3(_)))),
-            "decode_raw must return Cr3Error for unimplemented CRX codec"
-        );
+    /// `CMT1` states another order than the codec configuration, which comes first.
+    #[test]
+    fn the_colour_pattern_comes_from_the_codec_configuration() {
+        let image = TestFile::new().decode().unwrap();
+        assert_eq!(image.cfa_pattern(), CfaPattern::Rggb);
+    }
+
+    #[test]
+    fn the_image_area_has_to_fit_the_sensor() {
+        let area = |sensor_info: [u16; 4], image_area: [u16; 4]| {
+            let mut file = TestFile::new();
+            file.sensor_info[5..9].copy_from_slice(&sensor_info);
+            file.image_area = image_area;
+            let image = file.decode().unwrap();
+            Some(image.active_area())
+        };
+        let good = [2, 4, 81, 43];
+        let expected = Rect::from_coords(2, 4, 80, 40);
+        assert_eq!(area(good, [0, 0, 9, 9]), expected);
+        for bad in [
+            [2, 4, 96, 43],
+            [2, 4, 81, 64],
+            [9, 4, 2, 43],
+            [0, 0, u16::MAX, 9],
+        ] {
+            assert_eq!(area(bad, good), expected, "{bad:?}");
+            assert_eq!(area(bad, bad), Rect::from_coords(0, 0, 96, 64), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_without_known_levels_has_the_full_range() {
+        let mut file = TestFile::new();
+        file.color_data[0] = 99;
+        let image = file.decode().unwrap();
+        assert_eq!(image.black_levels(), &[0; 4]);
+        assert_eq!(image.white_level(), 16383);
+    }
+
+    #[test]
+    fn damaged_timed_metadata_states_no_levels() {
+        let data = timed_metadata(color_data());
+        assert_eq!(timed_maker_note(&data).unwrap().color_data.len(), 3656);
+        for length in (0..data.len()).step_by(5) {
+            assert!(timed_maker_note(&data[..length]).is_none(), "{length}");
+        }
+        for at in 0..200 {
+            for bits in [0xFF, 0x80, 0x01] {
+                let mut damaged = data.clone();
+                damaged[at] ^= bits;
+                let _ = timed_maker_note(&damaged);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_is_held_to_its_budget() {
+        let (_, data) = TestFile::new().build();
+        let decode = |bytes| {
+            Cr3File::parse(Cursor::new(&data))
+                .unwrap()
+                .with_limits(DecodeLimits::new().with_max_image_bytes(bytes))
+                .decode_raw()
+        };
+        assert!(decode(1 << 20).is_ok());
+        let samples = (SENSOR.0 * SENSOR.1 * 2) as usize;
+        assert!(matches!(
+            decode(samples),
+            Err(RawError::LimitExceeded { .. })
+        ));
+    }
+
+    /// Cut or changed anywhere, a file is an error or decodes, and does not panic.
+    #[test]
+    fn a_damaged_file_does_not_panic() {
+        let (_, data) = TestFile::new().build();
+        let decode = |data: &[u8]| Cr3File::parse(Cursor::new(data))?.decode_raw();
+        for length in (0..data.len()).step_by(41) {
+            // Only the levels are behind the sensor data.
+            if let Ok(image) = decode(&data[..length]) {
+                assert_eq!(image.black_levels(), &[0; 4], "{length}");
+            }
+        }
+        for at in 0..2000.min(data.len()) {
+            for bits in [0xFF, 0x80, 0x01] {
+                let mut damaged = data.clone();
+                damaged[at] ^= bits;
+                let _ = decode(&damaged);
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_without_sensor_data_is_an_error() {
+        let moov = make_box(b"moov", &make_moov_body(full_box(b"stco", &[1, 512], &[])));
+        for moov in [moov, make_box(b"moov", &[])] {
+            let mut data = make_ftyp_box(b"crx ");
+            data.extend(moov);
+            let mut cr3 = Cr3File::parse(Cursor::new(data)).unwrap();
+            assert!(matches!(
+                cr3.decode_raw(),
+                Err(RawError::Format(FormatError::Cr3(_)))
+            ));
+        }
     }
 }

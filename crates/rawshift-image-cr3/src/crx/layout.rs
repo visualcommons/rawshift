@@ -240,3 +240,30 @@ fn read_subband<'a>(
         scale,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Between two tiles, a level needs enough coefficients to give the coarser half of the
+    /// next one, and all of them.
+    #[test]
+    fn subbands_reach_over_the_border() {
+        let columns = |width, right| {
+            Level::all(width, 64, 3, false, right)
+                .iter()
+                .rev()
+                .flat_map(|level| [level.low_width, level.high_width])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(columns(1572, false), [786, 786, 393, 393, 197, 196]);
+        assert_eq!(columns(1572, true), [787, 787, 395, 394, 198, 198]);
+        assert_eq!(columns(80, true), [41, 41, 21, 21, 11, 11]);
+        assert_eq!(columns(82, true), [43, 42, 23, 22, 12, 12]);
+        assert_eq!(columns(85, true), [43, 43, 23, 22, 12, 12]);
+
+        let level = Level::all(1572, 2028, 1, true, false)[0];
+        assert_eq!((level.low_width, level.high_width), (786, 787));
+        assert_eq!((level.low_height, level.high_height), (1014, 1014));
+    }
+}

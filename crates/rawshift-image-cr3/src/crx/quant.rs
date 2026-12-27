@@ -100,3 +100,59 @@ impl StepTables {
         &self.levels[level]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_encoder;
+    use super::*;
+
+    #[test]
+    fn steps_double_every_six_quantisers() {
+        let steps = |range: std::ops::Range<i32>| -> Vec<_> {
+            range.map(|quantiser| step(quantiser).unwrap()).collect()
+        };
+        assert_eq!(steps(36..42), STEPS);
+        assert_eq!(steps(42..48), STEPS.map(|step| step * 2));
+        // The quantisers of C-RAW files.
+        assert_eq!(
+            [4, 16, 22, 26, 32].map(|q| step(q).unwrap()),
+            [1, 4, 8, 12, 25]
+        );
+        assert_eq!([-9, -1, 0, 3].map(|q| step(q).unwrap()), [0; 4]);
+        assert_eq!(step(255).unwrap(), u32::MAX);
+        assert!(step(256).is_err());
+    }
+
+    #[test]
+    fn map_scales_stay_in_range() {
+        assert_eq!(map_scale(0, 8, 25), 25);
+        assert_eq!(map_scale(1, 4, 25), 13);
+        assert_eq!(map_scale(0, 0, 25), 1);
+        assert_eq!(map_scale(u32::MAX, u16::MAX, u32::MAX), MAX_SCALE as i32);
+    }
+
+    /// A map of 2 columns and 5 rows, for a plane of 9 to 16 columns and 9 or 10 rows.
+    #[test]
+    fn coarser_levels_take_the_mean_of_rows() {
+        let map = [[32, 38], [32, 40], [32, 38], [38, 38], [44, 32]].map(Vec::from);
+        let data = test_encoder::predicted(&map, false);
+        let tables = StepTables::read(&data, 9, 9).unwrap();
+        let rows = |level: usize| -> Vec<_> {
+            let table = tables.level(level);
+            (0..table.steps.len() / 2)
+                .map(|y| table.row(y).to_vec())
+                .collect()
+        };
+        // The offset of 4 is added first. The last row stands in for the missing ones.
+        assert_eq!(
+            rows(2),
+            [[40, 80], [40, 102], [40, 80], [80, 80], [160, 40]]
+        );
+        assert_eq!(rows(1), [[40, 90], [57, 80], [160, 40]]);
+        assert_eq!(rows(0), [[45, 80], [160, 40]]);
+        assert_eq!(
+            [0, 1, 2].map(|level| tables.level(level).shift()),
+            [0, 1, 2]
+        );
+    }
+}

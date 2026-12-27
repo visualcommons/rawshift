@@ -15,6 +15,8 @@
 mod entropy;
 mod layout;
 mod quant;
+#[cfg(test)]
+pub(crate) mod test_encoder;
 mod wavelet;
 
 use gamut_core::DecodeLimits;
@@ -279,4 +281,181 @@ pub(crate) fn check_budget(config: &Config, data: u64, limits: DecodeLimits) -> 
             config.width, config.height
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use test_encoder::{encode, picture};
+
+    fn encoded(mut config: Config) -> (Config, Vec<u16>, Vec<u8>) {
+        let samples = picture(config.width as usize, config.height as usize);
+        let data = encode(&mut config, &samples);
+        (config, samples, data)
+    }
+
+    #[test]
+    fn images_survive_encoding() {
+        // Every width of a tile and height of an image, as a remainder of 8 in a plane.
+        for extra in 0..8 {
+            let height = 96 + 2 * extra;
+            let mut configs = vec![
+                Config::test(0x100, 0, 200, height, 200),
+                Config::test(0x100, 3, 200 + 2 * extra, height, 200 + 2 * extra),
+                Config::test(0x200, 3, 200 + 2 * extra, height, 200 + 2 * extra),
+            ];
+            for last in 0..8 {
+                let tile = 64 + 2 * extra;
+                let width = 2 * tile + 48 + 2 * last;
+                configs.push(Config::test(0x100, 3, width, height, tile));
+                configs.push(Config::test(0x100, 0, width, height, tile));
+            }
+            for config in configs {
+                let (config, samples, data) = encoded(config);
+                let decoded = decode(&config, &data);
+                assert!(decoded.unwrap() == samples, "{config:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn planes_go_to_the_place_of_their_colour() {
+        for (cfa, pattern) in [
+            (0, CfaPattern::Rggb),
+            (1, CfaPattern::Grbg),
+            (2, CfaPattern::Gbrg),
+            (3, CfaPattern::Bggr),
+        ] {
+            let mut config = Config::test(0x100, 0, 64, 64, 64);
+            config.cfa = cfa;
+            assert_eq!(config.cfa_pattern(), Some(pattern));
+            let colours = pattern.to_array();
+            for (plane, colour) in [0, 1, 1, 2].into_iter().enumerate() {
+                let (x, y) = config.position(plane);
+                assert_eq!(colours[2 * y + x], colour);
+                // The first green is the one next to red.
+                let red_row = colours.iter().position(|c| *c == 0).unwrap() / 2;
+                assert_eq!(y == red_row, plane < 2);
+            }
+            let (config, samples, data) = encoded(config);
+            assert_eq!(decode(&config, &data).unwrap(), samples);
+        }
+    }
+
+    #[test]
+    fn the_configuration_survives_reading() {
+        let mut config = Config::test(0x200, 3, 6000, 4000, 3000);
+        config.header_size = 872;
+        config.cfa = 2;
+        let body = config.cmp1();
+        assert_eq!(Config::read(&body), Some(config));
+        assert_eq!(Config::read(&body[..31]), None);
+    }
+
+    #[test]
+    fn data_that_no_file_confirms_is_unsupported() {
+        let edits: [fn(&mut Config); 10] = [
+            |config| config.encoding = 1,
+            |config| config.encoding = 3,
+            |config| config.version = 0x300,
+            |config| config.planes = 1,
+            |config| config.bit_depth = 8,
+            |config| config.bit_depth = 15,
+            |config| config.levels = 1,
+            |config| config.levels = 15,
+            |config| (config.version, config.levels) = (0x200, 0),
+            |config| config.tile_height = 48,
+        ];
+        for (index, edit) in edits.into_iter().enumerate() {
+            let (mut config, _, data) = encoded(Config::test(0x100, 3, 96, 96, 96));
+            edit(&mut config);
+            let error = decode(&config, &data).unwrap_err();
+            assert!(error.is_unsupported(), "{index}: {error}");
+        }
+        let (mut config, _, data) = encoded(Config::test(0x200, 3, 96, 96, 96));
+        config.tile_width = 48;
+        assert!(decode(&config, &data).unwrap_err().is_unsupported());
+    }
+
+    #[test]
+    fn records_that_no_file_confirms_are_unsupported() {
+        // Offsets in the header: a tile takes 12 bytes in version 1, and 20 in version 2.
+        for (version, at, bits) in [
+            // The bits that a plane drops, and prediction from the row above.
+            (0x100, 12 + 8, 0x02),
+            (0x100, 12 + 8, 0x08),
+            // A quantiser for each row.
+            (0x100, 24 + 8, 0x08),
+            (0x200, 20 + 8, 0x02),
+            (0x200, 32 + 8, 0x08),
+        ] {
+            let (config, _, mut data) = encoded(Config::test(version, 3, 96, 96, 96));
+            data[at] ^= bits;
+            let error = decode(&config, &data).unwrap_err();
+            assert!(error.is_unsupported(), "{version:#x} {at}: {error}");
+        }
+    }
+
+    #[test]
+    fn contradicting_sizes_are_errors() {
+        let edits: [fn(&mut Config); 8] = [
+            |config| config.width = 0,
+            |config| config.width = 95,
+            |config| config.tile_width = 0,
+            |config| config.tile_width = 2,
+            |config| config.tile_width = 98,
+            |config| config.tile_width = 60,
+            |config| config.cfa = 4,
+            |config| config.header_size = u32::MAX,
+        ];
+        for (index, edit) in edits.into_iter().enumerate() {
+            let (mut config, _, data) = encoded(Config::test(0x100, 3, 96, 96, 96));
+            edit(&mut config);
+            let error = decode(&config, &data).unwrap_err();
+            assert!(!error.is_unsupported(), "{index}: {error}");
+        }
+    }
+
+    /// Cut anywhere, the data is an error, and changed anywhere, it does not panic.
+    #[test]
+    fn damaged_data_does_not_panic() {
+        for config in [
+            Config::test(0x100, 0, 96, 48, 48),
+            Config::test(0x100, 3, 96, 48, 48),
+            Config::test(0x200, 3, 96, 48, 96),
+        ] {
+            let (config, _, data) = encoded(config);
+            for length in (0..data.len()).step_by(7) {
+                assert!(decode(&config, &data[..length]).is_err(), "{length}");
+            }
+            for at in 0..data.len() {
+                // The header matters most.
+                if at >= config.header_size as usize && at % 13 != 0 {
+                    continue;
+                }
+                for bits in [0xFF, 0x80, 0x01] {
+                    let mut damaged = data.clone();
+                    damaged[at] ^= bits;
+                    let _ = decode(&config, &damaged);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_budget_covers_everything() {
+        let config = Config::test(0x100, 3, 6000, 4000, 3000);
+        let samples = 6000 * 4000 * 2;
+        let check = |bytes| {
+            let limits = DecodeLimits::new().with_max_image_bytes(bytes);
+            check_budget(&config, 1_000_000, limits)
+        };
+        assert!(check(2 * samples).is_ok());
+        for bytes in [0, samples - 1, samples + 1_000_000] {
+            assert!(matches!(check(bytes), Err(RawError::LimitExceeded { .. })));
+        }
+        let limits = DecodeLimits::new().with_max_width(5999);
+        assert!(check_budget(&config, 0, limits).is_err());
+        assert!(check_budget(&config, u64::MAX, DecodeLimits::new()).is_ok());
+    }
 }

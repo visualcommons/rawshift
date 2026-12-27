@@ -28,7 +28,7 @@ fn odd(high: i32, before: i32, after: i32) -> i32 {
 }
 
 /// The rows of a subband, scaled back.
-struct Coefficients<'a> {
+pub(super) struct Coefficients<'a> {
     subband: Subband<'a>,
     scale: RowScale<'a>,
     y: usize,
@@ -116,7 +116,7 @@ impl<'a> PlaneRows<'a> {
         for (index, (level, subbands)) in tile
             .levels
             .iter()
-            .zip(subbands[1..].chunks_exact(3))
+            .zip(subbands[1..].as_chunks::<3>().0)
             .enumerate()
         {
             let high = |subband, width| Coefficients::new(subband, width, false, table(index));
