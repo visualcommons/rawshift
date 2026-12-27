@@ -207,12 +207,13 @@ impl Decoder {
         let layout = self.layout(frame.format)?;
         check_size(self.limits, width, height, Some(layout)).map_err(|r| self.too_large(r))?;
 
+        let sample_bytes = if layout.bit_depth > 8 { 2 } else { 1 };
         let mut planes: [Vec<u16>; 3] = Default::default();
         for (index, (columns, rows)) in layout.plane_sizes(width, height).into_iter().enumerate() {
             if rows == 0 {
                 continue;
             }
-            let row_bytes = columns * layout.bytes_per_sample();
+            let row_bytes = columns * sample_bytes;
             let data = frame.data[index];
             let stride = usize::try_from(frame.linesize[index])
                 .ok()
@@ -229,7 +230,7 @@ impl Decoder {
                 // `self` is borrowed. All are initialised, even where the decoder wrote
                 // nothing: FFmpeg fills the buffers of its picture pool when it makes them.
                 let row = unsafe { std::slice::from_raw_parts(data.add(row * stride), row_bytes) };
-                if layout.bytes_per_sample() == 1 {
+                if sample_bytes == 1 {
                     plane.extend(row.iter().map(|&sample| u16::from(sample)));
                 } else {
                     let samples = row.as_chunks::<2>().0;

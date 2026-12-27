@@ -48,10 +48,6 @@ impl Layout {
         })
     }
 
-    pub fn bytes_per_sample(self) -> usize {
-        if self.bit_depth > 8 { 2 } else { 1 }
-    }
-
     /// The width and height of each plane of a `width` x `height` picture. A plane
     /// that a monochrome picture lacks is empty.
     pub fn plane_sizes(self, width: u32, height: u32) -> [(usize, usize); 3] {
