@@ -17,6 +17,12 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::BufReader;
 
+/// The hash that `expected.json` states for decoded samples.
+fn sha256_u16le(samples: &[u16]) -> String {
+    let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+    format!("{:x}", Sha256::digest(&bytes))
+}
+
 // ============================================================================
 // Sony ARW Tests
 // ============================================================================
@@ -100,9 +106,8 @@ fn assert_arw_matches_libraw(name: &str, compression: u16) {
     assert_eq!(image.black_levels()[..], levels.black_level[..]);
     assert_eq!(image.white_level(), levels.white_level);
 
-    let bytes: Vec<u8> = image.data.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
+        sha256_u16le(&image.data),
         expected.sha256_u16le,
         "{name} differs from {}",
         expected.decoder
@@ -274,27 +279,33 @@ fn dng_metadata_extraction() {
     }
 }
 
-// ============================================================================
-// Samsung DNG (JPEG XL) Tests
-// ============================================================================
-
-/// LibRaw cannot unpack this file, so the hash is of the samples that libjxl's
-/// `djxl` 0.11.2 decodes from the same codestream.
+/// `expected.json` holds no hash of these samples, which are demosaiced. LibRaw 0.22.3
+/// decoded the ones of the iPhone, and libjxl's `djxl` 0.11.2 those of the Samsung,
+/// which LibRaw cannot unpack.
 #[test]
-fn dng_jpeg_xl_matches_libjxl() {
-    let Some(reader) = open_fixture("samsung/SM-S901E/SM-S901E_JXL.DNG") else {
-        return;
-    };
-    let RawFile::Dng(mut dng) = RawFile::open(reader).unwrap() else {
-        panic!("should detect as DNG");
-    };
-    let image = dng.decode_linear_raw().unwrap();
-    assert_eq!((image.width(), image.height()), (4000, 3000));
-    let bytes: Vec<u8> = image.data().iter().flat_map(|v| v.to_le_bytes()).collect();
-    assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
-        "58cd5a2fb508844b69cada01180bfdea03c4a14036a0281df7d3556fb2916c4d"
-    );
+fn dng_linear_raw_matches_independent_decoders() {
+    for (path, size, sha256) in [
+        (
+            "Apple/iPhone_12_Pro/iPhone_12_Pro.DNG",
+            (4032, 3024),
+            "a0b3e0b5c2b1014e1b6c370ed6989918eb5a75a7777f9f3277dfc1a8707dcdfb",
+        ),
+        (
+            "samsung/SM-S901E/SM-S901E_JXL.DNG",
+            (4000, 3000),
+            "58cd5a2fb508844b69cada01180bfdea03c4a14036a0281df7d3556fb2916c4d",
+        ),
+    ] {
+        let Some(reader) = open_fixture(path) else {
+            continue;
+        };
+        let RawFile::Dng(mut dng) = RawFile::open(reader).unwrap() else {
+            panic!("{path} should detect as DNG");
+        };
+        let image = dng.decode_linear_raw().unwrap();
+        assert_eq!((image.width(), image.height()), size, "{path}");
+        assert_eq!(sha256_u16le(image.data()), sha256, "{path}");
+    }
 }
 
 // ============================================================================
@@ -348,9 +359,8 @@ fn assert_matches_libraw(path: &str, format: &str) {
         None => Some(image.cfa_pattern().to_array().to_vec()),
     };
     assert_eq!(cfa_pattern, gt.primary_raw_frame.cfa_pattern, "{path}");
-    let bytes: Vec<u8> = image.data.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
+        sha256_u16le(&image.data),
         expected.sha256_u16le,
         "{path} differs from {}",
         expected.decoder
