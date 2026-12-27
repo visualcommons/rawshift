@@ -88,8 +88,8 @@ the new version.
 
 1. Merge conventional-commit PRs into `master` as usual.
 2. The `release-plz-pr` job opens or updates the **Release PR** ("chore: release vX.Y.Z"),
-   which bumps `[workspace.package] version` and updates `CHANGELOG.md`. It then starts CI
-   on that branch, because GitHub starts none for a branch pushed with the default token.
+   which bumps `[workspace.package] version` and updates `CHANGELOG.md`. CI starts
+   on it by itself, because the release app opens and updates the pull request.
 3. Update the gallery's lockfile on the Release PR's branch. `examples/gallery` is outside
    the workspace, so release-plz leaves its `Cargo.lock` on the old crate versions, and the
    **Gallery** jobs fail until it is updated:
@@ -185,8 +185,11 @@ publishes it by hand once:
 
 ## Troubleshooting
 
-- **Release PR not appearing:** confirm the workflow permission above is enabled and the
-  commits since the last tag include a releasable type (`feat`/`fix`/breaking).
+- **Release PR not appearing:** confirm that the release app is installed on this repository,
+  that the `RELEASE_APP_CLIENT_ID` variable is set (the job is silently skipped while it is
+  not), and that the `RELEASE_APP_PRIVATE_KEY` secret holds the app's private key. See
+  [One-time setup](#one-time-setup). Then check that the commits since the last tag include a
+  releasable type (`feat`/`fix`/breaking).
 - **The release job says "current commit is not from a release PR":** expected on every push
   that is not a Release PR merge.
 - **Publishing a crate fails on authentication or a missing crate:** it was never published
