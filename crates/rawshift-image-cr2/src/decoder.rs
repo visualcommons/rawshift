@@ -16,7 +16,10 @@
 //! - `StripOffsets` / `StripByteCounts` pointing to the LJPEG data
 //! - Canon-specific `CR2Slice` tag (0xC640) for slice reconstruction
 //!
-//! It may have no dimensions. The components of the LJPEG data are neighbouring
+//! The MakerNote states the black and white levels, and which part of the sensor is the
+//! picture.
+//!
+//! The raw data IFD may have no dimensions. The components of the LJPEG data are neighbouring
 //! pixels of a row, and its samples run down the sensor slice by slice. See
 //! `references/canon-cr2/README.md` for the sources.
 //!
@@ -26,7 +29,7 @@ use std::io::{Read, Seek};
 use std::marker::PhantomData;
 
 use gamut_core::DecodeLimits;
-use gamut_ifd::{Ifd, Value};
+use gamut_ifd::{Ifd, IfdReader, Value};
 
 use rawshift_image_core::image::{
     CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
@@ -53,6 +56,18 @@ const TAG_CR2_SLICE: u16 = 0xC640;
 
 /// Tag ID for the colours of the first 2x2 block of the sensor, as a number.
 const TAG_CR2_CFA_PATTERN: u16 = 0xC5E0;
+
+/// MakerNote tags.
+mod maker_tags {
+    /// The sensor size and the borders of the picture on it.
+    pub const SENSOR_INFO: u16 = 0x00E0;
+    /// Levels and white balance, in a layout that depends on the body.
+    pub const COLOR_DATA: u16 = 0x4001;
+}
+
+/// The bit depth that most levels in the MakerNote are stated at, whatever the samples
+/// have.
+const MAKER_NOTE_DEPTH: u8 = 14;
 
 fn cr2_error(message: impl Into<String>) -> RawError {
     RawError::Format(FormatError::Cr2(message.into()))
@@ -119,6 +134,143 @@ impl Slices {
     }
 }
 
+/// Where a version of ColorData keeps the levels, as indices of 16-bit values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LevelLayout {
+    /// The first of four black levels.
+    black: usize,
+    /// Whether black is on the scale of the samples, and not of [`MAKER_NOTE_DEPTH`].
+    black_at_sample_depth: bool,
+    /// The highest level at which the sensor is linear. ExifTool calls it
+    /// `SpecularWhiteLevel`. Early versions do not state it.
+    white: Option<usize>,
+}
+
+impl LevelLayout {
+    /// Finds the layout by the number of 16-bit values and the version, which is the first value
+    /// except in the two oldest layouts. `None` if it is unknown or has no levels.
+    ///
+    /// See `references/canon-cr2/README.md` for the sources.
+    fn find(count: usize, version: i16) -> Option<Self> {
+        let at_sample_depth = |black, white| Self {
+            black,
+            black_at_sample_depth: true,
+            white,
+        };
+        let at_14_bits = |black, white| Self {
+            black,
+            black_at_sample_depth: false,
+            white,
+        };
+        Some(match (count, version) {
+            (582, _) => return None,
+            (653, _) => at_sample_depth(0x11E, None),
+            (_, 1) => at_sample_depth(0xC4, None),
+            (_, 2 | 3) => at_14_bits(0xE7, None),
+            (_, 4 | 5) => at_14_bits(0x2B4, Some(0x2B9)),
+            (_, 6 | 7) => at_14_bits(0x2CB, Some(0x2D0)),
+            (_, 9) => at_14_bits(0x2CF, Some(0x2D4)),
+            (_, -3) => at_sample_depth(0x108, Some(0x296)),
+            (_, -4) => at_14_bits(0x14D, Some(0x56A)),
+            (1273 | 1275, 10) => at_14_bits(0x1DF, Some(0x1E4)),
+            (_, 10) => at_14_bits(0x1F8, Some(0x1FD)),
+            (_, 11) => at_14_bits(0x2D8, Some(0x2DD)),
+            (_, 12 | 13 | 15) => at_14_bits(0x30A, Some(0x30F)),
+            (_, 14) => at_14_bits(0x22C, Some(0x231)),
+            _ => return None,
+        })
+    }
+}
+
+/// What the MakerNote says about the sensor data.
+#[derive(Debug, Default)]
+struct MakerNote {
+    /// The part of the sensor that is the picture, without the masked borders.
+    image_area: Option<Rect>,
+    color_data: Vec<u32>,
+}
+
+impl MakerNote {
+    /// Reads the MakerNote of the file `data`. One that is missing or malformed states
+    /// nothing.
+    fn read(data: &[u8]) -> Self {
+        Self::try_read(data).unwrap_or_default()
+    }
+
+    fn try_read(data: &[u8]) -> Option<Self> {
+        let mut reader = IfdReader::open(data).ok()?;
+        let ifd0 = reader.read_ifd(reader.first_ifd_offset()).ok()?;
+        let pointer = reader.value(ifd0.entry(tags::EXIF_IFD_POINTER)?).ok()?;
+        let exif = reader.read_ifd(pointer.as_u64()?).ok()?;
+        // The note is a directory whose offsets count from the start of the file.
+        let offset = reader.value_offset(exif.entry(tags::MAKER_NOTE)?)?;
+        let note = reader.read_ifd(offset).ok()?;
+        let order = reader.order();
+        let mut values = |tag| match reader.value(note.entry(tag)?).ok()? {
+            // PowerShot and EOS M bodies store ColorData as bytes.
+            Value::Undefined(bytes) => {
+                let values = bytes.as_chunks().0.iter();
+                Some(values.map(|&value| order.u16(value).into()).collect())
+            }
+            value => value.as_u32_vec(),
+        };
+        Some(Self {
+            image_area: values(maker_tags::SENSOR_INFO).and_then(|info| image_area(&info)),
+            color_data: values(maker_tags::COLOR_DATA).unwrap_or_default(),
+        })
+    }
+
+    /// The black level for each position of a 2x2 block of `pattern`, and the white level,
+    /// for samples of `bit_depth`. What the note does not state, or states out of range,
+    /// is 0 or the highest value.
+    fn levels(&self, bit_depth: u8, pattern: CfaPattern) -> ([u16; 4], u16) {
+        let highest = white_level_from_bit_depth(bit_depth);
+        let data = &self.color_data;
+        let Some(layout) = data
+            .first()
+            .and_then(|&version| LevelLayout::find(data.len(), version as i16))
+        else {
+            return ([0; 4], highest);
+        };
+        let shift = MAKER_NOTE_DEPTH.saturating_sub(bit_depth);
+        let level = |index: usize, shift: u8| {
+            let level = u16::try_from(*data.get(index)? >> shift).ok()?;
+            (level <= highest).then_some(level)
+        };
+        let black_shift = if layout.black_at_sample_depth {
+            0
+        } else {
+            shift
+        };
+        let black = |color| level(layout.black + color, black_shift);
+        let black = [black(0), black(1), black(2), black(3)];
+        let black = match black {
+            [Some(red), Some(green_r), Some(green_b), Some(blue)] => match pattern {
+                CfaPattern::Rggb => [red, green_r, green_b, blue],
+                CfaPattern::Bggr => [blue, green_b, green_r, red],
+                CfaPattern::Grbg => [green_r, red, blue, green_b],
+                CfaPattern::Gbrg => [green_b, blue, red, green_r],
+            },
+            _ => [0; 4],
+        };
+        let white = layout
+            .white
+            .and_then(|index| level(index, shift))
+            .filter(|white| black.iter().all(|black| black < white));
+        (black, white.unwrap_or(highest))
+    }
+}
+
+/// The image area in the values of SensorInfo, whose borders belong to the picture.
+fn image_area(info: &[u32]) -> Option<Rect> {
+    let &[left, top, right, bottom] = info.get(5..9)? else {
+        return None;
+    };
+    let width = right.checked_sub(left)?.checked_add(1)?;
+    let height = bottom.checked_sub(top)?.checked_add(1)?;
+    Rect::from_coords(left, top, width, height)
+}
+
 /// Refuses an `ifd` that states another compression than JPEG.
 fn check_compression(ifd: &Ifd) -> RawResult<()> {
     match ifd::first_u32(ifd, tags::COMPRESSION) {
@@ -172,15 +324,17 @@ pub struct Cr2Metadata {
     pub model: String,
     /// Full sensor dimensions
     pub sensor_size: Dimensions,
-    /// Active/crop area (full sensor size if no ActiveArea tag)
+    /// The picture without the masked borders of the sensor, or the full sensor if the
+    /// file states no area that fits it
     pub active_area: Rect,
     /// Bits per sample (typically 14)
     pub bit_depth: u8,
     /// CFA pattern (Bayer arrangement)
     pub cfa_pattern: CfaPattern,
-    /// Black level values (per CFA channel)
+    /// Black level for each position of a 2x2 block, or 0 if the file states none
     pub black_levels: [u16; 4],
-    /// White/saturation level
+    /// The highest level at which the sensor is linear, or the highest value of
+    /// `bit_depth` if the file states none
     pub white_level: u16,
     /// Offset to raw LJPEG data in the file
     pub raw_data_offset: u64,
@@ -331,30 +485,14 @@ impl<R: Read + Seek> Cr2File<R> {
             _ => CfaPattern::Rggb,
         };
 
-        // Use full sensor size as active area (CR2 doesn't typically have an ActiveArea tag)
-        let active_area = Rect::new(Point::ORIGIN, sensor_size);
-
-        // Extract black level (try DNG-style BlackLevel tag 0xC61A, synthesize if absent)
-        let black_levels = if let Some(value) = raw_ifd.get(tags::BLACK_LEVEL) {
-            if let Some(vec) = value.as_u32_vec() {
-                if vec.len() >= 4 {
-                    [vec[0] as u16, vec[1] as u16, vec[2] as u16, vec[3] as u16]
-                } else if vec.len() == 1 {
-                    let v = vec[0] as u16;
-                    [v, v, v, v]
-                } else {
-                    [0, 0, 0, 0]
-                }
-            } else {
-                [0, 0, 0, 0]
-            }
-        } else {
-            // No black level found; use 0 as a conservative default
-            [0, 0, 0, 0]
-        };
-
-        // Synthesize white level from bit depth
-        let white_level = white_level_from_bit_depth(bit_depth);
+        let maker = MakerNote::read(&self.data);
+        let active_area = maker
+            .image_area
+            .filter(|area| {
+                area.right() <= sensor_size.width() && area.bottom() <= sensor_size.height()
+            })
+            .unwrap_or(Rect::new(Point::ORIGIN, sensor_size));
+        let (black_levels, white_level) = maker.levels(bit_depth, cfa_pattern);
 
         self.metadata = Some(Cr2Metadata {
             make,
@@ -796,6 +934,15 @@ mod tests {
     /// A CR2 with `jpeg` as its sensor data, and a larger JPEG preview in IFD 0.
     /// `edit` changes IFD 3.
     fn build_cr2(jpeg: &[u8], edit: impl Fn(&mut Ifd)) -> Vec<u8> {
+        build_cr2_with_note(jpeg, edit, &[])
+    }
+
+    /// The same, with a MakerNote that holds `note` unless that is empty.
+    fn build_cr2_with_note(
+        jpeg: &[u8],
+        edit: impl Fn(&mut Ifd),
+        note: &[(u16, &[u16])],
+    ) -> Vec<u8> {
         use gamut_ifd::{ByteOrder, TiffFile, Variant, write};
 
         let build = |offset: u32| {
@@ -805,6 +952,10 @@ mod tests {
             ifd0.set(tags::IMAGE_WIDTH, Value::Short(vec![4272]));
             ifd0.set(tags::IMAGE_LENGTH, Value::Short(vec![2848]));
             ifd0.set(tags::COMPRESSION, Value::Short(vec![6]));
+            if !note.is_empty() {
+                let exif = (offset as usize + jpeg.len()).next_multiple_of(2);
+                ifd0.set(tags::EXIF_IFD_POINTER, Value::Long(vec![exif as u32]));
+            }
             let mut raw = Ifd::new();
             raw.set(tags::COMPRESSION, Value::Short(vec![6]));
             raw.set(tags::STRIP_OFFSETS, Value::Long(vec![offset]));
@@ -826,6 +977,56 @@ mod tests {
         let mut data = build(1);
         data = build(data.len() as u32);
         data.extend(jpeg);
+        if !note.is_empty() {
+            data.resize(data.len().next_multiple_of(2), 0);
+            append_exif(&mut data, note);
+        }
+        data
+    }
+
+    /// The number of ColorData values in the bodies that store them as bytes.
+    const STORED_AS_BYTES: usize = 2560;
+
+    /// Appends an Exif directory whose only entry is a MakerNote with `note`.
+    fn append_exif(data: &mut Vec<u8>, note: &[(u16, &[u16])]) {
+        let directory = |data: &mut Vec<u8>, entries: &[(u16, u16, usize, usize)]| {
+            data.extend((entries.len() as u16).to_le_bytes());
+            for &(tag, kind, count, offset) in entries {
+                data.extend(tag.to_le_bytes());
+                data.extend(kind.to_le_bytes());
+                data.extend((count as u32).to_le_bytes());
+                data.extend((offset as u32).to_le_bytes());
+            }
+            data.extend([0; 4]);
+        };
+        let size = |entries: usize| 2 + 12 * entries + 4;
+        let start = data.len() + size(1);
+        let mut end = start + size(note.len());
+        let entries: Vec<_> = note
+            .iter()
+            .map(|(tag, values)| {
+                let offset = end;
+                end += values.len() * 2;
+                match values.len() {
+                    STORED_AS_BYTES => (*tag, 7, values.len() * 2, offset),
+                    count => (*tag, 3, count, offset),
+                }
+            })
+            .collect();
+        directory(data, &[(tags::MAKER_NOTE, 7, end - start, start)]);
+        directory(data, &entries);
+        for (_, values) in note {
+            data.extend(values.iter().flat_map(|value| value.to_le_bytes()));
+        }
+    }
+
+    /// ColorData of `count` values with `version`, and with `values` at their indices.
+    fn color_data(count: usize, version: i16, values: &[(usize, &[u16])]) -> Vec<u16> {
+        let mut data = vec![0; count];
+        data[0] = version as u16;
+        for (index, values) in values {
+            data[*index..index + values.len()].copy_from_slice(values);
+        }
         data
     }
 
@@ -900,6 +1101,133 @@ mod tests {
         assert_eq!(pattern(Some(2)), CfaPattern::Bggr);
         assert_eq!(pattern(Some(3)), CfaPattern::Gbrg);
         assert_eq!(pattern(Some(4)), CfaPattern::Grbg);
+    }
+
+    #[test]
+    fn the_image_area_comes_from_the_maker_note() {
+        let jpeg = encode_ljpeg(2, 8, &image(8 * 4));
+        let area = |info: &[u16]| {
+            let note = [(maker_tags::SENSOR_INFO, info)];
+            let mut file = open(build_cr2_with_note(&jpeg, |_| {}, &note)).unwrap();
+            let raw = file.decode_raw().unwrap();
+            assert_eq!(raw.active_area(), file.metadata().unwrap().active_area);
+            assert_eq!(raw.data, image(8 * 4), "the borders stay in the samples");
+            raw.active_area()
+        };
+        let sensor = Rect::from_coords(0, 0, 8, 4).unwrap();
+        // The borders are the first and the last column and row of the picture.
+        assert_eq!(
+            Some(area(&[34, 8, 4, 1, 1, 2, 1, 6, 3, 0, 0, 0, 0])),
+            Rect::from_coords(2, 1, 5, 3)
+        );
+        assert_eq!(area(&[34, 8, 4, 1, 1, 0, 0, 7, 3]), sensor);
+        for bad in [
+            &[34, 8, 4, 1, 1, 2, 1, 8, 3][..],
+            &[34, 8, 4, 1, 1, 2, 1, 6, 4],
+            &[34, 8, 4, 1, 1, 6, 1, 2, 3],
+            &[34, 8, 4, 1, 1, 2, 3, 6, 1],
+            &[34, 8, 4, 1, 1, 0, 0, 65535, 3],
+            &[34, 8, 4, 1, 1, 2, 1, 6],
+        ] {
+            assert_eq!(area(bad), sensor, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_levels_come_from_the_maker_note() {
+        let levels = |depth: u8, pattern: u32, data: Vec<u16>| {
+            let mut jpeg = encode_ljpeg(2, 8, &image(8 * 4));
+            let sof = jpeg.windows(2).position(|w| w == [0xFF, 0xC3]).unwrap();
+            jpeg[sof + 4] = depth;
+            let edit = |raw: &mut Ifd| {
+                raw.set(TAG_CR2_CFA_PATTERN, Value::Long(vec![pattern]));
+            };
+            let note = [(maker_tags::COLOR_DATA, &data[..])];
+            let file = open(build_cr2_with_note(&jpeg, edit, &note)).unwrap();
+            let metadata = file.metadata().unwrap();
+            (metadata.black_levels, metadata.white_level)
+        };
+        let black: &[u16] = &[1000, 1001, 1002, 1003];
+
+        // Every layout, with the indices that ExifTool and LibRaw read.
+        for (count, version, at, white) in [
+            (674, 2, 0xE7, None),
+            (692, 3, 0xE7, None),
+            (702, 4, 0x2B4, Some(0x2B9)),
+            (1227, 5, 0x2B4, Some(0x2B9)),
+            (1250, 6, 0x2CB, Some(0x2D0)),
+            (1337, 7, 0x2CB, Some(0x2D0)),
+            (1346, 9, 0x2CF, Some(0x2D4)),
+            (STORED_AS_BYTES, -4, 0x14D, Some(0x56A)),
+            (1273, 10, 0x1DF, Some(0x1E4)),
+            (1275, 10, 0x1DF, Some(0x1E4)),
+            (1312, 10, 0x1F8, Some(0x1FD)),
+            (1506, 11, 0x2D8, Some(0x2DD)),
+            (1560, 12, 0x30A, Some(0x30F)),
+            (1592, 13, 0x30A, Some(0x30F)),
+            (1353, 14, 0x22C, Some(0x231)),
+            (1602, 15, 0x30A, Some(0x30F)),
+        ] {
+            let mut values = vec![(at, black)];
+            values.extend(white.map(|index| (index, &[12000u16][..])));
+            let expected = white.map_or(16383, |_| 12000);
+            let data = color_data(count, version, &values);
+            assert_eq!(
+                levels(14, 1, data.clone()),
+                ([1000, 1001, 1002, 1003], expected),
+                "version {version}"
+            );
+            // Samples of 12 bits: the levels stay at 14.
+            let expected = white.map_or(4095, |_| 3000);
+            let scaled = ([250, 250, 250, 250], expected);
+            assert_eq!(levels(12, 1, data), scaled, "version {version}");
+        }
+
+        // These state black at the depth of the samples.
+        let at_sample_depth = [128, 129, 130, 131];
+        for (count, version, at, white) in [
+            (653, 7, 0x11E, 4095),
+            (796, 1, 0xC4, 4095),
+            (STORED_AS_BYTES, -3, 0x108, 3000),
+        ] {
+            let mut data = color_data(count, version, &[(at, &at_sample_depth)]);
+            if version == -3 {
+                data[0x296] = 12000;
+            }
+            let expected = (at_sample_depth, white);
+            assert_eq!(levels(12, 1, data), expected, "version {version}");
+        }
+
+        // The order in the file is red, the two greens, and blue.
+        let ordered = || color_data(1592, 13, &[(0x30A, black)]);
+        assert_eq!(levels(14, 2, ordered()).0, [1003, 1002, 1001, 1000]);
+        assert_eq!(levels(14, 3, ordered()).0, [1002, 1003, 1000, 1001]);
+        assert_eq!(levels(14, 4, ordered()).0, [1001, 1000, 1003, 1002]);
+    }
+
+    #[test]
+    fn levels_that_are_missing_or_out_of_range_are_not_used() {
+        let jpeg = encode_ljpeg(2, 8, &image(8 * 4));
+        let levels = |data: &[u16]| {
+            let note = [(maker_tags::COLOR_DATA, data)];
+            let file = open(build_cr2_with_note(&jpeg, |_| {}, &note)).unwrap();
+            let metadata = file.metadata().unwrap();
+            (metadata.black_levels, metadata.white_level)
+        };
+        let none = ([0; 4], 16383);
+        assert_eq!(levels(&color_data(582, 1, &[(0xC4, &[1024; 6])])), none);
+        assert_eq!(levels(&color_data(1250, 99, &[(0x2CB, &[1024; 6])])), none);
+        assert_eq!(levels(&color_data(0x2CC, 6, &[(0x2CB, &[1024])])), none);
+        assert_eq!(levels(&color_data(1250, 6, &[(0x2CB, &[16384; 6])])), none);
+        // White is not above black.
+        let black_only = color_data(1250, 6, &[(0x2CB, &[1024; 6])]);
+        assert_eq!(levels(&black_only), ([1024; 4], 16383));
+
+        // Without a MakerNote.
+        let file = open(build_cr2(&jpeg, |_| {})).unwrap();
+        let metadata = file.metadata().unwrap();
+        assert_eq!((metadata.black_levels, metadata.white_level), none);
+        assert_eq!(metadata.active_area.size, metadata.sensor_size);
     }
 
     /// The EOS 5D Mark IV arrangement: a JPEG line is two sensor rows.
