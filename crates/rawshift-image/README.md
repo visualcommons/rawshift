@@ -35,7 +35,7 @@ types and `FormatSniffer`/`ImageDecoder`/`ImageEncoder` contracts from
 | TIFF         | [gamut-tiff](https://github.com/visualcommons/gamut) (Stable)                              | [gamut-tiff](https://github.com/visualcommons/gamut) (Stable)                                      | Pure Rust. Decode: first page, 1/8/16-bit grey, RGB, palette, and CMYK, and 4-bit grey; uncompressed, PackBits, LZW, Deflate, CCITT, and JPEG. 32-bit and floating-point pages, and YCbCr ones without JPEG compression, are unsupported. Encode: 8/16-bit RGB, Deflate by default. EXIF/XMP/ICC both ways. |
 | JXL          | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                               | [gamut-jxl](https://github.com/visualcommons/gamut) (Stable)                                       | Decode is pure Rust (jxl-rs) and reads the ICC profile, but not yet EXIF or XMP; encode wraps the reference libjxl, cmake-built and statically linked by gamut-jxl-sys, and can repack a JPEG losslessly (`recompress_jpeg`). |
 | AVIF         | [gamut-avif](https://github.com/visualcommons/gamut), with [rawshift-hwdec](../rawshift-hwdec) hardware AV1 tried first under `hw` (Functional) | [gamut-avif](https://github.com/visualcommons/gamut) (Functional)                                  | Pure Rust, no system AV1 library. Decode: 8/10/12-bit, 4:2:0 and 4:4:4, in software on every target; with `hw`/`hw-*`, AV1 Profile 0 goes to the hardware decoder first. The software decoder refuses streams that use intra block copy or film grain. Encode: 8-bit (default), 10-bit, or 12-bit RGB, lossless (4:4:4) or lossy (4:2:0) AV1 intra. |
-| HEIC         | [gamut-heic](https://github.com/visualcommons/gamut) container/pipeline + [rawshift-hwdec](../rawshift-hwdec) hardware HEVC (Functional) | Not planned                                                                                      | Requires `heic` feature. Container, metadata, and auxiliary enumeration always work; pixel decode needs a hardware HEVC backend (`hw`/`hw-*`) and reports `HwDecoderUnavailable` without one. |
+| HEIC         | [gamut-heic](https://github.com/visualcommons/gamut) container/pipeline + [rawshift-hwdec](../rawshift-hwdec) hardware HEVC, or the system's FFmpeg through [rawshift-libav](../rawshift-libav) (Functional) | Not planned                                                                                      | Requires `heic` feature. Container, metadata, and auxiliary enumeration always work; pixel decode needs a hardware HEVC decoder (`hw`/`hw-*`) or, on 64-bit linux-gnu, an installed FFmpeg 7, 8, or 9 (`libav`). It reports `HwDecoderUnavailable` without either, and `heic_decode_available` tells beforehand. |
 | SVG          | [resvg/tiny-skia](https://github.com/linebender/resvg) (Functional)                      | Not planned                                                                                      | Permanent exception to the gamut migration (AGENTS.md). |
 | PPM          | [zune-ppm](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-ppm) (Functional) | Not planned                                                                                    | Netpbm family: P5, P6, P7, PFM. Permanent exception to the gamut migration (AGENTS.md). |
 
@@ -74,7 +74,7 @@ layer has collapsed to three retained aliases — the permanent exceptions
 
 1. **Bundle features** — coarse, ready-made groupings.
    - `default` — `jpeg`, `png`, `webp`, `jxl-decode`, `gif-decode`, `tiff`, `ppm-decode`.
-   - `full` — every format, `serde`, all RAW formats, and `hw`.
+   - `full` — every format, `serde`, all RAW formats, `hw`, and `libav`.
    - `experimental` — all RAW formats (`raw-stabilizing` + `raw-incomplete`).
    - `raw-stabilizing` — RAW formats whose decoded samples are proven on camera files (ARW, CR2, DNG, NEF, RAF).
    - `raw-incomplete` — RAW formats with metadata but no pixel decode yet (CR3, CRW).
@@ -94,7 +94,7 @@ layer has collapsed to three retained aliases — the permanent exceptions
      Rust: 8-, 10-, or 12-bit RGB, lossless or lossy AV1 intra.
      `avif-decode` is pure Rust and needs no `hw` flag; `heic-decode` reads
      containers and metadata on its own, and its pixel decode needs a hardware
-     HEVC backend — see the `hw` flags under tier 5.)
+     HEVC backend or the system's FFmpeg — see `hw` and `libav` under tier 5.)
    - Exception formats: `gif-decode`, `svg-decode`, `ppm-decode` — each is an alias for its
      retained tier-4 implementation feature (see tier 4).
    - RAW formats: `arw-decode`, `cr2-decode`, `cr3-decode`, `crw-decode`,
@@ -119,9 +119,14 @@ layer has collapsed to three retained aliases — the permanent exceptions
      get a build warning and the no-backend stub.
    - `hw-videotoolbox` / `hw-vaapi` / `hw-mediacodec` — pin one explicit
      backend; **`compile_error!` on any other target** (verified feature
-     flags). Without any `hw` flag, AVIF decodes in software and `heic` is a
-     valid container/metadata-only build whose pixel decode returns
-     `RawError::HwDecoderUnavailable`.
+     flags). Without any `hw` flag, AVIF decodes in software. Without `libav`
+     either, `heic` is a valid container/metadata-only build whose pixel decode
+     returns `RawError::HwDecoderUnavailable`.
+   - `libav` — HEIC decode without a GPU, through FFmpeg 7, 8, or 9 where it is
+     installed on 64-bit linux-gnu. It is opened at run time, and neither linked nor
+     bundled. Valid everywhere; other targets get a stub that finds no decoder. With
+     `hw` too, the GPU is asked first for 8- and 10-bit 4:2:0 only. See
+     [`docs/SUPPORT.md`](../../docs/SUPPORT.md).
 
    The `zune-runtime` / `exif` features are pulled in automatically by the
    format implementations that need them — they exist so that a minimal
