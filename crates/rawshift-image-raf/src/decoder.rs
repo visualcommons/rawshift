@@ -88,6 +88,9 @@ fn raf_error(message: impl Into<String>) -> RawError {
 #[derive(Debug, Default)]
 struct RafDirectory {
     size: Option<Dimensions>,
+    /// Where the picture starts on the sensor.
+    crop_origin: Option<Point>,
+    crop_size: Option<Dimensions>,
     /// The colour layout, which only X-Trans sensors have.
     xtrans: Option<XTransPattern>,
     /// Whether this is a Super CCD, whose rows run diagonally.
@@ -123,13 +126,24 @@ impl RafDirectory {
     }
 
     fn set(&mut self, tag: u16, value: &[u8]) {
+        // Sizes and positions have the vertical value first.
+        let pair = |&[y0, y1, x0, x1]: &[u8; 4]| {
+            let [x, y] = [[x0, x1], [y0, y1]].map(u16::from_be_bytes);
+            (u32::from(x), u32::from(y))
+        };
+        let size = |value| {
+            let (width, height) = pair(value);
+            Dimensions::new(width, height).ok()
+        };
         match (tag, value) {
-            // Full sensor size, height first.
-            (0x0100, &[h0, h1, w0, w1, ..]) => {
-                let height = u16::from_be_bytes([h0, h1]);
-                let width = u16::from_be_bytes([w0, w1]);
-                self.size = Dimensions::new(width.into(), height.into()).ok();
+            (0x0100, value) => self.size = value.first_chunk().and_then(size),
+            (0x0110, value) => {
+                self.crop_origin = value.first_chunk().map(|value| {
+                    let (x, y) = pair(value);
+                    Point::new(x, y)
+                });
             }
+            (0x0111, value) => self.crop_size = value.first_chunk().and_then(size),
             (0x0130, &[_, flags, ..]) => self.diagonal = flags & 8 == 0,
             // The layout from the last cell to the first.
             (0x0131, value) if value.len() == 36 => {
@@ -150,6 +164,12 @@ impl RafDirectory {
             }
             _ => {}
         }
+    }
+
+    /// The part of the sensor that is the picture, if it lies on a sensor of `size`.
+    fn image_area(&self, size: Dimensions) -> Option<Rect> {
+        let area = Rect::new(self.crop_origin?, self.crop_size?);
+        (area.right() <= size.width() && area.bottom() <= size.height()).then_some(area)
     }
 
     /// The black level for each position of a 2x2 block of a sensor with `bayer`.
@@ -266,7 +286,8 @@ pub struct RafMetadata {
     pub model: String,
     /// Full sensor dimensions
     pub sensor_size: Dimensions,
-    /// Active/crop area (the full sensor size, as the crop is not read)
+    /// The picture without the borders of the sensor, or the full sensor if the file
+    /// states no area that fits it
     pub active_area: Rect,
     /// Bits per sample (12, 14, or 16)
     pub bit_depth: u8,
@@ -368,7 +389,9 @@ impl<R: Read + Seek> RafFile<R> {
         let metadata = RafMetadata {
             make: "FUJIFILM".to_string(),
             sensor_size,
-            active_area: Rect::new(Point::ORIGIN, sensor_size),
+            active_area: directory
+                .image_area(sensor_size)
+                .unwrap_or(Rect::new(Point::ORIGIN, sensor_size)),
             bit_depth,
             cfa_pattern,
             model,
@@ -553,8 +576,9 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for RafFile<R> {
                     .map(|x| x.black_levels.iter().map(|&v| v as u32).collect())
                     .unwrap_or_default(),
                 white_level: m.map(|x| x.white_level as u32),
-                default_crop_origin: None,
-                default_crop_size: None,
+                default_crop_origin: m.map(|x| (x.active_area.origin.x, x.active_area.origin.y)),
+                default_crop_size: m
+                    .map(|x| (x.active_area.size.width(), x.active_area.size.height())),
             },
             xmp: None,
             icc_profile: None,
@@ -827,6 +851,35 @@ mod tests {
         assert_eq!(raw.black_levels(), &[102, 100, 104, 106]);
         assert_eq!(raw.bit_depth(), 14);
         assert!(raw.xtrans_pattern().is_none());
+    }
+
+    #[test]
+    fn test_the_image_area_comes_from_the_directory() {
+        let area = |entries: &[(u16, Vec<u8>)]| {
+            let entries = [&[full_size(6, 4)], entries].concat();
+            let mut raf = parse(build_raf("X100", &entries, &[0; 48])).unwrap();
+            let raw = raf.decode_raw().unwrap();
+            assert_eq!((raw.width(), raw.height()), (6, 4));
+            raw.active_area()
+        };
+        let origin = |top, left| (0x0110, be(&[top, left]));
+        let size = |height, width| (0x0111, be(&[height, width]));
+        let sensor = Rect::from_coords(0, 0, 6, 4).unwrap();
+        assert_eq!(
+            Some(area(&[origin(1, 2), size(3, 4)])),
+            Rect::from_coords(2, 1, 4, 3)
+        );
+        for bad in [
+            &[][..],
+            &[origin(1, 2)],
+            &[size(3, 4)],
+            &[origin(1, 2), size(4, 4)],
+            &[origin(1, 2), size(3, 5)],
+            &[origin(1, 2), size(0, 4)],
+            &[(0x0110, vec![0, 1]), size(3, 4)],
+        ] {
+            assert_eq!(area(bad), sensor, "{bad:?}");
+        }
     }
 
     #[test]
