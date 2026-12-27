@@ -10,27 +10,28 @@
 //! - `ftyp`: File type box with brand `crx ` or `crx2`
 //! - `moov`: Movie box containing metadata
 //!   - `uuid` (Canon UUID): Canon-specific metadata containing CMT1/CMT2/CMT3/CMT4
-//!   - `trak`: Track boxes with raw data location info
-//! - `mdat`: Media data box containing the actual CRX-compressed raw pixel data
+//!   - `trak`: Track boxes, each with the location of its data. The sample entry of a track
+//!     of sensor data holds the codec configuration (`CMP1`) and the image area (`IAD1`)
+//! - `mdat`: Media data box containing the sensor data, and timed metadata (`CTMD`) with
+//!   the black and white levels
 //!
-//! ## CRX Codec
-//!
-//! The actual raw pixel data uses Canon's proprietary CRX codec (lossless or lossy).
-//! This implementation fully extracts metadata but stubs the pixel decode, returning
-//! a clear error indicating that CRX decoding is not yet implemented.
+//! The sensor data uses Canon's CRX codec, in [`crate::crx`]. See
+//! `references/canon-cr3/README.md` for the sources.
 
 use std::io::{Read, Seek, SeekFrom};
 
+use gamut_core::DecodeLimits;
 use gamut_ifd::{IfdReader, Value};
 use gamut_isobmff::{BoxReader, RawBox};
 use tracing::instrument;
 
-use rawshift_image_core::image::{
-    CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
-};
-use rawshift_image_core::{FormatError, RawError, RawResult};
+use rawshift_image_core::image::{CfaPattern, Dimensions, Point, RawImage, Rect};
+use rawshift_image_core::{FormatError, ParseError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
+use rawshift_image_ifd::canon::MakerNote;
 use rawshift_image_ifd::tags;
+
+use crate::crx;
 
 // ── Canon UUID ────────────────────────────────────────────────────────────────
 
@@ -49,23 +50,28 @@ pub struct Cr3Metadata {
     pub make: String,
     /// Camera model (e.g., "Canon EOS R5")
     pub model: String,
-    /// Full sensor dimensions, when a track declares them
+    /// Full sensor dimensions with the masked borders, when a track declares them
     pub sensor_size: Option<Dimensions>,
-    /// Active/crop area (the full sensor), when its size is known
+    /// The picture without the masked borders, or the full sensor if the file states no
+    /// area that fits it
     pub active_area: Option<Rect>,
     /// Bits per sample (typically 14)
     pub bit_depth: u8,
     /// CFA pattern (Bayer arrangement; Canon defaults to RGGB)
     pub cfa_pattern: CfaPattern,
-    /// Black level values (per CFA channel)
+    /// Black level for each position of a 2x2 block, or 0 if the file states none
     pub black_levels: [u16; 4],
-    /// White/saturation level
+    /// The highest level at which the sensor is linear, or the highest value of
+    /// `bit_depth` if the file states none
     pub white_level: u16,
-    /// Byte offset to the raw CRX data in the file
+    /// Byte offset to the raw CRX data in the file. In a file of several frames, the first.
     pub raw_data_offset: u64,
-    /// Size of the raw CRX data in bytes
+    /// Size of the raw CRX data in bytes, of that frame
     pub raw_data_size: u64,
 }
+
+/// The most timed metadata that is read. Known files hold up to 130 KB.
+const MAX_TIMED_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The most of a file that is read to find its `moov` box.
 ///
@@ -94,6 +100,9 @@ pub fn is_cr3(data: &[u8]) -> bool {
 pub struct Cr3File<R> {
     reader: R,
     metadata: Option<Cr3Metadata>,
+    /// The codec configuration of the sensor data.
+    config: Option<crx::Config>,
+    limits: DecodeLimits,
 }
 
 impl<R> std::fmt::Debug for Cr3File<R> {
@@ -108,7 +117,8 @@ impl<R: Read + Seek> Cr3File<R> {
     /// Parse a Canon CR3 file.
     ///
     /// Reads the ISOBMFF container, validates the CR3 brand, and extracts all
-    /// available metadata (Make, Model, dimensions, CFA pattern, raw data location).
+    /// available metadata (Make, Model, dimensions, image area, levels, CFA pattern, raw
+    /// data location).
     #[instrument(skip(reader), name = "Cr3File::parse")]
     pub fn parse(mut reader: R) -> RawResult<Self> {
         // Read enough bytes for CR3 detection
@@ -128,6 +138,8 @@ impl<R: Read + Seek> Cr3File<R> {
         let mut cr3 = Cr3File {
             reader,
             metadata: None,
+            config: None,
+            limits: DecodeLimits::new(),
         };
 
         cr3.parse_isobmff(file_size)?;
@@ -139,7 +151,16 @@ impl<R: Read + Seek> Cr3File<R> {
         self.metadata.as_ref()
     }
 
-    /// Attempt to decode the raw image.
+    /// Holds a later [`decode_raw`](Self::decode_raw) to `limits`.
+    ///
+    /// The byte budget covers the samples, the compressed data, and the memory for decoding.
+    /// The default is 32768 pixels per side and 2^28 pixels, with no byte budget.
+    #[must_use]
+    pub fn with_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// Extract the embedded JPEG thumbnail.
     ///
     /// CR3 thumbnail extraction from ISOBMFF tracks is not yet implemented.
@@ -147,15 +168,37 @@ impl<R: Read + Seek> Cr3File<R> {
         Ok(None)
     }
 
-    /// Decode the raw image data.
+    /// Decode the raw image data into a [`RawImage`].
     ///
-    /// CR3 uses Canon's proprietary CRX codec; full decoding is not yet
-    /// implemented. This method always returns an informative error.
+    /// Reads lossless RAW and lossy C-RAW, in full-frame and cropped modes. Of a Dual Pixel
+    /// RAW, this is the picture that both halves of the pixels make together.
+    ///
+    /// # Errors
+    /// [`RawError::Unsupported`] for RAW burst and other kinds of data that no sample file
+    /// confirms, and [`RawError::LimitExceeded`] for an image past the
+    /// [limits](Self::with_limits).
     #[instrument(skip(self), name = "Cr3File::decode_raw")]
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
-        Err(RawError::Format(FormatError::Cr3(
-            "CRX codec not yet implemented; metadata extraction only".to_string(),
-        )))
+        let (Some(metadata), Some(config)) = (&self.metadata, &self.config) else {
+            return Err(cr3_error("No track of sensor data found in CR3 file"));
+        };
+        let (Some(size), Some(active_area)) = (metadata.sensor_size, metadata.active_area) else {
+            return Err(cr3_error("CR3 file states no sensor size"));
+        };
+        crx::check_budget(config, metadata.raw_data_size, self.limits)?;
+        let data = read_at(
+            &mut self.reader,
+            metadata.raw_data_offset,
+            metadata.raw_data_size,
+        )?;
+        let samples = crx::decode(config, &data)?;
+        Ok(
+            RawImage::builder(size, active_area, metadata.bit_depth, metadata.cfa_pattern)
+                .black_levels(metadata.black_levels)
+                .white_level(metadata.white_level)
+                .data(samples)
+                .build(),
+        )
     }
 
     /// Read the start of the file up to the end of its `moov` box and extract
@@ -180,7 +223,13 @@ impl<R: Read + Seek> Cr3File<R> {
                 // A box of size 0 runs to the end of the slice, so one that ends
                 // there is only known to be whole once the slice is the file.
                 if &b.ty == b"moov" && (whole_file || boxes.remaining() > 0) {
-                    self.metadata = Some(parse_moov(b.body));
+                    let moov = Moov::parse(b.body);
+                    let levels = moov.timed_metadata.and_then(|(offset, size)| {
+                        let size = size.min(MAX_TIMED_METADATA_BYTES);
+                        timed_maker_note(&read_at(&mut self.reader, offset, size).ok()?)
+                    });
+                    self.metadata = Some(moov.metadata(levels.as_ref()));
+                    self.config = moov.track.config;
                     return Ok(());
                 }
             }
@@ -218,36 +267,151 @@ fn be_u32(data: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_be_bytes(*bytes))
 }
 
-/// Extract the metadata a `moov` body holds: the camera from the Canon `uuid`
-/// box, and the raw data location from the track boxes.
-fn parse_moov(moov: &[u8]) -> Cr3Metadata {
-    let camera = child_boxes(moov)
-        .find(|b| b.user_type == Some(CANON_UUID))
-        .and_then(|b| parse_cmt1(child(b.payload(), b"CMT1")?))
-        .unwrap_or_default();
+fn cr3_error(message: impl Into<String>) -> RawError {
+    RawError::Format(FormatError::Cr3(message.into()))
+}
 
-    // CR3 files have several tracks (JPEG preview, raw CRX, …); the raw one is
-    // the largest.
-    let raw = child_boxes(moov)
-        .filter(|b| &b.ty == b"trak")
-        .filter_map(|b| parse_trak(b.body))
-        .filter(|track| track.size > 0)
-        .reduce(|best, track| if track.size > best.size { track } else { best })
-        .unwrap_or_default();
-
-    let bit_depth: u8 = 14;
-    Cr3Metadata {
-        make: camera.make,
-        model: camera.model,
-        sensor_size: raw.sensor_size,
-        active_area: raw.sensor_size.map(|size| Rect::new(Point::ORIGIN, size)),
-        bit_depth,
-        cfa_pattern: camera.cfa_pattern.unwrap_or(CfaPattern::Rggb),
-        black_levels: [0, 0, 0, 0],
-        white_level: white_level_from_bit_depth(bit_depth),
-        raw_data_offset: raw.offset,
-        raw_data_size: raw.size,
+/// Reads `size` bytes at `offset`. The memory it takes follows what the file holds, and not
+/// `size`.
+fn read_at<R: Read + Seek>(reader: &mut R, offset: u64, size: u64) -> RawResult<Vec<u8>> {
+    let file_size = reader.seek(SeekFrom::End(0))?;
+    if offset.checked_add(size).is_none_or(|end| end > file_size) {
+        return Err(RawError::Parse(ParseError::OffsetOutOfBounds {
+            offset,
+            size,
+            file_size,
+        }));
     }
+    reader.seek(SeekFrom::Start(offset))?;
+    let mut data = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    reader.by_ref().take(size).read_to_end(&mut data)?;
+    if data.len() as u64 != size {
+        return Err(cr3_error("CR3 file ends in its data"));
+    }
+    Ok(data)
+}
+
+/// What a `moov` body holds.
+struct Moov {
+    camera: Camera,
+    note: MakerNote,
+    /// The sensor data.
+    track: Track,
+    /// Where the timed metadata is, and its size.
+    timed_metadata: Option<(u64, u64)>,
+}
+
+impl Moov {
+    /// Reads the camera and the MakerNote from the Canon `uuid` box, and the location of the
+    /// sensor data and of the timed metadata from the track boxes.
+    fn parse(moov: &[u8]) -> Self {
+        let canon = child_boxes(moov).find(|b| b.user_type == Some(CANON_UUID));
+        let canon_child = |ty| child(canon.as_ref()?.payload(), ty);
+
+        // CR3 files have several tracks. The sensor data is the CRX image with the most
+        // pixels, and the first one of them: a Dual Pixel RAW has another. Without the
+        // codec configuration, the largest track stands in for it.
+        let mut track = Track::default();
+        let mut timed_metadata = None;
+        for candidate in child_boxes(moov)
+            .filter(|b| &b.ty == b"trak")
+            .filter_map(|b| parse_trak(b.body))
+            .filter(|track| track.size > 0)
+        {
+            if candidate.is_timed_metadata {
+                timed_metadata = Some((candidate.offset, candidate.size));
+            } else if candidate.rank() > track.rank() {
+                track = candidate;
+            }
+        }
+        Self {
+            camera: canon_child(b"CMT1")
+                .and_then(parse_cmt1)
+                .unwrap_or_default(),
+            note: canon_child(b"CMT3")
+                .and_then(maker_note)
+                .unwrap_or_default(),
+            track,
+            timed_metadata,
+        }
+    }
+
+    /// The metadata, with the levels from `levels` or else from the MakerNote in `moov`.
+    fn metadata(&self, levels: Option<&MakerNote>) -> Cr3Metadata {
+        let config = self.track.config.as_ref();
+        let sensor_size = config.map_or(self.track.picture_size, crx::Config::size);
+        let bit_depth = config.map_or(14, crx::Config::bit_depth);
+        let cfa_pattern = config
+            .and_then(crx::Config::cfa_pattern)
+            .or(self.camera.cfa_pattern)
+            .unwrap_or(CfaPattern::Rggb);
+        let (black_levels, white_level) =
+            levels.unwrap_or(&self.note).levels(bit_depth, cfa_pattern);
+        let active_area = sensor_size.map(|size| {
+            [self.note.image_area, self.track.image_area]
+                .into_iter()
+                .flatten()
+                .find(|area| area.right() <= size.width() && area.bottom() <= size.height())
+                .unwrap_or(Rect::new(Point::ORIGIN, size))
+        });
+        Cr3Metadata {
+            make: self.camera.make.clone(),
+            model: self.camera.model.clone(),
+            sensor_size,
+            active_area,
+            bit_depth,
+            cfa_pattern,
+            black_levels,
+            white_level,
+            raw_data_offset: self.track.offset,
+            raw_data_size: self.track.size,
+        }
+    }
+}
+
+/// Reads a MakerNote that is a TIFF stream of its own.
+fn maker_note(tiff: &[u8]) -> Option<MakerNote> {
+    let mut reader = IfdReader::open(tiff).ok()?;
+    let offset = reader.first_ifd_offset();
+    Some(MakerNote::read(&mut reader, offset))
+}
+
+/// Finds the MakerNote with ColorData in the timed metadata, `data`.
+///
+/// It is a list of records: a size of 4 bytes, a type of 2 bytes, 6 more bytes, and the
+/// content. In some types, that is another list: a size of 4 bytes, a tag of 4 bytes, and a
+/// TIFF stream. All of it is little-endian, and the sizes include these fields.
+fn timed_maker_note(mut data: &[u8]) -> Option<MakerNote> {
+    const EXIF_TYPES: std::ops::RangeInclusive<u16> = 7..=9;
+    while let Some((record, rest)) = sized_record(data, 12) {
+        data = rest;
+        if !EXIF_TYPES.contains(&u16::from_le_bytes([record[4], record[5]])) {
+            continue;
+        }
+        let mut entries = &record[12..];
+        while let Some((entry, rest)) = sized_record(entries, 8) {
+            entries = rest;
+            if le_u32(entry, 4)? == u32::from(tags::MAKER_NOTE)
+                && let Some(note) = maker_note(&entry[8..])
+                && !note.color_data.is_empty()
+            {
+                return Some(note);
+            }
+        }
+    }
+    None
+}
+
+/// Splits the first record off `data`: it starts with its size, which is at least `header`.
+fn sized_record(data: &[u8], header: usize) -> Option<(&[u8], &[u8])> {
+    let size = le_u32(data, 0)? as usize;
+    (size >= header).then(|| data.split_at_checked(size))?
+}
+
+/// The little-endian `u32` at `offset`.
+fn le_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..)?.first_chunk::<4>()?;
+    Some(u32::from_le_bytes(*bytes))
 }
 
 /// What the `CMT1` box says about the camera.
@@ -281,12 +445,27 @@ fn parse_cmt1(tiff: &[u8]) -> Option<Camera> {
     })
 }
 
-/// Where a track's samples lie in the file.
+/// What a track says about its first sample, which is an image or timed metadata.
 #[derive(Default)]
 struct Track {
     offset: u64,
     size: u64,
-    sensor_size: Option<Dimensions>,
+    /// The size of the picture, without the borders of a sensor.
+    picture_size: Option<Dimensions>,
+    config: Option<crx::Config>,
+    /// The part of the sensor that is the picture, in the `IAD1` box.
+    image_area: Option<Rect>,
+    is_timed_metadata: bool,
+}
+
+impl Track {
+    /// Orders the tracks by how likely they are the sensor data.
+    fn rank(&self) -> (bool, u64) {
+        match &self.config {
+            Some(config) => (true, config.pixels()),
+            None => (false, self.size),
+        }
+    }
 }
 
 /// Parse a `trak` body, or `None` when it does not say where its samples are.
@@ -310,43 +489,65 @@ fn parse_trak(trak: &[u8]) -> Option<Track> {
         first
     };
 
+    let entry = child(stbl, b"stsd").and_then(sample_entry);
+    let boxes = entry
+        .as_ref()
+        .and_then(|entry| entry.body.get(SAMPLE_ENTRY_FIELDS..))
+        .unwrap_or_default();
     Some(Track {
         offset,
-        size: child(stbl, b"stsz").and_then(total_sample_size)?,
-        sensor_size: child(stbl, b"stsd").and_then(sample_dimensions),
+        size: child(stbl, b"stsz").and_then(first_sample_size)?,
+        picture_size: entry.as_ref().and_then(picture_size),
+        config: child(boxes, b"CMP1").and_then(crx::Config::read),
+        image_area: child(boxes, b"CDI1").and_then(image_area),
+        is_timed_metadata: entry.is_some_and(|entry| &entry.ty == b"CTMD"),
     })
 }
 
-/// The dimensions of the first (visual) sample entry of an `stsd` body.
-fn sample_dimensions(stsd: &[u8]) -> Option<Dimensions> {
+/// The fields of a `CRAW` sample entry, before the boxes in it.
+const SAMPLE_ENTRY_FIELDS: usize = 82;
+
+/// The first sample entry of an `stsd` body.
+fn sample_entry(stsd: &[u8]) -> Option<RawBox<'_>> {
     // version(1) + flags(3) + entry_count(4), then the entries, which are boxes.
     if be_u32(stsd, 4)? == 0 {
         return None;
     }
-    let entry = child_boxes(&stsd[8..]).next()?;
+    child_boxes(&stsd[8..]).next()
+}
+
+/// The dimensions of a visual sample entry.
+fn picture_size(entry: &RawBox<'_>) -> Option<Dimensions> {
     // reserved(6) + data_reference_index(2) + pre_defined/reserved(16), then
     // width(2) + height(2).
     let packed = be_u32(entry.body, 24)?;
     Dimensions::new(packed >> 16, packed & 0xFFFF).ok()
 }
 
-/// The sum of the sample sizes an `stsz` body lists.
-fn total_sample_size(stsz: &[u8]) -> Option<u64> {
+/// The picture in the `IAD1` box of a `CDI1` body, which is a FullBox.
+fn image_area(cdi1: &[u8]) -> Option<Rect> {
+    let iad1 = child(cdi1.get(4..)?, b"IAD1")?;
+    // Eight values, the sensor size among them, and then the first and the last column and
+    // row of the picture.
+    let corner = |offset| be_u32(iad1, offset).map(|packed| (packed >> 16, packed & 0xFFFF));
+    let ((left, top), (right, bottom)) = (corner(16)?, corner(20)?);
+    let width = right.checked_sub(left)? + 1;
+    let height = bottom.checked_sub(top)? + 1;
+    Rect::from_coords(left, top, width, height)
+}
+
+/// The size of the first sample an `stsz` body lists.
+fn first_sample_size(stsz: &[u8]) -> Option<u64> {
     // version(1) + flags(3) + sample_size(4) + sample_count(4), then one size
     // per sample when `sample_size` is 0.
     let sample_size = be_u32(stsz, 4)?;
-    let sample_count = be_u32(stsz, 8)?;
-    if sample_size > 0 {
-        return Some(u64::from(sample_size) * u64::from(sample_count));
+    if be_u32(stsz, 8)? == 0 {
+        return None;
     }
-    let sizes = stsz[12..].as_chunks::<4>().0;
-    Some(
-        sizes
-            .iter()
-            .take(sample_count as usize)
-            .map(|size| u64::from(u32::from_be_bytes(*size)))
-            .sum(),
-    )
+    match sample_size {
+        0 => be_u32(stsz, 12).map(u64::from),
+        size => Some(size.into()),
+    }
 }
 
 // ── ExtractMetadata trait ─────────────────────────────────────────────────────

@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "decode")]
+mod crx;
+#[cfg(feature = "decode")]
 mod decoder;
 #[cfg(feature = "decode")]
 pub use decoder::*;
