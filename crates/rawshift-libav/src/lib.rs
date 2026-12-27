@@ -1,0 +1,239 @@
+//! Software decode through the FFmpeg that is already installed on the machine.
+//!
+//! rawshift ships no codec here and links to none. On linux-gnu this crate opens
+//! `libavcodec` and `libavutil` at run time, as `rawshift-hwdec` opens libva. On
+//! every other target, and on a machine without a supported FFmpeg, each entry
+//! point fails with [`LibavError::Unavailable`], which says why.
+//!
+//! # Supported FFmpeg versions
+//!
+//! FFmpeg changes its structure layouts between major versions, so only these are
+//! accepted, newest first. Any other is refused rather than guessed at.
+//!
+//! | FFmpeg | libavcodec | libavutil |
+//! | --- | --- | --- |
+//! | 9.x | 63 | 61 |
+//! | 8.x | 62 | 60 |
+//! | 7.x | 61 | 59 |
+//!
+//! Where several are installed, the newest one that has the codec is used.
+//!
+//! # Use
+//!
+//! ```no_run
+//! use rawshift_libav::{Codec, DecodeLimits, Decoder};
+//!
+//! # fn run(parameter_sets: &[u8], picture: &[u8]) -> Result<(), rawshift_libav::LibavError> {
+//! let mut decoder = Decoder::open(Codec::Hevc, parameter_sets, DecodeLimits::new())?;
+//! decoder.send_packet(picture, None)?;
+//! decoder.flush()?;
+//! while let Some(frame) = decoder.receive_frame()? {
+//!     println!("{}x{}", frame.width(), frame.height());
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Safety boundary
+//!
+//! All FFmpeg FFI of rawshift lives in this crate. Every public item is safe, and
+//! every `unsafe` block states what it relies on. What the wrapper cannot promise is
+//! that FFmpeg's own decoder is free of memory errors: a program that decodes hostile
+//! files should keep the system's FFmpeg up to date.
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+mod decoder;
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")
+))]
+mod layout;
+#[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")))]
+mod stub;
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+mod sys;
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+pub use decoder::{Decoder, probe};
+#[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")))]
+pub use stub::{Decoder, probe};
+
+pub use gamut_color::ChromaSubsampling;
+pub use gamut_core::{Cicp, DecodeLimits};
+
+use thiserror::Error;
+
+/// A codec this crate decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Codec {
+    /// HEVC / H.265.
+    Hevc,
+}
+
+impl Codec {
+    /// The conventional display name of the codec.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Codec::Hevc => "HEVC",
+        }
+    }
+}
+
+impl std::fmt::Display for Codec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+/// The version of a loaded `libavcodec`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LibavVersion {
+    /// The major version, which fixes the binary interface: 61 is FFmpeg 7.
+    pub major: u32,
+    /// The minor version.
+    pub minor: u32,
+    /// The micro version.
+    pub micro: u32,
+}
+
+impl std::fmt::Display for LibavVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "libavcodec {}.{}.{}", self.major, self.minor, self.micro)
+    }
+}
+
+/// Why a decode through FFmpeg failed.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[non_exhaustive]
+pub enum LibavError {
+    /// Nothing here can decode the stream: no supported FFmpeg is installed, it was
+    /// built without the codec, or it does not implement a feature of the stream.
+    /// This says nothing against the stream itself.
+    #[error("no FFmpeg decoder available for {codec}: {reason}")]
+    Unavailable {
+        /// The codec that was asked for.
+        codec: Codec,
+        /// What is missing.
+        reason: String,
+    },
+    /// The picture is past the caller's [`DecodeLimits`].
+    #[error("FFmpeg {codec} decode refused: {reason}")]
+    LimitExceeded {
+        /// The codec being decoded.
+        codec: Codec,
+        /// Which size was refused.
+        reason: String,
+    },
+    /// The stream is malformed, or FFmpeg failed while decoding it.
+    #[error("FFmpeg {codec} decode failed: {message}")]
+    Decode {
+        /// The codec being decoded.
+        codec: Codec,
+        /// What failed.
+        message: String,
+    },
+}
+
+/// A decoded picture: planar samples at their coded depth and chroma format, with
+/// the cropping the stream asks for applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    chroma: ChromaSubsampling,
+    colour: Cicp,
+    pts: Option<i64>,
+    planes: [Vec<u16>; 3],
+}
+
+impl Frame {
+    /// The luma width in pixels.
+    #[must_use]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The luma height in pixels.
+    #[must_use]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The bits per sample. A sample sits in the low bits of its `u16`.
+    #[must_use]
+    pub fn bit_depth(&self) -> u8 {
+        self.bit_depth
+    }
+
+    /// The chroma format.
+    #[must_use]
+    pub fn chroma(&self) -> ChromaSubsampling {
+        self.chroma
+    }
+
+    /// What the stream states about its colours. A code point it does not state is
+    /// 2, "unspecified", and a range it does not state is limited.
+    #[must_use]
+    pub fn colour(&self) -> Cicp {
+        self.colour
+    }
+
+    /// The timestamp of the packet this picture was coded in.
+    #[must_use]
+    pub fn pts(&self) -> Option<i64> {
+        self.pts
+    }
+
+    /// The Y, Cb, and Cr samples without row padding. Cb and Cr are empty for a
+    /// monochrome picture. For an RGB stream, whose matrix is 0, the planes are G,
+    /// B, and R.
+    #[must_use]
+    pub fn planes(&self) -> &[Vec<u16>; 3] {
+        &self.planes
+    }
+
+    /// Takes the planes out of the frame.
+    #[must_use]
+    pub fn into_planes(self) -> [Vec<u16>; 3] {
+        self.planes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_name_the_codec_and_the_reason() {
+        let error = LibavError::Unavailable {
+            codec: Codec::Hevc,
+            reason: "no library".to_string(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "no FFmpeg decoder available for HEVC: no library"
+        );
+    }
+
+    /// Whatever is installed, the probe and `open` agree, and a failure says why.
+    #[test]
+    fn probe_agrees_with_open() {
+        let opened = Decoder::open(Codec::Hevc, &[], DecodeLimits::new());
+        match probe(Codec::Hevc) {
+            Ok(version) => {
+                assert!(opened.is_ok(), "{version} is available but does not open");
+            }
+            Err(LibavError::Unavailable { codec, reason }) => {
+                assert_eq!(codec, Codec::Hevc);
+                assert!(!reason.is_empty());
+                assert!(matches!(opened, Err(LibavError::Unavailable { .. })));
+            }
+            Err(other) => panic!("a probe can only be unavailable, got: {other}"),
+        }
+    }
+}

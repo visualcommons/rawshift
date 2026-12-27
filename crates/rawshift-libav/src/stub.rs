@@ -1,0 +1,74 @@
+//! The entry points on a target where FFmpeg is not loaded.
+
+use std::convert::Infallible;
+
+use crate::{Codec, DecodeLimits, Frame, LibavError, LibavVersion};
+
+fn unavailable(codec: Codec) -> LibavError {
+    LibavError::Unavailable {
+        codec,
+        reason: "FFmpeg is loaded on 64-bit linux-gnu only (see docs/SUPPORT.md)".to_string(),
+    }
+}
+
+/// The FFmpeg that would decode `codec`.
+///
+/// # Errors
+///
+/// Always [`LibavError::Unavailable`] on this target.
+pub fn probe(codec: Codec) -> Result<LibavVersion, LibavError> {
+    Err(unavailable(codec))
+}
+
+/// A decoder for one coded stream. It cannot be created on this target.
+#[derive(Debug)]
+pub struct Decoder(Infallible);
+
+impl Decoder {
+    /// Opens a decoder.
+    ///
+    /// # Errors
+    ///
+    /// Always [`LibavError::Unavailable`] on this target.
+    pub fn open(codec: Codec, _: &[u8], _: DecodeLimits) -> Result<Self, LibavError> {
+        Err(unavailable(codec))
+    }
+
+    /// The size the stream's configuration codes pictures at.
+    #[must_use]
+    pub fn coded_size(&self) -> Option<(u32, u32)> {
+        match self.0 {}
+    }
+
+    /// Submits one coded picture.
+    ///
+    /// # Errors
+    ///
+    /// Never called on this target.
+    pub fn send_packet(&mut self, _: &[u8], _: Option<i64>) -> Result<(), LibavError> {
+        match self.0 {}
+    }
+
+    /// Signals the end of the stream.
+    ///
+    /// # Errors
+    ///
+    /// Never called on this target.
+    pub fn flush(&mut self) -> Result<(), LibavError> {
+        match self.0 {}
+    }
+
+    /// Takes the next picture in output order.
+    ///
+    /// # Errors
+    ///
+    /// Never called on this target.
+    pub fn receive_frame(&mut self) -> Result<Option<Frame>, LibavError> {
+        match self.0 {}
+    }
+
+    /// Drops all pending pictures and references.
+    pub fn reset(&mut self) {
+        match self.0 {}
+    }
+}
