@@ -1,0 +1,739 @@
+//! Demuxing of files built here item by item, so that every offset, flag, and
+//! time is known.
+
+use std::io::Cursor;
+use std::time::Duration;
+
+use rawshift_core::metadata::URational;
+use rawshift_core::{BitDepth, MetadataNamespace, MetadataValue};
+use rawshift_video_core::{
+    AudioCodecId, ChromaSubsampling, ContainerId, Demuxer, SeekMode, SeekTo, Track, TrackId,
+    VideoCodecId, VideoError, VideoResult,
+};
+use rawshift_video_mxf::MxfDemuxer;
+
+const VIDEO: TrackId = TrackId::new(2);
+const AUDIO: TrackId = TrackId::new(3);
+const PICTURE: [u8; 4] = [0x15, 1, 5, 1];
+const SOUND: [u8; 4] = [0x16, 1, 1, 1];
+
+const MPEG_2: [u8; 8] = [4, 1, 2, 2, 1, 4, 3, 0];
+const DNXHD: [u8; 8] = [4, 1, 2, 2, 0x71, 0, 0, 0];
+const FRAME_MPEG: [u8; 8] = [0x0d, 1, 3, 1, 2, 4, 0x60, 1];
+const FRAME_VC3: [u8; 8] = [0x0d, 1, 3, 1, 2, 0x11, 1, 0];
+const CLIP_VC3: [u8; 8] = [0x0d, 1, 3, 1, 2, 0x11, 2, 0];
+const FRAME_WAVE: [u8; 8] = [0x0d, 1, 3, 1, 2, 6, 1, 0];
+const CLIP_WAVE: [u8; 8] = [0x0d, 1, 3, 1, 2, 6, 2, 0];
+
+const CLOSED: u8 = 4;
+const OPEN: u8 = 1;
+
+fn label(name: [u8; 8]) -> Vec<u8> {
+    [&[6, 0x0e, 0x2b, 0x34, 4, 1, 1, 1][..], &name].concat()
+}
+
+fn klv(key: [u8; 12], value: &[u8]) -> Vec<u8> {
+    let mut out = vec![6, 0x0e, 0x2b, 0x34];
+    out.extend(key);
+    out.push(0x83);
+    out.extend(&(value.len() as u32).to_be_bytes()[1..]);
+    out.extend(value);
+    out
+}
+
+fn element(number: [u8; 4], value: &[u8]) -> Vec<u8> {
+    let [a, b, c, d] = number;
+    klv([1, 2, 1, 1, 0x0d, 1, 3, 1, a, b, c, d], value)
+}
+
+fn fill(size: usize) -> Vec<u8> {
+    klv([1, 1, 1, 2, 3, 1, 2, 0x10, 1, 0, 0, 0], &vec![0; size])
+}
+
+fn items(items: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (tag, value) in items {
+        out.extend(tag.to_be_bytes());
+        out.extend((value.len() as u16).to_be_bytes());
+        out.extend(value);
+    }
+    out
+}
+
+/// A set with the instance identifier `id`.
+fn set(kind: u8, id: u8, mut properties: Vec<(u16, Vec<u8>)>) -> Vec<u8> {
+    properties.push((0x3c0a, uid(id)));
+    let key = [2, 0x53, 1, 1, 0x0d, 1, 1, 1, 1, 1, kind, 0];
+    klv(key, &items(&properties))
+}
+
+fn uid(id: u8) -> Vec<u8> {
+    vec![id; 16]
+}
+
+fn uids(ids: &[u8]) -> Vec<u8> {
+    let mut out = vec![0, 0, 0, ids.len() as u8, 0, 0, 0, 16];
+    out.extend(ids.iter().flat_map(|&id| uid(id)));
+    out
+}
+
+fn word(value: u32) -> Vec<u8> {
+    value.to_be_bytes().to_vec()
+}
+
+fn long(value: i64) -> Vec<u8> {
+    value.to_be_bytes().to_vec()
+}
+
+fn rate(units: u32, seconds: u32) -> Vec<u8> {
+    [word(units), word(seconds)].concat()
+}
+
+fn text(value: &str) -> Vec<u8> {
+    value.encode_utf16().flat_map(u16::to_be_bytes).collect()
+}
+
+/// A track to put into a file.
+struct Spec {
+    id: u32,
+    number: [u8; 4],
+    /// 1 for pictures and 2 for sound.
+    definition: u8,
+    edit_rate: (u32, u32),
+    duration: i64,
+    body_sid: u32,
+    /// The kind and the properties of its descriptor.
+    descriptor: (u8, Vec<(u16, Vec<u8>)>),
+}
+
+fn video(coding: [u8; 8], container: [u8; 8], duration: i64) -> Spec {
+    let descriptor = vec![
+        (0x3201, label(coding)),
+        (0x3004, label(container)),
+        (0x3203, word(1920)),
+        (0x3202, word(1088)),
+        (0x3205, word(1920)),
+        (0x3204, word(1080)),
+        (0x3301, word(10)),
+        (0x3302, word(2)),
+        (0x3304, word(0)),
+        (0x3305, word(1023)),
+        (0x3219, label([4, 1, 1, 1, 3, 4, 0, 0])),
+        (0x3210, label([4, 1, 1, 1, 1, 11, 0, 0])),
+        (0x321a, label([4, 1, 1, 1, 2, 6, 0, 0])),
+    ];
+    Spec {
+        id: VIDEO.get(),
+        number: PICTURE,
+        definition: 1,
+        edit_rate: (30_000, 1001),
+        duration,
+        body_sid: 1,
+        descriptor: (0x28, descriptor),
+    }
+}
+
+/// 48 kHz mono in 16 bits.
+fn audio(container: [u8; 8], edit_rate: (u32, u32), duration: i64) -> Spec {
+    let descriptor = vec![
+        (0x3004, label(container)),
+        (0x3d03, rate(48_000, 1)),
+        (0x3d07, word(1)),
+        (0x3d01, word(16)),
+        (0x3d0a, vec![0, 2]),
+    ];
+    Spec {
+        id: AUDIO.get(),
+        number: SOUND,
+        definition: 2,
+        edit_rate,
+        duration,
+        body_sid: 1,
+        descriptor: (0x48, descriptor),
+    }
+}
+
+/// The header metadata: a primer pack, and the sets for `specs`. There is one
+/// package per essence container.
+fn metadata(specs: &[Spec]) -> Vec<u8> {
+    let primer = klv([2, 5, 1, 1, 0x0d, 1, 2, 1, 1, 5, 1, 0], &[0; 8]);
+    let time = vec![0x07, 0xe8, 1, 6, 10, 20, 30, 0];
+    let mut out = [
+        primer,
+        // A private item, whose key is not in the register.
+        [&[0x80; 16][..], &[3, 1, 2, 3]].concat(),
+        fill(20),
+        set(0x2f, 200, vec![(0x3b02, time.clone())]),
+        set(
+            0x30,
+            201,
+            vec![(0x3c01, text("Maker")), (0x3c02, text("Recorder"))],
+        ),
+        set(0x36, 202, vec![(0x4405, time)]),
+    ]
+    .concat();
+    let mut sids: Vec<_> = specs.iter().map(|spec| spec.body_sid).collect();
+    sids.dedup();
+    for sid in sids {
+        let base = sid as u8 * 40;
+        let (mut tracks, mut descriptors) = (Vec::new(), Vec::new());
+        for (spec, id) in specs.iter().filter(|s| s.body_sid == sid).zip(base + 10..) {
+            let definition = label([1, 3, 2, 2, spec.definition, 0, 0, 0]);
+            let (units, seconds) = spec.edit_rate;
+            out.extend(set(
+                0x3b,
+                id,
+                vec![
+                    (0x4801, word(spec.id)),
+                    (0x4804, spec.number.to_vec()),
+                    (0x4b01, rate(units, seconds)),
+                    (0x4803, uid(id + 10)),
+                ],
+            ));
+            out.extend(set(
+                0x0f,
+                id + 10,
+                vec![(0x0201, definition), (0x0202, long(spec.duration))],
+            ));
+            let (kind, mut descriptor) = spec.descriptor.clone();
+            descriptor.push((0x3006, word(spec.id)));
+            out.extend(set(kind, id + 20, descriptor));
+            tracks.push(id);
+            descriptors.push(id + 20);
+        }
+        // A timecode track has no essence.
+        out.extend(set(
+            0x3b,
+            base,
+            vec![(0x4801, word(1)), (0x4803, uid(base + 1))],
+        ));
+        let timecode = label([1, 3, 2, 1, 1, 0, 0, 0]);
+        out.extend(set(0x0f, base + 1, vec![(0x0201, timecode)]));
+        tracks.push(base);
+
+        out.extend(set(0x44, base + 2, vec![(0x3f01, uids(&descriptors))]));
+        let package = [sid as u8; 32].to_vec();
+        out.extend(set(
+            0x37,
+            base + 3,
+            vec![
+                (0x4401, package.clone()),
+                (0x4403, uids(&tracks)),
+                (0x4701, uid(base + 2)),
+            ],
+        ));
+        out.extend(set(
+            0x23,
+            base + 4,
+            vec![
+                (0x2701, package),
+                (0x3f07, word(sid)),
+                (0x3f06, word(sid + 10)),
+            ],
+        ));
+    }
+    out
+}
+
+/// A segment for body 1. `units` are `(temporal offset, flags, offset)`.
+fn index(start: i64, unit_size: u32, units: &[(i8, u8, u64)]) -> Vec<u8> {
+    let mut properties = vec![
+        (0x3f0b, rate(30_000, 1001)),
+        (0x3f0c, long(start)),
+        (0x3f0d, long(units.len() as i64)),
+        (0x3f05, word(unit_size)),
+        (0x3f06, word(11)),
+    ];
+    if !units.is_empty() {
+        let mut entries = vec![0, 0, 0, units.len() as u8, 0, 0, 0, 11];
+        for (temporal, flags, offset) in units {
+            entries.extend([*temporal as u8, 0, *flags]);
+            entries.extend(offset.to_be_bytes());
+        }
+        properties.push((0x3f0a, entries));
+    }
+    klv(
+        [2, 0x53, 1, 1, 0x0d, 1, 2, 1, 1, 0x10, 1, 0],
+        &items(&properties),
+    )
+}
+
+/// One partition of a file.
+#[derive(Default)]
+struct Part {
+    /// Metadata and index segments.
+    head: Vec<u8>,
+    body_sid: u32,
+    body_offset: u64,
+    essence: Vec<u8>,
+}
+
+/// How a reader can find the partitions.
+#[derive(Clone, Copy, PartialEq)]
+enum Finish {
+    /// By the pack at the end.
+    RandomIndex,
+    /// By the footer's place in the header.
+    Footer,
+    /// Not at all, as in a recording that was cut off.
+    Nothing,
+}
+
+/// Put a file together. The first part is the header, and the last the footer.
+fn file(status: u8, parts: &[Part], finish: Finish) -> Vec<u8> {
+    const PACK: usize = 20 + 88;
+
+    let mut starts = Vec::new();
+    let mut at = 0;
+    for part in parts {
+        starts.push(at as u64);
+        at += PACK + part.head.len() + part.essence.len();
+    }
+    let footer = match finish {
+        Finish::Nothing => 0,
+        _ => *starts.last().unwrap(),
+    };
+    let mut out = Vec::new();
+    for (at, part) in parts.iter().enumerate() {
+        let kind = match at {
+            0 => 2,
+            _ if at == parts.len() - 1 => 4,
+            _ => 3,
+        };
+        let status = if at == 0 { status } else { CLOSED };
+        let mut value = vec![0, 1, 0, 2, 0, 0, 0, 1];
+        let previous = at.checked_sub(1).map_or(0, |at| starts[at]);
+        for place in [starts[at], previous, footer, 0, 0] {
+            value.extend(place.to_be_bytes());
+        }
+        value.extend(word(0));
+        value.extend(part.body_offset.to_be_bytes());
+        value.extend(word(part.body_sid));
+        value.resize(88, 0);
+        out.extend(klv([2, 5, 1, 1, 0x0d, 1, 2, 1, 1, kind, status, 0], &value));
+        out.extend(&part.head);
+        out.extend(&part.essence);
+    }
+    if finish == Finish::RandomIndex {
+        let mut value = Vec::new();
+        for (part, start) in parts.iter().zip(&starts) {
+            value.extend(word(part.body_sid));
+            value.extend(start.to_be_bytes());
+        }
+        value.extend(word(20 + value.len() as u32 + 4));
+        out.extend(klv([2, 5, 1, 1, 0x0d, 1, 2, 1, 1, 0x11, 1, 0], &value));
+    }
+    out
+}
+
+/// `(temporal offset, picture type)` of I P B B I P B B, as they are stored.
+const PICTURES: [(i8, u8); 8] = [
+    (0, 0x00),
+    (1, 0x20),
+    (1, 0x30),
+    (-2, 0x30),
+    (0, 0x00),
+    (1, 0x20),
+    (1, 0x30),
+    (-2, 0x30),
+];
+
+/// The samples in each content package at 29.97 frames per second.
+const SAMPLES: [usize; 8] = [1602, 1601, 1602, 1601, 1602, 1602, 1601, 1602];
+
+/// Eight content packages, each with a system item, a picture, and sound, in
+/// two body partitions.
+fn camera_file(status: u8, finish: Finish, with_index: bool, duration: i64) -> Vec<u8> {
+    let mut packages = Vec::new();
+    let mut units = Vec::new();
+    let mut offset = 0;
+    for (at, (&samples, &(temporal, flags))) in SAMPLES.iter().zip(&PICTURES).enumerate() {
+        let package = [
+            klv([2, 0x53, 1, 1, 0x0d, 1, 3, 1, 4, 1, 1, 0], &[9; 5]),
+            element(PICTURE, &vec![at as u8; 100 + at]),
+            fill(30),
+            element(SOUND, &vec![0x80 | at as u8; samples * 2]),
+        ]
+        .concat();
+        units.push((temporal, flags, offset));
+        offset += package.len() as u64;
+        packages.push(package);
+    }
+    let specs = [
+        video(MPEG_2, FRAME_MPEG, duration),
+        audio(FRAME_WAVE, (30_000, 1001), duration),
+    ];
+    let body = |from: usize, to: usize| Part {
+        head: fill(10),
+        body_sid: 1,
+        body_offset: units[from].2,
+        essence: packages[from..to].concat(),
+    };
+    let mut parts = vec![
+        Part {
+            head: metadata(&specs),
+            ..Part::default()
+        },
+        body(0, 5),
+        body(5, 8),
+    ];
+    if finish != Finish::Nothing {
+        let mut head = metadata(&specs);
+        if with_index {
+            head.extend(index(0, 0, &units[..5]));
+            head.extend(index(5, 0, &units[5..]));
+        }
+        parts.push(Part {
+            head,
+            ..Part::default()
+        });
+    }
+    file(status, &parts, finish)
+}
+
+/// A file with one element for the whole of one track.
+fn clip_file(spec: Spec, index: Vec<u8>, element: Vec<u8>) -> Vec<u8> {
+    let header = Part {
+        head: metadata(&[spec]),
+        ..Part::default()
+    };
+    let body = Part {
+        head: index,
+        body_sid: 1,
+        essence: element,
+        ..Part::default()
+    };
+    let parts = [header, body, Part::default()];
+    file(CLOSED, &parts, Finish::RandomIndex)
+}
+
+fn open(file: Vec<u8>) -> VideoResult<MxfDemuxer<Cursor<Vec<u8>>>> {
+    MxfDemuxer::open(Cursor::new(file))
+}
+
+/// `(track, pts, dts, duration, keyframe, first byte, size)`.
+type Seen = (u32, Option<i64>, i64, u64, bool, u8, usize);
+
+/// Every packet left.
+fn rest(demuxer: &mut impl Demuxer) -> Vec<Seen> {
+    std::iter::from_fn(|| demuxer.next_packet().expect("a packet"))
+        .map(|p| {
+            let (dts, duration) = (p.dts.unwrap(), p.duration.unwrap());
+            let track = p.track.get();
+            (
+                track,
+                p.pts,
+                dts,
+                duration,
+                p.is_keyframe,
+                p.data[0],
+                p.data.len(),
+            )
+        })
+        .collect()
+}
+
+/// What [`camera_file`] holds. Without an index, only the first picture has a
+/// known type, and no picture has a known time.
+fn expected(with_index: bool) -> Vec<Seen> {
+    let shown = [0, 3, 1, 2, 4, 7, 5, 6];
+    let mut out = Vec::new();
+    let mut sample = 0;
+    for (at, samples) in (0i64..).zip(SAMPLES) {
+        let (pts, dts, key) = if with_index {
+            (Some(shown[at as usize]), at - 1, at % 4 == 0)
+        } else {
+            (None, at, at == 0)
+        };
+        let tag = at as u8;
+        out.push((2, pts, dts, 1, key, tag, 100 + at as usize));
+        let length = samples as u64;
+        out.push((
+            3,
+            Some(sample),
+            sample,
+            length,
+            true,
+            0x80 | tag,
+            samples * 2,
+        ));
+        sample += samples as i64;
+    }
+    out
+}
+
+#[test]
+fn a_camera_file_reads_across_its_partitions() {
+    for finish in [Finish::RandomIndex, Finish::Footer] {
+        let mut demuxer = open(camera_file(CLOSED, finish, true, 8)).unwrap();
+        assert_eq!(demuxer.container(), ContainerId::Mxf);
+        assert_eq!(rest(&mut demuxer), expected(true));
+        assert!(demuxer.next_packet().unwrap().is_none());
+    }
+}
+
+#[test]
+fn descriptors_become_tracks() {
+    let demuxer = open(camera_file(CLOSED, Finish::RandomIndex, true, 8)).unwrap();
+    // The timecode track is not listed.
+    let [Track::Video(video), Track::Audio(audio)] = demuxer.tracks() else {
+        panic!("{:?}", demuxer.tracks());
+    };
+    assert_eq!((video.id, audio.id), (VIDEO, AUDIO));
+    assert_eq!((video.codec, video.fourcc), (VideoCodecId::Other, None));
+    let size = video.dimensions.unwrap();
+    assert_eq!((size.width(), size.height()), (1920, 1080));
+    assert_eq!(video.bit_depth, Some(BitDepth::Ten));
+    assert_eq!(video.chroma, Some(ChromaSubsampling::Cs422));
+    let color = video.color;
+    assert_eq!((color.primaries, color.transfer, color.matrix), (9, 18, 9));
+    assert!(color.full_range);
+    assert_eq!(video.time_base, URational::new(1001, 30_000));
+    assert_eq!(video.frame_rate, Some(URational::new(30_000, 1001)));
+    assert_eq!(video.frame_count, Some(8));
+    let duration = Duration::from_secs_f64(8.0 * 1001.0 / 30_000.0);
+    assert_eq!(video.duration, Some(duration));
+
+    assert_eq!(audio.codec, AudioCodecId::Pcm);
+    assert_eq!((audio.sample_rate, audio.channels), (Some(48_000), Some(1)));
+    assert_eq!(audio.time_base, URational::new(1, 48_000));
+
+    let metadata = demuxer.metadata();
+    assert_eq!(metadata.container.duration, Some(duration));
+    assert_eq!(
+        metadata.container.creation_time.as_deref(),
+        Some("2024-01-06T10:20:30")
+    );
+    assert_eq!(metadata.container.writing_app.as_deref(), Some("Recorder"));
+    assert_eq!(
+        metadata.container_entry(MetadataNamespace::Other, "mxf.CompanyName"),
+        Some(&MetadataValue::Text("Maker".into()))
+    );
+}
+
+#[test]
+fn the_metadata_at_the_end_wins_when_the_header_was_left_open() {
+    let count = |status| {
+        let mut file = camera_file(status, Finish::RandomIndex, true, 8);
+        // Only the header's copy says that there are 9 frames.
+        let duration = items(&[(0x0202, long(8))]);
+        let at = file.windows(12).position(|w| w == duration).unwrap();
+        file[at + 11] = 9;
+        let demuxer = open(file).unwrap();
+        demuxer.tracks()[0].as_video().unwrap().frame_count
+    };
+    assert_eq!(count(CLOSED), Some(9));
+    assert_eq!(count(OPEN), Some(8));
+}
+
+#[test]
+fn an_unfinished_recording_reads_up_to_its_last_whole_element() {
+    let mut file = camera_file(OPEN, Finish::Nothing, false, -1);
+    file.truncate(file.len() - 7);
+    let mut demuxer = open(file).unwrap();
+    let track = demuxer.tracks()[0].as_video().unwrap();
+    assert_eq!((track.duration, track.frame_count), (None, None));
+    let mut left = expected(false);
+    left.pop();
+    assert_eq!(rest(&mut demuxer), left);
+}
+
+#[test]
+fn a_seek_lands_on_a_picture_that_needs_no_other() {
+    let mut demuxer = open(camera_file(CLOSED, Finish::RandomIndex, true, 8)).unwrap();
+    let mut seek = |track, to| {
+        let landed = demuxer.seek(track, to, SeekMode::Precise).unwrap();
+        (landed, rest(&mut demuxer))
+    };
+    let all = expected(true);
+    let time = |frames: f64| SeekTo::Time(Duration::from_secs_f64(frames * 1001.0 / 30_000.0));
+
+    assert_eq!(seek(VIDEO, SeekTo::Timestamp(6)), (4, all[8..].to_vec()));
+    assert_eq!(seek(VIDEO, SeekTo::Timestamp(3)), (0, all.clone()));
+    assert_eq!(seek(VIDEO, time(4.5)).0, 4);
+    assert_eq!(seek(VIDEO, SeekTo::Timestamp(-9)).0, 0);
+    assert_eq!(seek(VIDEO, SeekTo::Timestamp(i64::MAX)).0, 4);
+    // Sound lands where the pictures do.
+    let (landed, packets) = seek(AUDIO, SeekTo::Timestamp(8_100));
+    assert_eq!((landed, &packets[..]), (6_406, &all[8..]));
+
+    let missing = demuxer.seek(TrackId::new(1), SeekTo::Timestamp(0), SeekMode::Precise);
+    assert!(matches!(missing, Err(VideoError::NoSuchTrack { .. })));
+}
+
+#[test]
+fn without_an_index_a_seek_counts_from_the_start() {
+    let mut demuxer = open(camera_file(CLOSED, Finish::RandomIndex, false, 8)).unwrap();
+    assert_eq!(rest(&mut demuxer), expected(false));
+    // Which pictures need others is not known.
+    let landed = demuxer.seek(VIDEO, SeekTo::Timestamp(6), SeekMode::Precise);
+    assert_eq!(landed.unwrap(), 0);
+    assert_eq!(rest(&mut demuxer), expected(false));
+
+    // Every picture of this codec stands on its own.
+    let essence: Vec<_> = (0..5u8).map(|at| element(PICTURE, &[at; 40])).collect();
+    let file = clip_file(video(DNXHD, FRAME_VC3, 5), vec![], essence.concat());
+    let mut demuxer = open(file).unwrap();
+    for (to, landed) in [(3, 3), (99, 4), (0, 0)] {
+        let time = demuxer.seek(VIDEO, SeekTo::Timestamp(to), SeekMode::Precise);
+        assert_eq!(time.unwrap(), landed);
+        let packets = rest(&mut demuxer);
+        assert_eq!(packets.len(), 5 - landed as usize);
+        let first = (2, Some(landed), landed, 1, true, landed as u8, 40);
+        assert_eq!(packets[0], first);
+    }
+}
+
+#[test]
+fn sound_in_one_piece_is_split_and_starts_anywhere() {
+    let samples = 10_000u32;
+    let data: Vec<_> = (0..samples)
+        .flat_map(|n| (n as u16).to_be_bytes())
+        .collect();
+    // One label says it is in one piece, and one is wrong about that.
+    for container in [CLIP_WAVE, FRAME_WAVE] {
+        let spec = audio(container, (48_000, 1), samples.into());
+        let mut demuxer = open(clip_file(spec, vec![], element(SOUND, &data))).unwrap();
+        let times: Vec<_> = rest(&mut demuxer)
+            .iter()
+            .map(|p| (p.1.unwrap(), p.3, p.6))
+            .collect();
+        assert_eq!(
+            times,
+            [(0, 4096, 8192), (4096, 4096, 8192), (8192, 1808, 3616)]
+        );
+        let landed = demuxer.seek(AUDIO, SeekTo::Timestamp(9_000), SeekMode::Precise);
+        assert_eq!(landed.unwrap(), 9_000);
+        let packet = demuxer.next_packet().unwrap().unwrap();
+        assert_eq!(packet.data[..2], 9_000u16.to_be_bytes());
+        assert_eq!((packet.pts, packet.duration), (Some(9_000), Some(1_000)));
+        assert!(demuxer.next_packet().unwrap().is_none());
+        let landed = demuxer.seek(AUDIO, SeekTo::Timestamp(99_999), SeekMode::Precise);
+        assert_eq!(landed.unwrap(), 9_999);
+    }
+}
+
+#[test]
+fn pictures_in_one_piece_are_split_by_the_index() {
+    let clip: Vec<_> = (0..4u8).flat_map(|at| [at; 50]).collect();
+    let equal = index(0, 50, &[]);
+    let listed = index(0, 0, &[(0, 0, 0), (0, 0, 50), (0, 0, 100), (0, 0, 150)]);
+    for (container, index) in [
+        (CLIP_VC3, equal.clone()),
+        (CLIP_VC3, listed),
+        // As some writers label their OP-Atom files.
+        (FRAME_VC3, equal),
+    ] {
+        let spec = video(DNXHD, container, 4);
+        let mut demuxer = open(clip_file(spec, index, element(PICTURE, &clip))).unwrap();
+        let all: Vec<Seen> = (0..4)
+            .map(|at| (2, Some(at), at, 1, true, at as u8, 50))
+            .collect();
+        assert_eq!(rest(&mut demuxer), all);
+        let landed = demuxer.seek(VIDEO, SeekTo::Timestamp(2), SeekMode::Precise);
+        assert_eq!(
+            (landed.unwrap(), rest(&mut demuxer)),
+            (2, all[2..].to_vec())
+        );
+    }
+}
+
+#[test]
+fn pictures_in_one_piece_without_an_index_are_an_error() {
+    let spec = video(DNXHD, CLIP_VC3, 4);
+    let mut demuxer = open(clip_file(spec, vec![], element(PICTURE, &[1; 200]))).unwrap();
+    assert_eq!(demuxer.tracks().len(), 1);
+    let error = demuxer.next_packet().unwrap_err().to_string();
+    assert!(error.contains("no index table"), "{error}");
+    assert!(demuxer.next_packet().unwrap().is_none());
+}
+
+#[test]
+fn tracks_in_containers_of_their_own_seek_together() {
+    let mut sound = audio(CLIP_WAVE, (48_000, 1), 8_008);
+    sound.body_sid = 2;
+    // Both packages number their track the same.
+    sound.id = VIDEO.get();
+    let specs = [video(DNXHD, FRAME_VC3, 5), sound];
+    let pictures: Vec<_> = (0..5u8).map(|at| element(PICTURE, &[at; 40])).collect();
+    let part = |body_sid, essence| Part {
+        body_sid,
+        essence,
+        ..Part::default()
+    };
+    let parts = [
+        Part {
+            head: metadata(&specs),
+            ..Part::default()
+        },
+        part(1, pictures.concat()),
+        part(2, element(SOUND, &[7; 16_016])),
+        Part::default(),
+    ];
+    let mut demuxer = open(file(CLOSED, &parts, Finish::RandomIndex)).unwrap();
+    let ids: Vec<_> = demuxer.tracks().iter().map(|t| t.id().get()).collect();
+    assert_eq!(ids, [2, 3]);
+    assert_eq!(rest(&mut demuxer).len(), 5 + 2);
+
+    let landed = demuxer.seek(VIDEO, SeekTo::Timestamp(3), SeekMode::Precise);
+    assert_eq!(landed.unwrap(), 3);
+    let packets = rest(&mut demuxer);
+    let times: Vec<_> = packets.iter().map(|p| (p.0, p.2)).collect();
+    // 3 frames of 1001/30000 s are 4804.8 samples.
+    assert_eq!(times, [(2, 3), (2, 4), (3, 4_804)]);
+}
+
+#[test]
+fn a_file_without_partitions_or_tracks_is_refused() {
+    let message = |file| open(file).err().unwrap().to_string();
+    assert!(message(Vec::new()).contains("no partition pack"));
+    assert!(message(vec![0; 500]).contains("no partition pack"));
+    let empty = file(CLOSED, &[Part::default()], Finish::Nothing);
+    assert!(message(empty).contains("no track with essence"));
+}
+
+/// Truncated and altered files may fail, but must not panic, hang, or give more
+/// data than they hold.
+#[test]
+fn damaged_files_end_cleanly() {
+    let clip: Vec<_> = (0..4u8).flat_map(|at| [at; 50]).collect();
+    let files = [
+        camera_file(CLOSED, Finish::RandomIndex, true, 8),
+        camera_file(OPEN, Finish::Nothing, false, -1),
+        clip_file(
+            video(DNXHD, CLIP_VC3, 4),
+            index(0, 50, &[]),
+            element(PICTURE, &clip),
+        ),
+    ];
+    for file in files {
+        let check = |damaged: Vec<u8>| {
+            let limit = damaged.len();
+            let Ok(mut demuxer) = open(damaged) else {
+                return;
+            };
+            for track in [VIDEO, AUDIO] {
+                let _ = demuxer.seek(track, SeekTo::Timestamp(5), SeekMode::Precise);
+            }
+            for _ in 0..limit {
+                match demuxer.next_packet() {
+                    Ok(Some(packet)) => assert!(packet.data.len() <= limit),
+                    Ok(None) | Err(_) => return,
+                }
+            }
+            panic!("more packets than bytes");
+        };
+        // The samples and the pictures themselves are not worth altering.
+        let interesting: Vec<_> = (0..file.len())
+            .filter(|&at| at < 64 || at + 64 > file.len() || file[at - 8..at + 8] != [file[at]; 16])
+            .collect();
+        for &at in &interesting {
+            check(file[..at].to_vec());
+            for byte in [0, 1, 0x7f, 0x80, 0xff] {
+                let mut damaged = file.clone();
+                damaged[at] = byte;
+                check(damaged);
+            }
+        }
+    }
+}
