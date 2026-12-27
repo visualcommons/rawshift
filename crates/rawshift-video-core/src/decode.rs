@@ -75,37 +75,6 @@ pub trait VideoDecoder: Send {
     fn reset(&mut self);
 }
 
-/// An encoder for one video track.
-///
-/// The seam only: rawshift ships no video encoder yet. It is defined now so
-/// that adding one is additive, and so the shape is settled while the decode
-/// side is fresh.
-pub trait VideoEncoder: Send {
-    /// The codec this encoder produces.
-    fn codec(&self) -> VideoCodecId;
-
-    /// Submit one raw frame for encoding.
-    ///
-    /// # Errors
-    ///
-    /// Backend-specific encode failures.
-    fn send_frame(&mut self, frame: &VideoFrame) -> VideoResult<()>;
-
-    /// Take the next coded access unit, or `None` when none is ready.
-    ///
-    /// # Errors
-    ///
-    /// Backend-specific encode failures.
-    fn receive_packet(&mut self) -> VideoResult<Option<Packet>>;
-
-    /// Signal end of stream and drain the encoder.
-    ///
-    /// # Errors
-    ///
-    /// Backend-specific encode failures.
-    fn flush(&mut self) -> VideoResult<()>;
-}
-
 /// Opens decoders for tracks it supports.
 ///
 /// One factory per backend per codec. Registered in a [`DecoderRegistry`],

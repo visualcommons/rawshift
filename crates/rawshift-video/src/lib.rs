@@ -64,11 +64,10 @@ pub use rawshift_video_core::{
     AudioCodecId, AudioTrack, ChromaSubsampling, CicpColor, CodecConfig, ColorRange, ContainerId,
     ContainerMetadata, Demuxer, FourCc, FrameDesc, FramePixelFormat, MatrixCoefficients, Packet,
     Plane, Rotation, SeekMode, SeekTo, Track, TrackId, TrackKind, VideoCodecId, VideoDecoder,
-    VideoDecoderFactory, VideoEncoder, VideoError, VideoFrame, VideoMetadata, VideoResult,
-    VideoTrack,
+    VideoDecoderFactory, VideoError, VideoFrame, VideoMetadata, VideoResult, VideoTrack,
 };
 
-use rawshift_core::{CodecDirection, CodecInfo};
+use rawshift_core::CodecInfo;
 use rawshift_video_core::DecoderRegistry;
 
 /// The decoder backends compiled into this build, in priority order.
@@ -105,7 +104,6 @@ pub fn available_decoders() -> Vec<CodecInfo> {
             // stand-in and matches how the image registry handles pure-Rust
             // backends.
             version: env!("CARGO_PKG_VERSION").to_string(),
-            direction: CodecDirection::Decode,
         })
         .collect()
 }

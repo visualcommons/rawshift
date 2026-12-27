@@ -2,7 +2,7 @@
 //!
 //! Still-image support for rawshift: a high-performance RAW image processing
 //! library with support for multiple camera formats and a full processing
-//! pipeline, plus standard compressed-format decode/encode.
+//! pipeline, plus standard compressed-format decode.
 //!
 //! This crate is normally consumed through the [`rawshift`] facade crate
 //! (enable its `image` feature). Depend on `rawshift-image` directly when you
@@ -48,7 +48,7 @@
 //! ### Standard Formats (direct RGB decode)
 //! - GIF, JPEG, PNG, WebP, JPEG XL, TIFF
 //! - SVG (requires `svg` feature)
-//! - AVIF decode + encode (requires `avif` feature; gamut-avif
+//! - AVIF decode (requires `avif` feature; gamut-avif
 //!   container/pipeline and software AV1 decode; `hw` tries a hardware AV1
 //!   decoder first)
 //! - HEIC decode (requires `heic` feature; gamut-heic container/pipeline —
@@ -106,9 +106,9 @@
 //! 1. **Bundles** — `default`, `full`, `experimental`, `raw-stabilizing`,
 //!    `raw-incomplete`.
 //! 2. **Formats** — `jpeg`, `png`, `webp`, `jxl`, `avif`, `dng`, `gif`, `tiff`,
-//!    `heic`, `svg`, `arw`, `cr2`, `cr3`, `crw`, `nef`, `raf` (decode + encode
+//!    `heic`, `svg`, `arw`, `cr2`, `cr3`, `crw`, `nef`, `raf` (decode
 //!    for that format).
-//! 3. **Directions** — `jpeg-decode`, `jpeg-encode`, `arw-decode`, …
+//! 3. **Directions** — `jpeg-decode`, `arw-decode`, …
 //!    gamut-backed direction features pull their `gamut-*` dependency
 //!    directly — gamut is the backend, there is no implementation choice.
 //! 4. **Implementation aliases** — the three retained flags naming the

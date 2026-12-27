@@ -16,7 +16,7 @@ use super::StandardFormat;
 /// |--------|----------------|
 /// | JPEG   | APP1 EXIF + APP1 XMP + APP2 ICC segments (requires `jpeg`) |
 /// | TIFF   | IFD0 EXIF tags, plus ICC, XMP, and IPTC (requires `tiff`) |
-/// | WebP   | gamut-webp EXIF + ICC + XMP chunks (requires `webp-decode` or `webp-encode`) |
+/// | WebP   | gamut-webp EXIF + ICC + XMP chunks (requires `webp-decode`) |
 /// | AVIF   | gamut-avif Exif + ICC + XMP items (requires `avif-decode`) |
 /// | PNG    | eXIf + iCCP + XMP iTXt chunks (requires `png`) |
 /// | HEIC   | HEIF Exif + ICC + XMP items (requires the `heic` feature) |
@@ -51,27 +51,27 @@ pub fn read_standard_image_metadata(
 
     // JPEG goes through gamut-jpeg's APP-segment reader (no pixel decoding) so
     // that ICC and XMP are extracted alongside EXIF.
-    #[cfg(any(feature = "jpeg-decode", feature = "jpeg-encode"))]
+    #[cfg(feature = "jpeg-decode")]
     if format == StandardFormat::Jpeg {
         return read_jpeg_metadata(data);
     }
 
     // PNG goes through gamut-png's chunk reader (no pixel decoding) so that
     // ICC and XMP are extracted alongside EXIF.
-    #[cfg(any(feature = "png-decode", feature = "png-encode"))]
+    #[cfg(feature = "png-decode")]
     if format == StandardFormat::Png {
         return read_png_metadata(data);
     }
 
     // WebP metadata chunks are located by gamut-webp and parsed through the
     // unified gamut-metadata model before being projected into ImageMetadata.
-    #[cfg(any(feature = "webp-decode", feature = "webp-encode"))]
+    #[cfg(feature = "webp-decode")]
     if format == StandardFormat::WebP {
         return read_webp_metadata(data);
     }
 
     // gamut-tiff adds the ICC, XMP, and IPTC blocks to the EXIF directories.
-    #[cfg(any(feature = "tiff-decode", feature = "tiff-encode"))]
+    #[cfg(feature = "tiff-decode")]
     if format == StandardFormat::Tiff {
         return rawshift_image_tiff::read_metadata(data);
     }
@@ -98,10 +98,7 @@ pub fn read_standard_image_metadata(
 
 /// Extract EXIF / ICC / XMP / C2PA from WebP RIFF chunks via `gamut-webp` and
 /// `gamut-metadata`.
-#[cfg(all(
-    feature = "exif",
-    any(feature = "webp-decode", feature = "webp-encode")
-))]
+#[cfg(all(feature = "exif", feature = "webp-decode"))]
 fn read_webp_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
     rawshift_image_webp::read_metadata(data)
 }
@@ -110,10 +107,7 @@ fn read_webp_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
 ///
 /// Returns default (empty) metadata when the stream is malformed or carries
 /// none of the three payloads.
-#[cfg(all(
-    feature = "exif",
-    any(feature = "jpeg-decode", feature = "jpeg-encode")
-))]
+#[cfg(all(feature = "exif", feature = "jpeg-decode"))]
 fn read_jpeg_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
     use crate::metadata::exif::ExifParser;
 
@@ -136,7 +130,7 @@ fn read_jpeg_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
 ///
 /// Returns default (empty) metadata when the stream is malformed or carries
 /// none of these payloads.
-#[cfg(all(feature = "exif", any(feature = "png-decode", feature = "png-encode")))]
+#[cfg(all(feature = "exif", feature = "png-decode"))]
 fn read_png_metadata(data: &[u8]) -> crate::core::metadata::ImageMetadata {
     use crate::metadata::exif::ExifParser;
 
@@ -185,73 +179,5 @@ mod tests {
         let junk = b"\x00\x01\x02\x03\x04\x05\x06\x07";
         let md = read_standard_image_metadata(junk, StandardFormat::Jpeg);
         assert!(md.camera.make.is_empty());
-    }
-
-    #[cfg(feature = "avif")]
-    #[test]
-    fn avif_exif_round_trip() {
-        use crate::core::RgbImage;
-        use crate::core::metadata::*;
-        use crate::formats::encode_rgb_image;
-        use crate::formats::export::{
-            AvifEncodeConfig, CommonEncodeOptions, EncodeOptions, MetadataEmbedOptions,
-        };
-
-        // Build a 2×2 synthetic image (solid red).
-        let data: Vec<u16> = vec![65535, 0, 0, 65535, 0, 0, 65535, 0, 0, 65535, 0, 0];
-        let rgb = RgbImage::new(2, 2, data).expect("valid RGB buffer");
-
-        // Build metadata with known EXIF values.
-        let md = ImageMetadata {
-            camera: CameraInfo {
-                make: "TestMake".to_string(),
-                model: "TestModel".to_string(),
-                ..Default::default()
-            },
-            exif: ExifInfo {
-                iso: Some(400),
-                focal_length: Some(URational::new(50, 1)),
-                ..Default::default()
-            },
-            datetime: DateTimeInfo {
-                datetime_original: Some("2025:06:15 12:00:00".to_string()),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let tmp = std::env::temp_dir().join("rawshift_avif_exif_test.avif");
-        let opts = EncodeOptions::Avif(AvifEncodeConfig {
-            common: CommonEncodeOptions {
-                metadata: MetadataEmbedOptions {
-                    embed_icc: false,
-                    ..MetadataEmbedOptions::default()
-                },
-                ..Default::default()
-            },
-            ..AvifEncodeConfig::default()
-        });
-        encode_rgb_image(&rgb, &md, &tmp, &opts).expect("encode AVIF");
-
-        // Read back the AVIF file and extract metadata.
-        let avif_bytes = std::fs::read(&tmp).expect("read back AVIF");
-        let read_md = read_standard_image_metadata(&avif_bytes, StandardFormat::Avif);
-
-        // Verify core EXIF tags survived the round-trip.
-        assert_eq!(read_md.camera.make, "TestMake", "make round-trip");
-        assert_eq!(read_md.camera.model, "TestModel", "model round-trip");
-        assert_eq!(read_md.exif.iso, Some(400), "ISO round-trip");
-        assert_eq!(
-            read_md.exif.focal_length.map(|r| r.numerator),
-            Some(50),
-            "focal_length round-trip"
-        );
-        assert_eq!(
-            read_md.datetime.datetime_original,
-            Some("2025:06:15 12:00:00".to_string()),
-            "datetime_original round-trip"
-        );
-
-        let _ = std::fs::remove_file(&tmp);
     }
 }

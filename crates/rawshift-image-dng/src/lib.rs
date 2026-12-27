@@ -5,10 +5,6 @@
 mod decoder;
 #[cfg(feature = "decode")]
 pub use decoder::*;
-#[cfg(feature = "encode")]
-mod encode;
-#[cfg(feature = "encode")]
-pub use encode::*;
 #[cfg(feature = "decode")]
 pub mod opcodes;
 
@@ -50,19 +46,5 @@ impl rawshift_image_core::ImageDecoder for Dng {
         DngContainer::open(std::io::Cursor::new(data))?
             .decode(*limits)?
             .decode_raw()
-    }
-}
-
-#[cfg(feature = "encode")]
-impl rawshift_image_core::ImageEncoder for Dng {
-    type Options = DngEncodeConfig;
-    type Input = rawshift_image_core::RgbImage;
-    fn encode_to_writer<W: std::io::Write>(
-        input: &Self::Input,
-        metadata: &rawshift_image_core::ImageMetadata,
-        options: &Self::Options,
-        writer: W,
-    ) -> rawshift_image_core::RawResult<()> {
-        export_dng_to_writer(writer, input, metadata, options)
     }
 }

@@ -424,7 +424,6 @@ mod tests {
     #[test]
     fn the_decoder_registry_only_reports_decode_direction() {
         for info in crate::available_decoders() {
-            assert_eq!(info.direction, rawshift_core::CodecDirection::Decode);
             assert!(info.id.id.contains('/'), "ids are \"format/impl\"");
         }
     }

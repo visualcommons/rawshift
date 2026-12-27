@@ -8,10 +8,8 @@ pub mod error;
 pub mod hw_planes;
 mod rgb_image;
 
-use std::io::Write;
-
-pub use color_resolve::{ContainerColor, DeclaredColor, declare_color, resolve_color};
-pub use error::{EncodeError, FormatError, ParseError, ProcessingError, RawError, RawResult};
+pub use color_resolve::{ContainerColor, resolve_color};
+pub use error::{FormatError, ParseError, ProcessingError, RawError, RawResult};
 pub use rawshift_core::*;
 pub use rgb_image::RgbImage;
 
@@ -56,9 +54,7 @@ pub struct FormatCapabilities {
     pub probe: bool,
     pub metadata: bool,
     pub decode: bool,
-    pub encode: bool,
     pub decoder: Option<CodecInfo>,
-    pub encoder: Option<CodecInfo>,
 }
 
 impl FormatCapabilities {
@@ -69,9 +65,7 @@ impl FormatCapabilities {
             probe: false,
             metadata: false,
             decode: false,
-            encode: false,
             decoder: None,
-            encoder: None,
         }
     }
 }
@@ -98,27 +92,4 @@ pub trait ImageDecoder: FormatSniffer {
     type Output;
 
     fn decode(data: &[u8], options: &Self::Options) -> RawResult<Self::Output>;
-}
-
-/// Encoding contract shared by all encoding-capable format crates.
-pub trait ImageEncoder: FormatSniffer {
-    type Options: Default;
-    type Input: ?Sized;
-
-    fn encode_to_writer<W: Write>(
-        input: &Self::Input,
-        metadata: &ImageMetadata,
-        options: &Self::Options,
-        writer: W,
-    ) -> RawResult<()>;
-
-    fn encode_to_vec(
-        input: &Self::Input,
-        metadata: &ImageMetadata,
-        options: &Self::Options,
-    ) -> RawResult<Vec<u8>> {
-        let mut output = Vec::new();
-        Self::encode_to_writer(input, metadata, options, &mut output)?;
-        Ok(output)
-    }
 }

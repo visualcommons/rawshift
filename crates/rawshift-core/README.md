@@ -17,8 +17,7 @@ this crate directly.
 - **Image containers** — raw/RGB image types and CFA descriptors
   (`XTransPattern`).
 - **Color** — `BitDepth`, `ColorSpace`.
-- **Codec descriptors** — `CodecId`, `CodecInfo`, `CodecDirection`,
-  `MetadataEmbedOptions`.
+- **Codec descriptors** — `CodecId`, `CodecInfo`.
 - **Metadata model** — `ImageMetadata`, `MetadataEntry`, `MetadataKey`,
   `MetadataValue`, `MetadataNamespace`, and the `MetadataExtractor` trait.
 

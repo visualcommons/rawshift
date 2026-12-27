@@ -10,8 +10,8 @@
 //! working VAAPI/VideoToolbox/MediaCodec driver asserts real pixels.
 //!
 //! Coverage per issue #33: 8-bit 4:2:0 (lossless → bit-exact), alpha
-//! auxiliary, `grid` derivation, 10-bit, Exif/XMP items, and rawshift's own
-//! gamut-encoded output, whose AV1 profile the hardware does not take and
+//! auxiliary, `grid` derivation, 10-bit, Exif/XMP items, and a lossless
+//! gamut-encoded file, whose AV1 profile the hardware does not take and
 //! which therefore decodes in software. Software decode at every depth and
 //! layout is covered without a GPU by `rawshift-image-avif`'s unit tests.
 
@@ -333,10 +333,8 @@ fn avif_10bit_hw_decodes() {
     }
 }
 
-/// Exif and XMP **items** (a foreign, avifenc-authored file — rawshift's own
-/// encoder writes these too, covered by the round-trip tests in
-/// `src/formats/standard/metadata.rs` for Exif and `tests/export_format_tests.rs`
-/// for both): the backend-less metadata path reads both. No hardware needed.
+/// Exif and XMP **items** (an avifenc-authored file; `tests/standard_metadata.rs`
+/// covers gamut-encoded ones): the backend-less metadata path reads both. No hardware needed.
 #[test]
 fn avif_exif_xmp_items_read_backend_less() {
     avifenc_or_skip!();
@@ -375,31 +373,23 @@ fn avif_exif_xmp_items_read_backend_less() {
     assert_eq!(md.xmp.as_deref(), Some(&xmp[..]));
 }
 
-/// rawshift's own lossless output is identity 4:4:4 — AV1 **Profile 1** —
-/// which the hardware backends (Profile 0 only, see docs/SUPPORT.md) do not
-/// take. It must decode bit-exactly in software on every machine, with or
-/// without a GPU.
-#[cfg(feature = "avif-encode")]
+/// Lossless identity 4:4:4 is AV1 **Profile 1**, which the hardware backends
+/// (Profile 0 only, see docs/SUPPORT.md) do not take. It must decode bit-exactly
+/// in software on every machine, with or without a GPU.
 #[test]
-fn avif_rawshift_encoded_profile1_decodes_in_software() {
-    use rawshift_image::core::{ImageMetadata, RgbImage};
-    use rawshift_image::formats::encode_rgb_image_to_vec;
-    use rawshift_image::formats::export::{AvifEncodeConfig, EncodeOptions};
+fn avif_profile1_decodes_in_software() {
+    use gamut_core::{Dimensions, EncodeImage, ImageRef, Rgb8};
 
-    // Solid red, values exact at both endpoints of the 8-bit scale.
-    let data: Vec<u16> = [65535u16, 0, 0].repeat(64 * 64);
-    let rgb = RgbImage::new(64, 64, data.clone()).expect("valid RGB buffer");
-    let avif = encode_rgb_image_to_vec(
-        &rgb,
-        &ImageMetadata::default(),
-        &EncodeOptions::Avif(AvifEncodeConfig::default()),
-    )
-    .expect("encode lossless AVIF with gamut-avif");
+    let red = [255, 0, 0].repeat(64 * 64);
+    let image = ImageRef::<Rgb8>::new(&red, Dimensions::new(64, 64).unwrap()).unwrap();
+    let avif = gamut_avif::AvifEncoder::lossless()
+        .encode_to_vec(image)
+        .expect("encode lossless AVIF");
 
     let image = AvifFile::open(avif)
-        .expect("open rawshift-encoded AVIF")
+        .expect("open AVIF")
         .decode_primary()
         .expect("decode in software");
     assert_eq!((image.width(), image.height()), (64, 64));
-    assert_eq!(image.data(), data);
+    assert_eq!(image.data(), [65535, 0, 0].repeat(64 * 64));
 }

@@ -132,7 +132,7 @@ fn probe_png(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
 
 /// JPEG: read the frame header (gamut-jpeg's header-only `info` — no entropy
 /// decoding).
-#[cfg(any(feature = "jpeg-decode", feature = "jpeg-encode"))]
+#[cfg(feature = "jpeg-decode")]
 fn probe_jpeg(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
     let info = gamut_jpeg::JpegDecoder::new()
         .info(data)
@@ -150,11 +150,11 @@ fn probe_jpeg(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
 
 /// JPEG: scan marker segments for a Start-Of-Frame (SOFn) marker.
 ///
-/// Fallback for builds without gamut-jpeg (no `jpeg-decode`/`jpeg-encode`
+/// Fallback for builds without gamut-jpeg (no `jpeg-decode`
 /// feature): probing works for every raster format regardless of which
 /// decoders are compiled in, so a hand-rolled SOF scan is kept for this
 /// configuration only.
-#[cfg(not(any(feature = "jpeg-decode", feature = "jpeg-encode")))]
+#[cfg(not(feature = "jpeg-decode"))]
 fn probe_jpeg(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
     let mut i = 2; // skip the SOI marker
     while i + 1 < data.len() {

@@ -1,5 +1,8 @@
 # Benchmarks
 
+> rawshift no longer encodes, so the encode rows and the `*_encode_*` benchmarks here are
+> a record of removed code.
+
 The Criterion benchmarks live in `crates/rawshift-image/benches/`: `decode`,
 `demosaic`, and `pipeline`.
 

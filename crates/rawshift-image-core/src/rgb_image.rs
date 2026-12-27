@@ -103,8 +103,7 @@ impl RgbImage {
         &self.buf
     }
 
-    /// Consume into the underlying gamut buffer (for hand-off to gamut
-    /// encoders).
+    /// Consume into the underlying gamut buffer.
     pub fn into_buf(self) -> ImageBuf<Rgb16> {
         self.buf
     }

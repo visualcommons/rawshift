@@ -293,7 +293,7 @@ read, and CR2, NEF, and RAF keep the masked borders in the picture ([#176]).
 | --- | --- |
 | ARW, CR2, DNG, NEF, RAF | Camera files, compared with an independent decoder. [Camera RAW](#camera-raw) lists each one |
 | CR3, CRW | Detection and metadata, on camera files |
-| JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with rawshift's own encoders. No corpus from other encoders |
+| JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with gamut's encoders. No corpus from other encoders |
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. Pixels through FFmpeg 7, 8, and 9, equal to what its command line decodes: single images and grids, 8 and 10 bits, 4:2:0 and 4:2:2, with and without scaling lists, all encoded by libx265. No camera file. **Pixel decode on a GPU was not run** |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
 | Video containers | MP4, MOV, MKV, and WebM files that the tests build in memory. Further MP4 and MOV tests, fragmented files among them, generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
@@ -309,21 +309,13 @@ does not parse, validate, hash, or sign one, so finding a store says nothing abo
 whether the image is authentic. Use a C2PA implementation such as
 [c2pa-rs](https://github.com/contentauth/c2pa-rs) for that.
 
-| Format | Read the store | Reserve space on encode |
-| --- | --- | --- |
-| PNG, WebP, TIFF, DNG, AVIF | Yes | Yes |
-| HEIC | Yes | No encoder |
-| JPEG, JPEG XL | No: gamut does not locate one | No: `RawError::Unsupported` |
-| Others, including ARW, CR2, CR3, CRW, NEF, and RAF | No | No encoder |
+| Format | Read the store |
+| --- | --- |
+| PNG, WebP, TIFF, DNG, AVIF, HEIC | Yes |
+| JPEG, JPEG XL | No: gamut does not locate one |
+| Others, including ARW, CR2, CR3, CRW, NEF, and RAF | No |
 
-- **Read:** `ImageMetadata::c2pa`, from `read_standard_image_metadata`,
-  `RawFile::metadata`, `AvifFile::metadata`, or `HeicFile::metadata`. A file with
-  several stores gives the first. A reserved range that nobody filled reads as zero
-  bytes, except in AVIF and HEIC, where it reads as no store.
-- **Reserve:** set `CommonEncodeOptions::c2pa_reserve`, or
-  `DngEncodeConfig::c2pa_reserve`, to the size the signer asks for, at least 8
-  bytes. `encode_rgb_image_with_report` returns the byte range as a `C2paSlot`, with
-  the ranges to leave out of the hash. After writing a store into a PNG, update the
-  CRC of its chunk; `gamut_png::fill_c2pa` does both.
-- **Re-encode:** a store read from a source is never written to the output, because
-  it is only valid in the file it was signed for.
+The store is `ImageMetadata::c2pa`, from `read_standard_image_metadata`,
+`RawFile::metadata`, `AvifFile::metadata`, or `HeicFile::metadata`. A file with several
+stores gives the first. A reserved range that nobody filled reads as zero bytes, except
+in AVIF and HEIC, where it reads as no store.

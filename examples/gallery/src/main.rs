@@ -1,20 +1,17 @@
 //! # rawshift gallery
 //!
-//! A cross-platform GUI that demonstrates rawshift's decode and encode paths
-//! end to end, including hardware-accelerated HEIC/AVIF decode.
+//! A cross-platform GUI that demonstrates rawshift's decode paths, including
+//! hardware-accelerated HEIC/AVIF decode.
 //!
-//! Pick images from the filesystem; each one is decoded, re-encoded through
-//! every selected output format with adjustable settings, written to the
-//! system temp directory, and decoded back. The results are shown side by side
-//! per source, with a numeric comparison against the original — or, where a
-//! stage failed, the error text inside an empty placeholder.
+//! Pick images from the filesystem; each one is decoded, RAW files are developed,
+//! and the result is shown with how its colour was handled, or with the error text
+//! where it did not decode.
 //!
 //! Usage:
 //!
 //! ```text
 //! cargo run --release                       # the window
-//! cargo run --release -- --headless a.jpg   # the same matrix, no window
-//! cargo run --release -- --headless --all-formats a.jpg
+//! cargo run --release -- --headless a.jpg   # the same, printed
 //! ```
 //!
 //! Run from `examples/gallery`: this is a standalone package, outside the
@@ -22,11 +19,10 @@
 //!
 //! ## Layout
 //!
-//! - [`pipeline`] — decode, encode, round trip, compare. No `iced` types.
+//! - [`pipeline`] — detection, decode, RAW development. No `iced` types.
 //! - [`color`] — container colour resolution and the display transform.
-//! - [`settings`] — the encode-settings model.
 //! - [`render`] — decoded image to texture.
-//! - [`headless`] — the same matrix with no window.
+//! - [`headless`] — the same with no window.
 //! - [`app`] — the window.
 
 mod app;
@@ -34,7 +30,6 @@ mod color;
 mod headless;
 mod pipeline;
 mod render;
-mod settings;
 
 use std::path::PathBuf;
 
@@ -46,14 +41,10 @@ struct Args {
     /// Images to load at startup. Required with `--headless`.
     inputs: Vec<PathBuf>,
 
-    /// Run the round-trip matrix and print a table instead of opening a
-    /// window. Exits non-zero if any round trip failed.
+    /// Print what each input decodes to instead of opening a window. Exits
+    /// non-zero if one did not decode.
     #[arg(long)]
     headless: bool,
-
-    /// Enable every output format rather than the default PNG + JPEG pair.
-    #[arg(long)]
-    all_formats: bool,
 }
 
 /// One line describing what this build can decode on this machine.
@@ -75,11 +66,7 @@ pub fn backend_banner() -> String {
             .join(", ")
     };
     let decoders = rawshift_image::formats::available_decoders().len();
-    let encoders = rawshift_image::formats::available_encoders().len();
-    format!(
-        "hardware backend: {backend} ({codecs})  ·  {decoders} decoders, {encoders} encoders \
-         compiled in"
-    )
+    format!("hardware backend: {backend} ({codecs})  ·  {decoders} decoders compiled in")
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -96,15 +83,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("--headless needs at least one input path");
             std::process::exit(2);
         }
-        let mut encode = settings::EncodeSettings::default();
-        if args.all_formats {
-            for format in &mut encode.formats {
-                format.enabled = true;
-            }
-        }
-        let failures = headless::run(&args.inputs, &encode, pipeline::RawSettings::default());
+        let failures = headless::run(&args.inputs, pipeline::RawSettings::default());
         if failures > 0 {
-            eprintln!("{failures} round trip(s) failed");
+            eprintln!("{failures} file(s) did not decode");
             std::process::exit(1);
         }
         return Ok(());

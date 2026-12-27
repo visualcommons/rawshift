@@ -13,9 +13,8 @@ use crate::color::{self, ColorReport};
 ///
 /// The colour transform is scalar `f64` per pixel, so a 60-megapixel RAW would
 /// spend seconds in `Pipeline::eval` at full size for a thumbnail nobody can
-/// see the detail of. Reducing first bounds that work; the numeric comparison
-/// in [`crate::pipeline`] always runs on the full-resolution buffers, so
-/// nothing that is *measured* is measured on a downscaled image.
+/// see the detail of. Reducing first bounds that work; nothing is measured
+/// on the reduced image.
 pub const PREVIEW_MAX_EDGE: u32 = 512;
 
 /// A texture plus the account of how its colour was handled.
@@ -23,20 +22,16 @@ pub const PREVIEW_MAX_EDGE: u32 = 512;
 pub struct Preview {
     pub handle: Handle,
     pub report: ColorReport,
-    /// The full-resolution dimensions, which the preview may not have.
-    pub source_size: (u32, u32),
 }
 
 /// Build a colour-managed preview texture.
 pub fn preview(image: &RgbImage, metadata: &ImageMetadata) -> Preview {
-    let source_size = (image.width(), image.height());
     let reduced = downsample(image, PREVIEW_MAX_EDGE);
     let subject = reduced.as_ref().unwrap_or(image);
     let (rgba, report) = color::to_display_rgba(subject, metadata);
     Preview {
         handle: Handle::from_rgba(subject.width(), subject.height(), rgba),
         report,
-        source_size,
     }
 }
 
@@ -45,8 +40,7 @@ pub fn preview(image: &RgbImage, metadata: &ImageMetadata) -> Preview {
 ///
 /// Nearest-neighbour rather than a filtered resample on purpose: this is a
 /// codec demonstration, and a smoothing filter would hide exactly the blocking
-/// and ringing artefacts a lossy encoder produces, which is the thing worth
-/// looking at.
+/// and ringing artefacts of a lossy file, which is the thing worth looking at.
 fn downsample(image: &RgbImage, max_edge: u32) -> Option<RgbImage> {
     let (width, height) = (image.width(), image.height());
     let longest = width.max(height);
@@ -125,11 +119,5 @@ mod tests {
         let reduced = downsample(&image(4000, 37), 512).expect("resampled");
         assert!(reduced.width() <= 512);
         assert!(reduced.height() >= 1);
-    }
-
-    #[test]
-    fn preview_reports_the_full_resolution_size() {
-        let preview = preview(&image(1024, 768), &ImageMetadata::default());
-        assert_eq!(preview.source_size, (1024, 768));
     }
 }

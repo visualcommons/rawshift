@@ -9,7 +9,7 @@ homepage.workspace = true
 description = "RAW image processing library focused on compatibility, correctness, and interoperability"
 documentation = "https://docs.rs/rawshift"
 keywords = ["raw", "image", "dng", "arw", "photo"]
-categories = ["multimedia::images", "encoding", "parser-implementations"]
+categories = ["multimedia::images", "parser-implementations"]
 readme = "../../README.md"
 
 [package.metadata.docs.rs]

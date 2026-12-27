@@ -4,11 +4,10 @@ Shared contracts and image types for the image format crates of
 [rawshift](https://github.com/visualcommons/rawshift).
 
 - **Traits**: the contracts of a format crate, which are `FormatSniffer`,
-  `FormatProber`, `MetadataReader`, `ImageDecoder`, and `ImageEncoder`.
+  `FormatProber`, `MetadataReader`, and `ImageDecoder`.
 - **Errors**: `RawError` and the kinds it wraps.
 - **Images**: `RgbImage`, 16-bit RGB with its colour description.
-- **Colour**: `resolve_color` finds the colour space a file declares, and
-  `declare_color` finds what an encoder should write for one.
+- **Colour**: `resolve_color` finds the colour space a file declares.
 
 It re-exports [`rawshift-core`](../rawshift-core/README.md), and decodes no format
 itself. Most applications should use
