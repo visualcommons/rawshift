@@ -210,8 +210,9 @@ static LINEAR_TO_SRGB: LazyLock<Vec<u16>> = LazyLock::new(|| {
 ///   linear light. `REC2020` leaves its transfer unspecified, and is decoded
 ///   with the BT.2020 10-bit curve.
 /// - PQ and HLG — [`RawError::Unsupported`], because fitting HDR into sRGB takes
-///   a choice of tone mapping. So is a pair with unspecified primaries, or with
-///   an unspecified transfer on primaries other than BT.2020.
+///   a choice of tone mapping, which [`convert_hdr_to_srgb`](super::convert_hdr_to_srgb)
+///   makes. A pair with unspecified primaries, or with an unspecified transfer on
+///   primaries other than BT.2020, is refused too.
 ///
 /// Colors outside the sRGB gamut are clipped: each linear channel is clamped to
 /// `[0, 1]`, which can shift the hue of a saturated color. Neutrals stay
@@ -272,7 +273,9 @@ pub fn convert_to_srgb(image: &mut RgbImage) -> RawResult<()> {
 
 /// The matrix from linear RGB on `primaries` to linear sRGB, or `None` when the
 /// primaries are unspecified.
-fn linear_to_srgb_matrix(primaries: crate::core::ColorPrimaries) -> Option<[[f64; 3]; 3]> {
+pub(super) fn linear_to_srgb_matrix(
+    primaries: crate::core::ColorPrimaries,
+) -> Option<[[f64; 3]; 3]> {
     use gamut_color::linalg::{mat_inv_3x3, mat_mul3};
     use gamut_color::matrix::{bradford_adapt, rgb_to_xyz_matrix};
 

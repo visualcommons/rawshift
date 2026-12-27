@@ -48,6 +48,22 @@ its direction feature flag (e.g. `jpeg-decode`). gamut is the backend for
 every migrated format; the exceptions are the retained tier-4 aliases listed
 under [Feature Flags](#feature-flags).
 
+## HDR images
+
+A PQ or HLG image keeps its samples when decoded, and `convert_to_srgb` refuses it.
+To show one on an SDR screen, tone map it with `convert_hdr_to_srgb`:
+
+```rust,ignore
+use rawshift_image::prelude::*;
+
+// The defaults are content up to 1000 cd/m², and sRGB white at 203 cd/m².
+let options = HdrToSrgbOptions { peak_nits: 4000.0, ..Default::default() };
+convert_hdr_to_srgb(&mut image, &options)?;
+```
+
+The peak is not read from the file, so set `peak_nits` where you know it. HDR gain
+maps are not applied.
+
 ## Feature Flags
 
 Cargo features are organised in tiers, from high-level bundles down to

@@ -785,6 +785,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gamut-tonemap"
+version = "1.1.0"
+source = "git+https://github.com/visualcommons/gamut?rev=e470288ed69d5339e906b03316ebf8cf70a1c70a#e470288ed69d5339e906b03316ebf8cf70a1c70a"
+dependencies = [
+ "gamut-color",
+ "gamut-core",
+]
+
+[[package]]
 name = "gamut-webp"
 version = "1.0.0"
 source = "git+https://github.com/visualcommons/gamut?rev=e470288ed69d5339e906b03316ebf8cf70a1c70a#e470288ed69d5339e906b03316ebf8cf70a1c70a"
@@ -1424,6 +1433,7 @@ dependencies = [
  "gamut-metadata",
  "gamut-png",
  "gamut-tiff",
+ "gamut-tonemap",
  "gamut-webp",
  "gamut-xmp",
  "gif",

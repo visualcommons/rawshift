@@ -45,6 +45,8 @@ rawshift-image-webp = { workspace = true, default-features = false }
 gamut-core     = { workspace = true }
 # Primaries, matrices, and transfer curves for `transforms::convert_to_srgb`.
 gamut-color    = { workspace = true }
+# The HDR to SDR pipeline behind `transforms::convert_hdr_to_srgb`.
+gamut-tonemap  = { workspace = true }
 gamut-exif     = { workspace = true, optional = true }
 # gamut-ifd backs the TIFF IFD structure walking of the TIFF-based RAW decoders
 # (ARW/CR2/NEF, CR3's embedded CMT TIFF blocks, and DNG's metadata/thumbnail
