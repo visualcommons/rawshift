@@ -18,6 +18,90 @@
       "sha256": "93f07fad6a87d19bcc66363a7fd80a010ee4b893f2852600f64f99f495b9affb",
       "make": "Apple",
       "model": "iPhone_12_Pro"
+    },
+    "canon-canon-eos-10d": {
+      "version": 1,
+      "sha256": "f9ad7515540fc44408523c5266eb0492c9e41440abc3f1eab0242e2219727d51",
+      "make": "Canon",
+      "model": "Canon_EOS_10D"
+    },
+    "canon-canon-eos-5d-mark-ii": {
+      "version": 1,
+      "sha256": "8da0209f6ebb3ec3da0a52ae44fe83b37cd04970d2920f393990ded45d1e9eb3",
+      "make": "Canon",
+      "model": "Canon_EOS_5D_Mark_II"
+    },
+    "canon-canon-eos-80d": {
+      "version": 1,
+      "sha256": "936e0c234b8470a1b4a661075715a4965a442e4f1df01b2331a8c8f1df8a80e2",
+      "make": "Canon",
+      "model": "Canon_EOS_80D"
+    },
+    "canon-canon-eos-d30": {
+      "version": 1,
+      "sha256": "89ebc584b79c705d04cc7194fc8551d6da384960876cb5d0c5862bd0f5129b24",
+      "make": "Canon",
+      "model": "Canon_EOS_D30"
+    },
+    "canon-canon-eos-m50": {
+      "version": 1,
+      "sha256": "b2816dbd61a03ee12a21812ee9e59e7919760191067960479594aa5b03a722a8",
+      "make": "Canon",
+      "model": "Canon_EOS_M50"
+    },
+    "canon-canon-eos-r6": {
+      "version": 1,
+      "sha256": "90cb3b3ac2017b79cf7001796522c2397ac1b7e0f6f4c2560aedb1573ed04139",
+      "make": "Canon",
+      "model": "Canon_EOS_R6"
+    },
+    "canon-canon-powershot-g5": {
+      "version": 1,
+      "sha256": "083896719f994b519e07f6f759fb58c08bc1282ab6d24d14e4c8bd356b273d30",
+      "make": "Canon",
+      "model": "Canon_PowerShot_G5"
+    },
+    "canon-canon-powershot-g6": {
+      "version": 1,
+      "sha256": "90f175f6b7f2fb96f5555b7e22eb43cfcdf813b9899a78ed608469650084031c",
+      "make": "Canon",
+      "model": "Canon_PowerShot_G6"
+    },
+    "fujifilm-x-a1": {
+      "version": 1,
+      "sha256": "f2ec5341677185cc8d19e4320f47be0ef10bfa9a89d4907edbce0ca66439f81c",
+      "make": "FUJIFILM",
+      "model": "X-A1"
+    },
+    "fujifilm-x-t2": {
+      "version": 1,
+      "sha256": "0a65a48a273fc4345666e0eaa90fb5dead2ea66d1aadeeedc2d3aaadcad3376b",
+      "make": "FUJIFILM",
+      "model": "X-T2"
+    },
+    "fujifilm-x-t4": {
+      "version": 1,
+      "sha256": "06e5818fe2182977a0bd2c69d5da69866696589dd899f3e5771c3df33edbd86f",
+      "make": "FUJIFILM",
+      "model": "X-T4"
+    },
+    "nikon-corporation-nikon-d300": {
+      "version": 1,
+      "sha256": "8dcfee1e145cb4e808cfcfab5246f07319745cff04cbddef84afca219b3cdd4b",
+      "make": "NIKON_CORPORATION",
+      "model": "NIKON_D300"
+    },
+    "nikon-corporation-nikon-z-6": {
+      "version": 1,
+      "sha256": "f8ca5f72bb7d853e96326631778a705bb343da32b2f302dea826094ee7e0f400",
+      "make": "NIKON_CORPORATION",
+      "model": "NIKON_Z_6"
+    },
+    "samsung-sm-s901e": {
+      "version": 1,
+      "sha256": "b4b1aaafd41a68e2461522febf97c035297f834bd0ce836e044b543f5e61ce25",
+      "make": "samsung",
+      "model": "SM-S901E"
     }
   }
 }

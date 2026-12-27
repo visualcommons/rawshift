@@ -3,10 +3,11 @@
 Nikon NEF decoding for [rawshift](https://github.com/visualcommons/rawshift).
 
 `NefFile` reads the metadata, the embedded thumbnail, and the sensor data of a
-NEF. Only unpacked data decodes, with one sample per 16 bits. `with_limits` holds
-a decode to a memory budget.
+NEF. Uncompressed data and lossless and lossy compressed data decode. sNEF and High
+Efficiency do not. [`docs/SUPPORT.md`](../../docs/SUPPORT.md#camera-raw) lists the
+exact variants. `with_limits` holds a decode to a memory budget.
 
-The decoder is tested on synthetic files only, not on files from a camera.
+The decoded samples match LibRaw on files from a Nikon D300 and Z 6.
 
 What is known about the format, with sources, is in
 [`references/nikon-nef`](../../references/nikon-nef/README.md). Most applications

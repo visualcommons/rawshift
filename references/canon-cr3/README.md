@@ -79,14 +79,17 @@ it to Canon's patent application US 2016/0323602 A1.
 
 ## rawshift today
 
-Checked at `cf33081`, in `crates/rawshift-image-cr3/src/decoder.rs`:
+As of [rawshift#88], in `crates/rawshift-image-cr3/src/decoder.rs`:
 
 - Reads make and model from `CMT1` and dimensions from the largest track.
 - Assumes 14 bits, RGGB, and black 0. It does not read `CMP1` or `IAD1`.
 - `decode_raw` returns an error: the CRX codec is not implemented.
-- Moving the box reader to gamut is [rawshift#22].
 
-There is no CR3 sample in the fixtures ([rawshift#88]).
+Files of the EOS M50 and EOS R6 are in the fixtures, as RAW and C-RAW. Detection and
+metadata are tested on them, and sensor data is [rawshift#157]. For the EOS R6 the track
+states the picture, 5472 x 3648, where [LibRaw] finds a sensor of 5568 x 3708 in `CMP1`.
+For the EOS M50 both are 6288 x 4056. So the reported sensor size can leave out the
+borders.
 
 ## Open questions
 
@@ -106,5 +109,5 @@ There is no CR3 sample in the fixtures ([rawshift#88]).
 
 [canon_cr3]: https://github.com/lclevy/canon_cr3/tree/151c1a965775ef409ace17714c24ed491cfcf9c4
 [LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
-[rawshift#22]: https://github.com/visualcommons/rawshift/issues/22
+[rawshift#157]: https://github.com/visualcommons/rawshift/issues/157
 [rawshift#88]: https://github.com/visualcommons/rawshift/issues/88

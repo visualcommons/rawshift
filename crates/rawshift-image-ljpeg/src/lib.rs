@@ -103,6 +103,46 @@ impl Default for HuffmanTable {
 }
 
 impl HuffmanTable {
+    /// The table with `counts[n]` codes of `n + 1` bits, for `symbols` in the order of
+    /// their codes, as a DHT segment lists them.
+    pub fn new(counts: &[u8; 16], symbols: &[u8]) -> Self {
+        let mut table = Self {
+            huffval: symbols.to_vec(),
+            ..Self::default()
+        };
+        table.bits[1..].copy_from_slice(counts);
+        table.build_tables();
+        table
+    }
+
+    /// Decodes the next symbol of `pump`, or returns `None` for an invalid code.
+    #[inline]
+    pub fn symbol(&self, pump: &mut BitPump) -> Option<u8> {
+        // Fast path: use 8-bit lookup
+        let peek8 = pump.peek(8) as usize;
+
+        if let Some(&(symbol, bits)) = self.lookup.get(peek8)
+            && bits > 0
+        {
+            pump.consume(u32::from(bits));
+            return Some(symbol as u8);
+        }
+
+        // Slow path: full decode
+        let mut code = 0i32;
+        for bits in 1..=16 {
+            code = (code << 1) | pump.get_bits(1) as i32;
+            if code <= self.maxcode[bits] {
+                let idx = (self.valptr[bits] + code - self.mincode[bits]) as usize;
+                if let Some(&symbol) = self.huffval.get(idx) {
+                    return Some(symbol);
+                }
+            }
+        }
+
+        None
+    }
+
     /// Build the decoding tables from the bits and huffval arrays
     pub fn build_tables(&mut self) {
         // Build maxcode, mincode, valptr tables per JPEG spec
@@ -594,15 +634,16 @@ impl LjpegDecoder {
     /// Decode a Huffman-coded value, taking an invalid code for zero.
     #[inline]
     fn decode_huffman(&self, pump: &mut BitPump, table: &HuffmanTable) -> i32 {
-        Self::huffman_symbol(pump, table).unwrap_or(0)
+        table.symbol(pump).map_or(0, i32::from)
     }
 
     /// Decodes one coded difference (T.81 H.1.2.2).
     #[inline]
     fn decode_difference(&self, pump: &mut BitPump, table: &HuffmanTable) -> RawResult<i32> {
-        let category =
-            Self::huffman_symbol(pump, table).ok_or_else(|| malformed("invalid Huffman code"))?;
-        Self::difference(pump, category)
+        let category = table
+            .symbol(pump)
+            .ok_or_else(|| malformed("invalid Huffman code"))?;
+        Self::difference(pump, category.into())
     }
 
     /// Reads the difference of a `category`. The table comes from the file, so
@@ -622,35 +663,6 @@ impl LjpegDecoder {
     #[inline]
     fn bits(pump: &mut BitPump, n: u32) -> i32 {
         pump.get_bits(n) as i32
-    }
-
-    /// Decodes the next Huffman symbol, or `None` for an invalid code.
-    #[inline]
-    fn huffman_symbol(pump: &mut BitPump, table: &HuffmanTable) -> Option<i32> {
-        // Fast path: use 8-bit lookup
-        let peek8 = pump.peek(8) as usize;
-
-        if peek8 < table.lookup.len() {
-            let (symbol, bits) = table.lookup[peek8];
-            if bits > 0 {
-                pump.consume(bits as u32);
-                return Some(symbol);
-            }
-        }
-
-        // Slow path: full decode
-        let mut code = 0i32;
-        for bits in 1..=16 {
-            code = (code << 1) | Self::bits(pump, 1);
-            if code <= table.maxcode[bits] {
-                let idx = (table.valptr[bits] + code - table.mincode[bits]) as usize;
-                if idx < table.huffval.len() {
-                    return Some(table.huffval[idx] as i32);
-                }
-            }
-        }
-
-        None
     }
 
     /// Extend a value to its full signed representation

@@ -3,9 +3,9 @@
 //! This module provides parsing for Nikon Electronic Format (NEF) files,
 //! which are based on the TIFF container format with Nikon-specific extensions.
 //!
-//! Only unpacked samples are decoded, one per 16-bit word. Which storage a file
-//! uses follows from the size of its sensor data, because `Compression` 34713
-//! covers uncompressed files too. See `references/nikon-nef/README.md`.
+//! Which storage a file uses follows from its MakerNote and the size of its sensor
+//! data, because `Compression` 34713 covers uncompressed files too. See
+//! `references/nikon-nef/README.md`.
 //!
 //! IFD structure walking is backed by [`gamut_ifd`].
 
@@ -13,8 +13,9 @@ use std::io::{Read, Seek};
 use std::marker::PhantomData;
 
 use gamut_core::DecodeLimits;
-use gamut_ifd::{ByteOrder, Ifd, Value};
+use gamut_ifd::{ByteOrder, Ifd, IfdReader, Value};
 
+use crate::compressed;
 use rawshift_image_core::image::{
     CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
 };
@@ -26,6 +27,73 @@ use rawshift_image_ifd::tags;
 const COMPRESSION_NONE: u16 = 1;
 /// Nikon's compression value, which some bodies also write for uncompressed data.
 const COMPRESSION_NIKON: u16 = 34713;
+
+/// MakerNote tags.
+mod maker_tags {
+    /// Black levels on the scale of 14 bits.
+    pub const BLACK_LEVEL: u16 = 0x003D;
+    /// Linearization block of older bodies.
+    pub const LINEARIZATION_OLD: u16 = 0x008C;
+    pub const COMPRESSION: u16 = 0x0093;
+    /// Linearization block of newer bodies, which keep one under the old tag too.
+    pub const LINEARIZATION: u16 = 0x0096;
+}
+
+/// What the MakerNote says about the sensor data.
+#[derive(Debug, Default)]
+struct MakerNote {
+    /// Red, green of the red rows, green of the blue rows, and blue.
+    black_levels: Option<[u16; 4]>,
+    compression: Option<u32>,
+    /// The parameters of compressed data, and their byte order.
+    linearization: Option<(Vec<u8>, ByteOrder)>,
+}
+
+impl MakerNote {
+    /// Reads the MakerNote behind `ifd0`. One that is missing, malformed, or of the
+    /// oldest bodies, which have no TIFF structure in it, states nothing.
+    fn read(ifd0: &Ifd) -> Self {
+        Self::try_read(ifd0).unwrap_or_default()
+    }
+
+    fn try_read(ifd0: &Ifd) -> Option<Self> {
+        use maker_tags as tag;
+
+        let note = ifd::exif_ifd(ifd0)?.get(tags::MAKER_NOTE)?.as_bytes()?;
+        // The name, a zero byte, and four bytes of version come before the TIFF header
+        // that its offsets start from.
+        let tiff = note.strip_prefix(b"Nikon\0")?.get(4..)?;
+        let mut reader = IfdReader::open(tiff).ok()?;
+        let directory = reader.read_ifd(reader.first_ifd_offset()).ok()?;
+        let mut value = |tag| reader.value(directory.entry(tag)?).ok();
+        let black_levels = value(tag::BLACK_LEVEL)
+            .and_then(|levels| <[u32; 4]>::try_from(levels.as_u32_vec()?).ok())
+            .map(|levels| levels.map(|level| level.min(u16::MAX.into()) as u16));
+        let compression = value(tag::COMPRESSION).and_then(|value| value.as_u32());
+        let linearization = value(tag::LINEARIZATION)
+            .or_else(|| value(tag::LINEARIZATION_OLD))
+            .and_then(|value| value.as_bytes().map(<[u8]>::to_vec));
+        let order = reader.order();
+        Some(Self {
+            black_levels,
+            compression,
+            linearization: linearization.map(|block| (block, order)),
+        })
+    }
+}
+
+/// How the samples are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Storage {
+    /// One sample per 16-bit word, in the byte order of the file.
+    Unpacked,
+    /// Two samples in three bytes, the highest bits first.
+    Packed12,
+    /// Four samples in seven bytes, the lowest bits first, in rows padded to 16 bytes.
+    Packed14,
+    /// Nikon's own compression.
+    Compressed,
+}
 
 /// Metadata extracted from a Nikon NEF file.
 #[derive(Debug, Clone)]
@@ -67,6 +135,7 @@ pub struct NefFile<R> {
     raw_ifd_index: Option<(usize, usize)>,
     /// Extracted metadata
     metadata: Option<NefMetadata>,
+    maker: MakerNote,
     limits: DecodeLimits,
     /// The reader type this file was parsed from.
     _reader: PhantomData<R>,
@@ -80,6 +149,7 @@ impl<R: Read + Seek> NefFile<R> {
 
         // Find the raw SubIFD
         let raw_ifd_index = Self::find_raw_ifd(&tree.ifds);
+        let maker = tree.ifds.first().map(MakerNote::read).unwrap_or_default();
 
         let mut nef = NefFile {
             data,
@@ -87,6 +157,7 @@ impl<R: Read + Seek> NefFile<R> {
             ifds: tree.ifds,
             raw_ifd_index,
             metadata: None,
+            maker,
             limits: DecodeLimits::new(),
             _reader: PhantomData,
         };
@@ -207,12 +278,13 @@ impl<R: Read + Seek> NefFile<R> {
         // Extract crop/active area (Nikon uses standard TIFF; no DNG tags typically)
         let active_area = Rect::new(Point::ORIGIN, sensor_size);
 
-        // Extract black levels
-        // Nikon stores black levels in MakerNote (tag 0x0004), but we use a reasonable default.
-        // Per the spec: use bit-depth-based default: (0.02 * (1 << bit_depth)) as u16
-        let default_black =
-            (0.02_f32 * 1u32.checked_shl(bit_depth as u32).unwrap_or(u32::MAX) as f32) as u16;
-        let black_levels = [default_black, default_black, default_black, default_black];
+        // Bodies that do not state a black level subtract it themselves.
+        let black_levels = self
+            .maker
+            .black_levels
+            .map(|levels| levels.map(|level| level >> 14u8.saturating_sub(bit_depth)))
+            .map(|levels| levels_by_position(levels, cfa_pattern))
+            .unwrap_or_default();
 
         // Extract white level: (1 << bit_depth) - 1
         let white_level = white_level_from_bit_depth(bit_depth);
@@ -291,16 +363,19 @@ impl<R: Read + Seek> NefFile<R> {
 
     /// Decode the raw image data into a RawImage.
     ///
+    /// Reads samples of 16 bits, packed samples of 12 and 14 bits, and lossless and
+    /// lossy compressed data.
+    ///
     /// # Errors
-    /// [`RawError::Unsupported`] for every storage variant but unpacked samples:
-    /// Nikon's own compression, packed samples, sNEF, and High Efficiency.
+    /// [`RawError::Unsupported`] for every other storage variant, such as sNEF and High
+    /// Efficiency, and for the versions of the compression that no sample file proves.
     /// [`RawError::LimitExceeded`] for an image past the
     /// [limits](Self::with_limits).
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
         let metadata = self.metadata.as_ref().ok_or_else(|| {
             RawError::Format(FormatError::Nef("Metadata not available".to_string()))
         })?;
-        check_unpacked(metadata)?;
+        let storage = storage(metadata, self.maker.compression, self.order)?;
         let size = metadata.sensor_size;
         ifd::check_budget("NEF decode", size.width(), size.height(), self.limits)?;
 
@@ -309,11 +384,21 @@ impl<R: Read + Seek> NefFile<R> {
             metadata.raw_data_offset,
             metadata.raw_data_size as usize,
         )?;
-        let sample = match self.order {
-            ByteOrder::LittleEndian => u16::from_le_bytes,
-            ByteOrder::BigEndian => u16::from_be_bytes,
+        let pixels = match storage {
+            Storage::Unpacked => {
+                let order = self.order;
+                let samples = bytes.as_chunks().0.iter();
+                samples.map(|&bytes| order.u16(bytes)).collect()
+            }
+            Storage::Packed12 => unpack_12(bytes),
+            Storage::Packed14 => unpack_14(bytes, size),
+            Storage::Compressed => {
+                let (block, order) = self.maker.linearization.as_ref().ok_or_else(|| {
+                    RawError::Unsupported("NEF compression without a linearization table".into())
+                })?;
+                compressed::decode(bytes, block, *order, size, metadata.bit_depth)?
+            }
         };
-        let pixels = bytes.as_chunks().0.iter().map(|&b| sample(b)).collect();
 
         Ok(RawImage::builder(
             metadata.sensor_size,
@@ -344,9 +429,51 @@ fn contiguous(offsets: &[u64], counts: &[u64]) -> Option<(u64, u64)> {
     Some((start, end - start))
 }
 
-/// Checks that the sensor data holds one sample per 16-bit word, and names the
-/// storage variant otherwise.
-fn check_unpacked(metadata: &NefMetadata) -> RawResult<()> {
+/// Orders the levels of red, the two greens, and blue by position in a 2x2 block of
+/// `pattern`.
+fn levels_by_position([red, green_r, green_b, blue]: [u16; 4], pattern: CfaPattern) -> [u16; 4] {
+    match pattern {
+        CfaPattern::Rggb => [red, green_r, green_b, blue],
+        CfaPattern::Bggr => [blue, green_b, green_r, red],
+        CfaPattern::Grbg => [green_r, red, blue, green_b],
+        CfaPattern::Gbrg => [green_b, blue, red, green_r],
+    }
+}
+
+fn unpack_12(bytes: &[u8]) -> Vec<u16> {
+    let pairs = bytes.as_chunks().0.iter();
+    pairs
+        .flat_map(|&[a, b, c]: &[u8; 3]| {
+            let [a, b, c] = [a, b, c].map(u16::from);
+            [a << 4 | b >> 4, (b & 0xF) << 8 | c]
+        })
+        .collect()
+}
+
+/// `size` must be the one that [`storage`] found `bytes` to hold.
+fn unpack_14(bytes: &[u8], size: Dimensions) -> Vec<u16> {
+    let width = size.width() as usize;
+    let mut output = Vec::with_capacity(width * size.height() as usize);
+    for row in bytes.chunks_exact(packed_14_row(width as u64) as usize) {
+        let groups = row.chunks(7).flat_map(|group| {
+            let mut word = [0; 8];
+            word[..group.len()].copy_from_slice(group);
+            let word = u64::from_le_bytes(word);
+            [0, 14, 28, 42].map(|shift| (word >> shift) as u16 & 0x3FFF)
+        });
+        output.extend(groups.take(width));
+    }
+    output
+}
+
+/// Bytes of a row of `width` packed samples of 14 bits.
+fn packed_14_row(width: u64) -> u64 {
+    (width * 14).div_ceil(8).next_multiple_of(16)
+}
+
+/// Finds how the samples are stored, and names the variant if nothing here reads it.
+/// `stated` is the compression in the MakerNote.
+fn storage(metadata: &NefMetadata, stated: Option<u32>, order: ByteOrder) -> RawResult<Storage> {
     let unsupported = |variant: &str| Err(RawError::Unsupported(format!("NEF {variant}")));
     let compression = metadata.compression;
     if !matches!(compression, COMPRESSION_NONE | COMPRESSION_NIKON) {
@@ -356,6 +483,13 @@ fn check_unpacked(metadata: &NefMetadata) -> RawResult<()> {
     if size == 0 {
         return unsupported("sensor data in separate strips, or none");
     }
+    if compression == COMPRESSION_NIKON {
+        match stated {
+            Some(1 | 3 | 4) => return Ok(Storage::Compressed),
+            Some(13 | 14) => return unsupported("High Efficiency compression"),
+            _ => {}
+        }
+    }
     let width = u128::from(metadata.sensor_size.width());
     let height = u128::from(metadata.sensor_size.height());
     // Packed rows may be padded, by less than 16 bytes.
@@ -364,13 +498,26 @@ fn check_unpacked(metadata: &NefMetadata) -> RawResult<()> {
         size % height == 0 && (row..row + 16).contains(&(size / height))
     };
     if size == width * height * 2 {
-        Ok(())
-    } else if size == width * height * 3 {
-        unsupported("small RAW (sNEF)")
-    } else if packed(12) || packed(14) || size == width.div_ceil(10) * 16 * height {
-        unsupported("packed samples")
+        return Ok(Storage::Unpacked);
+    }
+    if size == width * height * 3 {
+        return unsupported("small RAW (sNEF)");
+    }
+    // The bit order of packed samples is known for these two, from sample files.
+    let row_14 = packed_14_row(metadata.sensor_size.width().into());
+    match (metadata.bit_depth, order) {
+        (12, ByteOrder::BigEndian) if width % 2 == 0 && size * 2 == width * height * 3 => {
+            return Ok(Storage::Packed12);
+        }
+        (14, ByteOrder::LittleEndian) if size == u128::from(row_14) * height => {
+            return Ok(Storage::Packed14);
+        }
+        _ => {}
+    }
+    if packed(12) || packed(14) || size == width.div_ceil(10) * 16 * height {
+        unsupported("packed samples of this layout")
     } else if compression == COMPRESSION_NIKON {
-        unsupported("compressed sensor data")
+        Ok(Storage::Compressed)
     } else {
         Err(RawError::Format(FormatError::Nef(format!(
             "{size} bytes of uncompressed data do not fit {width}x{height}"
@@ -522,8 +669,28 @@ mod tests {
         strips: &[&[u8]],
         gap: u32,
     ) -> Vec<u8> {
+        build_file(order, (width, height), 14, compression, strips, gap, &[])
+    }
+
+    /// A [`build_nef`] file of `bit_depth`, whose MakerNote holds `fields`.
+    fn build_file(
+        order: ByteOrder,
+        (width, height): (u32, u32),
+        bit_depth: u16,
+        compression: u16,
+        strips: &[&[u8]],
+        gap: u32,
+        fields: &[(u16, Value)],
+    ) -> Vec<u8> {
         use gamut_ifd::{TiffFile, Variant, write};
 
+        let file = |ifd| write(&TiffFile::new(order, Variant::Classic, vec![ifd])).unwrap();
+        let mut directory = Ifd::new();
+        for (tag, value) in fields {
+            directory.set(*tag, value.clone());
+        }
+        let mut note = b"Nikon\0\x02\x10\0\0".to_vec();
+        note.extend(file(directory));
         let build = |start: u32| {
             let mut offset = start;
             let mut offsets = Vec::new();
@@ -536,7 +703,7 @@ mod tests {
             let mut raw = Ifd::new();
             raw.set(tags::IMAGE_WIDTH, Value::Long(vec![width]));
             raw.set(tags::IMAGE_LENGTH, Value::Long(vec![height]));
-            raw.set(tags::BITS_PER_SAMPLE, Value::Short(vec![14]));
+            raw.set(tags::BITS_PER_SAMPLE, Value::Short(vec![bit_depth]));
             raw.set(tags::COMPRESSION, Value::Short(vec![compression]));
             raw.set(tags::PHOTOMETRIC_INTERPRETATION, Value::Short(vec![32803]));
             raw.set(tags::STRIP_OFFSETS, Value::Long(offsets));
@@ -544,7 +711,12 @@ mod tests {
             let mut ifd0 = Ifd::new();
             ifd0.set(tags::MAKE, Value::Ascii("NIKON CORPORATION".into()));
             ifd0.set_sub_ifd(tags::SUB_IFDS, vec![raw]);
-            write(&TiffFile::new(order, Variant::Classic, vec![ifd0])).unwrap()
+            if !fields.is_empty() {
+                let mut exif = Ifd::new();
+                exif.set(tags::MAKER_NOTE, undefined(note.clone()));
+                ifd0.set_sub_ifd(tags::EXIF_IFD_POINTER, vec![exif]);
+            }
+            file(ifd0)
         };
         let mut data = build(0);
         data = build(data.len() as u32);
@@ -575,6 +747,97 @@ mod tests {
         }
     }
 
+    fn undefined(bytes: Vec<u8>) -> Value {
+        Value::Undefined(bytes)
+    }
+
+    #[test]
+    fn packed_12_bit_samples_are_big_endian() {
+        let bytes = [0x12, 0x3A, 0xBC, 0xFF, 0xF0, 0x01];
+        let order = ByteOrder::BigEndian;
+        let data = build_file(order, (2, 2), 12, 1, &[&bytes], 0, &[]);
+        let image = decode(data).unwrap();
+        assert_eq!(image.data, [0x123, 0xABC, 0xFFF, 0x001]);
+        assert_eq!((image.bit_depth(), image.white_level()), (12, 4095));
+    }
+
+    /// Two rows of 10 samples, each padded from 18 bytes to 32.
+    #[test]
+    fn packed_14_bit_samples_are_little_endian_in_padded_rows() {
+        let samples: Vec<u16> = (0..20).map(|i| 0x3FFF - i * 701).collect();
+        let bytes: Vec<u8> = samples
+            .chunks(10)
+            .flat_map(|row| {
+                let bits: Vec<u8> = row
+                    .iter()
+                    .flat_map(|&sample| (0..14).map(move |i| (sample >> i) as u8 & 1))
+                    .collect();
+                let mut row: Vec<u8> = bits
+                    .chunks(8)
+                    .map(|byte| byte.iter().rev().fold(0, |all, bit| all << 1 | bit))
+                    .collect();
+                row.resize(32, 0xFF);
+                row
+            })
+            .collect();
+        let order = ByteOrder::LittleEndian;
+        let data = build_file(order, (10, 2), 14, COMPRESSION_NIKON, &[&bytes], 0, &[]);
+        assert_eq!(decode(data).unwrap().data, samples);
+    }
+
+    /// The size of the strip is that of unpacked samples, so only the MakerNote tells
+    /// that it is compressed.
+    #[test]
+    fn the_maker_note_names_the_compression() {
+        use compressed::tests::{encode_lossless_14, lossless_block};
+
+        let order = ByteOrder::BigEndian;
+        let mut strip = encode_lossless_14(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        strip.resize(16, 0);
+        let block = |predictor| undefined(lossless_block(order, predictor));
+        let build = |fields: &[_]| build_file(order, (4, 2), 14, 34713, &[&strip], 0, fields);
+        let lossless = (maker_tags::COMPRESSION, Value::Short(vec![3]));
+        let image = decode(build(&[
+            lossless.clone(),
+            // The newer location comes first.
+            (maker_tags::LINEARIZATION_OLD, block(900)),
+            (maker_tags::LINEARIZATION, block(100)),
+        ]))
+        .unwrap();
+        assert_eq!(image.data, [101, 102, 104, 106, 105, 106, 112, 114]);
+        let old = decode(build(&[
+            lossless.clone(),
+            (maker_tags::LINEARIZATION_OLD, block(100)),
+        ]));
+        assert_eq!(old.unwrap().data, image.data);
+
+        assert!(decode(build(&[lossless])).unwrap_err().is_unsupported());
+        let high_efficiency = (maker_tags::COMPRESSION, Value::Short(vec![13]));
+        let error = decode(build(&[high_efficiency])).unwrap_err();
+        assert!(error.is_unsupported(), "{error}");
+    }
+
+    /// The MakerNote states them on the scale of 14 bits.
+    #[test]
+    fn black_levels_come_from_the_maker_note() {
+        let order = ByteOrder::LittleEndian;
+        let levels = |bit_depth, fields: &[_]| {
+            let data = build_file(order, (4, 2), bit_depth, 1, &[&[0; 16]], 0, fields);
+            decode(data).unwrap().black_levels()[..].to_vec()
+        };
+        let stated = [(
+            maker_tags::BLACK_LEVEL,
+            Value::Short(vec![1008, 1012, 1016, 1020]),
+        )];
+        assert_eq!(levels(14, &stated), [1008, 1012, 1016, 1020]);
+        assert_eq!(levels(12, &stated), [252, 253, 254, 255]);
+        assert_eq!(levels(14, &[]), [0; 4]);
+        assert_eq!(
+            levels_by_position([1, 2, 3, 4], CfaPattern::Gbrg),
+            [3, 4, 1, 2]
+        );
+    }
+
     #[test]
     fn other_storage_variants_are_unsupported() {
         let nikon = COMPRESSION_NIKON;
@@ -587,7 +850,12 @@ mod tests {
                 20 * 4 * 3 / 2,
             ),
             ("packed 12 bits, rows of 32 bytes", COMPRESSION_NONE, 32 * 4),
-            ("packed 14 bits", COMPRESSION_NONE, 20 * 4 * 14 / 8),
+            ("packed 14 bits, big-endian", nikon, 48 * 4),
+            (
+                "packed 14 bits, no padding",
+                COMPRESSION_NONE,
+                20 * 4 * 14 / 8,
+            ),
             ("sNEF", nikon, 20 * 4 * 3),
             ("lossless JPEG", 6, 20 * 4 * 2),
             ("no data", nikon, 0),
@@ -732,21 +1000,6 @@ mod tests {
         let cursor = Cursor::new(data);
         let result = NefFile::parse(cursor);
         assert!(result.is_err(), "Should fail on truncated TIFF");
-    }
-
-    #[test]
-    fn test_default_black_level_calculation() {
-        // Test the formula: (0.02 * (1 << bit_depth)) as u16
-        let bit_depth_12: u8 = 12;
-        let bit_depth_14: u8 = 14;
-
-        let black_12 = (0.02_f32 * (1u32 << bit_depth_12) as f32) as u16;
-        let black_14 = (0.02_f32 * (1u32 << bit_depth_14) as f32) as u16;
-
-        // 12-bit: 0.02 * 4096 = 81 (approximately)
-        assert_eq!(black_12, 81);
-        // 14-bit: 0.02 * 16384 = 327 (approximately)
-        assert_eq!(black_14, 327);
     }
 
     #[test]

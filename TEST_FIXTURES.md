@@ -155,6 +155,25 @@ python3 scripts/test_coverage_report.py
 
 ---
 
+## Camera RAW Formats
+
+[docs/SUPPORT.md](docs/SUPPORT.md#camera-raw) lists each supported storage variant and the
+sample that proves it. `raw_decode_fixtures` compares the decoded samples with the
+`decoded` block of `expected.json`: the size and the sha256 of the samples, from an
+independent decoder. A RAW format leaves the `raw-incomplete` feature once its samples pass.
+
+| Family | Pinned devices |
+|--------|----------------|
+| ARW    | Sony ILCE-6700, ILCE-7M4 |
+| CR2    | Canon EOS 5D Mark II, EOS 80D |
+| CR3    | Canon EOS M50, EOS R6 (detection and metadata) |
+| CRW    | Canon EOS D30, EOS 10D, PowerShot G5, PowerShot G6 (detection and metadata) |
+| DNG    | Apple iPhone 12 Pro, Samsung SM-S901E |
+| NEF    | Nikon D300, Z 6 |
+| RAF    | Fujifilm X-A1, X-T2, X-T4 |
+
+---
+
 ## Standard Formats
 
 | Format | Status   | Metadata Embedded                   |
@@ -230,10 +249,10 @@ opens is logged as `opened fixture <path>`.
 - [ ] End-to-end validation: pack → upload → fetch → test cycle
 
 ### Test data gaps
-- [ ] DNG with JPEG XL data (ProRAW from an iPhone 16 or later) — the published
-      ProRAW sample is lossless JPEG
-- [ ] RAW formats: CR2, CR3, CRW, NEF, RAF — need sample images sourced and
-      added to rawshift-test-fixtures repo
+- [ ] DNG with JPEG XL data from an iPhone 16 or later (ProRAW) — the published ProRAW
+      sample is lossless JPEG, and the JPEG XL one is from a Samsung SM-S901E
+- [ ] NEF and RAF storage variants without a sample
+      ([#177](https://github.com/visualcommons/rawshift/issues/177))
 - [ ] JXL fixture decode test — generator (gated behind `jxl-encode`) writes
       `test_8x8.jxl` and its `expected.json`, but `standard_decode_fixtures`
       has no JXL case yet (decode itself is covered by the

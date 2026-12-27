@@ -12,9 +12,8 @@
 //! - The sensor data block. On newer models it starts with a TIFF structure that
 //!   describes the samples; on older ones the samples start directly.
 //!
-//! The header and the RAF directory are **big-endian**. Only samples stored one
-//! per 16-bit word are decoded. See `references/fujifilm-raf/README.md` for the
-//! sources.
+//! The header and the RAF directory are **big-endian**. See
+//! `references/fujifilm-raf/README.md` for the sources.
 
 use std::io::{Read, Seek};
 use std::marker::PhantomData;
@@ -27,6 +26,8 @@ use rawshift_image_core::image::{
 use rawshift_image_core::{FormatError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
 use tracing::instrument;
+
+use crate::compressed;
 
 /// RAF magic bytes at the beginning of every Fujifilm RAF file.
 const RAF_MAGIC: &[u8; 16] = b"FUJIFILMCCD-RAW ";
@@ -54,8 +55,18 @@ const COMPRESSION_FIELD: usize = 0x6C;
 /// The most entries a RAF directory can have. Other readers stop here too.
 const MAX_DIRECTORY_ENTRIES: u32 = 255;
 
-/// Signature of compressed sensor data.
-const COMPRESSED_SIGNATURE: [u8; 2] = [0x49, 0x53];
+/// Models known to pack samples of 12 bits with the lowest bits first. Others store the
+/// highest bits of a 32-bit word first, and no known field tells which.
+const LOW_BITS_FIRST: [&str; 1] = ["X-A1"];
+
+/// How the samples are stored.
+enum Storage<'a> {
+    /// One sample per 16-bit word.
+    Unpacked(&'a [u8]),
+    /// Two samples in three bytes, the lowest bits first.
+    Packed12(&'a [u8]),
+    Compressed(&'a [u8]),
+}
 
 /// Tags of the TIFF structure in the sensor data block.
 mod sensor_tags {
@@ -413,10 +424,14 @@ impl<R: Read + Seek> RafFile<R> {
 
     /// Decode the raw image data into a [`RawImage`].
     ///
+    /// Reads samples of 16 bits, packed samples of 12 bits on models whose bit order is
+    /// known, and lossless and lossy compressed data of X-Trans sensors at 14 bits.
+    ///
     /// # Errors
-    /// [`RawError::Unsupported`] for compressed and packed samples, sensor data of
-    /// two frames, and Super CCD sensors, and [`RawError::LimitExceeded`] for an
-    /// image past the [limits](Self::with_limits).
+    /// [`RawError::Unsupported`] for other packed samples, compressed data of Bayer
+    /// sensors or of 12 or 16 bits, sensor data of two frames, and Super CCD sensors,
+    /// and [`RawError::LimitExceeded`] for an image past the
+    /// [limits](Self::with_limits).
     #[instrument(skip(self))]
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
         let metadata = self
@@ -428,16 +443,24 @@ impl<R: Read + Seek> RafFile<R> {
             metadata.raw_data_offset,
             metadata.raw_data_size as usize,
         )?;
-        let samples = self.unpacked_samples(metadata.sensor_size, bytes)?;
+        let storage = self.storage(metadata, bytes)?;
 
         let size = metadata.sensor_size;
         ifd::check_budget("RAF decode", size.width(), size.height(), self.limits)?;
 
-        let sample = match self.order {
-            ByteOrder::LittleEndian => u16::from_le_bytes,
-            ByteOrder::BigEndian => u16::from_be_bytes,
+        let pixels = match storage {
+            Storage::Unpacked(samples) => {
+                let samples = samples.as_chunks().0.iter();
+                samples.map(|&bytes| self.order.u16(bytes)).collect()
+            }
+            Storage::Packed12(samples) => unpack_12(samples),
+            Storage::Compressed(data) => compressed::decode(
+                data,
+                size,
+                metadata.bit_depth,
+                metadata.xtrans_pattern.as_ref(),
+            )?,
         };
-        let pixels = samples.as_chunks().0.iter().map(|&b| sample(b)).collect();
 
         let mut builder = RawImage::builder(
             metadata.sensor_size,
@@ -454,32 +477,43 @@ impl<R: Read + Seek> RafFile<R> {
         Ok(builder.build())
     }
 
-    /// Returns the bytes of the samples if `data` holds one per 16-bit word, and
-    /// names the storage variant otherwise.
-    fn unpacked_samples<'a>(&self, size: Dimensions, data: &'a [u8]) -> RawResult<&'a [u8]> {
+    /// Finds how `data` stores the samples, and names the variant if nothing here
+    /// reads it.
+    fn storage<'a>(&self, metadata: &RafMetadata, data: &'a [u8]) -> RawResult<Storage<'a>> {
+        let size = metadata.sensor_size;
         let unsupported = |variant| Err(RawError::Unsupported(format!("RAF {variant}")));
         if self.diagonal {
             return unsupported("from a Super CCD sensor");
         }
+        let compression = read_be_u32(&self.data, COMPRESSION_FIELD);
+        if matches!(compression, 2 | 3) {
+            return Ok(Storage::Compressed(data));
+        }
         let samples = u64::from(size.width()) * u64::from(size.height());
         let length = data.len() as u64;
-        // Nothing states the packing, so it follows from the size. Compressed data
-        // is smaller than the unpacked samples it stands for.
+        // Nothing states the packing, so it follows from the size.
         let unpacked = samples.saturating_mul(2);
         if length >= unpacked {
             // Allow for padding, by less than a row.
             return if length - unpacked < u64::from(size.width()) * 2 {
-                Ok(&data[..unpacked as usize])
+                Ok(Storage::Unpacked(&data[..unpacked as usize]))
             } else {
                 unsupported("sensor data of more than one frame")
             };
         }
-        let compression = read_be_u32(&self.data, COMPRESSION_FIELD);
-        if matches!(compression, 2 | 3) || data.starts_with(&COMPRESSED_SIGNATURE) {
-            return unsupported("compressed sensor data");
+        if data.starts_with(&compressed::SIGNATURE) {
+            return Ok(Storage::Compressed(data));
+        }
+        if metadata.bit_depth == 12
+            && samples.is_multiple_of(2)
+            && length == samples / 2 * 3
+            && self.order == ByteOrder::LittleEndian
+            && LOW_BITS_FIRST.contains(&metadata.model.as_str())
+        {
+            return Ok(Storage::Packed12(data));
         }
         if u128::from(length) * 8 >= u128::from(samples) * 12 {
-            return unsupported("packed samples");
+            return unsupported("packed samples in an unknown order");
         }
         Err(raf_error(format!(
             "{length} bytes of sensor data do not fill {}x{}",
@@ -540,6 +574,16 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for RafFile<R> {
 /// Returns `true` if the first 16 bytes match the RAF magic string.
 pub fn is_raf(data: &[u8]) -> bool {
     data.len() >= 16 && &data[..16] == RAF_MAGIC
+}
+
+fn unpack_12(bytes: &[u8]) -> Vec<u16> {
+    let pairs = bytes.as_chunks().0.iter();
+    pairs
+        .flat_map(|&[a, b, c]: &[u8; 3]| {
+            let [a, b, c] = [a, b, c].map(u16::from);
+            [(b & 0xF) << 8 | a, c << 4 | b >> 4]
+        })
+        .collect()
 }
 
 /// Read a big-endian u32 from a byte slice at the given offset.
@@ -911,15 +955,45 @@ mod tests {
         assert_eq!(black_levels(&[1, 2]), None);
     }
 
+    /// The models differ in the order of the bits, which nothing in the file states.
+    #[test]
+    fn test_packed_12_bit_samples_need_a_known_model() {
+        let bytes = [0x23, 0xC1, 0xAB, 0xFF, 0x0F, 0x80];
+        let block = tiff_block(ByteOrder::LittleEndian, (4, 1), &bytes);
+        let decode = |model| parse(build_raf(model, &[], &block)).unwrap().decode_raw();
+        assert_eq!(decode("X-A1").unwrap().data, [0x123, 0xABC, 0xFFF, 0x800]);
+        assert!(decode("X-A3").unwrap_err().is_unsupported());
+    }
+
+    #[test]
+    fn test_compressed_samples_need_a_colour_layout() {
+        let data = compressed::tests::build(20, None, &[0xFF; 40_000]);
+        let block = |entries: &[_]| {
+            let mut data = build_raf("X-T3", entries, &data);
+            data[COMPRESSION_FIELD + 3] = 2;
+            parse(data).unwrap()
+        };
+        let mut raf = block(&[full_size(20, 12), xtrans_layout()]);
+        let raw = raf.decode_raw().unwrap();
+        assert_eq!((raw.width(), raw.height()), (20, 12));
+        assert!(raw.data.iter().any(|&sample| sample != 0));
+
+        let error = block(&[full_size(20, 12)]).decode_raw().unwrap_err();
+        assert!(matches!(error, RawError::Format(FormatError::Raf(_))));
+        let limits = DecodeLimits::new().with_max_pixels(239);
+        let raf = block(&[full_size(20, 12), xtrans_layout()]);
+        let error = raf.with_limits(limits).decode_raw().unwrap_err();
+        assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+    }
+
     #[test]
     fn test_other_storage_variants_are_unsupported() {
         const SAMPLES: usize = 20 * 6;
-        let mut signed = vec![0; 64];
-        signed[..2].copy_from_slice(&COMPRESSED_SIGNATURE);
+        let mut bayer = compressed::tests::build(20, None, &[0; 64]);
+        bayer[3] = 0;
         for (name, field, block) in [
-            ("lossless", 2, vec![0; 64]),
-            ("lossy", 3, vec![0; 64]),
-            ("signature", 0, signed),
+            ("compressed Bayer", 2, bayer.clone()),
+            ("compressed Bayer, by its signature", 0, bayer),
             ("packed 12 bits", 0, vec![0; SAMPLES * 12 / 8]),
             ("packed 14 bits", 0, vec![0; SAMPLES * 14 / 8]),
             ("two frames", 0, vec![0; SAMPLES * 4]),

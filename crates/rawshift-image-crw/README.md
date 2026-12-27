@@ -6,7 +6,7 @@ Canon CRW (CIFF) support for
 `CrwFile` reads the metadata of a CRW. It does not decode the sensor data:
 `decode_raw` returns `RawError::Unsupported`.
 
-The parser is tested on synthetic files only, not on files from a camera.
+The parser is tested on files from a Canon EOS D30 and 10D, and a PowerShot G5 and G6.
 
 What is known about the format, with sources, is in
 [`references/canon-crw`](../../references/canon-crw/README.md). Most applications

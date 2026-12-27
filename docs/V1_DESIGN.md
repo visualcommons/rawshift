@@ -133,7 +133,7 @@ BitDepth (Sixteen where supported), c2pa_reserve: Option<usize> (None) }`.
 | DNG | ✅ | ✅ | gamut-dng |
 | GIF / SVG / PPM | ✅ | — | `gif` / `resvg` / `zune-ppm` (permanent exceptions) |
 | APV | detect-only | — | magic bytes |
-| ARW / CR2 / NEF / RAF | ✅ (in-repo; the storage variants in [SUPPORT.md](./SUPPORT.md#limits-and-refusals)) | — | gamut-ifd engine + rawshift tag catalogue |
+| ARW / CR2 / NEF / RAF | ✅ (in-repo; the storage variants in [SUPPORT.md](./SUPPORT.md#camera-raw)) | — | gamut-ifd engine + rawshift tag catalogue |
 | CR3 / CRW | metadata only | — | gamut-isobmff + gamut-ifd (CR3); in-repo CIFF reader (CRW) |
 
 ## Feature flags & compile boundaries
@@ -141,8 +141,8 @@ BitDepth (Sixteen where supported), c2pa_reserve: Option<usize> (None) }`.
 Defaults: `jpeg, png, webp, jxl-decode, gif, tiff, ppm` — `jxl-encode` is
 excluded from defaults because it wraps the reference libjxl (cmake + C++
 toolchain via gamut-jxl-sys); it is part of `jxl` and `full`. Formats compose
-`<format>-decode`/`<format>-encode`. Bundles: `raw-stabilizing` (arw, dng),
-`raw-incomplete` (cr2, cr3, crw, nef, raf), `experimental`, `serde`, and
+`<format>-decode`/`<format>-encode`. Bundles: `raw-stabilizing` (arw,
+cr2, dng, nef, raf), `raw-incomplete` (cr3, crw), `experimental`, `serde`, and
 `full` = all formats + serde + experimental + `hw`.
 
 Hardware backends are **verified feature flags**:

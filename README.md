@@ -140,7 +140,7 @@ them here would duplicate state that drifts. See each crate's README:
 
 > Compatibility is verified against the decoder named for each format in the [`rawshift-image` support table](./crates/rawshift-image/README.md#format-support).
 
-> This list predates v0.2.0, which replaced most decoders. What v0.2.0 was tested on is in [docs/SUPPORT.md](./docs/SUPPORT.md#what-v020-was-tested-on); a revised list is [#88](https://github.com/visualcommons/rawshift/issues/88).
+> This list predates v0.2.0, which replaced most decoders. For RAW files, [docs/SUPPORT.md](./docs/SUPPORT.md#camera-raw) lists every supported variant and the camera file that proves it. What else v0.2.0 was tested on is [below that](./docs/SUPPORT.md#what-v020-was-tested-on).
 
 > The **Image Formats** column lists formats with verified decode support. The **Video Formats** column lists formats produced by the device — none is verified on a file from the device, and only part of them decodes (see [Video](#video)).
 

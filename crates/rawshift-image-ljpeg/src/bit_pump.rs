@@ -5,9 +5,11 @@
 
 /// Bit reader for entropy-coded data.
 ///
-/// Reads bits from a byte stream, handling JPEG byte stuffing (0xFF 0x00 → 0xFF)
-/// and restart markers automatically. The data ends at an EOI marker (0xFF 0xD9),
-/// or at the end of the slice.
+/// Reads bits from a byte stream, first the highest bit of a byte.
+///
+/// [`new`](Self::new) handles JPEG byte stuffing (0xFF 0x00 → 0xFF) and restart
+/// markers automatically, and the data ends at an EOI marker (0xFF 0xD9), or at the
+/// end of the slice. [`plain`](Self::plain) takes every byte as data.
 ///
 /// # Example
 ///
@@ -21,6 +23,7 @@ pub struct BitPump<'a> {
     bits: u64,      // Bit buffer
     bits_left: u32, // Bits remaining in buffer
     overrun: bool,  // More bits were consumed than the data holds
+    jpeg: bool,     // 0xFF starts a stuffed byte or a marker
 }
 
 impl<'a> BitPump<'a> {
@@ -28,12 +31,22 @@ impl<'a> BitPump<'a> {
     ///
     /// The pump will immediately fill its internal buffer.
     pub fn new(data: &'a [u8]) -> Self {
+        Self::start(data, true)
+    }
+
+    /// Creates a pump for data without JPEG byte stuffing and markers.
+    pub fn plain(data: &'a [u8]) -> Self {
+        Self::start(data, false)
+    }
+
+    fn start(data: &'a [u8], jpeg: bool) -> Self {
         let mut pump = Self {
             data,
             pos: 0,
             bits: 0,
             bits_left: 0,
             overrun: false,
+            jpeg,
         };
         pump.fill();
         pump
@@ -66,7 +79,7 @@ impl<'a> BitPump<'a> {
                     let v = !chunk;
                     let has_zero = (v.wrapping_sub(0x0101010101010101)) & (!v) & 0x8080808080808080;
 
-                    if has_zero == 0 {
+                    if has_zero == 0 || !self.jpeg {
                         // No 0xFF markers, safe this consumes 'bytes_to_add'
                         // Extract top 'bytes_to_add' bytes
                         let shift = (8 - bytes_to_add) * 8;
@@ -89,7 +102,7 @@ impl<'a> BitPump<'a> {
             self.pos += 1;
 
             // Handle byte stuffing: 0xFF followed by 0x00 means literal 0xFF
-            if byte == 0xFF && self.pos < self.data.len() {
+            if self.jpeg && byte == 0xFF && self.pos < self.data.len() {
                 let next = self.data[self.pos];
                 if next == 0x00 {
                     self.pos += 1; // Skip the stuffed 0x00
@@ -286,6 +299,28 @@ mod tests {
 
         assert_eq!(pump.get_bits(8), 0xFF);
         assert_eq!(pump.get_bits(8), 0xAB);
+    }
+
+    /// Lengths on both sides of the fast path, all of it bytes that JPEG escapes.
+    #[test]
+    fn test_plain_bit_pump_takes_every_byte_as_data() {
+        for len in 0..=20 {
+            let data: Vec<u8> = [0xFF, 0x00, 0xFF, 0xD9, 0xFF, 0xD0]
+                .into_iter()
+                .cycle()
+                .take(len)
+                .collect();
+            for n in [1, 4, 8] {
+                let mut pump = BitPump::plain(&data);
+                for &byte in &data {
+                    let read = (0..8 / n).fold(0, |bits, _| (bits << n) | pump.get_bits(n));
+                    assert_eq!(read, u32::from(byte), "{n} bits of {len} bytes");
+                }
+                assert!(!pump.overrun());
+                pump.consume(1);
+                assert!(pump.overrun());
+            }
+        }
     }
 
     #[test]

@@ -101,8 +101,9 @@ As of [rawshift#95], in `crates/rawshift-image-crw/src/decoder.rs`:
   balance, or the embedded JPEGs.
 - `decode_raw` always returns `Unsupported`.
 
-Only synthetic files test this. There is no CRW sample in the fixtures
-([rawshift#88]).
+Files of the EOS D30 and 10D and the PowerShot G5 and G6 are in the fixtures
+([rawshift#88]). Make, model, sensor size, and bit depth are tested on them against
+[LibRaw]. Sensor data is [rawshift#158].
 
 ## Open questions
 
@@ -129,3 +130,4 @@ Only synthetic files test this. There is no CRW sample in the fixtures
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
 [rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
 [rawshift#95]: https://github.com/visualcommons/rawshift/issues/95
+[rawshift#158]: https://github.com/visualcommons/rawshift/issues/158

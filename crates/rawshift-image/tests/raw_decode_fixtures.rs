@@ -9,12 +9,19 @@
 
 mod common;
 
-use common::{load_ground_truth, open_fixture, test_fixture_path};
+use common::{GroundTruth, load_ground_truth, open_fixture, test_fixture_path};
+use rawshift_image::core::image::Dimensions;
 use rawshift_image::formats::RawFile;
 use rawshift_image::processing::{BayerAlgorithm, DemosaicMethod, ProcessingOptions};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::BufReader;
+
+/// The hash that `expected.json` states for decoded samples.
+fn sha256_u16le(samples: &[u16]) -> String {
+    let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+    format!("{:x}", Sha256::digest(&bytes))
+}
 
 // ============================================================================
 // Sony ARW Tests
@@ -99,9 +106,8 @@ fn assert_arw_matches_libraw(name: &str, compression: u16) {
     assert_eq!(image.black_levels()[..], levels.black_level[..]);
     assert_eq!(image.white_level(), levels.white_level);
 
-    let bytes: Vec<u8> = image.data.iter().flat_map(|v| v.to_le_bytes()).collect();
     assert_eq!(
-        format!("{:x}", Sha256::digest(&bytes)),
+        sha256_u16le(&image.data),
         expected.sha256_u16le,
         "{name} differs from {}",
         expected.decoder
@@ -273,138 +279,242 @@ fn dng_metadata_extraction() {
     }
 }
 
-// ============================================================================
-// Canon CR2 Tests (requires sourced fixture)
-// ============================================================================
-
+/// `expected.json` holds no hash of these samples, which are demosaiced. LibRaw 0.22.3
+/// decoded the ones of the iPhone, and libjxl's `djxl` 0.11.2 those of the Samsung,
+/// which LibRaw cannot unpack.
 #[test]
-fn cr2_format_detection() {
-    // CR2 fixture: place a Canon CR2 file at test_data/Canon/<Model>/<file>.CR2
-    // and run scripts/organize_test_data.py to set up fixtures.
-    //
-    // Look for any CR2 file in test_data/
-    let cr2_path = find_test_file_by_extension("CR2");
-    let path = match cr2_path {
-        Some(p) => p,
-        None => {
-            eprintln!("Skipping CR2 test: no .CR2 file found in test_data/");
-            return;
-        }
-    };
-    let file = File::open(&path).unwrap();
-    let reader = BufReader::new(file);
-    let raw = RawFile::open(reader).unwrap();
-    assert!(matches!(raw, RawFile::Cr2(_)), "Should detect as CR2");
-}
-
-// ============================================================================
-// Canon CR3 Tests (requires sourced fixture)
-// ============================================================================
-
-#[test]
-fn cr3_format_detection() {
-    let cr3_path = find_test_file_by_extension("CR3");
-    let path = match cr3_path {
-        Some(p) => p,
-        None => {
-            eprintln!("Skipping CR3 test: no .CR3 file found in test_data/");
-            return;
-        }
-    };
-    let file = File::open(&path).unwrap();
-    let reader = BufReader::new(file);
-    let raw = RawFile::open(reader).unwrap();
-    assert!(matches!(raw, RawFile::Cr3(_)), "Should detect as CR3");
-}
-
-// ============================================================================
-// Canon CRW Tests (requires sourced fixture)
-// ============================================================================
-
-#[test]
-fn crw_format_detection() {
-    let crw_path = find_test_file_by_extension("CRW");
-    let path = match crw_path {
-        Some(p) => p,
-        None => {
-            eprintln!("Skipping CRW test: no .CRW file found in test_data/");
-            return;
-        }
-    };
-    let file = File::open(&path).unwrap();
-    let reader = BufReader::new(file);
-    let raw = RawFile::open(reader).unwrap();
-    assert!(matches!(raw, RawFile::Crw(_)), "Should detect as CRW");
-}
-
-// ============================================================================
-// Nikon NEF Tests (requires sourced fixture)
-// ============================================================================
-
-#[test]
-fn nef_format_detection() {
-    let nef_path = find_test_file_by_extension("NEF");
-    let path = match nef_path {
-        Some(p) => p,
-        None => {
-            eprintln!("Skipping NEF test: no .NEF file found in test_data/");
-            return;
-        }
-    };
-    let file = File::open(&path).unwrap();
-    let reader = BufReader::new(file);
-    let raw = RawFile::open(reader).unwrap();
-    assert!(matches!(raw, RawFile::Nef(_)), "Should detect as NEF");
-}
-
-// ============================================================================
-// Fujifilm RAF Tests (requires sourced fixture)
-// ============================================================================
-
-#[test]
-fn raf_format_detection() {
-    let raf_path = find_test_file_by_extension("RAF");
-    let path = match raf_path {
-        Some(p) => p,
-        None => {
-            eprintln!("Skipping RAF test: no .RAF file found in test_data/");
-            return;
-        }
-    };
-    let file = File::open(&path).unwrap();
-    let reader = BufReader::new(file);
-    let raw = RawFile::open(reader).unwrap();
-    assert!(matches!(raw, RawFile::Raf(_)), "Should detect as RAF");
-}
-
-// ============================================================================
-// Helpers
-// ============================================================================
-
-/// Search recursively under test_data/ for any file with the given extension.
-fn find_test_file_by_extension(ext: &str) -> Option<std::path::PathBuf> {
-    let test_data = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("test_data");
-    if !test_data.exists() {
-        return None;
+fn dng_linear_raw_matches_independent_decoders() {
+    for (path, size, sha256) in [
+        (
+            "Apple/iPhone_12_Pro/iPhone_12_Pro.DNG",
+            (4032, 3024),
+            "a0b3e0b5c2b1014e1b6c370ed6989918eb5a75a7777f9f3277dfc1a8707dcdfb",
+        ),
+        (
+            "samsung/SM-S901E/SM-S901E_JXL.DNG",
+            (4000, 3000),
+            "58cd5a2fb508844b69cada01180bfdea03c4a14036a0281df7d3556fb2916c4d",
+        ),
+    ] {
+        let Some(reader) = open_fixture(path) else {
+            continue;
+        };
+        let RawFile::Dng(mut dng) = RawFile::open(reader).unwrap() else {
+            panic!("{path} should detect as DNG");
+        };
+        let image = dng.decode_linear_raw().unwrap();
+        assert_eq!((image.width(), image.height()), size, "{path}");
+        assert_eq!(sha256_u16le(image.data()), sha256, "{path}");
     }
-    find_recursive(&test_data, ext)
 }
 
-fn find_recursive(dir: &std::path::Path, ext: &str) -> Option<std::path::PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_recursive(&path, ext) {
-                return Some(found);
-            }
-        } else if let Some(file_ext) = path.extension()
-            && file_ext.eq_ignore_ascii_case(ext)
-        {
-            return Some(path);
-        }
+// ============================================================================
+// Canon, Nikon, and Fujifilm Tests
+// ============================================================================
+
+/// Opens `path` and checks the RAW family and the camera.
+fn open_camera_file(path: &str, format: &str) -> Option<(RawFile<BufReader<File>>, GroundTruth)> {
+    let reader = open_fixture(path)?;
+    let (stem, _) = path.rsplit_once('.').unwrap();
+    let gt = load_ground_truth(&test_fixture_path(&format!("{stem}/expected.json"))).unwrap();
+    let raw = RawFile::open(reader).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let family = match raw {
+        RawFile::Cr2(_) => "CR2",
+        RawFile::Cr3(_) => "CR3",
+        RawFile::Crw(_) => "CRW",
+        RawFile::Nef(_) => "NEF",
+        RawFile::Raf(_) => "RAF",
+        _ => "another format",
+    };
+    assert_eq!(family, format, "{path}");
+    let metadata = raw.metadata();
+    let camera = gt.camera_info.as_ref().unwrap();
+    assert_eq!(metadata.camera.make, camera.make, "{path}");
+    assert_eq!(metadata.camera.model, camera.model, "{path}");
+    Some((raw, gt))
+}
+
+fn assert_sensor(path: &str, size: Dimensions, bit_depth: u8, gt: &GroundTruth) {
+    let expected = &gt.primary_raw_frame;
+    assert_eq!(size.width(), expected.width, "{path}");
+    assert_eq!(size.height(), expected.height, "{path}");
+    assert_eq!(bit_depth, expected.bit_depth, "{path}");
+}
+
+/// Decodes `path` and compares every sensor sample with LibRaw's, borders included.
+fn assert_matches_libraw(path: &str, format: &str) {
+    let Some((mut raw, gt)) = open_camera_file(path, format) else {
+        return;
+    };
+    let expected = gt
+        .decoded
+        .as_ref()
+        .expect("expected.json has a `decoded` block");
+    let image = raw
+        .decode_raw()
+        .unwrap_or_else(|error| panic!("{path}: {error}"));
+    assert_sensor(path, image.size(), image.bit_depth(), &gt);
+    let cfa_pattern = match image.xtrans_pattern() {
+        Some(_) => None,
+        None => Some(image.cfa_pattern().to_array().to_vec()),
+    };
+    assert_eq!(cfa_pattern, gt.primary_raw_frame.cfa_pattern, "{path}");
+    assert_eq!(
+        sha256_u16le(&image.data),
+        expected.sha256_u16le,
+        "{path} differs from {}",
+        expected.decoder
+    );
+}
+
+#[test]
+fn cr2_matches_libraw() {
+    for path in [
+        "Canon/Canon_EOS_5D_Mark_II/EOS_5D_Mark_II_RAW.CR2",
+        "Canon/Canon_EOS_80D/EOS_80D_RAW.CR2",
+    ] {
+        assert_matches_libraw(path, "CR2");
     }
-    None
+}
+
+/// sRaw holds YCbCr, not sensor samples.
+#[test]
+fn cr2_sraw_is_unsupported() {
+    let path = "Canon/Canon_EOS_5D_Mark_II/EOS_5D_Mark_II_sRAW1.CR2";
+    let Some((mut raw, _)) = open_camera_file(path, "CR2") else {
+        return;
+    };
+    let error = raw.decode_raw().unwrap_err();
+    assert!(error.is_unsupported(), "{error}");
+}
+
+/// No pixel decode yet: rawshift#157.
+#[test]
+fn cr3_metadata() {
+    for path in [
+        "Canon/Canon_EOS_M50/EOS_M50_RAW.CR3",
+        "Canon/Canon_EOS_M50/EOS_M50_CRAW.CR3",
+        "Canon/Canon_EOS_R6/EOS_R6_RAW.CR3",
+        "Canon/Canon_EOS_R6/EOS_R6_CRAW_crop.CR3",
+    ] {
+        let Some((raw, gt)) = open_camera_file(path, "CR3") else {
+            return;
+        };
+        let RawFile::Cr3(file) = &raw else {
+            unreachable!()
+        };
+        let metadata = file.metadata().unwrap();
+        // The track states the picture, which leaves out borders of the sensor.
+        let size = metadata.sensor_size.unwrap();
+        assert!(size.width() <= gt.primary_raw_frame.width, "{path}");
+        assert!(size.height() <= gt.primary_raw_frame.height, "{path}");
+        assert_eq!(metadata.bit_depth, gt.primary_raw_frame.bit_depth, "{path}");
+        let end = metadata.raw_data_offset + metadata.raw_data_size;
+        assert!(metadata.raw_data_size > 0 && end <= gt.file_size, "{path}");
+    }
+}
+
+/// No pixel decode yet: rawshift#158.
+#[test]
+fn crw_metadata() {
+    for path in [
+        "Canon/Canon_EOS_D30/EOS_D30.CRW",
+        "Canon/Canon_EOS_10D/EOS_10D_table2.CRW",
+        "Canon/Canon_PowerShot_G5/PowerShot_G5.CRW",
+        "Canon/Canon_PowerShot_G6/PowerShot_G6.CRW",
+    ] {
+        let Some((raw, gt)) = open_camera_file(path, "CRW") else {
+            return;
+        };
+        let RawFile::Crw(file) = &raw else {
+            unreachable!()
+        };
+        let metadata = file.metadata().unwrap();
+        assert_sensor(path, metadata.sensor_size, metadata.bit_depth, &gt);
+    }
+}
+
+#[test]
+fn nef_uncompressed_matches_libraw() {
+    for name in [
+        "NIKON_D300/D300_12bit_uncompressed",
+        "NIKON_D300/D300_14bit_uncompressed",
+        "NIKON_Z_6/Z_6_14bit_uncompressed",
+    ] {
+        assert_matches_libraw(&format!("NIKON_CORPORATION/{name}.NEF"), "NEF");
+    }
+}
+
+#[test]
+fn nef_lossless_matches_libraw() {
+    for name in [
+        "NIKON_D300/D300_12bit_lossless",
+        "NIKON_D300/D300_14bit_lossless",
+        "NIKON_Z_6/Z_6_14bit_lossless",
+    ] {
+        assert_matches_libraw(&format!("NIKON_CORPORATION/{name}.NEF"), "NEF");
+    }
+}
+
+#[test]
+fn nef_lossy_matches_libraw() {
+    for name in ["NIKON_D300/D300_12bit_lossy", "NIKON_D300/D300_14bit_lossy"] {
+        assert_matches_libraw(&format!("NIKON_CORPORATION/{name}.NEF"), "NEF");
+    }
+}
+
+/// The Z 6 states its black level, and the D300 has subtracted it.
+#[test]
+fn nef_black_levels() {
+    for (name, black_level) in [
+        ("NIKON_D300/D300_14bit_lossless", 0),
+        ("NIKON_Z_6/Z_6_14bit_lossless", 1008),
+    ] {
+        let path = format!("NIKON_CORPORATION/{name}.NEF");
+        let Some((raw, _)) = open_camera_file(&path, "NEF") else {
+            return;
+        };
+        assert_eq!(
+            raw.metadata().image.black_levels,
+            [black_level; 4],
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn raf_uncompressed_matches_libraw() {
+    assert_matches_libraw("FUJIFILM/X-A1/X-A1_12bit_uncompressed.RAF", "RAF");
+    assert_matches_libraw("FUJIFILM/X-T2/X-T2_uncompressed.RAF", "RAF");
+}
+
+#[test]
+fn raf_lossless_matches_libraw() {
+    assert_matches_libraw("FUJIFILM/X-T2/X-T2_lossless.RAF", "RAF");
+    assert_matches_libraw("FUJIFILM/X-T4/X-T4_lossless.RAF", "RAF");
+}
+
+#[test]
+fn raf_lossy_matches_libraw() {
+    assert_matches_libraw("FUJIFILM/X-T4/X-T4_lossy.RAF", "RAF");
+}
+
+/// The expected values are the ones ExifTool reads from the same files.
+#[test]
+fn raf_black_levels() {
+    for (name, black_level) in [
+        ("X-A1/X-A1_12bit_uncompressed", 255),
+        ("X-T2/X-T2_uncompressed", 1020),
+        ("X-T4/X-T4_lossy", 1022),
+    ] {
+        let path = format!("FUJIFILM/{name}.RAF");
+        let Some((raw, _)) = open_camera_file(&path, "RAF") else {
+            return;
+        };
+        assert_eq!(
+            raw.metadata().image.black_levels,
+            [black_level; 4],
+            "{path}"
+        );
+    }
 }
