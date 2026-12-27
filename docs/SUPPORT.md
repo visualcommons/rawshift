@@ -148,6 +148,20 @@ such as VP8, and without a four-character code. A video track of any other codec
 such as ProRes, is listed as a data track, and opening a decoder for it fails with
 `VideoError::NoSuchTrack`.
 
+AVI files list every video track with the code of its format, like MP4. OpenDML files
+over 2 GB read to their end, and a recording that was cut short reads up to its last
+whole chunk. AVI has no display times. A packet of a codec that can reorder frames,
+such as MPEG-4, therefore has a decode time and no presentation time.
+
+MXF files with one element per frame, such as the OP1a files of cameras, and with one
+element per track, such as the OP-Atom files of Avid systems, read on every target. A
+video track has no four-character code there. Not read are encrypted essence, edits in
+the material package, and files with bytes before their first partition.
+
+H.264 and HEVC are normally stored in AVI and MXF with start codes and without a
+configuration record. rawshift passes the packets on as they are, and no decoder in it
+takes them yet.
+
 ### Limits and refusals
 
 AVIF and HEIC decode hold each picture to the caller's `DecodeLimits`, against

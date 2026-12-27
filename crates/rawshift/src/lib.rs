@@ -10,8 +10,8 @@
 //!   processing pipeline, and encoding. Everything appears at the root, e.g.
 //!   [`formats`], [`core`], [`processing`], [`transforms`], [`prelude`].
 //! - **`video`** — re-exports [`rawshift-video`] under [`video`]: MP4, M4V,
-//!   QuickTime, Matroska and WebM containers, tracks, timelines and metadata,
-//!   plus hardware-backed frame decode.
+//!   QuickTime, Matroska, WebM, AVI and MXF containers, tracks, timelines and
+//!   metadata, plus hardware-backed frame decode.
 //!
 //! Video lives under a module rather than at the root because the two
 //! libraries share names — `prelude`, `Track`, and their error types — and

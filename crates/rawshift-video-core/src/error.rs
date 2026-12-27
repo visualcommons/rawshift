@@ -40,8 +40,8 @@ pub enum VideoError {
     /// The bytes are not a container rawshift can open.
     ///
     /// `detected` is `Some` when rawshift recognised the format but has no
-    /// demuxer compiled in for it (AVI and MXF are named but unimplemented;
-    /// MP4 and Matroska are feature-gated), and `None` when nothing matched.
+    /// demuxer compiled in for it (each container is a feature of
+    /// `rawshift-video`), and `None` when nothing matched.
     #[error("unsupported container: {}", match .detected {
         Some(c) => c.name(),
         None => "unrecognised",
