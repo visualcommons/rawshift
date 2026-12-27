@@ -316,12 +316,12 @@ pub struct WebpEncodeConfig {
     /// config from [`lossless`](Self::lossless).
     ///
     /// **Lossy.** Every level encodes every image. On photographs at quality 75, `4`
-    /// writes files 34 to 42% smaller than `0` at a similar quality, in about four
-    /// times the time. `6` saves up to 5% more.
+    /// writes files 34 to 42% smaller than `0` at a similar quality, in about 3 to 4
+    /// times the time. `6` saves another 2 to 5%.
     ///
     /// **Lossless.** The pixels are exact at every level. On photographs, `4` saves
-    /// less than 1% over `0` and takes more than ten times as long. Images with flat
-    /// or repeating content can gain more.
+    /// 1.5 to 6% over `0` and takes more than 20 times as long. Images with flat or
+    /// repeating content can gain more.
     ///
     /// `docs/BENCHMARKS.md` in the repository has the measurements.
     pub effort: u8,

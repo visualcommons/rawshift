@@ -72,12 +72,6 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
   ([#88](https://github.com/visualcommons/rawshift/issues/88)).
 - C2PA stores written by a real signer.
 
-**Known limits**
-
-- Lossy WebP encode can fail on a large, detailed image when
-  `WebpEncodeConfig::effort` is raised above its default of 0. Two 26-megapixel
-  photographs failed this way; three of 12 to 14 megapixels did not.
-
 ### Added
 
 #### Video (`rawshift-video`)
@@ -422,12 +416,12 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
 - Lossy AVIF encodes BT.709 4:2:0 instead of identity 4:4:4, and lossy WebP
   quality follows gamut's new curve: files change size and content at the same
   quality.
-- `WebpEncodeConfig` gains `effort`, `0` to `6`. The default is `0` in both modes,
-  not gamut-webp's `4`: it is the only effort at which every lossy image encodes, and
-  lossless files of photographs are within 1% of their size at `4`. For lossy images
-  of up to about 12 megapixels, `4` writes files about 40% smaller in about four times
-  the time. A 26-megapixel photograph is 35% larger at quality 75 than with gamut-webp
-  0.3.1, and 66% larger at 95: the quality curve changed too.
+- `WebpEncodeConfig` gains `effort`, `0` to `6`. The default is `4` for lossy, which is
+  also gamut-webp's, and `0` for lossless. A 26-megapixel photograph is 11% smaller at
+  quality 75 than with gamut-webp 0.3.1, and 2% smaller at 95: the quality curve changed
+  too. Lossy effort `0` is about 3 to 4 times faster and writes larger files. Changing
+  `mode` on an existing config keeps its effort, so start a lossless config from
+  `WebpEncodeConfig::lossless()`.
 - AVIF export keeps the `nclx` colour box when it embeds an ICC profile
   (it used to be replaced), so rawshift's own files decode. AVIF and HEIC
   metadata reads find an ICC profile that follows an `nclx` box.
