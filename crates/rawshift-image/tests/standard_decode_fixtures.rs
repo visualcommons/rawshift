@@ -19,21 +19,18 @@ mod libwebp_metadata;
 
 /// Ground truth for a standard format fixture.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct StandardGroundTruth {
     format: String,
     file_name: String,
     width: u32,
     height: u32,
     channels: u32,
-    bit_depth_output: u32,
     #[serde(default)]
     metadata: Option<MetadataGroundTruth>,
 }
 
 /// Expected metadata values for formats that embed EXIF/ICC/XMP.
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct MetadataGroundTruth {
     make: Option<String>,
     model: Option<String>,
@@ -498,6 +495,22 @@ fn assert_metadata_extraction(format_dir: &str, expected_format: StandardFormat)
             md.datetime.datetime_original.as_deref(),
             Some(expected_dt.as_str()),
             "{} metadata: datetime_original mismatch",
+            gt.format
+        );
+    }
+    if let Some(has_icc) = meta_gt.has_icc {
+        assert_eq!(
+            md.icc_profile.is_some(),
+            has_icc,
+            "{} metadata: ICC profile presence mismatch",
+            gt.format
+        );
+    }
+    if let Some(has_xmp) = meta_gt.has_xmp {
+        assert_eq!(
+            md.xmp.is_some(),
+            has_xmp,
+            "{} metadata: XMP presence mismatch",
             gt.format
         );
     }

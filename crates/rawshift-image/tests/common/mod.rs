@@ -1,8 +1,11 @@
-//! Ground truth structures for test validation.
+//! Ground truth and fixture access shared by the RAW tests.
 //!
-//! These structures match the JSON annotation schema defined for test files.
-//! Some fields are reserved for future use.
+//! The structures hold the parts of `expected.json` that a test checks. The files
+//! carry more keys, which are ignored; add a field here together with its check.
 
+// Each test binary compiles its own copy of this module and uses a different part
+// of it: `dng_check` opens a fixture and reads no ground truth. Remove an item that
+// no binary uses, because this hides it.
 #![allow(dead_code)]
 
 use serde::Deserialize;
@@ -12,18 +15,10 @@ use std::io::{BufReader, Write};
 /// Complete ground truth for a RAW file.
 #[derive(Debug, Deserialize)]
 pub struct GroundTruth {
-    pub file_name: String,
     pub file_size: u64,
-    pub structure: StructureInfo,
     pub primary_raw_frame: RawFrameInfo,
     #[serde(default)]
-    pub strip_data: Option<StripData>,
-    #[serde(default)]
-    pub tile_data: Option<TileData>,
-    #[serde(default)]
     pub camera_info: Option<CameraInfo>,
-    #[serde(default)]
-    pub crop_info: Option<CropInfo>,
     #[serde(default)]
     pub levels: Option<LevelsInfo>,
     #[serde(default)]
@@ -40,14 +35,6 @@ pub struct DecodedInfo {
     pub sha256_u16le: String,
 }
 
-/// TIFF structure information.
-#[derive(Debug, Deserialize)]
-pub struct StructureInfo {
-    pub byte_order: String,
-    pub is_big_tiff: bool,
-    pub ifd_count: usize,
-}
-
 /// Primary raw frame information.
 #[derive(Debug, Deserialize)]
 pub struct RawFrameInfo {
@@ -55,25 +42,6 @@ pub struct RawFrameInfo {
     pub height: u32,
     pub bit_depth: u8,
     pub compression: u16,
-    pub photometric_interp: u16,
-    #[serde(default)]
-    pub cfa_pattern: Option<Vec<u8>>,
-    #[serde(default)]
-    pub cfa_pattern_dim: Option<Vec<u8>>,
-}
-
-/// Strip-based data information.
-#[derive(Debug, Deserialize)]
-pub struct StripData {
-    pub strip_offsets: Vec<u64>,
-    pub strip_byte_counts: Vec<u64>,
-}
-
-/// Tile-based data information.
-#[derive(Debug, Deserialize)]
-pub struct TileData {
-    pub tile_width: u32,
-    pub tile_length: u32,
 }
 
 /// Camera information.
@@ -81,15 +49,6 @@ pub struct TileData {
 pub struct CameraInfo {
     pub make: String,
     pub model: String,
-    #[serde(default)]
-    pub raw_file_type: Option<String>,
-}
-
-/// Crop information.
-#[derive(Debug, Deserialize)]
-pub struct CropInfo {
-    pub default_crop_origin: Vec<u32>,
-    pub default_crop_size: Vec<u32>,
 }
 
 /// Black/white level information.
