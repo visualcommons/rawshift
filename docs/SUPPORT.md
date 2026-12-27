@@ -144,9 +144,10 @@ What it covers:
 | Codecs | HEVC, for HEIC. Video does not use it yet |
 | Streams | 8 to 16 bits, monochrome, 4:2:0, 4:2:2, and 4:4:4, as far as the installed FFmpeg decodes them. An image with two different sequence parameter sets is refused |
 
-- **Order.** With `hw` too, the GPU is offered 8- and 10-bit 4:2:0 pictures first,
-  and FFmpeg gets those that the GPU does not take or fails on. Every other kind
-  goes to FFmpeg first, because rawshift has never run one on a real GPU.
+- **Order.** With `hw` too, the GPU is offered 8- and 10-bit 4:2:0 pictures without
+  scaling lists first, and FFmpeg gets those that the GPU does not take or fails on.
+  Every other kind goes to FFmpeg first, because rawshift has never run one on a real
+  GPU. That includes the originals of many phones and cameras, which use scaling lists.
 - **Damaged files.** A picture FFmpeg finds an error in is refused. The `ffmpeg`
   command line conceals errors instead. A file that ends before its picture data
   does is always refused. Two kinds of damage inside a complete file can go
@@ -218,7 +219,7 @@ software or a hardware decoder refuses it.
 
 `RawError::is_unsupported()` is true for a file this build or machine has no
 decoder for: `RawError::HwDecoderUnavailable`, which includes a HEIC whose
-stream the hardware does not take (4:2:2, 4:4:4, over 10 bits, scaling lists)
+stream the hardware does not take (4:2:2, 4:4:4, over 10 bits)
 on a machine without FFmpeg, and `RawError::Unsupported` for a codec, compression, or coding tool nothing
 here decodes, such as LZW in a DNG. It is false for a malformed file and
 for a refused budget.

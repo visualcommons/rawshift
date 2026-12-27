@@ -414,6 +414,11 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
 
 ### Added
 
+- *(hwdec)* The VAAPI backend decodes HEVC with scaling lists, which the original HEIC
+  files of many phones and cameras use
+  ([#146](https://github.com/visualcommons/rawshift/issues/146)). They were `Unavailable`.
+  This has not been run on a GPU, so with `libav` too, a HEIC that uses them goes to
+  FFmpeg first. `hevc_uses_scaling_lists` tells whether a stream does.
 - *(image)* HEIC decodes without a GPU, with the new `libav` feature, through FFmpeg 7, 8,
   or 9 where it is installed on a 64-bit linux-gnu system
   ([#154](https://github.com/visualcommons/rawshift/issues/154)). FFmpeg is opened at run
