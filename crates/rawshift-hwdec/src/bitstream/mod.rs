@@ -14,6 +14,7 @@
 
 pub(crate) mod av1;
 pub(crate) mod bits;
+pub(crate) mod h264;
 pub(crate) mod hevc;
 
 use crate::{DecodeLimits, HwCodec, HwDecodeError};

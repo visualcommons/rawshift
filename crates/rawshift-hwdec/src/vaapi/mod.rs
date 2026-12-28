@@ -8,12 +8,14 @@
 //! degrades to [`decoder`]`() == None` — never a link or startup failure, so
 //! headless/CI machines are safe.
 //!
-//! ## Codec scope (see `hevc`/`av1` module docs for the precise contract)
+//! ## Codec scope (see `hevc`/`h264`/`av1` module docs for the precise contract)
 //!
 //! - **HEVC** Main / Main 10 still pictures (HEIC): IRAP intra frame(s),
 //!   4:2:0 or monochrome, 8/10-bit → NV12 / P010.
 //! - **HEVC** Main 4:2:2 10 still pictures → P210. The driver gives a packed
 //!   Y210 surface, which is split on readback. Not yet run on a device.
+//! - **H.264** Baseline, Main, and High, 8-bit 4:2:0, on the sequence seam only:
+//!   random access points, frame or MBAFF coded → NV12. Not yet run on a device.
 //! - **AV1** Profile 0 (Main) still pictures (AVIF): one intra frame, any
 //!   tiling, optional film grain, 8/10-bit 4:2:0 or monochrome → NV12 /
 //!   P010.
@@ -37,7 +39,7 @@
 //!
 //! All `unsafe` in this backend is FFI: the dlopen/symbol resolution in
 //! [`sys`] and the libva call sites in this file, each with a documented
-//! invariant. The bitstream parsers ([`bits`], [`hevc`], [`av1`]) are safe
+//! invariant. The bitstream parsers ([`bits`], [`hevc`], [`h264`], [`av1`]) are safe
 //! Rust.
 
 pub(crate) mod sys;
@@ -48,10 +50,10 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::sync::OnceLock;
 
-use crate::bitstream::{av1, bits, check_limits, decode_err, header_err, hevc, unavailable};
+use crate::bitstream::{av1, bits, check_limits, decode_err, h264, header_err, hevc, unavailable};
 use crate::{
-    CodecConfig, ColorRange, DecodedFrame, HwBackend, HwCodec, HwDecodeError, HwStillDecoder,
-    PixelFormat, Plane, StillDecodeRequest,
+    CodecConfig, ColorRange, DecodeLimits, DecodedFrame, HwBackend, HwCodec, HwDecodeError,
+    HwStillDecoder, PixelFormat, Plane, StillDecodeRequest,
 };
 
 // ── Public backend surface (called from lib.rs) ─────────────────────────────
@@ -70,12 +72,7 @@ pub fn decoder(codec: HwCodec) -> Option<Box<dyn HwStillDecoder>> {
     if !supported {
         return None;
     }
-    let display = VaDisplay::open().ok()?;
-    Some(Box::new(VaapiStillDecoder {
-        codec,
-        display,
-        session: None,
-    }))
+    Some(Box::new(VaapiStillDecoder::open(codec).ok()?))
 }
 
 /// Backend hook for [`crate::backend`].
@@ -108,17 +105,15 @@ pub fn video_decoder(
 
 /// Backend hook for [`crate::available_video_codecs`].
 ///
-/// Reports only what [`video_decoder`] can actually open. The driver on this
-/// machine may well decode H.264 — the probe tracks that in
-/// [`Caps::h264_any`] — but this crate has no H.264 picture-parameter path
-/// yet, so advertising it would promise a session that fails to open.
-/// Discovery that lies is worse than discovery that is narrow.
+/// Reports only what [`video_decoder`] can actually open.
 pub fn available_video_codecs() -> &'static [HwCodec] {
-    const NONE: &[HwCodec] = &[];
-    const HEVC_ONLY: &[HwCodec] = &[HwCodec::Hevc];
-
     let caps = probe();
-    if caps.hevc_any() { HEVC_ONLY } else { NONE }
+    match (caps.hevc_any(), caps.h264_any()) {
+        (true, true) => &[HwCodec::Hevc, HwCodec::H264],
+        (true, false) => &[HwCodec::Hevc],
+        (false, true) => &[HwCodec::H264],
+        (false, false) => &[],
+    }
 }
 
 // ── Runtime probe ───────────────────────────────────────────────────────────
@@ -162,6 +157,39 @@ impl Caps {
     /// Whether the driver decodes H.264 at any profile rawshift accepts.
     fn h264_any(&self) -> bool {
         self.h264_constrained_baseline || self.h264_main || self.h264_high
+    }
+
+    /// The profile to decode an H.264 stream of `sps` with: its own, or one that the driver
+    /// has and that includes it.
+    fn h264_profile(&self, sps: &h264::Sps) -> Result<sys::VAProfile, HwDecodeError> {
+        sps.require_in_scope()
+            .map_err(|e| header_err(HwCodec::H264, e))?;
+        let profiles = [
+            (
+                self.h264_constrained_baseline,
+                sys::VA_PROFILE_H264_CONSTRAINED_BASELINE,
+            ),
+            (self.h264_main, sys::VA_PROFILE_H264_MAIN),
+            (self.h264_high, sys::VA_PROFILE_H264_HIGH),
+        ];
+        let own = match sps.profile_idc {
+            66 => 0,
+            77 | 88 => 1,
+            _ => 2,
+        };
+        profiles[own..]
+            .iter()
+            .find(|(supported, _)| *supported)
+            .map(|&(_, profile)| profile)
+            .ok_or_else(|| {
+                unavailable(
+                    HwCodec::H264,
+                    format!(
+                        "the driver lacks an H.264 profile at VLD for profile_idc {}",
+                        sps.profile_idc
+                    ),
+                )
+            })
     }
 }
 
@@ -376,6 +404,16 @@ impl HwStillDecoder for VaapiStillDecoder {
     }
 }
 
+impl video::H264PictureDecoder for VaapiStillDecoder {
+    fn decode_picture(
+        &mut self,
+        picture: &h264::Picture<'_>,
+        limits: &DecodeLimits,
+    ) -> Result<DecodedFrame, HwDecodeError> {
+        self.decode_h264(picture, limits)
+    }
+}
+
 /// The VA profile, surface format, and fourcc that decode a picture of `sps` and
 /// `pps`.
 fn hevc_surface(sps: &hevc::Sps, pps: &hevc::Pps) -> bits::PResult<(sys::VAProfile, u32, u32)> {
@@ -404,6 +442,15 @@ fn hevc_surface(sps: &hevc::Sps, pps: &hevc::Pps) -> bits::PResult<(sys::VAProfi
 }
 
 impl VaapiStillDecoder {
+    /// A decoder for `codec` on a display of its own.
+    fn open(codec: HwCodec) -> Result<Self, String> {
+        Ok(Self {
+            codec,
+            display: VaDisplay::open()?,
+            session: None,
+        })
+    }
+
     // ── session management ──────────────────────────────────────────────────
 
     fn destroy_session(&mut self) {
@@ -923,6 +970,77 @@ impl VaapiStillDecoder {
         Ok(frame.with_signal(sps.video_signal))
     }
 
+    // ── H.264 ───────────────────────────────────────────────────────────────
+
+    fn decode_h264(
+        &mut self,
+        picture: &h264::Picture<'_>,
+        limits: &DecodeLimits,
+    ) -> Result<DecodedFrame, HwDecodeError> {
+        let codec = HwCodec::H264;
+        let err = |e| header_err(codec, e);
+        let sps = &picture.sps;
+
+        let (width, height) = sps.coded_size();
+        let key = SessionKey {
+            profile: probe().h264_profile(sps)?,
+            width,
+            height,
+            rt_format: sys::VA_RT_FORMAT_YUV420,
+            fourcc: sys::VA_FOURCC_NV12,
+            num_surfaces: 1,
+        };
+        check_limits(codec, limits, width, height)?;
+        // Filled before the driver is asked for anything, as this can fail.
+        let slice_params = picture
+            .slices
+            .iter()
+            .map(h264::build_slice_param)
+            .collect::<bits::PResult<Vec<_>>>()
+            .map_err(err)?;
+        let (context, surface) = {
+            let session = self.session(key).map_err(|m| unavailable(codec, m))?;
+            (session.context, session.surfaces[0])
+        };
+        let pic_param = h264::build_pic_param(picture, surface).map_err(err)?;
+        let iq_matrix = h264::build_iq_matrix(&picture.pps);
+
+        let mut contents = vec![
+            (sys::VA_PICTURE_PARAMETER_BUFFER_TYPE, as_bytes(&pic_param)),
+            (sys::VA_IQ_MATRIX_BUFFER_TYPE, as_bytes(&iq_matrix)),
+        ];
+        for (slice, param) in picture.slices.iter().zip(&slice_params) {
+            contents.push((sys::VA_SLICE_PARAMETER_BUFFER_TYPE, as_bytes(param)));
+            contents.push((sys::VA_SLICE_DATA_BUFFER_TYPE, slice.nal));
+        }
+        let mut buffers = Vec::with_capacity(contents.len());
+        for (type_, bytes) in contents {
+            let id = self
+                .create_buffer(context, type_, bytes)
+                .map_err(|m| decode_err(codec, m))?;
+            buffers.push(id);
+        }
+        self.submit(context, surface, &mut buffers)
+            .map_err(|m| decode_err(codec, m))?;
+
+        let (out_width, out_height) = sps.cropped_size();
+        let [left, _, top, _] = sps.crop;
+        let range = if sps.video_signal.is_some_and(|signal| signal.full_range) {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        };
+        let frame = self.read_surface(
+            surface,
+            (width, height),
+            (left, top, out_width, out_height),
+            key.fourcc,
+            8,
+            range,
+        )?;
+        Ok(frame.with_signal(sps.video_signal))
+    }
+
     // ── AV1 ─────────────────────────────────────────────────────────────────
 
     fn decode_av1(
@@ -1252,6 +1370,13 @@ mod tests {
         let listed = available_codecs();
         assert_eq!(listed.contains(&HwCodec::Hevc), caps.hevc_any());
         assert_eq!(listed.contains(&HwCodec::Av1), caps.av1_profile0);
-        assert_eq!(backend().is_some(), !listed.is_empty());
+        let sequences = available_video_codecs();
+        assert_eq!(sequences.contains(&HwCodec::Hevc), caps.hevc_any());
+        assert_eq!(sequences.contains(&HwCodec::H264), caps.h264_any());
+        // A driver can have H.264 alone, which decodes no stills.
+        assert_eq!(
+            backend().is_some(),
+            !(listed.is_empty() && sequences.is_empty())
+        );
     }
 }
