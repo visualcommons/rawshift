@@ -30,7 +30,7 @@ default = ["image"]
 # Enable still-image support with `rawshift-image`'s own default formats.
 image = ["dep:rawshift-image"]
 # Enable video support: containers, tracks, timelines and metadata always, and
-# frame decode wherever a hardware backend exists (see docs/SUPPORT.md).
+# frame decode through `libav` or `hw` (see docs/SUPPORT.md).
 video = ["dep:rawshift-video", "rawshift-video/video"]
 # Serde derives for metadata/option types.
 serde = ["rawshift-image?/serde", "rawshift-video?/serde"]
@@ -43,9 +43,9 @@ hw              = ["rawshift-image?/hw", "rawshift-video?/hw"]
 hw-videotoolbox = ["rawshift-image?/hw-videotoolbox", "rawshift-video?/hw-videotoolbox"]
 hw-vaapi        = ["rawshift-image?/hw-vaapi", "rawshift-video?/hw-vaapi"]
 hw-mediacodec   = ["rawshift-image?/hw-mediacodec", "rawshift-video?/hw-mediacodec"]
-# HEIC decode through the FFmpeg installed on the system. No effect outside 64-bit
-# linux-gnu, or without `image`.
-libav = ["rawshift-image?/libav"]
+# HEIC and video decode through the FFmpeg installed on the system. No effect outside
+# 64-bit linux-gnu, or without `image` or `video`.
+libav = ["rawshift-image?/libav", "rawshift-video?/libav"]
 # Everything: every image format, every video container and codec, serde, and
 # hardware and FFmpeg decode (`hw` and `libav` are listed explicitly so the
 # facade's own flags are active, matching the design contract `full` = all

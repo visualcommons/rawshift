@@ -1,0 +1,518 @@
+//! Video decoders backed by the FFmpeg installed on the system.
+//!
+//! Binds `rawshift-video-core`'s [`VideoDecoder`] contract to `rawshift-libav`,
+//! which opens FFmpeg at run time and holds all of its FFI. No `rawshift_libav`
+//! type appears in this crate's public API.
+//!
+//! HEVC, H.264, AV1, and VP9 decode completely: every frame, in display order,
+//! at 8 or 10 bits and in 4:2:0 or 4:2:2. Without a supported FFmpeg, or on a
+//! target other than 64-bit linux-gnu, a factory supports no track, and says
+//! why.
+//!
+//! # Damaged streams
+//!
+//! A packet FFmpeg finds an error in fails. The frames decoded before it still
+//! come out, and decoding goes on from the next random access point. The
+//! packets up to there are dropped without an error, because their pictures can
+//! refer to the damaged one.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod start;
+
+use std::collections::VecDeque;
+
+use rawshift_core::{CodecId, Dimensions};
+use rawshift_libav::{Codec, Decoder, Frame, LibavError, probe};
+use rawshift_video_core::{
+    ChromaSubsampling, CicpColor, ColorRange, DecodeLimits, FrameDesc, FramePixelFormat,
+    MatrixCoefficients, Packet, Plane, VideoCodecId, VideoDecoder, VideoDecoderFactory, VideoError,
+    VideoFrame, VideoResult, VideoTrack,
+};
+
+/// Register a decoder for every codec compiled into this build.
+///
+/// FFmpeg decodes complete streams, and the hardware backends keyframes only,
+/// so an application that has both registers this one first.
+pub fn register(registry: &mut rawshift_video_core::DecoderRegistry) {
+    #[cfg(feature = "hevc")]
+    registry.push(Box::new(LibavDecoderFactory::new(VideoCodecId::Hevc)));
+    #[cfg(feature = "h264")]
+    registry.push(Box::new(LibavDecoderFactory::new(VideoCodecId::H264)));
+    #[cfg(feature = "av1")]
+    registry.push(Box::new(LibavDecoderFactory::new(VideoCodecId::Av1)));
+    #[cfg(feature = "vp9")]
+    registry.push(Box::new(LibavDecoderFactory::new(VideoCodecId::Vp9)));
+    let _ = registry;
+}
+
+/// Opens FFmpeg decoders for one codec.
+#[derive(Debug, Clone, Copy)]
+pub struct LibavDecoderFactory {
+    codec: VideoCodecId,
+}
+
+impl LibavDecoderFactory {
+    /// A factory for `codec`.
+    #[must_use]
+    pub const fn new(codec: VideoCodecId) -> Self {
+        Self { codec }
+    }
+}
+
+/// FFmpeg's name for a codec, or `None` for one this crate does not decode.
+fn libav_codec(codec: VideoCodecId) -> Option<Codec> {
+    match codec {
+        VideoCodecId::Hevc => Some(Codec::Hevc),
+        VideoCodecId::H264 => Some(Codec::H264),
+        VideoCodecId::Av1 => Some(Codec::Av1),
+        VideoCodecId::Vp9 => Some(Codec::Vp9),
+        _ => None,
+    }
+}
+
+/// The layout of a decoded frame, or `None` for one that [`FramePixelFormat`] does not
+/// have.
+fn pixel_format(chroma: ChromaSubsampling, bit_depth: u8) -> Option<FramePixelFormat> {
+    match (chroma, bit_depth) {
+        (ChromaSubsampling::Cs420, 8) => Some(FramePixelFormat::I420),
+        (ChromaSubsampling::Cs420, 10) => Some(FramePixelFormat::I010),
+        (ChromaSubsampling::Cs422, 8) => Some(FramePixelFormat::I422),
+        (ChromaSubsampling::Cs422, 10) => Some(FramePixelFormat::I210),
+        _ => None,
+    }
+}
+
+fn unsupported_format(chroma: ChromaSubsampling, bit_depth: u8) -> String {
+    format!("{bit_depth}-bit {chroma:?} video is not supported")
+}
+
+impl VideoDecoderFactory for LibavDecoderFactory {
+    fn id(&self) -> CodecId {
+        match self.codec {
+            VideoCodecId::Hevc => CodecId::new("hevc/libav"),
+            VideoCodecId::H264 => CodecId::new("h264/libav"),
+            VideoCodecId::Av1 => CodecId::new("av1/libav"),
+            VideoCodecId::Vp9 => CodecId::new("vp9/libav"),
+            _ => CodecId::new("unknown/libav"),
+        }
+    }
+
+    fn codec(&self) -> VideoCodecId {
+        self.codec
+    }
+
+    fn supports(&self, track: &VideoTrack) -> bool {
+        self.unsupported_reason(track).is_none()
+    }
+
+    fn unsupported_reason(&self, track: &VideoTrack) -> Option<String> {
+        let Some(codec) = libav_codec(self.codec).filter(|_| track.codec == self.codec) else {
+            return Some(format!("no FFmpeg decoder is used for {}", track.codec));
+        };
+        // Such a track is in an AVI or MXF file, and its packets have start codes.
+        if track.codec_config.is_empty() && matches!(codec, Codec::Hevc | Codec::H264) {
+            return Some("the track has no configuration record".to_owned());
+        }
+        if let (Some(chroma), Some(depth)) = (track.chroma, track.bit_depth)
+            && pixel_format(chroma, depth.bits()).is_none()
+        {
+            return Some(unsupported_format(chroma, depth.bits()));
+        }
+        match probe(codec) {
+            Ok(_) => None,
+            Err(LibavError::Unavailable { reason, .. }) => Some(reason),
+            Err(error) => Some(error.to_string()),
+        }
+    }
+
+    fn open(&self, track: &VideoTrack, limits: DecodeLimits) -> VideoResult<Box<dyn VideoDecoder>> {
+        let codec = libav_codec(self.codec)
+            .filter(|_| track.codec == self.codec)
+            .ok_or(VideoError::UnsupportedCodec {
+                codec: track.codec,
+                fourcc: track.fourcc,
+            })?;
+        let config = match codec {
+            // MP4 has a `vpcC` record, which the decoder has no use for.
+            Codec::Vp9 => &[],
+            _ => track.codec_config.as_bytes(),
+        };
+        let inner =
+            Decoder::open(codec, config, limits).map_err(|error| video_error(self.codec, error))?;
+        Ok(Box::new(LibavDecoder {
+            track: track.clone(),
+            inner,
+            ready: VecDeque::new(),
+            phase: Phase::Opened,
+            start: None,
+            output: 0,
+        }))
+    }
+}
+
+fn video_error(codec: VideoCodecId, error: LibavError) -> VideoError {
+    match error {
+        LibavError::Unavailable { reason, .. } => VideoError::hw_unavailable(codec, reason),
+        LibavError::LimitExceeded { reason, .. } => VideoError::LimitExceeded { codec, reason },
+        LibavError::Decode { message, .. } => VideoError::decode(codec, message),
+        other => VideoError::decode(codec, other),
+    }
+}
+
+/// Where a decoder is in its stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// It has had no packet it can start on. Such packets are dropped.
+    Opened,
+    /// The same, after a seek, an error, or the end of the stream. The frames shown
+    /// before the packet it starts on are dropped too.
+    Interrupted,
+    /// Packets go to FFmpeg.
+    Decoding,
+    /// The end was signalled. FFmpeg takes a packet only after a reset.
+    Ended,
+}
+
+struct LibavDecoder {
+    track: VideoTrack,
+    inner: Decoder,
+    /// Frames taken from FFmpeg before the caller asked for them.
+    ready: VecDeque<VideoFrame>,
+    phase: Phase,
+    /// The display time of the packet that decoding started on after an interruption.
+    start: Option<i64>,
+    /// How many frames came out so far.
+    output: i32,
+}
+
+impl VideoDecoder for LibavDecoder {
+    fn codec(&self) -> VideoCodecId {
+        self.track.codec
+    }
+
+    fn send_packet(&mut self, packet: &Packet) -> VideoResult<()> {
+        // A container stores a frame that repeats the one before it as an empty sample.
+        // For FFmpeg an empty packet is the end of the stream.
+        if packet.data.is_empty() {
+            return Ok(());
+        }
+        // FFmpeg takes no packet while frames wait. The packet is submitted even if that
+        // fails, because it may be the one to start again on.
+        let taken = self.take_ready();
+        let sent = self.submit(packet);
+        taken.and(sent)
+    }
+
+    fn receive_frame(&mut self) -> VideoResult<Option<VideoFrame>> {
+        if let Some(frame) = self.ready.pop_front() {
+            return Ok(Some(frame));
+        }
+        self.receive().inspect_err(|_| {
+            // The frames after it can refer to it.
+            self.interrupt();
+        })
+    }
+
+    fn flush(&mut self) -> VideoResult<()> {
+        if self.phase == Phase::Decoding {
+            self.inner
+                .flush()
+                .map_err(|error| video_error(self.track.codec, error))?;
+            self.phase = Phase::Ended;
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.ready.clear();
+        self.interrupt();
+    }
+}
+
+impl LibavDecoder {
+    /// Forgets the stream up to here, except for the frames in `ready`.
+    fn interrupt(&mut self) {
+        self.inner.reset();
+        self.phase = Phase::Interrupted;
+        self.start = None;
+    }
+
+    /// Moves the frames that wait in FFmpeg to `ready`.
+    fn take_ready(&mut self) -> VideoResult<()> {
+        let ended = self.phase == Phase::Ended;
+        loop {
+            match self.receive() {
+                Ok(Some(frame)) => self.ready.push_back(frame),
+                Ok(None) if ended => {
+                    self.interrupt();
+                    return Ok(());
+                }
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    self.interrupt();
+                    return Err(error);
+                }
+            }
+        }
+    }
+
+    fn submit(&mut self, packet: &Packet) -> VideoResult<()> {
+        if matches!(self.phase, Phase::Opened | Phase::Interrupted) {
+            if !start::can_start_on(&self.track, packet) {
+                return Ok(());
+            }
+            if self.phase == Phase::Interrupted {
+                self.start = packet.pts;
+            }
+            self.phase = Phase::Decoding;
+        }
+        match self.inner.send_packet(&packet.data, packet.pts) {
+            Ok(()) => Ok(()),
+            // It may refer to a picture before the start, and is not shown either way.
+            Err(LibavError::Decode { .. }) if self.is_before_start(packet.pts) => Ok(()),
+            Err(error) => {
+                self.keep_frames_before(packet.pts);
+                self.interrupt();
+                Err(video_error(self.track.codec, error))
+            }
+        }
+    }
+
+    /// Takes the frames FFmpeg still holds, except for a damaged one.
+    fn keep_frames_before(&mut self, damaged: Option<i64>) {
+        // Without its display time there is no telling which one it is.
+        if damaged.is_none() || self.inner.flush().is_err() {
+            return;
+        }
+        while let Ok(Some(frame)) = self.receive() {
+            if frame.pts() != damaged {
+                self.ready.push_back(frame);
+            }
+        }
+    }
+
+    /// Whether a picture is shown before the one decoding started on after a seek.
+    fn is_before_start(&self, pts: Option<i64>) -> bool {
+        matches!((pts, self.start), (Some(pts), Some(start)) if pts < start)
+    }
+
+    /// The next frame out of FFmpeg.
+    fn receive(&mut self) -> VideoResult<Option<VideoFrame>> {
+        loop {
+            let received = self.inner.receive_bytes();
+            match received.map_err(|error| video_error(self.track.codec, error))? {
+                None => return Ok(None),
+                Some(frame) if self.is_before_start(frame.pts()) => {}
+                Some(frame) => return self.lift(frame).map(Some),
+            }
+        }
+    }
+
+    /// Translates a frame into rawshift's own.
+    fn lift(&mut self, frame: Frame<u8>) -> VideoResult<VideoFrame> {
+        let codec = self.track.codec;
+        let (width, height, bit_depth) = (frame.width(), frame.height(), frame.bit_depth());
+        let (chroma, pts) = (frame.chroma(), frame.pts());
+        let format = pixel_format(chroma, bit_depth).ok_or_else(|| {
+            VideoError::hw_unavailable(codec, unsupported_format(chroma, bit_depth))
+        })?;
+        let dimensions =
+            Dimensions::new(width, height).map_err(|error| VideoError::decode(codec, error))?;
+        let (range, matrix) = resolve_color(frame.colour(), self.track.color, height);
+
+        // The rows have no padding.
+        let sample = format.bytes_per_sample();
+        let (chroma_width, _) = chroma.chroma_dimensions(width, height);
+        let [y, cb, cr] = frame.into_planes();
+        let plane = |data, columns: u32| Plane {
+            data,
+            stride: columns as usize * sample,
+        };
+        let planes = vec![
+            plane(y, width),
+            plane(cb, chroma_width),
+            plane(cr, chroma_width),
+        ];
+        let desc = FrameDesc::new(format, dimensions, bit_depth, range, matrix)
+            .with_timing(pts, self.output);
+        self.output = self.output.wrapping_add(1);
+        VideoFrame::new(codec, desc, planes)
+    }
+}
+
+/// The range and matrix to read a decoded frame with.
+///
+/// What the bitstream states wins: it is what the samples were coded against. FFmpeg
+/// reports a stream without a colour description like one that states the limited range
+/// and nothing else, so for such a stream the container answers, and the picture height
+/// where neither names a matrix.
+fn resolve_color(
+    stream: rawshift_libav::Cicp,
+    container: CicpColor,
+    height: u32,
+) -> (ColorRange, MatrixCoefficients) {
+    let stream = CicpColor {
+        primaries: stream.color_primaries,
+        transfer: stream.transfer_characteristics,
+        matrix: stream.matrix_coefficients,
+        full_range: stream.full_range,
+    };
+    let mut color = container;
+    if stream != CicpColor::UNSPECIFIED {
+        color.full_range = stream.full_range;
+        if stream.matrix != CicpColor::UNSPECIFIED.matrix {
+            color.matrix = stream.matrix;
+        }
+    }
+    (color.range(), color.resolved_matrix(height))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rawshift_core::metadata::URational;
+    use rawshift_video_core::{CodecConfig, DecoderRegistry, TrackId};
+
+    const CODECS: [VideoCodecId; 4] = [
+        VideoCodecId::Hevc,
+        VideoCodecId::H264,
+        VideoCodecId::Av1,
+        VideoCodecId::Vp9,
+    ];
+
+    fn track(codec: VideoCodecId, config: Vec<u8>) -> VideoTrack {
+        let mut track = VideoTrack::new(
+            TrackId::new(1),
+            codec,
+            Dimensions::new(1920, 1080).ok(),
+            URational::new(1, 1000),
+        );
+        track.codec_config = CodecConfig::new(config);
+        track
+    }
+
+    #[test]
+    fn support_is_what_the_installed_ffmpeg_has() {
+        for codec in CODECS {
+            let factory = LibavDecoderFactory::new(codec);
+            let track = track(codec, vec![0; 32]);
+            let installed = probe(libav_codec(codec).unwrap()).is_ok();
+            assert_eq!(factory.supports(&track), installed);
+            let reason = factory.unsupported_reason(&track);
+            assert_eq!(reason.is_none(), installed);
+            if !installed {
+                assert!(reason.unwrap().contains("FFmpeg"));
+                let error = factory.open(&track, DecodeLimits::new()).err().unwrap();
+                assert!(error.is_capability_gap(), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_track_that_cannot_be_decoded_is_not_claimed() {
+        let hevc = LibavDecoderFactory::new(VideoCodecId::Hevc);
+        let reason = |track| hevc.unsupported_reason(track).unwrap_or_default();
+        let h264 = track(VideoCodecId::H264, vec![0; 32]);
+        assert!(reason(&h264).contains("H.264"));
+        assert!(matches!(
+            hevc.open(&h264, DecodeLimits::new()),
+            Err(VideoError::UnsupportedCodec { .. })
+        ));
+
+        let bare = track(VideoCodecId::Hevc, Vec::new());
+        assert!(reason(&bare).contains("configuration record"));
+
+        let mut deep = track(VideoCodecId::Hevc, vec![0; 32]);
+        deep.bit_depth = rawshift_core::BitDepth::from_bits(12);
+        deep.chroma = Some(ChromaSubsampling::Cs420);
+        assert!(reason(&deep).contains("12-bit"));
+
+        let prores = LibavDecoderFactory::new(VideoCodecId::ProRes);
+        assert!(!prores.supports(&track(VideoCodecId::ProRes, Vec::new())));
+    }
+
+    #[test]
+    fn registration_matches_the_compiled_features() {
+        let mut registry = DecoderRegistry::new();
+        register(&mut registry);
+        let ids: Vec<_> = registry.factories().iter().map(|f| f.id().id).collect();
+        let expected = [
+            ("hevc/libav", cfg!(feature = "hevc")),
+            ("h264/libav", cfg!(feature = "h264")),
+            ("av1/libav", cfg!(feature = "av1")),
+            ("vp9/libav", cfg!(feature = "vp9")),
+        ];
+        let expected: Vec<_> = expected.iter().filter(|e| e.1).map(|e| e.0).collect();
+        assert_eq!(ids, expected);
+        assert_eq!(
+            LibavDecoderFactory::new(VideoCodecId::ProRes).id().id,
+            "unknown/libav"
+        );
+    }
+
+    #[test]
+    fn errors_keep_their_meaning() {
+        let codec = Codec::H264;
+        let lift = |error| video_error(VideoCodecId::H264, error);
+        let gap = lift(LibavError::Unavailable {
+            codec,
+            reason: "none installed".to_owned(),
+        });
+        assert!(gap.is_capability_gap());
+        assert!(gap.to_string().contains("none installed"), "{gap}");
+        let limit = lift(LibavError::LimitExceeded {
+            codec,
+            reason: "9x9".to_owned(),
+        });
+        assert!(matches!(limit, VideoError::LimitExceeded { reason, .. } if reason == "9x9"));
+        let damaged = lift(LibavError::Decode {
+            codec,
+            message: "cut short".to_owned(),
+        });
+        assert!(matches!(damaged, VideoError::Decode { message, .. } if message == "cut short"));
+    }
+
+    #[test]
+    fn the_stream_wins_over_the_container_where_it_states_something() {
+        use {ColorRange::*, MatrixCoefficients::*};
+        let stream = |matrix_coefficients, full_range| rawshift_libav::Cicp {
+            color_primaries: 2,
+            transfer_characteristics: 2,
+            matrix_coefficients,
+            full_range,
+        };
+        let container = |matrix: MatrixCoefficients, full_range| CicpColor {
+            matrix: matrix.code_point(),
+            full_range,
+            ..CicpColor::UNSPECIFIED
+        };
+        let nothing = CicpColor::UNSPECIFIED;
+        for (stream, container, expected) in [
+            (
+                stream(9, false),
+                container(Bt709, true),
+                (Limited, Bt2020Ncl),
+            ),
+            (
+                stream(2, true),
+                container(Bt2020Ncl, false),
+                (Full, Bt2020Ncl),
+            ),
+            // A stream that states nothing.
+            (
+                stream(2, false),
+                container(Bt2020Ncl, true),
+                (Full, Bt2020Ncl),
+            ),
+            (stream(2, false), nothing, (Limited, Bt709)),
+        ] {
+            assert_eq!(resolve_color(stream, container, 1080), expected);
+        }
+        assert_eq!(
+            resolve_color(stream(2, false), nothing, 480),
+            (Limited, Bt601)
+        );
+    }
+}

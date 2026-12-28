@@ -1,0 +1,47 @@
+# rawshift-video-libav
+
+Software video decoders for [rawshift](https://github.com/visualcommons/rawshift),
+through the FFmpeg that is already installed on a Linux system.
+
+It connects [`rawshift-libav`](../rawshift-libav/README.md), which opens FFmpeg at run
+time and holds all of its FFI, to the decoder contract of `rawshift-video-core`.
+Applications normally use it through `rawshift-video` with its `libav` feature.
+
+## What it decodes
+
+| Codec | Needs |
+| --- | --- |
+| HEVC, H.264, VP9 | an FFmpeg built with its own decoder for the codec |
+| AV1 | an FFmpeg built with libdav1d |
+
+- 8 and 10 bits, 4:2:0 and 4:2:2, in planar frames. Any other format fails with
+  `VideoError::HwDecoderUnavailable`.
+- Every frame, in display order, with the display time of its packet.
+- HEVC and H.264 tracks need a configuration record (`hvcC`, `avcC`), which AVI and MXF
+  files do not have.
+
+## Seeking
+
+After a seek, reset the decoder. It then drops packets up to the next random access
+point, and the frames that are shown before that point, because some of them refer to
+pictures that were never decoded. To reach a time between two keyframes, seek to it, and
+drop frames until the one shown at that time.
+
+## Damaged streams
+
+A packet that FFmpeg finds an error in fails with `VideoError::Decode`. The `ffmpeg`
+command line conceals the damage instead. The frames decoded before it still come out.
+The decoder then drops packets up to the next random access point, because the pictures
+before it can refer to the damaged one.
+
+FFmpeg does not notice all damage. `rawshift-libav` lists what it misses.
+
+## Testing
+
+`crates/rawshift-video/tests/ffmpeg_exact.rs` makes files with the `ffmpeg` command line, and compares every
+decoded sample with what the same `ffmpeg` decodes. `mise run test:libav` runs it, and
+fails where FFmpeg is missing instead of skipping.
+
+## License
+
+Licensed under [MPL-2.0](../../LICENSE).

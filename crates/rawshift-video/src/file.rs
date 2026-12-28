@@ -3,8 +3,8 @@
 use std::io::{Read, Seek};
 
 use rawshift_video_core::{
-    ContainerId, Demuxer, Packet, SeekMode, SeekTo, Track, TrackId, VideoDecoder, VideoError,
-    VideoFrame, VideoMetadata, VideoResult, VideoTrack, sniff,
+    ContainerId, DecodeLimits, Demuxer, Packet, SeekMode, SeekTo, Track, TrackId, VideoDecoder,
+    VideoError, VideoFrame, VideoMetadata, VideoResult, VideoTrack, sniff,
 };
 
 /// A source [`VideoFile`] can read.
@@ -63,6 +63,7 @@ pub struct VideoProbe {
 /// `Cursor<Vec<u8>>` all satisfy.
 pub struct VideoFile {
     demuxer: Box<dyn Demuxer>,
+    limits: DecodeLimits,
 }
 
 impl std::fmt::Debug for VideoFile {
@@ -94,43 +95,25 @@ impl VideoFile {
     /// difference between "rebuild with the feature" and "not a video file".
     /// [`VideoError::Container`] for a malformed file, and
     /// [`VideoError::Io`] for a reader failure.
-    pub fn open<R: VideoSource>(mut source: R) -> VideoResult<Self> {
-        let mut header = [0u8; SNIFF_BYTES];
-        let read = read_prefix(&mut source, &mut header)?;
-        let detected = detect_container(&header[..read]);
+    pub fn open<R: VideoSource>(source: R) -> VideoResult<Self> {
+        Ok(Self {
+            demuxer: open_demuxer(source)?,
+            limits: DecodeLimits::new(),
+        })
+    }
 
-        match detected {
-            #[cfg(feature = "mp4")]
-            Some(container) if container.is_isobmff() => {
-                let demuxer = rawshift_video_isobmff::IsoBmffDemuxer::open(source)?;
-                Ok(Self {
-                    demuxer: Box::new(demuxer),
-                })
-            }
-            #[cfg(feature = "mkv")]
-            Some(container) if container.is_matroska() => {
-                let demuxer = rawshift_video_matroska::MatroskaDemuxer::open(source, container)?;
-                Ok(Self {
-                    demuxer: Box::new(demuxer),
-                })
-            }
-            #[cfg(feature = "avi")]
-            Some(ContainerId::Avi) => {
-                let demuxer = rawshift_video_avi::AviDemuxer::open(source)?;
-                Ok(Self {
-                    demuxer: Box::new(demuxer),
-                })
-            }
-            #[cfg(feature = "mxf")]
-            Some(ContainerId::Mxf) => {
-                let demuxer = rawshift_video_mxf::MxfDemuxer::open(source)?;
-                Ok(Self {
-                    demuxer: Box::new(demuxer),
-                })
-            }
-            // Recognised, but this build has no demuxer for it.
-            other => Err(VideoError::UnsupportedContainer { detected: other }),
-        }
+    /// Hold the decoders this file opens from now on to `limits`.
+    ///
+    /// A picture past them fails with [`VideoError::LimitExceeded`], whether
+    /// the size is stated at the start of the stream or changes later. FFmpeg
+    /// is held to them before it allocates the picture, and counts two bytes
+    /// for each sample. The hardware backends check the size the container
+    /// states before they open, and the size a picture has once it is decoded.
+    /// A decoder keeps several pictures at a time.
+    #[must_use]
+    pub fn with_decode_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Open a file just far enough to report its tracks and metadata.
@@ -205,8 +188,10 @@ impl VideoFile {
     ///
     /// [`VideoError::NoSuchTrack`] when the track does not exist or is not
     /// video, [`VideoError::UnsupportedCodec`] naming the codec when no decoder
-    /// for it was compiled in, and [`VideoError::HwDecoderUnavailable`] when one was
-    /// but no backend on this machine can drive it.
+    /// for it was compiled in, [`VideoError::HwDecoderUnavailable`] when one was
+    /// but nothing on this machine decodes the track, and
+    /// [`VideoError::LimitExceeded`] when its pictures are past the
+    /// [limits](Self::with_decode_limits).
     pub fn decoder(&self, track: TrackId) -> VideoResult<Box<dyn VideoDecoder>> {
         let video = self
             .tracks()
@@ -214,7 +199,7 @@ impl VideoFile {
             .find(|t| t.id() == track)
             .and_then(Track::as_video)
             .ok_or(VideoError::NoSuchTrack { id: track })?;
-        crate::registry().open(video)
+        crate::registry().open(video, self.limits)
     }
 
     /// Decode the next keyframe of the primary video track.
@@ -239,6 +224,38 @@ impl VideoFile {
         };
         let mut decoder = self.decoder(track)?;
         next_keyframe(self.demuxer.as_mut(), track, decoder.as_mut())
+    }
+}
+
+/// Detect the container and open its demuxer.
+fn open_demuxer<R: VideoSource>(mut source: R) -> VideoResult<Box<dyn Demuxer>> {
+    let mut header = [0u8; SNIFF_BYTES];
+    let read = read_prefix(&mut source, &mut header)?;
+    let detected = detect_container(&header[..read]);
+
+    match detected {
+        #[cfg(feature = "mp4")]
+        Some(container) if container.is_isobmff() => {
+            let demuxer = rawshift_video_isobmff::IsoBmffDemuxer::open(source)?;
+            Ok(Box::new(demuxer))
+        }
+        #[cfg(feature = "mkv")]
+        Some(container) if container.is_matroska() => {
+            let demuxer = rawshift_video_matroska::MatroskaDemuxer::open(source, container)?;
+            Ok(Box::new(demuxer))
+        }
+        #[cfg(feature = "avi")]
+        Some(ContainerId::Avi) => {
+            let demuxer = rawshift_video_avi::AviDemuxer::open(source)?;
+            Ok(Box::new(demuxer))
+        }
+        #[cfg(feature = "mxf")]
+        Some(ContainerId::Mxf) => {
+            let demuxer = rawshift_video_mxf::MxfDemuxer::open(source)?;
+            Ok(Box::new(demuxer))
+        }
+        // Recognised, but this build has no demuxer for it.
+        other => Err(VideoError::UnsupportedContainer { detected: other }),
     }
 }
 
@@ -411,13 +428,17 @@ mod tests {
     }
 
     #[test]
-    fn hw_decode_availability_is_answerable_for_every_codec() {
+    fn decode_availability_is_answerable_for_every_codec() {
         // Must never panic, whatever this machine has, and must be false for
         // codecs rawshift has no decoder for at all.
         for codec in [VideoCodecId::H264, VideoCodecId::Hevc] {
-            let _ = crate::hw_decode_available(codec);
+            assert!(!crate::hw_decode_available(codec) || crate::decode_available(codec));
         }
-        assert!(!crate::hw_decode_available(VideoCodecId::ProRes));
+        assert!(!crate::decode_available(VideoCodecId::ProRes));
+        assert!(!crate::hw_decode_available(VideoCodecId::Av1));
+        if cfg!(not(feature = "libav")) {
+            assert!(!crate::decode_available(VideoCodecId::Vp9));
+        }
         assert!(!crate::hw_decode_available(VideoCodecId::Vp9));
     }
 
@@ -591,11 +612,11 @@ mod tests {
         let missing = video.decoder(TrackId::new(1)).err();
         assert!(matches!(missing, Some(VideoError::NoSuchTrack { .. })));
 
-        if crate::hw_decode_available(VideoCodecId::Hevc) {
+        if crate::decode_available(VideoCodecId::Hevc) {
             eprintln!("skipping: this machine has an HEVC decoder");
             return;
         }
-        // No feature, or no hardware: both are gaps of this build or machine,
+        // No feature, or no FFmpeg and no hardware: both are gaps of this build or machine,
         // and neither says anything against the file.
         let error = video.decoder(TrackId::new(7)).err().expect("no decoder");
         assert!(error.is_capability_gap(), "{error}");

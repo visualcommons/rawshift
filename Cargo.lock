@@ -1667,6 +1667,7 @@ dependencies = [
  "rawshift-video-core",
  "rawshift-video-hwdec",
  "rawshift-video-isobmff",
+ "rawshift-video-libav",
  "rawshift-video-matroska",
  "rawshift-video-mxf",
 ]
@@ -1705,6 +1706,15 @@ version = "0.1.1"
 dependencies = [
  "mp4-atom",
  "rawshift-core",
+ "rawshift-video-core",
+]
+
+[[package]]
+name = "rawshift-video-libav"
+version = "0.1.1"
+dependencies = [
+ "rawshift-core",
+ "rawshift-libav",
  "rawshift-video-core",
 ]
 
