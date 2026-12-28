@@ -121,12 +121,12 @@ enum Stream {
     Hevc {
         configured: hevc::ParameterSets,
         sets: hevc::ParameterSets,
-        buffer: HevcBuffer<Timed>,
+        buffer: Box<HevcBuffer<Timed>>,
     },
     H264 {
         configured: h264::ParameterSets,
         sets: h264::ParameterSets,
-        buffer: H264Buffer<Timed>,
+        buffer: Box<H264Buffer<Timed>>,
     },
 }
 
@@ -135,7 +135,7 @@ impl Stream {
         Self::Hevc {
             sets: configured.clone(),
             configured,
-            buffer: HevcBuffer::new(),
+            buffer: Box::new(HevcBuffer::new()),
         }
     }
 
@@ -143,7 +143,7 @@ impl Stream {
         Self::H264 {
             sets: configured.clone(),
             configured,
-            buffer: H264Buffer::new(),
+            buffer: Box::new(H264Buffer::new()),
         }
     }
 
@@ -309,7 +309,7 @@ impl HwVideoDecoder for VaapiVideoDecoder {
                 buffer,
             } => {
                 sets.clone_from(configured);
-                *buffer = HevcBuffer::new();
+                **buffer = HevcBuffer::new();
             }
             Stream::H264 {
                 configured,
@@ -317,7 +317,7 @@ impl HwVideoDecoder for VaapiVideoDecoder {
                 buffer,
             } => {
                 sets.clone_from(configured);
-                *buffer = H264Buffer::new();
+                **buffer = H264Buffer::new();
             }
         }
     }
