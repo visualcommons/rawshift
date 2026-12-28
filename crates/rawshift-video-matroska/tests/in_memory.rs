@@ -678,7 +678,7 @@ fn a_seek_keeps_the_times_after_damage_in_front_of_the_clusters() {
         let (tags, cluster) = tags_and_cluster(file, bodies);
         let mut damages = Vec::new();
         for at in [tags, cluster] {
-            for id in [0x86, 0x9f, 0xa0, 0xbb, 0xff] {
+            for id in [0x86, 0x9f, 0xa0, 0xbb, 0xf0, 0xff] {
                 damages.push((at, vec![id]));
             }
         }
