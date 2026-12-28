@@ -2,6 +2,8 @@
 //! offset is known.
 
 use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use rawshift_core::{MetadataNamespace, MetadataValue};
@@ -487,6 +489,61 @@ fn a_dropped_h264_frame_keeps_the_times_of_the_others() {
         (8, 8),
     ];
     assert_eq!(times, expected);
+}
+
+/// Fails once, when it is read past `fails_at`.
+struct Unreliable {
+    file: Cursor<Vec<u8>>,
+    fails_at: Arc<AtomicU64>,
+}
+
+impl std::io::Read for Unreliable {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let end = self.file.position() + out.len() as u64;
+        if self.fails_at.load(Relaxed) < end {
+            self.fails_at.store(u64::MAX, Relaxed);
+            return Err(std::io::Error::other("a bad sector"));
+        }
+        self.file.read(out)
+    }
+}
+
+impl std::io::Seek for Unreliable {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// Reading ahead can fail for a frame that is there. The ones after it keep their times.
+#[test]
+fn an_error_while_reading_ahead_does_not_shift_the_times() {
+    // Larger than what is buffered, so that each is read on its own.
+    let mut units = h264();
+    for units in &mut units {
+        units.last_mut().unwrap().resize(20_000, 0xaa);
+    }
+    let chunks: Vec<_> = units.iter().map(|units| with_start_codes(units)).collect();
+    let file = h264_file(&chunks, Some(&[0, 4]));
+    let third = file
+        .windows(9)
+        .rposition(|at| at == &chunks[3][..9])
+        .unwrap();
+    let fails_at = Arc::new(AtomicU64::new(u64::MAX));
+    let file = Unreliable {
+        file: Cursor::new(file),
+        fails_at: fails_at.clone(),
+    };
+    let mut demuxer = AviDemuxer::open(file).unwrap();
+    let mut results = Vec::new();
+    fails_at.store(third as u64, Relaxed);
+    for _ in 0..8 {
+        let packet = demuxer.next_packet().map(|packet| packet.unwrap().pts);
+        results.push(packet.ok().flatten());
+    }
+    assert!(results.contains(&None), "{results:?}");
+    for (result, shown) in results.iter().zip(SHOWN) {
+        assert!(result.is_none_or(|time| time == shown), "{results:?}");
+    }
 }
 
 #[test]

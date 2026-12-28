@@ -393,8 +393,10 @@ impl<R: Read + Seek + Send> Demuxer for AviDemuxer<R> {
         let id = self.tracks[slot].id();
         let mut packet = if let Some(coded) = &mut self.coded[slot] {
             let index = &self.indices[slot];
-            let place = coded.place(|at, most| read_start(&mut self.source, index, at, most))?;
+            let place = coded.place(|at, most| read_start(&mut self.source, index, at, most));
+            // Also after an error, so that the next packet gets its own time.
             coded.advance();
+            let place = place?;
             let shown = place.shown.and_then(|at| usize::try_from(at).ok());
             let mut packet = Packet::new(id, coded.into_packet(data));
             packet.pts = shown.and_then(|at| Some(index.samples.get(at)?.time));

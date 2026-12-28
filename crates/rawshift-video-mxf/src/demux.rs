@@ -639,15 +639,17 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
         if let Some((stream, _)) = &mut self.coded[slot] {
             // The frame itself tells what it is, whatever the index says.
             packet.is_keyframe = stream.is_start(&packet.data);
-            if !index.states_order() {
-                let (shown, is_start) = self.place(at, slot, unit, clip)?;
-                packet.pts = shown;
-                packet.is_keyframe = is_start;
-            }
+            packet.data = stream.into_packet(packet.data);
+            let place = if index.states_order() {
+                Ok((packet.pts, packet.is_keyframe))
+            } else {
+                self.place(at, slot, unit, clip)
+            };
+            // Also after an error, so that the next packet gets its own time.
             if let Some((stream, _)) = &mut self.coded[slot] {
                 stream.advance();
-                packet.data = stream.into_packet(packet.data);
             }
+            (packet.pts, packet.is_keyframe) = place?;
         }
         Ok(packet)
     }
