@@ -34,6 +34,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let offset = offset.unwrap_or("(no offset)");
         println!("recorded  : {recorded}{fraction} {offset}");
     }
+    if let Some(identifier) = &md.common.content_identifier {
+        println!("live photo: {identifier}");
+    }
 
     println!("\ntracks");
     for track in video.tracks() {

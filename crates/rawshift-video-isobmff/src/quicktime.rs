@@ -5,12 +5,15 @@
 //! keeps them from the box layer.
 
 use mp4_atom::{Atom, FourCC, Ilst, Meta, Udta};
-use rawshift_core::metadata::DateTimeInfo;
+use rawshift_core::metadata::{DateTimeInfo, ImageMetadata};
 
 use crate::index::children;
 
 /// The local time of recording, with its offset from UTC, as Apple devices write it.
 const CREATION_DATE: &str = "com.apple.quicktime.creationdate";
+
+/// What the video of a Live Photo has in common with its still.
+const CONTENT_IDENTIFIER: &str = "com.apple.quicktime.content.identifier";
 
 /// The type of a `data` atom that holds UTF-8 text.
 const UTF8: u32 = 1;
@@ -18,6 +21,11 @@ const UTF8: u32 = 1;
 /// The local creation time that `moov`, the body of the atom, states for the movie.
 pub fn creation_date(moov: &[u8]) -> Option<DateTimeInfo> {
     texts(moov, CREATION_DATE).find_map(parse_date)
+}
+
+/// The Live Photo identifier that `moov`, the body of the atom, states for the movie.
+pub fn content_identifier(moov: &[u8]) -> Option<String> {
+    texts(moov, CONTENT_IDENTIFIER).find_map(ImageMetadata::parse_content_identifier)
 }
 
 /// Every text that the metadata of the movie holds for `key`, in the order to prefer them.

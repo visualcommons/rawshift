@@ -1383,6 +1383,70 @@ fn the_local_creation_time_is_read_with_its_offset() {
     );
 }
 
+const CONTENT_IDENTIFIER: &str = "com.apple.quicktime.content.identifier";
+
+/// Made up.
+const IDENTIFIER: &str = "01234567-89AB-4CDE-8F01-23456789ABCD";
+
+/// The Live Photo identifier of a file that has to open with its track.
+fn identifier(bytes: Vec<u8>) -> Option<String> {
+    let demuxer = open(bytes);
+    assert_eq!(demuxer.tracks().len(), 1);
+    demuxer.metadata().common.content_identifier.clone()
+}
+
+#[test]
+fn the_live_photo_identifier_is_read_beside_the_creation_time() {
+    let pairs = [
+        (CREATION_DATE, "2023-07-14T21:03:11+0200"),
+        (CONTENT_IDENTIFIER, IDENTIFIER),
+    ];
+    for meta in [quicktime_meta(&pairs), mp4_meta(&pairs)] {
+        for in_moov in [meta.clone(), atom(b"udta", &[&meta])] {
+            let bytes = file_with(&in_moov, b"");
+            assert_eq!(identifier(bytes.clone()).as_deref(), Some(IDENTIFIER));
+            assert_eq!(recorded(bytes), date("2023:07:14 21:03:11", "+02:00"));
+        }
+        // What a track says is about the track.
+        assert_eq!(identifier(file_with(b"", &meta)), None);
+    }
+}
+
+#[test]
+fn a_live_photo_identifier_that_is_not_valid_is_no_value_and_no_error() {
+    let meta = |value: &str| quicktime_meta(&[(CONTENT_IDENTIFIER, value)]);
+    let whole = meta(IDENTIFIER);
+    let value_at = whole.len() - IDENTIFIER.len();
+    let patched = |at: usize, byte: u8| {
+        let mut meta = whole.clone();
+        meta[at] = byte;
+        meta
+    };
+
+    let mut damaged = vec![
+        quicktime_meta(&[("com.apple.quicktime.model", IDENTIFIER)]),
+        meta(""),
+        meta(" "),
+        meta(&"x".repeat(129)),
+        // Not UTF-8, and a value of another type.
+        patched(value_at, 0xff),
+        patched(value_at - 5, 2),
+    ];
+    // Cut short anywhere, with a correct size for the `meta` atom.
+    for len in 8..whole.len() {
+        damaged.push(atom(b"meta", &[&whole[8..len]]));
+    }
+    for damaged in &damaged {
+        assert_eq!(identifier(file_with(damaged, b"")), None, "{damaged:x?}");
+        // A valid one after it counts.
+        let both = [&damaged[..], &whole].concat();
+        assert_eq!(
+            identifier(file_with(&both, b"")).as_deref(),
+            Some(IDENTIFIER)
+        );
+    }
+}
+
 /// A source that fails when the bytes in `closed` are read.
 struct Guarded {
     inner: Cursor<Vec<u8>>,

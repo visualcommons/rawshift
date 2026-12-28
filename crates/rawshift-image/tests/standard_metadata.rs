@@ -27,6 +27,9 @@ const XMP: &[u8] = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="h
 /// own length.
 const STORE: &[u8; 26] = b"\x00\x00\x00\x1ajumbopaque to rawshift";
 
+/// A made-up Live Photo identifier.
+const IDENTIFIER: &str = "01234567-89AB-4CDE-8F01-23456789ABCD";
+
 /// The metadata blocks one file is given.
 #[derive(Clone, Copy, Default)]
 struct Blocks<'a> {
@@ -121,6 +124,14 @@ fn exif() -> Vec<u8> {
     exif.set_tag(ExifTag::Make, Value::Ascii("TestMake".into()));
     exif.set_tag(ExifTag::PhotographicSensitivity, Value::Short(vec![400]));
     exif.set_tag(ExifTag::FocalLength, Value::Rational(vec![(50, 1)]));
+    // Apple's, with the Live Photo identifier alone.
+    let note = [
+        b"Apple iOS\0\0\x01MM\0\x01\0\x11\0\x02\0\0\0\x25\0\0\0\x20\0\0\0\0",
+        IDENTIFIER.as_bytes(),
+        b"\0",
+    ]
+    .concat();
+    exif.set_tag(ExifTag::MakerNote, Value::Undefined(note));
     ExifWriter::new().with_marker(false).write(&exif).unwrap()
 }
 
@@ -151,6 +162,8 @@ fn exif_xmp_and_icc_are_read_from_every_format() {
         assert_eq!(read.exif.iso, Some(400), "{format}");
         let focal_length = read.exif.focal_length.map(|r| (r.numerator, r.denominator));
         assert_eq!(focal_length, Some((50, 1)), "{format}");
+        let identifier = read.content_identifier.as_deref();
+        assert_eq!(identifier, Some(IDENTIFIER), "{format}");
         assert!(read.xmp.is_some(), "{format}");
         let icc = read.icc_profile.as_deref();
         assert!(icc == Some(srgb.as_bytes()), "{format}");
@@ -167,9 +180,11 @@ fn a_file_without_blocks_has_empty_metadata() {
             xmp,
             icc_profile,
             c2pa,
+            content_identifier,
             ..
         } = read;
         assert_eq!(camera.make, "", "{format}");
+        assert_eq!(content_identifier, None, "{format}");
         assert_eq!((xmp, icc_profile, c2pa), (None, None, None), "{format}");
     }
 }

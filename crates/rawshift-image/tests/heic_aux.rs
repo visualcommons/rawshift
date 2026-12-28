@@ -53,11 +53,15 @@ macro_rules! heic_or_skip {
     };
 }
 
+/// A made-up Live Photo identifier.
+const IDENTIFIER: &str = "01234567-89AB-4CDE-8F01-23456789ABCD";
+
 /// A synthetic HEIC container: an hvc1 primary with a thumbnail, depth /
 /// gain-map / alpha auxiliaries, and EXIF + XMP metadata items. Pure
 /// container bytes — decodable structure with no real HEVC codestream, which
 /// is exactly what the backend-less paths consume.
 fn synthetic_heic() -> Vec<u8> {
+    use gamut_exif::{ByteOrder, Exif, ExifTag, ExifWriter, Value};
     use gamut_isobmff::{IsoBmffImage, Item, ItemReference, Property, PropertyKind};
 
     // Minimal valid hvcC: version 1, 4:2:0, 4-byte NAL length prefixes.
@@ -100,13 +104,18 @@ fn synthetic_heic() -> Vec<u8> {
     let gain = aux(4, "urn:com:apple:photo:2020:aux:hdrgainmap");
     let alpha = aux(5, "urn:mpeg:mpegB:cicp:systems:auxiliary:alpha");
 
-    // EXIF item: 4-byte exif_tiff_header_offset + a minimal TIFF stream.
-    let mut exif_payload = vec![0u8; 4];
-    exif_payload.extend_from_slice(b"II");
-    exif_payload.extend_from_slice(&42u16.to_le_bytes());
-    exif_payload.extend_from_slice(&8u32.to_le_bytes());
-    exif_payload.extend_from_slice(&0u16.to_le_bytes());
-    exif_payload.extend_from_slice(&0u32.to_le_bytes());
+    // EXIF item: 4-byte exif_tiff_header_offset + a TIFF stream with Apple's MakerNote,
+    // which has the Live Photo identifier alone.
+    let note = [
+        b"Apple iOS\0\0\x01MM\0\x01\0\x11\0\x02\0\0\0\x25\0\0\0\x20\0\0\0\0",
+        IDENTIFIER.as_bytes(),
+        b"\0",
+    ]
+    .concat();
+    let mut exif = Exif::new(ByteOrder::BigEndian);
+    exif.set_tag(ExifTag::MakerNote, Value::Undefined(note));
+    let tiff = ExifWriter::new().with_marker(false).write(&exif).unwrap();
+    let exif_payload = [&[0; 4][..], &tiff].concat();
     let exif = Item::new(6, *b"Exif")
         .with_references(vec![ItemReference::new(*b"cdsc", vec![1])])
         .with_payload(exif_payload);
@@ -146,6 +155,7 @@ fn synthetic_heic_metadata_backend_less() {
     let file = HeicFile::open(synthetic_heic()).expect("open synthetic HEIC");
     let md = file.metadata();
     assert!(md.exif_raw.is_some(), "EXIF item must surface");
+    assert_eq!(md.content_identifier.as_deref(), Some(IDENTIFIER));
     assert_eq!(
         md.get(MetadataNamespace::Heic, "width"),
         Some(&rawshift_image::core::MetadataValue::U64(8))

@@ -1492,6 +1492,7 @@ dependencies = [
  "gamut-ifd",
  "rawshift-image-core",
  "rawshift-image-ifd",
+ "rawshift-image-metadata",
  "tracing",
 ]
 

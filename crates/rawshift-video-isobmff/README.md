@@ -38,6 +38,10 @@ where the file does not state them. The time of the `mvhd` atom, which is in UTC
 `VideoMetadata::container.creation_time`. A value that is malformed, zero, or impossible is no
 value. Only the metadata of the movie counts, not that of a track.
 
+The identifier that the video of a Live Photo shares with its still comes from the key
+`com.apple.quicktime.content.identifier` in the same place. It is in
+`VideoMetadata::common.content_identifier`, the field that a still has too.
+
 The frame rate is the average over the track, from the durations of its samples in `stts` and in
 the fragments. The last sample does not count, because no frame follows it and writers give it
 other durations. Samples that last no time do not count either. So 30000/1001 comes out as that,
