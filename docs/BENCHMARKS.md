@@ -102,6 +102,10 @@ What is slower, and why:
   gamut-tiff. At `5dd94e0` its LZW decoder allocated memory for every code, its strips
   were copied more than once, and it widened 8-bit samples to 16 bits slowly. All three
   are fixed, so these rows no longer describe it: see [TIFF decoding](#tiff-decoding).
+  The uncompressed row also understates the slowdown at `5dd94e0`. Measured again on
+  2026-12-28 with glibc's default allocator settings, 16-bit took about 22 times as long
+  as before. 8-bit, which has no row, took about 30 times as long (6.9 ms against
+  0.22 ms).
 - **WebP encoding** ([#131](https://github.com/visualcommons/rawshift/issues/131)).
   gamut-webp 1.0 searches harder by default, and at `5dd94e0` rawshift used that
   default. Its lossless default has since moved to effort 0, and gamut-webp has changed,

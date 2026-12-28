@@ -54,10 +54,11 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 
 - Faster: JPEG decode (about 3 times).
 - Slower: lossless WebP decode (about 1.3 times).
-- TIFF decode was slower with gamut-tiff 2.0.0: about 6 times for LZW, and about 2 times
-  for 8-bit Deflate and uncompressed files. With the gamut commit that `Cargo.toml` pins,
-  Deflate is as fast as before the upgrade, and LZW and 16-bit uncompressed files are
-  faster. An 8-bit uncompressed file takes 0.03 to 0.05 ms more per megapixel.
+- TIFF decode was slower with gamut-tiff 2.0.0: about 20 to 30 times for uncompressed
+  files, 6 times for LZW, and 2 times for 8-bit Deflate. With the gamut commit that
+  `Cargo.toml` pins, Deflate is as fast as before the upgrade, and LZW and 16-bit
+  uncompressed files are faster. An 8-bit uncompressed file takes 0.03 to 0.05 ms more
+  per megapixel.
 - Conversion from linear sRGB to sRGB now uses every core, and is about 10 times faster
   on one. The first one in a process takes about 0.8 ms more, to build a lookup table.
 
