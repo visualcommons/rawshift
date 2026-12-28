@@ -5,13 +5,8 @@
 //! vocabulary and the hardware layer's. No `rawshift_hwdec` type appears in
 //! this crate's public API.
 //!
-//! # No software fallback, deliberately
-//!
-//! `docs/SUPPORT.md` rules out shipping software H.264 or HEVC: both are
-//! patent-encumbered independently of any implementation's own license, and
-//! the OpenH264 royalty grant covers Cisco's prebuilt binary rather than a
-//! from-source or clean-slate build. Hardware decoders carry the device OEM's
-//! licence, so that is the only path offered.
+//! Software decode, through an FFmpeg installed on the system, is
+//! `rawshift-video-libav`.
 //!
 //! Where no backend exists — `wasm32`, `musl`, Windows, or a Linux host with
 //! no libva — [`VideoError::HwDecoderUnavailable`] is reported, and container
@@ -23,9 +18,9 @@
 use rawshift_core::CodecId;
 use rawshift_hwdec as hw;
 use rawshift_video_core::{
-    CicpColor, ColorRange, FrameDesc, FramePixelFormat, MatrixCoefficients, Packet, Plane,
-    VideoCodecId, VideoDecoder, VideoDecoderFactory, VideoError, VideoFrame, VideoResult,
-    VideoTrack,
+    ChromaSubsampling, CicpColor, ColorRange, DecodeLimits, FrameDesc, FramePixelFormat,
+    MatrixCoefficients, Packet, Plane, VideoCodecId, VideoDecoder, VideoDecoderFactory, VideoError,
+    VideoFrame, VideoResult, VideoTrack,
 };
 
 /// Register every hardware-backed decoder compiled into this build.
@@ -105,7 +100,12 @@ impl VideoDecoderFactory for HwDecoderFactory {
             .is_some_and(|codec| hw::available_video_codecs().contains(&codec))
     }
 
-    fn open(&self, track: &VideoTrack) -> VideoResult<Box<dyn VideoDecoder>> {
+    fn open(&self, track: &VideoTrack, limits: DecodeLimits) -> VideoResult<Box<dyn VideoDecoder>> {
+        if let Some(size) = track.dimensions {
+            // Without the chroma, the luma samples alone. The rest is checked on the picture.
+            let chroma = track.chroma.unwrap_or(ChromaSubsampling::Cs400);
+            check_size(self.codec, limits, size, chroma)?;
+        }
         let record = track.codec_config.as_bytes();
         let config = hw_config(self.codec, record).ok_or(VideoError::UnsupportedCodec {
             codec: self.codec,
@@ -118,6 +118,7 @@ impl VideoDecoderFactory for HwDecoderFactory {
             codec: self.codec,
             inner,
             color: track.color,
+            limits,
         }))
     }
 }
@@ -132,12 +133,47 @@ fn video_error(codec: VideoCodecId, error: hw::HwDecodeError) -> VideoError {
     }
 }
 
+/// Holds a picture to `limits`. The hardware layer takes no limits for a
+/// sequence, so the size a container states is checked before it opens one, and
+/// the size a picture has once it is decoded.
+///
+/// The bytes count as two for each sample, at every depth, as they do for FFmpeg. So
+/// the same limits admit the same pictures, whichever backend decodes them.
+fn check_size(
+    codec: VideoCodecId,
+    limits: DecodeLimits,
+    size: rawshift_core::Dimensions,
+    chroma: ChromaSubsampling,
+) -> VideoResult<()> {
+    let (width, height) = (size.width(), size.height());
+    let refused = |reason| Err(VideoError::LimitExceeded { codec, reason });
+    if !limits.admits_dimensions(width, height) {
+        return refused(format!("the {width}x{height} picture is too large"));
+    }
+    let chroma_samples = match chroma {
+        ChromaSubsampling::Cs400 => 0,
+        chroma => {
+            let (width, height) = chroma.chroma_dimensions(width, height);
+            u64::from(width) * u64::from(height)
+        }
+    };
+    let samples = u64::from(width) * u64::from(height) + 2 * chroma_samples;
+    let bytes = samples.saturating_mul(2);
+    if !limits.admits_bytes(bytes) {
+        return refused(format!(
+            "the {width}x{height} picture needs {bytes} bytes, which is too many"
+        ));
+    }
+    Ok(())
+}
+
 /// A decoder driving one hardware sequence session.
 struct HwVideoDecoder {
     codec: VideoCodecId,
     inner: Box<dyn hw::HwVideoDecoder>,
     /// What the container states.
     color: CicpColor,
+    limits: DecodeLimits,
 }
 
 /// The range and matrix to read a decoded frame with.
@@ -215,6 +251,8 @@ impl HwVideoDecoder {
 
         let dimensions = rawshift_core::Dimensions::new(decoded.width(), decoded.height())
             .map_err(|e| VideoError::decode(self.codec, e))?;
+        let chroma = format.chroma_subsampling();
+        check_size(self.codec, self.limits, dimensions, chroma)?;
         let (range, matrix) = resolve_color(signal, self.color, decoded.height());
 
         let planes = decoded
@@ -342,6 +380,7 @@ mod tests {
                 full_range: true,
                 ..CicpColor::UNSPECIFIED
             },
+            limits: DecodeLimits::new(),
         };
 
         let frame = decoder.receive_frame().expect("receives").expect("a frame");
@@ -369,12 +408,81 @@ mod tests {
             codec: VideoCodecId::Hevc,
             inner: Box::new(StubSession(None)),
             color: CicpColor::UNSPECIFIED,
+            limits: DecodeLimits::new().with_max_width(2),
         };
-        let frame = decoder
-            .lift(hw::VideoFrame::new(decoded, None, 0))
-            .expect("lifts");
+        let coded = hw::VideoFrame::new(decoded, None, 0);
+        let small = HwVideoDecoder {
+            inner: Box::new(StubSession(None)),
+            limits: decoder.limits.with_max_width(1),
+            ..decoder
+        };
+        let refused = small.lift(coded.clone());
+        assert!(matches!(refused, Err(VideoError::LimitExceeded { .. })));
+        let frame = HwVideoDecoder {
+            limits: DecodeLimits::new().with_max_width(2),
+            ..small
+        }
+        .lift(coded)
+        .expect("lifts");
         assert_eq!(frame.format(), FramePixelFormat::P210);
         assert_eq!(frame.planes()[1].data, plane(8).data);
+    }
+
+    #[test]
+    fn the_byte_limit_counts_two_bytes_for_each_sample() {
+        use ChromaSubsampling::{Cs400, Cs420, Cs422, Cs444};
+        let codec = VideoCodecId::Hevc;
+        // 15 luma samples, and chroma that is rounded up.
+        let size = rawshift_core::Dimensions::new(5, 3).unwrap();
+        for (chroma, bytes) in [(Cs400, 30), (Cs420, 54), (Cs422, 66), (Cs444, 90)] {
+            let limits = DecodeLimits::new().with_max_image_bytes(bytes);
+            check_size(codec, limits, size, chroma).unwrap();
+            let error = check_size(codec, limits.with_max_image_bytes(bytes - 1), size, chroma);
+            assert!(
+                matches!(&error, Err(VideoError::LimitExceeded { reason, .. })
+                    if reason.contains(&bytes.to_string())),
+                "{error:?}"
+            );
+        }
+
+        // On a decoded picture: 2x2 in 8 bits has 6 samples.
+        let plane = |rows: usize| hw::Plane {
+            data: vec![0; 2 * rows],
+            stride: 2,
+        };
+        let planes = vec![plane(2), plane(1)];
+        let range = hw::ColorRange::Limited;
+        let decoded = hw::DecodedFrame::new(hw::PixelFormat::Nv12, 2, 2, 8, range, planes)
+            .expect("a consistent frame");
+        let receive = |bytes| {
+            let frame = hw::VideoFrame::new(decoded.clone(), None, 0);
+            let mut decoder = HwVideoDecoder {
+                codec,
+                inner: Box::new(StubSession(Some(frame))),
+                color: CicpColor::UNSPECIFIED,
+                limits: DecodeLimits::new().with_max_image_bytes(bytes),
+            };
+            decoder.receive_frame()
+        };
+        assert!(receive(12).unwrap().is_some());
+        assert!(matches!(receive(11), Err(VideoError::LimitExceeded { .. })));
+
+        // On the size that the container states, before a session opens.
+        let hevc = HwDecoderFactory::new(codec);
+        let mut track = track(codec, vec![0u8; 32]);
+        let luma = 1920 * 1080 * 2;
+        let refuses = |track: &VideoTrack, bytes| {
+            let limits = DecodeLimits::new().with_max_image_bytes(bytes);
+            matches!(
+                hevc.open(track, limits),
+                Err(VideoError::LimitExceeded { .. })
+            )
+        };
+        assert!(refuses(&track, luma - 1));
+        assert!(!refuses(&track, luma), "the chroma is not known");
+        track.chroma = Some(Cs420);
+        assert!(refuses(&track, luma));
+        assert!(!refuses(&track, luma / 2 * 3));
     }
 
     #[test]
@@ -447,7 +555,13 @@ mod tests {
             eprintln!("skipping: this machine has an HEVC decoder");
             return;
         }
-        match hevc.open(&track(VideoCodecId::Hevc, vec![0u8; 32])) {
+        let track = track(VideoCodecId::Hevc, vec![0u8; 32]);
+        let small = DecodeLimits::new().with_max_width(1919);
+        assert!(matches!(
+            hevc.open(&track, small),
+            Err(VideoError::LimitExceeded { .. })
+        ));
+        match hevc.open(&track, DecodeLimits::new()) {
             Ok(_) => panic!("no backend, yet a decoder opened"),
             Err(e) => assert!(e.is_capability_gap(), "{e}"),
         }

@@ -15,12 +15,20 @@ duplication.
 
 ## Software decode
 
-There is none, deliberately. `docs/SUPPORT.md` rules out shipping software
+There is none here. `docs/SUPPORT.md` rules out shipping software
 H.264 or HEVC: both are patent-encumbered independently of any
-implementation's own license. Hardware decoders carry the device OEM's
-licence, so that is the only path rawshift offers. Where no backend exists the
+implementation's own license.
+[`rawshift-video-libav`](../rawshift-video-libav/README.md) decodes through an
+FFmpeg that is already installed instead. Where no backend exists the
 decoders report `VideoError::HwDecoderUnavailable`, and container parsing,
 track enumeration and metadata keep working regardless.
+
+## Limits
+
+`DecodeLimits` hold for the size the container states, before a session opens, and for
+every decoded picture. `max_image_bytes` counts two bytes for each sample, as it does for
+FFmpeg. The hardware layer takes no limits for a sequence, so a picture larger than the
+container states is refused only after it is decoded.
 
 ## License
 

@@ -60,6 +60,9 @@ pub use nal::{NalLengthSize, is_random_access_point, split_length_prefixed};
 pub use packet::{Packet, SeekMode, SeekTo};
 pub use track::{AudioTrack, CicpColor, CodecConfig, OtherTrack, Rotation, Track, VideoTrack};
 
+// The budget a decoder holds its pictures to.
+pub use gamut_core::DecodeLimits;
+
 // The colour vocabulary is gamut's, re-exported so callers need not depend on
 // gamut directly — the same arrangement `rawshift-core` already uses for the
 // pixel and CICP types.

@@ -1,10 +1,10 @@
 //! [`VideoFile`]: opening a file and working with what is in it.
 
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 
 use rawshift_video_core::{
-    ContainerId, Demuxer, Packet, SeekMode, SeekTo, Track, TrackId, VideoDecoder, VideoError,
-    VideoFrame, VideoMetadata, VideoResult, VideoTrack, sniff,
+    ContainerId, DecodeLimits, Demuxer, Packet, SeekMode, SeekTo, Track, TrackId, VideoDecoder,
+    VideoError, VideoFrame, VideoMetadata, VideoResult, VideoTrack, sniff,
 };
 
 /// A source [`VideoFile`] can read.
@@ -63,6 +63,9 @@ pub struct VideoProbe {
 /// `Cursor<Vec<u8>>` all satisfy.
 pub struct VideoFile {
     demuxer: Box<dyn Demuxer>,
+    /// The length of the file in bytes.
+    len: u64,
+    limits: DecodeLimits,
 }
 
 impl std::fmt::Debug for VideoFile {
@@ -95,42 +98,28 @@ impl VideoFile {
     /// [`VideoError::Container`] for a malformed file, and
     /// [`VideoError::Io`] for a reader failure.
     pub fn open<R: VideoSource>(mut source: R) -> VideoResult<Self> {
-        let mut header = [0u8; SNIFF_BYTES];
-        let read = read_prefix(&mut source, &mut header)?;
-        let detected = detect_container(&header[..read]);
+        let len = source.seek(SeekFrom::End(0))?;
+        source.rewind()?;
+        Ok(Self {
+            len,
+            demuxer: open_demuxer(source)?,
+            limits: DecodeLimits::new(),
+        })
+    }
 
-        match detected {
-            #[cfg(feature = "mp4")]
-            Some(container) if container.is_isobmff() => {
-                let demuxer = rawshift_video_isobmff::IsoBmffDemuxer::open(source)?;
-                Ok(Self {
-                    demuxer: Box::new(demuxer),
-                })
-            }
-            #[cfg(feature = "mkv")]
-            Some(container) if container.is_matroska() => {
-                let demuxer = rawshift_video_matroska::MatroskaDemuxer::open(source, container)?;
-                Ok(Self {
-                    demuxer: Box::new(demuxer),
-                })
-            }
-            #[cfg(feature = "avi")]
-            Some(ContainerId::Avi) => {
-                let demuxer = rawshift_video_avi::AviDemuxer::open(source)?;
-                Ok(Self {
-                    demuxer: Box::new(demuxer),
-                })
-            }
-            #[cfg(feature = "mxf")]
-            Some(ContainerId::Mxf) => {
-                let demuxer = rawshift_video_mxf::MxfDemuxer::open(source)?;
-                Ok(Self {
-                    demuxer: Box::new(demuxer),
-                })
-            }
-            // Recognised, but this build has no demuxer for it.
-            other => Err(VideoError::UnsupportedContainer { detected: other }),
-        }
+    /// Hold the decoders this file opens from now on to `limits`.
+    ///
+    /// A picture past them fails with [`VideoError::LimitExceeded`], whether
+    /// the size is stated at the start of the stream or changes later. FFmpeg
+    /// is held to them before it allocates the picture. The hardware backends check
+    /// the size the container states before they open, and the size a picture
+    /// has once it is decoded. All of them count two bytes for each sample
+    /// towards `max_image_bytes`, at every bit depth. A decoder keeps several
+    /// pictures at a time.
+    #[must_use]
+    pub fn with_decode_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Open a file just far enough to report its tracks and metadata.
@@ -205,8 +194,10 @@ impl VideoFile {
     ///
     /// [`VideoError::NoSuchTrack`] when the track does not exist or is not
     /// video, [`VideoError::UnsupportedCodec`] naming the codec when no decoder
-    /// for it was compiled in, and [`VideoError::HwDecoderUnavailable`] when one was
-    /// but no backend on this machine can drive it.
+    /// for it was compiled in, [`VideoError::HwDecoderUnavailable`] when one was
+    /// but nothing on this machine decodes the track, and
+    /// [`VideoError::LimitExceeded`] when its pictures are past the
+    /// [limits](Self::with_decode_limits).
     pub fn decoder(&self, track: TrackId) -> VideoResult<Box<dyn VideoDecoder>> {
         let video = self
             .tracks()
@@ -214,7 +205,7 @@ impl VideoFile {
             .find(|t| t.id() == track)
             .and_then(Track::as_video)
             .ok_or(VideoError::NoSuchTrack { id: track })?;
-        crate::registry().open(video)
+        crate::registry().open(video, self.limits)
     }
 
     /// Decode the next keyframe of the primary video track.
@@ -227,29 +218,81 @@ impl VideoFile {
     /// way. Call it on a file just opened for the first frame, or after a
     /// [`seek`](Self::seek) for a frame near that time.
     ///
-    /// `Ok(None)` when the file has no video track, or no keyframe from here
+    /// `Ok(None)` when the file has no video track, or no packet of it from here
     /// on.
     ///
     /// # Errors
     ///
     /// As [`decoder`](Self::decoder), plus decode failures.
+    /// [`VideoError::Decode`] too when there are packets from here on, but no
+    /// keyframe among them, or none among as many bytes of packets as the file is
+    /// long. Packets only add up to more than that where they overlap, as in a crafted
+    /// file. A [`seek`](Self::seek) goes back to a keyframe.
     pub fn thumbnail(&mut self) -> VideoResult<Option<VideoFrame>> {
         let Some(track) = self.primary_video_track().map(|t| t.id) else {
             return Ok(None);
         };
         let mut decoder = self.decoder(track)?;
-        next_keyframe(self.demuxer.as_mut(), track, decoder.as_mut())
+        next_keyframe(self.demuxer.as_mut(), track, decoder.as_mut(), self.len)
     }
 }
 
-/// Decode the next keyframe of `track`, or `None` when the file has no more.
+/// Detect the container and open its demuxer.
+fn open_demuxer<R: VideoSource>(mut source: R) -> VideoResult<Box<dyn Demuxer>> {
+    let mut header = [0u8; SNIFF_BYTES];
+    let read = read_prefix(&mut source, &mut header)?;
+    let detected = detect_container(&header[..read]);
+
+    match detected {
+        #[cfg(feature = "mp4")]
+        Some(container) if container.is_isobmff() => {
+            let demuxer = rawshift_video_isobmff::IsoBmffDemuxer::open(source)?;
+            Ok(Box::new(demuxer))
+        }
+        #[cfg(feature = "mkv")]
+        Some(container) if container.is_matroska() => {
+            let demuxer = rawshift_video_matroska::MatroskaDemuxer::open(source, container)?;
+            Ok(Box::new(demuxer))
+        }
+        #[cfg(feature = "avi")]
+        Some(ContainerId::Avi) => {
+            let demuxer = rawshift_video_avi::AviDemuxer::open(source)?;
+            Ok(Box::new(demuxer))
+        }
+        #[cfg(feature = "mxf")]
+        Some(ContainerId::Mxf) => {
+            let demuxer = rawshift_video_mxf::MxfDemuxer::open(source)?;
+            Ok(Box::new(demuxer))
+        }
+        // Recognised, but this build has no demuxer for it.
+        other => Err(VideoError::UnsupportedContainer { detected: other }),
+    }
+}
+
+/// Decode the next keyframe of `track`, or `None` at the end of the track.
+///
+/// Packets without a keyframe are an error, so that they do not look like that end. So are
+/// more than `limit` bytes of them, in all tracks together.
 fn next_keyframe(
     demuxer: &mut dyn Demuxer,
     track: TrackId,
     decoder: &mut dyn VideoDecoder,
+    limit: u64,
 ) -> VideoResult<Option<VideoFrame>> {
+    let (mut passed, mut bytes) = (0u64, 0u64);
     while let Some(packet) = demuxer.next_packet()? {
-        if packet.track != track || !packet.is_keyframe {
+        bytes = bytes.saturating_add(packet.data.len() as u64);
+        if bytes > limit {
+            return Err(VideoError::decode(
+                decoder.codec(),
+                format!("no keyframe in {limit} bytes of packets, which is all the file can hold"),
+            ));
+        }
+        if packet.track != track {
+            continue;
+        }
+        passed += 1;
+        if !packet.is_keyframe {
             continue;
         }
         decoder.send_packet(&packet)?;
@@ -263,7 +306,13 @@ fn next_keyframe(
             return Ok(Some(frame));
         }
     }
-    Ok(None)
+    if passed == 0 {
+        return Ok(None);
+    }
+    Err(VideoError::decode(
+        decoder.codec(),
+        format!("none of the last {passed} packets is a keyframe that gives a frame"),
+    ))
 }
 
 /// Read up to `buf.len()` bytes, then rewind.
@@ -272,8 +321,6 @@ fn next_keyframe(
 /// so this loops; a single call would misdetect a container on a reader that
 /// returns short reads.
 fn read_prefix<R: Read + Seek>(source: &mut R, buf: &mut [u8]) -> VideoResult<usize> {
-    use std::io::SeekFrom;
-
     let mut filled = 0;
     while filled < buf.len() {
         match source.read(&mut buf[filled..])? {
@@ -411,13 +458,17 @@ mod tests {
     }
 
     #[test]
-    fn hw_decode_availability_is_answerable_for_every_codec() {
+    fn decode_availability_is_answerable_for_every_codec() {
         // Must never panic, whatever this machine has, and must be false for
         // codecs rawshift has no decoder for at all.
         for codec in [VideoCodecId::H264, VideoCodecId::Hevc] {
-            let _ = crate::hw_decode_available(codec);
+            assert!(!crate::hw_decode_available(codec) || crate::decode_available(codec));
         }
-        assert!(!crate::hw_decode_available(VideoCodecId::ProRes));
+        assert!(!crate::decode_available(VideoCodecId::ProRes));
+        assert!(!crate::hw_decode_available(VideoCodecId::Av1));
+        if cfg!(not(feature = "libav")) {
+            assert!(!crate::decode_available(VideoCodecId::Vp9));
+        }
         assert!(!crate::hw_decode_available(VideoCodecId::Vp9));
     }
 
@@ -591,16 +642,21 @@ mod tests {
         let missing = video.decoder(TrackId::new(1)).err();
         assert!(matches!(missing, Some(VideoError::NoSuchTrack { .. })));
 
-        if crate::hw_decode_available(VideoCodecId::Hevc) {
+        if crate::decode_available(VideoCodecId::Hevc) {
             eprintln!("skipping: this machine has an HEVC decoder");
             return;
         }
-        // No feature, or no hardware: both are gaps of this build or machine,
+        // No feature, or no FFmpeg and no hardware: both are gaps of this build or machine,
         // and neither says anything against the file.
         let error = video.decoder(TrackId::new(7)).err().expect("no decoder");
         assert!(error.is_capability_gap(), "{error}");
         let error = video.thumbnail().expect_err("no decoder");
         assert!(error.is_capability_gap(), "{error}");
+        #[cfg(all(feature = "libav", feature = "hevc-decode"))]
+        assert!(
+            matches!(&error, VideoError::HwDecoderUnavailable { reason, .. } if !reason.is_empty()),
+            "{error}"
+        );
     }
 
     #[test]
@@ -686,12 +742,59 @@ mod tests {
                 video.demuxer.as_mut(),
                 TrackId::new(7),
                 &mut StubDecoder::default(),
+                video.len,
             )
-            .expect("decodes")
-            .and_then(|frame| frame.pts())
+            .map(|frame| frame.and_then(|frame| frame.pts()))
         };
-        assert_eq!(next(), Some(0));
-        assert_eq!(next(), Some(600), "it reads on, past the inter frame");
-        assert_eq!(next(), None);
+        assert_eq!(next().expect("decodes"), Some(0));
+        assert_eq!(
+            next().expect("decodes"),
+            Some(600),
+            "it reads on, past the inter frame"
+        );
+        let error = next().expect_err("an inter frame is left, which is not the end");
+        assert!(matches!(error, VideoError::Decode { .. }), "{error}");
+        assert_eq!(next().expect("the end"), None);
+    }
+
+    /// Samples can overlap, so a small file can state any amount of them.
+    #[cfg(feature = "mp4")]
+    #[test]
+    fn a_thumbnail_reads_no_more_than_the_file_can_hold() {
+        struct Endless {
+            tracks: Vec<Track>,
+            metadata: VideoMetadata,
+            read: u64,
+        }
+        impl Demuxer for Endless {
+            fn container(&self) -> ContainerId {
+                ContainerId::Mp4
+            }
+            fn tracks(&self) -> &[Track] {
+                &self.tracks
+            }
+            fn metadata(&self) -> &VideoMetadata {
+                &self.metadata
+            }
+            fn next_packet(&mut self) -> VideoResult<Option<Packet>> {
+                self.read += 10;
+                // Two tracks, by turns.
+                let track = TrackId::new((self.read / 10 % 2) as u32);
+                Ok(Some(Packet::new(track, vec![0; 10])))
+            }
+            fn seek(&mut self, _: TrackId, _: SeekTo, _: SeekMode) -> VideoResult<i64> {
+                Ok(0)
+            }
+        }
+        let mut endless = Endless {
+            tracks: Vec::new(),
+            metadata: VideoMetadata::default(),
+            read: 0,
+        };
+        let mut decoder = StubDecoder::default();
+        let error = next_keyframe(&mut endless, TrackId::new(1), &mut decoder, 1_000)
+            .expect_err("no keyframe in it");
+        assert!(matches!(error, VideoError::Decode { .. }), "{error}");
+        assert_eq!(endless.read, 1_010);
     }
 }

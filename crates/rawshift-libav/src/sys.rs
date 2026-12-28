@@ -5,9 +5,9 @@
 //! are declared, up to the last one that is used. All of them are allocated and freed by
 //! FFmpeg, so their full size is never needed.
 //!
-//! The declared prefixes are the same in the three versions, with one exception.
-//! `AVCodecContext` lost a field in FFmpeg 8, which moved [`StreamParams`].
-//! [`Version::stream_params`] holds its place for each version.
+//! The declared prefixes are the same in the three versions. What lies further in moved,
+//! because `AVCodecContext` and `AVFrame` lost fields in FFmpeg 8. [`Version`] holds the
+//! place of each such field for each version.
 
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::sync::OnceLock;
@@ -28,6 +28,14 @@ pub const LOG_NOTHING: c_int = 128;
 
 /// `AVERROR(EAGAIN)`.
 pub const AGAIN: c_int = -11;
+/// `AVERROR(EINVAL)`.
+pub const INVALID: c_int = -22;
+/// `AVERROR(ERANGE)`: libdav1d's answer to a picture past `max_pixels`.
+pub const OUT_OF_RANGE: c_int = -34;
+/// `AV_PIX_FMT_NONE`, which also ends a list of formats.
+pub const NO_FORMAT: c_int = -1;
+/// `AV_FRAME_FLAG_CORRUPT`.
+pub const FRAME_CORRUPT: c_int = 1;
 /// `AVERROR_EOF`.
 pub const EOF: c_int = tag(b"EOF ");
 /// `AVERROR_PATCHWELCOME`: the stream uses something FFmpeg does not implement.
@@ -76,6 +84,10 @@ pub struct StreamParams {
     pub color_range: c_int,
 }
 
+/// `AVCodecContext.get_format`: chooses one of the formats in a list, or none.
+pub type GetFormat =
+    unsafe extern "C" fn(context: *mut AVCodecContext, formats: *const c_int) -> c_int;
+
 /// The leading fields of `AVFrame`, without those between `format` and `pts`, which
 /// differ between versions but take the same space.
 #[repr(C)]
@@ -91,6 +103,16 @@ pub struct AVFrame {
     pub pts: i64,
 }
 
+/// The consecutive fields of `AVFrame` from `color_range` to `colorspace`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameColour {
+    pub color_range: c_int,
+    pub color_primaries: c_int,
+    pub color_trc: c_int,
+    pub colorspace: c_int,
+}
+
 /// The leading fields of `AVPacket`.
 #[repr(C)]
 pub struct AVPacket {
@@ -101,12 +123,21 @@ pub struct AVPacket {
     pub size: c_int,
 }
 
+/// The byte offset of `AVCodecContext.get_format`, the same in every supported version.
+pub const GET_FORMAT: usize = 192;
+
 /// A supported major version of FFmpeg.
 pub struct Version {
     pub avcodec: u32,
     pub avutil: u32,
     /// The byte offset of [`StreamParams`] in `AVCodecContext`.
     pub stream_params: usize,
+    /// The byte offset of `AVFrame.flags`.
+    pub frame_flags: usize,
+    /// The byte offset of [`FrameColour`] in `AVFrame`.
+    pub frame_colour: usize,
+    /// The byte offset of `AVFrame.decode_error_flags`.
+    pub frame_errors: usize,
 }
 
 /// Newest first, which is the order they are tried in.
@@ -116,18 +147,27 @@ pub const VERSIONS: [Version; 3] = [
         avcodec: 63,
         avutil: 61,
         stream_params: 112,
+        frame_flags: 276,
+        frame_colour: 280,
+        frame_errors: 320,
     },
     // FFmpeg 8
     Version {
         avcodec: 62,
         avutil: 60,
         stream_params: 112,
+        frame_flags: 276,
+        frame_colour: 280,
+        frame_errors: 320,
     },
-    // FFmpeg 7, the last with `ticks_per_frame`
+    // FFmpeg 7, the last with `ticks_per_frame`, and with `interlaced_frame` and the like
     Version {
         avcodec: 61,
         avutil: 59,
         stream_params: 116,
+        frame_flags: 292,
+        frame_colour: 296,
+        frame_errors: 344,
     },
 ];
 
@@ -138,8 +178,7 @@ pub const VERSIONS: [Version; 3] = [
 pub struct Api {
     _avcodec: libloading::Library,
     _avutil: libloading::Library,
-    /// See [`Version::stream_params`].
-    pub stream_params: usize,
+    pub layout: &'static Version,
     pub version: LibavVersion,
 
     pub avcodec_find_decoder_by_name: unsafe extern "C" fn(name: *const c_char) -> *const c_void,
@@ -195,7 +234,7 @@ macro_rules! sym {
 
 impl Api {
     /// Opens one major version, or says why it cannot be used.
-    fn load(supported: &Version) -> Result<Self, String> {
+    fn load(supported: &'static Version) -> Result<Self, String> {
         let open = |name: String| {
             // SAFETY: opening runs the library's constructors. The name carries the major
             // version, so this is a system FFmpeg library, whose constructors have no
@@ -221,7 +260,7 @@ impl Api {
         }
 
         Ok(Self {
-            stream_params: supported.stream_params,
+            layout: supported,
             version: LibavVersion {
                 major: codec >> 16,
                 minor: codec >> 8 & 0xff,
@@ -253,10 +292,15 @@ impl Api {
 
     /// FFmpeg's own software decoder for `codec`, or null where this build has none.
     ///
-    /// Looked up by name, because a lookup by codec can return a wrapper around a GPU.
+    /// Looked up by name, because a lookup by codec can return a wrapper around a GPU. AV1
+    /// is libdav1d's: FFmpeg's own decoder needs a GPU, and the one around libaom does not
+    /// hold a picture to a size. For the same reason VP9 is never libvpx's.
     pub fn find_decoder(&self, codec: Codec) -> *const c_void {
         let name = match codec {
             Codec::Hevc => c"hevc",
+            Codec::H264 => c"h264",
+            Codec::Av1 => c"libdav1d",
+            Codec::Vp9 => c"vp9",
         };
         // SAFETY: `name` is NUL-terminated. The result is null or points to a constant of
         // the library, which is never closed.
@@ -324,6 +368,7 @@ mod tests {
     #[test]
     fn layouts_match_the_headers() {
         assert_eq!(offset_of!(AVCodecContext, log_level_offset), 8);
+        assert_eq!(offset_of!(AVCodecContext, opaque), 48);
         assert_eq!(offset_of!(AVCodecContext, extradata), 72);
         assert_eq!(offset_of!(AVCodecContext, extradata_size), 80);
 
@@ -356,6 +401,85 @@ mod tests {
             assert_eq!(offset(offset_of!(StreamParams, color_trc)), width + 36);
             assert_eq!(offset(offset_of!(StreamParams, colorspace)), width + 40);
             assert_eq!(offset(offset_of!(StreamParams, color_range)), width + 44);
+            // `get_format` is a pointer some fields after that one.
+            assert!(offset(size_of::<StreamParams>()) <= GET_FORMAT);
+            assert_eq!(GET_FORMAT % align_of::<GetFormat>(), 0);
+        }
+        assert_eq!(GET_FORMAT, 192);
+    }
+
+    /// And for the part of `AVFrame` that did.
+    #[test]
+    fn frame_errors_match_the_headers() {
+        let places = VERSIONS
+            .each_ref()
+            .map(|v| (v.avcodec, v.frame_flags, v.frame_errors));
+        assert_eq!(places, [(63, 276, 320), (62, 276, 320), (61, 292, 344)]);
+    }
+
+    /// The colour of a frame moved with them.
+    #[test]
+    fn frame_colour_matches_the_headers() {
+        for version in &VERSIONS {
+            let range = if version.avcodec == 61 { 296 } else { 280 };
+            let offset = |field| version.frame_colour + field;
+            assert_eq!(offset(offset_of!(FrameColour, color_range)), range);
+            assert_eq!(offset(offset_of!(FrameColour, color_primaries)), range + 4);
+            assert_eq!(offset(offset_of!(FrameColour, color_trc)), range + 8);
+            assert_eq!(offset(offset_of!(FrameColour, colorspace)), range + 12);
+        }
+    }
+
+    /// Where an FFmpeg is installed, its own accessors find the fields where this crate
+    /// does.
+    #[test]
+    fn a_loaded_version_agrees_on_the_fields_that_move() {
+        for version in &VERSIONS {
+            let Ok(api) = Api::load(version) else {
+                continue;
+            };
+            let codec = api.find_decoder(Codec::H264);
+            // SAFETY: the context is used only when it was allocated, its options are set by
+            // name, and the fields read are plain integers and a function pointer at the
+            // places this test is about. It is freed once.
+            unsafe {
+                let mut context = (api.avcodec_alloc_context3)(codec);
+                assert!(!context.is_null());
+                let object = context.cast();
+                let stated = [
+                    (c"color_primaries", 9),
+                    (c"color_trc", 16),
+                    (c"colorspace", 10),
+                    (c"color_range", 2),
+                ];
+                for (name, value) in stated {
+                    let set = (api.av_opt_set_int)(object, name.as_ptr(), value, 0);
+                    assert!(set >= 0, "{name:?}");
+                }
+                let params = context
+                    .byte_add(version.stream_params)
+                    .cast::<StreamParams>()
+                    .read();
+                assert_eq!(params.color_primaries, 9);
+                assert_eq!(params.color_trc, 16);
+                assert_eq!(params.colorspace, 10);
+                assert_eq!(params.color_range, 2);
+                assert_eq!(params.pix_fmt, NO_FORMAT);
+                let get_format = context
+                    .byte_add(GET_FORMAT)
+                    .cast::<Option<GetFormat>>()
+                    .read();
+                assert!(get_format.is_some());
+                (api.avcodec_free_context)(&mut context);
+
+                // A blank frame states nothing about its colour, which is 2 for all but the
+                // range, and the fields around those four are 0. So no other place reads so.
+                let mut frame = (api.av_frame_alloc)();
+                assert!(!frame.is_null());
+                let colour = frame.byte_add(version.frame_colour);
+                assert_eq!(colour.cast::<[c_int; 5]>().read(), [0, 2, 2, 2, 0]);
+                (api.av_frame_free)(&mut frame);
+            }
         }
     }
 
@@ -367,12 +491,15 @@ mod tests {
 
     #[test]
     fn a_library_that_is_not_there_says_so() {
-        let missing = Version {
+        static MISSING: Version = Version {
             avcodec: 9999,
             avutil: 9999,
             stream_params: 0,
+            frame_flags: 0,
+            frame_colour: 0,
+            frame_errors: 0,
         };
-        let error = Api::load(&missing).err().expect("no such version");
+        let error = Api::load(&MISSING).err().expect("no such version");
         assert!(error.contains("libavcodec.so.9999"), "{error}");
     }
 }

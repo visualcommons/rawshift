@@ -34,6 +34,7 @@ members = [
     "crates/rawshift-video-avi",
     "crates/rawshift-video-mxf",
     "crates/rawshift-video-hwdec",
+    "crates/rawshift-video-libav",
 ]
 # `examples/gallery` is deliberately NOT a member. It is a `publish = false`
 # demonstration GUI, and a member would put iced, wgpu, and winit into the
@@ -135,6 +136,7 @@ rawshift-video-matroska = { path = "crates/rawshift-video-matroska", version = "
 rawshift-video-avi = { path = "crates/rawshift-video-avi", version = "0.1.1" }
 rawshift-video-mxf = { path = "crates/rawshift-video-mxf", version = "0.1.1" }
 rawshift-video-hwdec = { path = "crates/rawshift-video-hwdec", version = "0.1.1", default-features = false }
+rawshift-video-libav = { path = "crates/rawshift-video-libav", version = "0.1.1", default-features = false }
 
 # TEMPORARY: gamut from git, while rawshift and gamut are developed together. The
 # version requirements above stay in force, so removing this block (and running

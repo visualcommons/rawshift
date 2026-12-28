@@ -14,7 +14,9 @@ appears in the public API.
 
 A seek lands on the last random access point at or before the request. The file
 index does not name it reliably, so rawshift reads the packets before the request
-to find it, a few times over when keyframes are far apart.
+to find it, a few times over when keyframes are far apart. After nine such steps, 36 hours
+back, it starts at the first packet. So one seek reads at most about 12 times the length of the
+file.
 
 ## Not covered
 

@@ -11,7 +11,7 @@
 //!   [`formats`], [`core`], [`processing`], [`transforms`], [`prelude`].
 //! - **`video`** — re-exports [`rawshift-video`] under [`video`]: MP4, M4V,
 //!   QuickTime, Matroska, WebM, AVI and MXF containers, tracks, timelines and
-//!   metadata, plus hardware-backed frame decode.
+//!   metadata, plus frame decode through an installed FFmpeg or hardware.
 //!
 //! Video lives under a module rather than at the root because the two
 //! libraries share names — `prelude`, `Track`, and their error types — and
@@ -41,18 +41,18 @@
 //! # }
 //! ```
 //!
-//! ## What works without a hardware decoder
+//! ## What works without a video decoder
 //!
 //! Container parsing, track enumeration, timelines and metadata work on every
-//! target in `docs/SUPPORT.md`, including those with no hardware decode API at
-//! all. Only frame decode needs a backend, and its absence is reported as a
+//! target in `docs/SUPPORT.md`, including those where nothing can decode.
+//! Only frame decode needs a backend, `libav` or `hw`, and its absence is reported as a
 //! matchable capability gap rather than a failure. See `docs/SUPPORT.md`.
 //!
 //! ## Feature flags
 //!
 //! This facade exposes only `image`, `video`, `serde`, the hardware-decode
 //! flags (`hw`, `hw-videotoolbox`, `hw-vaapi`, `hw-mediacodec`), `libav` (HEIC
-//! decode through the FFmpeg installed on a Linux system), and `full`.
+//! and video decode through the FFmpeg installed on a Linux system), and `full`.
 //! It does **not** surface per-format flags — Cargo cannot auto-forward a
 //! child crate's features, so re-listing them here would be duplicated,
 //! rot-prone state. For fine-grained control (individual formats, containers,

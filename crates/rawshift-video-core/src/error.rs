@@ -78,15 +78,29 @@ pub enum VideoError {
         message: String,
     },
 
-    /// A decoder for this codec exists in the build, but no hardware backend
-    /// could be found at runtime.
+    /// A picture is past the caller's [`DecodeLimits`](crate::DecodeLimits).
     ///
-    /// This is the expected outcome on every target with no hardware decode
-    /// API — `wasm32`, `musl`, Windows — and on Linux hosts with no libva or
-    /// no capable driver. It is deliberately matchable so a caller can fall
-    /// back or degrade rather than treat it as corruption. Container parsing,
-    /// track enumeration, and metadata all still work: see `docs/SUPPORT.md`.
-    #[error("no hardware decoder available for {codec}: {reason}")]
+    /// The file may be well formed: a caller that trusts it can retry with a
+    /// larger budget.
+    #[error("{codec} decode refused: {reason}")]
+    LimitExceeded {
+        /// The codec being decoded.
+        codec: VideoCodecId,
+        /// Which size was refused.
+        reason: String,
+    },
+
+    /// A decoder for this codec exists in the build, but nothing on this
+    /// machine decodes the stream: neither its hardware nor an installed
+    /// FFmpeg.
+    ///
+    /// This is the expected outcome on every target where neither can be used
+    /// — `wasm32`, `musl`, Windows — and on Linux hosts with no capable
+    /// driver and no supported FFmpeg. It is deliberately matchable so a
+    /// caller can fall back or degrade rather than treat it as corruption.
+    /// Container parsing, track enumeration, and metadata all still work: see
+    /// `docs/SUPPORT.md`.
+    #[error("no decoder available for {codec}: {reason}")]
     HwDecoderUnavailable {
         /// The codec no backend was found for.
         codec: VideoCodecId,
@@ -133,7 +147,7 @@ impl VideoError {
         }
     }
 
-    /// Build a [`VideoError::HwDecoderUnavailable`].
+    /// Build a [`VideoError::HwDecoderUnavailable`], for any kind of decoder.
     pub fn hw_unavailable(codec: VideoCodecId, reason: impl std::fmt::Display) -> Self {
         Self::HwDecoderUnavailable {
             codec,
@@ -186,6 +200,13 @@ mod tests {
 
         assert!(!VideoError::container("MP4", "truncated moov").is_capability_gap());
         assert!(!VideoError::decode(VideoCodecId::H264, "bad slice").is_capability_gap());
+        assert!(
+            !VideoError::LimitExceeded {
+                codec: VideoCodecId::H264,
+                reason: "too large".to_owned(),
+            }
+            .is_capability_gap()
+        );
         assert!(!VideoError::Io(io::Error::from(io::ErrorKind::UnexpectedEof)).is_capability_gap());
     }
 

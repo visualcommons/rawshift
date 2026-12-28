@@ -115,6 +115,17 @@ pub(crate) fn coded_limits(limits: DecodeLimits) -> DecodeLimits {
         .with_max_pixels(limits.max_pixels().saturating_add(padding))
 }
 
+/// The most pixels a picture within `limits` can have, for a decoder that is told only
+/// that. At least one, because such a decoder takes zero as no limit.
+pub(crate) fn pixel_cap(limits: DecodeLimits) -> i64 {
+    // `check_size` counts two bytes for each luma sample.
+    let of_bytes = limits.max_image_bytes() as u64 / 2;
+    (u64::from(limits.max_width()) * u64::from(limits.max_height()))
+        .min(limits.max_pixels())
+        .min(of_bytes)
+        .clamp(1, i32::MAX as u64) as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +197,26 @@ mod tests {
         assert!(check_size(limits.with_max_image_bytes(48), 4, 4, layout).is_ok());
         assert!(check_size(limits.with_max_image_bytes(47), 4, 4, layout).is_err());
         assert!(check_size(limits.with_max_image_bytes(47), 4, 4, None).is_ok());
+    }
+
+    #[test]
+    fn a_pixel_cap_covers_every_limit() {
+        let limits = DecodeLimits::new()
+            .with_max_width(40)
+            .with_max_height(30)
+            .with_max_pixels(1000)
+            .with_max_image_bytes(1600);
+        assert_eq!(pixel_cap(limits), 800);
+        assert_eq!(pixel_cap(limits.with_max_image_bytes(usize::MAX)), 1000);
+        assert_eq!(pixel_cap(limits.with_max_width(2)), 60);
+        // Zero would mean no limit at all.
+        assert_eq!(pixel_cap(limits.with_max_width(0)), 1);
+        let huge = limits
+            .with_max_width(u32::MAX)
+            .with_max_height(u32::MAX)
+            .with_max_pixels(u64::MAX)
+            .with_max_image_bytes(usize::MAX);
+        assert_eq!(pixel_cap(huge), i64::from(i32::MAX));
     }
 
     #[test]

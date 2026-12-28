@@ -65,8 +65,9 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 - HEIC pixel decode on a GPU, and the VAAPI decoder: no GPU was available. The
   containers, metadata, and the code around the decoders are tested. MediaCodec has no
   implementation yet.
-- HEIC pixel decode through FFmpeg on camera files, and on `aarch64`. It is tested on
-  `x86_64`, on images made with libx265.
+- HEIC and video decode through FFmpeg on camera files, and on `aarch64`. It is tested on
+  `x86_64`, on images made with libx265 and videos made with libx264, libx265, libaom,
+  SVT-AV1, and libvpx.
 - The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
   on an M3 Pro; the size limits, error kinds, and session handling changed since were not
   run on a Mac.
@@ -83,10 +84,10 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 #### Video (`rawshift-video`)
 
 `rawshift-video` is no longer a parked placeholder: it ships containers,
-tracks, timelines, metadata, and hardware-backed frame decode, and is wired
-into the `rawshift` facade behind a new `video` feature. Seven crates make it up
+tracks, timelines, metadata, and frame decode, and is wired
+into the `rawshift` facade behind a new `video` feature. Eight crates make it up
 — `rawshift-video-core` (the shared vocabulary), `-isobmff`, `-matroska`, `-avi`,
-`-mxf`, `-hwdec`, and the `rawshift-video` facade.
+`-mxf`, `-hwdec`, `-libav`, and the `rawshift-video` facade.
 
 - **Containers** — MP4, M4V and QuickTime on `mp4-atom` with a rawshift-owned
   sample index; Matroska and WebM on `symphonia-format-mkv`. Both read tracks,
@@ -97,21 +98,43 @@ into the `rawshift` facade behind a new `video` feature. Seven crates make it up
   cut short. H.264 packets come out of both with start codes, as they are stored.
   Rotation is read from MP4 and QuickTime only, and colour signalling from those and
   MXF.
-- **Decode** — HEVC random access points through `rawshift-hwdec`, which
-  covers keyframe extraction, thumbnails, scrubbing, and All-Intra HEVC
-  recordings. H.264's seam is final and its backend path is a follow-up. Every
+- **Decode through FFmpeg** — with the `libav` feature, HEVC, H.264, AV1, and VP9
+  streams decode completely through FFmpeg 7, 8, or 9, where it is installed on a
+  64-bit linux-gnu system: 8 and 10 bits, 4:2:0 and 4:2:2, every frame in display
+  order. FFmpeg goes before the hardware. A damaged packet fails, and decoding goes on
+  from the next random access point, where the `ffmpeg` command line conceals the damage.
+- **Decode through hardware** — HEVC random access points through `rawshift-hwdec`,
+  which covers keyframe extraction, thumbnails, scrubbing, and All-Intra HEVC
+  recordings. H.264's seam is final and its backend path is a follow-up.
+- **Limits** — `VideoFile::with_decode_limits` holds pictures to `DecodeLimits`, also
+  where a stream changes its size. One past them fails with
+  `VideoError::LimitExceeded`.
+- **Seeking in H.264 and HEVC** — in H.264, a recovery point that promises exact pictures
+  from there on now counts as a keyframe, not only an IDR picture, so that streams with
+  open groups of pictures can be entered at each. Other intra pictures and the start of a
+  gradual refresh do not count. In HEVC, the reserved NAL unit types 22 and 23 and the
+  pictures of layers other than the base layer no longer count. A seek in an MP4 passes over
+  sync samples of both codecs that the bitstream does not confirm, and goes back to the last
+  keyframe before them.
+- **Bounded seeks** — a seek in an MP4 reads at most 4096 of those sync samples, and 256 MiB
+  or the length of the file, whichever is less. Past that it lands on the first sample. One in
+  Matroska reads at most about 12 times the length of the file. `VideoFile::thumbnail` fails
+  after as many bytes of packets without a keyframe as the file is long.
+- **No silent end** — packets that decoding cannot start on make `VideoDecoder::flush` and
+  `VideoFile::thumbnail` fail, instead of looking like the end of the file.
+- **Tracks of other codecs** — every
   other video track in MP4 and QuickTime is listed too, as `VideoCodecId::Other`
   where rawshift has no name for its codec. `VideoTrack::fourcc` holds the
   file's four-character code, and decoding returns a matchable
   `UnsupportedCodec` that names it.
-- **Everything but decode works with no hardware decoder**, on every target
+- **Everything but decode works with no decoder**, on every target
   in `docs/SUPPORT.md` including `wasm32` and `musl`. A missing backend
-  surfaces as `VideoError::HwDecoderUnavailable`, and
-  `hw_decode_available()` reports capability up front.
+  surfaces as `VideoError::HwDecoderUnavailable`. `decode_available()` reports
+  capability up front, and `hw_decode_available()` that of the hardware alone.
 
 No software H.264 or HEVC decoder ships with rawshift, and FFmpeg/libav is
-neither linked nor bundled: `docs/SUPPORT.md` records why. HEIC can use an FFmpeg
-already installed on the system, and video does not yet.
+neither linked nor bundled: `docs/SUPPORT.md` records why. HEIC and video can use an
+FFmpeg already installed on the system.
 
 Video is outside gamut's charter — gamut states it "will not grow video
 primitives" — so `AGENTS.md` now carves video out of the Upstream-First
@@ -137,6 +160,9 @@ rawshift decodes. It no longer writes any format, and needs no C++ toolchain.
 
 #### Video and hardware decode
 
+- `VideoDecoderFactory::open` and `DecoderRegistry::open` take `DecodeLimits`.
+  `VideoError` gains `LimitExceeded`, and `FramePixelFormat` gains the planar 4:2:2
+  layouts `I422` and `I210`.
 - `HwCodec` gains `H264`. The enum is documented as deliberately exhaustive,
   so this is that decision taken explicitly; matches on it need a new arm.
   H.264 is reachable only through the new sequence seam —

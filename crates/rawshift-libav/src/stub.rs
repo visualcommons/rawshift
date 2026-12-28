@@ -43,6 +43,15 @@ impl Decoder {
         match self.0 {}
     }
 
+    /// Whether packets may name pictures that this decoder never had.
+    ///
+    /// # Errors
+    ///
+    /// Never called on this target.
+    pub fn allow_unknown_pictures(&mut self, _: bool) -> Result<(), LibavError> {
+        match self.0 {}
+    }
+
     /// Signals the end of the stream.
     ///
     /// # Errors
@@ -58,6 +67,15 @@ impl Decoder {
     ///
     /// Never called on this target.
     pub fn receive_frame(&mut self) -> Result<Option<Frame>, LibavError> {
+        match self.0 {}
+    }
+
+    /// Takes the next picture in output order, as bytes.
+    ///
+    /// # Errors
+    ///
+    /// Never called on this target.
+    pub fn receive_bytes(&mut self) -> Result<Option<Frame<u8>>, LibavError> {
         match self.0 {}
     }
 

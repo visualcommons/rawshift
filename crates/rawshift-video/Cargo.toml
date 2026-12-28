@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Video decoding and metadata for rawshift: containers, tracks, timelines, and hardware-backed frame decode"
+description = "Video decoding and metadata for rawshift: containers, tracks, timelines, and frame decode through hardware or an installed FFmpeg"
 documentation = "https://docs.rs/rawshift-video"
 keywords = ["video", "mp4", "matroska", "metadata", "decode"]
 categories = ["multimedia::video"]
@@ -20,6 +20,7 @@ rawshift-video-matroska = { workspace = true, optional = true }
 rawshift-video-avi = { workspace = true, optional = true }
 rawshift-video-mxf = { workspace = true, optional = true }
 rawshift-video-hwdec = { workspace = true, optional = true }
+rawshift-video-libav = { workspace = true, optional = true }
 
 [dev-dependencies]
 mp4-atom = { workspace = true }
@@ -28,9 +29,9 @@ mp4-atom = { workspace = true }
 default = []
 
 # ── Tier 1: bundles ──────────────────────────────────────────────────────────
-full = ["video", "hw"]
+full = ["video", "hw", "libav"]
 # Every container and codec rawshift implements.
-video = ["mp4", "mkv", "avi", "mxf", "h264", "hevc"]
+video = ["mp4", "mkv", "avi", "mxf", "h264", "hevc", "av1", "vp9"]
 
 # ── Tier 2: containers ───────────────────────────────────────────────────────
 # MP4 / M4V / QuickTime. One feature: they share a box grammar and a demuxer.
@@ -45,11 +46,16 @@ mxf = ["dep:rawshift-video-mxf"]
 # ── Tier 2: codecs ───────────────────────────────────────────────────────────
 h264 = ["h264-decode"]
 hevc = ["hevc-decode"]
+av1 = ["av1-decode"]
+vp9 = ["vp9-decode"]
 
 # ── Tier 3: decode ───────────────────────────────────────────────────────────
 # Decode only: rawshift encodes nothing.
-h264-decode = ["dep:rawshift-video-hwdec", "rawshift-video-hwdec/h264"]
-hevc-decode = ["dep:rawshift-video-hwdec", "rawshift-video-hwdec/hevc"]
+h264-decode = ["dep:rawshift-video-hwdec", "rawshift-video-hwdec/h264", "rawshift-video-libav?/h264"]
+hevc-decode = ["dep:rawshift-video-hwdec", "rawshift-video-hwdec/hevc", "rawshift-video-libav?/hevc"]
+# These two have no hardware path, so they add a decoder only with `libav`.
+av1-decode = ["rawshift-video-libav?/av1"]
+vp9-decode = ["rawshift-video-libav?/vp9"]
 
 # ── Tier 4: hardware backends ────────────────────────────────────────────────
 # Verified flags, forwarded to rawshift-hwdec: `hw` is portable and selects the
@@ -59,6 +65,12 @@ hw-vaapi = ["rawshift-video-hwdec?/hw-vaapi"]
 hw-videotoolbox = ["rawshift-video-hwdec?/hw-videotoolbox"]
 hw-mediacodec = ["rawshift-video-hwdec?/hw-mediacodec"]
 
+# ── Tier 4: software backend ─────────────────────────────────────────────────
+# Decode through the FFmpeg installed on a 64-bit linux-gnu system, opened at run time
+# by rawshift-libav. Nothing is linked or bundled. Valid on every target: elsewhere it
+# compiles a stub that reports no decoder.
+libav = ["dep:rawshift-video-libav"]
+
 # ── Device-oriented aliases ──────────────────────────────────────────────────
 # The roadmap's names, kept so the documented surface survives now that
 # container and codec are independent axes.
@@ -66,3 +78,8 @@ xavc-hs = ["mp4", "hevc-decode"] # Sony XAVC HS — HEVC in MP4
 xavc-s = ["mp4", "h264-decode"]  # Sony XAVC S — H.264 in MP4
 
 serde = ["rawshift-video-core/serde"]
+
+# Compares decoded files with the ffmpeg command line; skips where it is not installed.
+[[test]]
+name = "ffmpeg_exact"
+required-features = ["mp4", "mkv", "h264", "hevc", "av1", "vp9", "libav"]

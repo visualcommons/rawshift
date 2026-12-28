@@ -59,11 +59,21 @@ pub trait Demuxer: Send {
     /// With [`SeekMode::Precise`] the landing point is at or before the
     /// request and always a random access point, so decoding can resume;
     /// reaching an exact frame means decoding forward from there and
-    /// discarding. Two cases have no such point to land on. A request before the
+    /// discarding. Where the coded pictures of H.264 or HEVC can be read, in
+    /// MP4, QuickTime, and Matroska,
+    /// [`is_random_access_point`](crate::nal::is_random_access_point) has to
+    /// confirm the point, whatever the container marks. So in a stream that
+    /// refreshes gradually, a seek can land far back. Other codecs in MP4 and
+    /// QuickTime, and every codec in AVI and MXF, take the container's word.
+    ///
+    /// Two cases have no such point to land on. A request before the
     /// first one lands on the first packet of the track. In Matroska and WebM,
     /// a video codec other than H.264, HEVC, AV1, and VP9 has no keyframes that
     /// rawshift can recognise, and lands on its last packet at or before the
-    /// request. Any decoder consuming this demuxer must be
+    /// request. If no packet from there on is a point to start on,
+    /// [`VideoDecoder::flush`](crate::decode::VideoDecoder::flush) says so.
+    ///
+    /// Any decoder consuming this demuxer must be
     /// [`reset`](crate::decode::VideoDecoder::reset) afterwards.
     ///
     /// # Errors

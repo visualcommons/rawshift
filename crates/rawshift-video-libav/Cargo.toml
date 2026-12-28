@@ -1,0 +1,26 @@
+[package]
+name = "rawshift-video-libav"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Software video decoders for rawshift through the FFmpeg already installed on a Linux system"
+documentation = "https://docs.rs/rawshift-video-libav"
+keywords = ["video", "ffmpeg", "h264", "hevc", "decode"]
+categories = ["multimedia::video"]
+readme = "README.md"
+
+[dependencies]
+rawshift-core = { workspace = true }
+rawshift-libav = { workspace = true }
+rawshift-video-core = { workspace = true }
+
+[features]
+default = []
+# One per codec, so a build takes only the decoders it needs.
+h264 = []
+hevc = []
+av1 = []
+vp9 = []

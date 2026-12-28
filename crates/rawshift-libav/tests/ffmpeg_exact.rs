@@ -190,6 +190,13 @@ fn stills_match_the_command_line() {
             // The same with the parameter sets in the packet too.
             let whole = decode(&extradata, &[stream], DecodeLimits::new()).unwrap();
             assert!(whole[0].planes() == frame.planes(), "{pix_fmt} {x265}");
+
+            // And as bytes, which is how `ffmpeg` writes them.
+            let mut decoder = Decoder::open(Codec::Hevc, &extradata, DecodeLimits::new()).unwrap();
+            decoder.send_packet(&pictures[0], None).unwrap();
+            decoder.flush().unwrap();
+            let bytes = decoder.receive_bytes().unwrap().expect("a picture");
+            assert!(bytes.planes().concat() == expected, "{pix_fmt} {x265}");
         }
     }
 }
@@ -308,12 +315,48 @@ fn limits_hold_before_a_picture_is_decoded() {
         "{error}"
     );
 
-    // Nor does a packet that brings its own, larger size get past them.
+    // Nor does a packet that brings its own, larger size get past them, whether the
+    // configuration states a size or not.
     let large = encode("yuv420p", "512x512", "1", "keyint=1");
-    assert!(decode(&extradata, &[large], exact).is_err());
-    // Without a configuration there is no size to check.
-    let error = Decoder::open(Codec::Hevc, &[], limits).unwrap_err();
-    assert!(matches!(error, LibavError::Decode { .. }), "{error}");
+    for configured in [&extradata[..], &[]] {
+        let error = decode(configured, std::slice::from_ref(&large), exact).unwrap_err();
+        assert!(
+            matches!(&error, LibavError::LimitExceeded { reason, .. } if reason.contains("512x512")),
+            "{error}"
+        );
+        assert_eq!(
+            decode(configured, std::slice::from_ref(&large), limits)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+/// After a refusal nothing else gets in, until a reset makes room for a size that fits.
+#[test]
+fn a_refused_size_stays_refused() {
+    if !available() {
+        return;
+    }
+    let small = encode("yuv420p", "128x64", "1", "keyint=1");
+    let large = encode("yuv420p", "512x512", "1", "keyint=1");
+    let mut decoder =
+        Decoder::open(Codec::Hevc, &[], DecodeLimits::new().with_max_width(128)).unwrap();
+    for _ in 0..3 {
+        for _ in 0..2 {
+            let error = decoder.send_packet(&large, None).unwrap_err();
+            assert!(matches!(error, LibavError::LimitExceeded { .. }), "{error}");
+        }
+        let error = decoder.send_packet(&small, None).unwrap_err();
+        assert!(matches!(error, LibavError::LimitExceeded { .. }), "{error}");
+        decoder.reset();
+        decoder.send_packet(&small, None).unwrap();
+        decoder.flush().unwrap();
+        let frame = decoder.receive_frame().unwrap().expect("a picture");
+        assert_eq!((frame.width(), frame.height()), (128, 64));
+        decoder.reset();
+    }
 }
 
 /// No input may crash the process or return a picture past the limits.

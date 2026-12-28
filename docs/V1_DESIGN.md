@@ -24,9 +24,9 @@ rawshift/                      facade — features: image (default), video, serd
 │                              HEVC sequences (VideoToolbox / libva / NDK MediaCodec)
 ├── crates/rawshift-libav      all FFmpeg FFI; software decode through the system's FFmpeg
 ├── crates/rawshift-video      video aggregator: open, tracks, metadata, frames
-└── crates/rawshift-video-{core,isobmff,matroska,avi,mxf,hwdec}
+└── crates/rawshift-video-{core,isobmff,matroska,avi,mxf,hwdec,libav}
                                shared video types, one leaf per container family, and the
-                               rawshift-hwdec adapter
+                               rawshift-hwdec and rawshift-libav adapters
 ```
 
 ## rawshift-core
@@ -191,22 +191,24 @@ pub fn available_video_codecs() -> &'static [HwCodec];
 ## Software decode through FFmpeg (rawshift-libav)
 
 ```rust
-#[non_exhaustive] pub enum Codec { Hevc }
+#[non_exhaustive] pub enum Codec { Hevc, H264, Av1, Vp9 }
 pub fn probe(codec: Codec) -> Result<LibavVersion, LibavError>;
 impl Decoder {
     pub fn open(codec: Codec, extradata: &[u8], limits: DecodeLimits) -> Result<Self, LibavError>;
-    /* send_packet(data, pts) / receive_frame / flush / reset */
+    /* send_packet(data, pts) / receive_frame / receive_bytes / flush / reset */
 }
-pub struct Frame { /* width, height, bit_depth, chroma, colour (Cicp), pts, planes: [Vec<u16>; 3] */ }
+pub struct Frame<S = u16> { /* width, height, bit_depth, chroma, colour (Cicp), pts, planes: [Vec<S>; 3] */ }
 ```
 
-- The interface does not depend on the codec and handles sequences, so that video
-  can use it later.
+- The interface does not depend on the codec and handles sequences. rawshift-image-heic
+  uses it for HEIC, and rawshift-video-libav for video.
 - FFmpeg has no stable structure layout across major versions. The crate declares the
   leading fields it reads for each version it knows, tests their offsets, and refuses
   every other version.
-- `extradata` has to state the picture size, which is held to the limits before FFmpeg
-  gets a packet.
+- A size that `extradata` states is held to the limits before FFmpeg gets a packet. One
+  that a packet states is checked in the `get_format` callback, which FFmpeg calls for
+  each new size before it allocates pictures. libdav1d makes no such call and gets a
+  pixel limit instead.
 - gamut-heic asks a backend once whether it takes a stream, before the backend sees the
   picture. rawshift-image-heic therefore gives it one backend, which tries the GPU and
   FFmpeg itself, in the order that [SUPPORT.md](./SUPPORT.md#ffmpeg-installed-on-the-system)
