@@ -549,8 +549,8 @@ hung off them:
 - **AVIF** and **HEIC** images whose only colour box is an ICC profile decode. They
   were `Unsupported`. The YCbCr matrix and range of an AVIF come from its AV1 stream.
   Those of a HEIC come from its HEVC stream, whether a GPU or FFmpeg decodes it. A stream
-  that states no matrix is BT.601, and one that states a matrix rawshift does not convert,
-  such as BT.2020 constant luminance, is `Unsupported`.
+  that states no matrix, or a reserved one, is BT.601. One that states a matrix rawshift
+  does not convert, such as BT.2020 constant luminance, is `Unsupported`.
 - A full-range **HEIC** without an `nclx` box keeps its contrast. Its samples were
   read as limited range.
 - **CR2** lays components out along the row and puts slices side by side. Files

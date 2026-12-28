@@ -381,6 +381,33 @@ fn an_image_without_a_colour_box_uses_the_colour_of_the_stream() {
     assert!(pixels(&image) == expected);
 }
 
+/// FFmpeg 7 reports the reserved matrix 3 as it is, and FFmpeg 8 as unspecified. The
+/// picture is BT.601 either way.
+#[test]
+fn a_reserved_matrix_is_bt601_whatever_the_ffmpeg() {
+    if !available() {
+        return;
+    }
+    let mut coded = encode(KINDS[0], 1, "colormatrix=bt709");
+    // x265 cannot state it, and the command line of FFmpeg 7 does not decode it to raw
+    // planes. The planes are those of the stream before the change.
+    let stream: Vec<u8> = (coded.parameter_sets.iter().chain(&coded.pictures[0]))
+        .flat_map(|nal| [&[0, 0, 0, 1], &nal[..]].concat())
+        .collect();
+    #[rustfmt::skip]
+    let reserved = ffmpeg(&[
+        "-f", "hevc", "-i", "pipe:0", "-c", "copy",
+        "-bsf:v", "hevc_metadata=matrix_coefficients=3", "-f", "hevc",
+    ], &stream);
+    let mut sets = nal_units(&reserved);
+    sets.retain(|nal| matches!(nal[0] >> 1 & 0x3f, 32..=34));
+    assert_ne!(sets, coded.parameter_sets);
+    coded.parameter_sets = sets;
+
+    let image = decode_standard_image(&single(&coded), StandardFormat::Heic).unwrap();
+    assert!(pixels(&image) == default_rgb16(&coded, 0));
+}
+
 #[test]
 fn limits_hold_against_the_size_the_stream_states() {
     if !available() {

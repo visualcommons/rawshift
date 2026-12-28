@@ -27,7 +27,8 @@
 //!
 //! An image with no `nclx` colour box, such as one whose only colour box is an ICC
 //! profile, is converted to RGB with the range and matrix its codestream states,
-//! whichever decoder it goes to. The matrix is BT.601 where the codestream states none.
+//! whichever decoder it goes to. The matrix is BT.601 where the codestream states none
+//! or a reserved one.
 //!
 //! HEIC is also reachable through the generic standard-format API
 //! ([`decode_standard_image`](crate::formats::decode_standard_image)); use
@@ -494,7 +495,7 @@ mod pipeline {
 
     use gamut_codec_abi::Registry;
     use gamut_core::convert::{AlphaPolicy, ConvertPolicy, convert};
-    use gamut_core::{Error as GamutError, ImageBuf, Result as GamutResult, Rgb16};
+    use gamut_core::{Cicp, Error as GamutError, ImageBuf, Result as GamutResult, Rgb16};
     #[cfg(feature = "hw")]
     use gamut_heic::iter_nal_units;
     use gamut_heic::{
@@ -566,6 +567,30 @@ mod pipeline {
             rgba.as_ref(),
             ConvertPolicy::lossless().with_alpha(AlphaPolicy::Drop),
         )
+    }
+
+    /// `frame` with the matrix it reports read by [`known_matrix`].
+    fn with_known_matrix(frame: DecodedFrame) -> DecodedFrame {
+        let Some(colour) = frame.colour() else {
+            return frame;
+        };
+        frame.with_colour(Cicp {
+            matrix_coefficients: known_matrix(colour.matrix_coefficients),
+            ..colour
+        })
+    }
+
+    /// The code point to convert a picture with whose stream states `matrix`: 2,
+    /// unspecified, where H.273 reserves it, and otherwise itself. gamut-heic reads
+    /// unspecified as BT.601 and refuses a reserved matrix.
+    ///
+    /// The decoders do not agree on the reserved ones: the hardware ones report what the
+    /// stream states, and FFmpeg 7 reports 3 where FFmpeg 8 reports 2.
+    pub(super) fn known_matrix(matrix: u16) -> u16 {
+        match matrix {
+            3 | 18.. => 2,
+            matrix => matrix,
+        }
     }
 
     /// One HEVC decoder.
@@ -655,7 +680,7 @@ mod pipeline {
                     }
                 };
                 let error = match decoder.decode_still(config, payload, limits) {
-                    Ok(frame) => return Ok(frame),
+                    Ok(frame) => return Ok(with_known_matrix(frame)),
                     Err(error) => error,
                 };
                 if error.static_message() == Some(UNAVAILABLE) {
@@ -771,17 +796,13 @@ mod hw {
     /// no `nclx` box. Without it, gamut-heic assumes limited range.
     ///
     /// What the frame does not state is unspecified (2), and gamut-heic reads an
-    /// unspecified matrix as BT.601. So is a matrix whose code point H.273 reserves,
-    /// as in FFmpeg.
+    /// unspecified matrix as BT.601.
     fn reported_colour(frame: &HwFrame) -> Cicp {
         let matrix = frame.signal().and_then(|signal| signal.matrix_coefficients);
         Cicp {
             color_primaries: 2,
             transfer_characteristics: 2,
-            matrix_coefficients: match matrix {
-                None | Some(3 | 18..) => 2,
-                Some(matrix) => matrix.into(),
-            },
+            matrix_coefficients: matrix.map_or(2, u16::from),
             full_range: frame.range() == ColorRange::Full,
         }
     }
@@ -1488,6 +1509,37 @@ mod tests {
             (result, asked)
         }
 
+        #[test]
+        fn only_reserved_matrices_are_read_as_unspecified() {
+            for matrix in (0..=2).chain(4..=17) {
+                assert_eq!(pipeline::known_matrix(matrix), matrix);
+            }
+            for matrix in [3, 18, 19, 255, u16::MAX] {
+                assert_eq!(pipeline::known_matrix(matrix), 2, "{matrix}");
+            }
+        }
+
+        /// FFmpeg 7 and the hardware report a reserved matrix as the stream states it.
+        #[test]
+        fn a_reserved_matrix_is_bt601_from_either_decoder() {
+            fn reserved() -> gamut_core::Result<DecodedFrame> {
+                Ok(picture()?.with_colour(gamut_core::Cicp {
+                    color_primaries: 2,
+                    transfer_characteristics: 2,
+                    matrix_coefficients: 3,
+                    full_range: false,
+                }))
+            }
+            let pixels = |hardware, software| {
+                let (image, _) = decode(minimal_hvcc(), hardware, software);
+                image.expect("decode").data().to_vec()
+            };
+            // A picture that states nothing is BT.601 in limited range.
+            let bt601 = pixels(Some(picture), None);
+            assert_eq!(pixels(Some(reserved), None), bt601);
+            assert_eq!(pixels(None, Some(reserved)), bt601);
+        }
+
         /// As [`minimal_hvcc`], for another chroma format and depth.
         fn hvcc(chroma_format_idc: u8, bit_depth: u8) -> Vec<u8> {
             let mut record = minimal_hvcc();
@@ -2049,9 +2101,13 @@ mod tests {
                 }
             }
 
-            // Constant luminance BT.2020 has no such matrix, and is not guessed.
-            let error = decode(vec![], stated(Some(10))).unwrap_err();
-            assert!(error.to_string().contains("matrix"), "{error}");
+            // Identity (RGB) does not fit 4:2:0, and constant luminance BT.2020 has no
+            // such matrix. Neither is guessed.
+            for matrix in [0, 10] {
+                let error = decode(vec![], stated(Some(matrix))).unwrap_err();
+                assert!(matches!(error, RawError::Unsupported(_)), "{error:?}");
+                assert!(error.to_string().contains("matrix"), "{matrix}: {error}");
+            }
 
             // An `nclx` box outranks the stream.
             let nclx = ColourInformation::Nclx(gamut_core::Cicp {
