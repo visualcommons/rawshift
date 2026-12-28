@@ -37,10 +37,14 @@ Tags needed to decode an image:
 | --- | --- |
 | `0x080a` | Make and model, two consecutive strings |
 | `0x1031` | SensorInfo: width at index 1, height at 2, borders (left, top, right, bottom) at 5 to 8 |
-| `0x1835` | Decoder table: u32 table number, then data offset and length at 2 and 3 |
+| `0x1835` | DecoderTable: u32 table number, then the offset and length of the compressed data at 2 and 3 ([ExifTool]). See [Sensor data](#sensor-data) |
 | `0x2005` | Sensor data |
 | `0x2007` / `0x2008` | JPEG preview / thumbnail |
 | `0x10a9`, `0x0032`, `0x102c`, `0x1030` | [White balance](#white-balance), depending on the body |
+| `0x102a` | ShotInfo: the white balance setting at index 7 |
+| `0x1030` | WhiteSample: bits per sample at index 5, and [black levels](#black-levels) |
+
+Unless noted, the indices count u16 values. The meanings are those of [ExifTool].
 
 ### White balance
 
@@ -48,9 +52,9 @@ The tag depends on the body. This is how `ciff.cpp` in [LibRaw] reads it:
 
 | Bodies | Tag | Content |
 | --- | --- | --- |
-| EOS D60, 10D, 300D | `0x10a9` | Table of presets, RGGB, then the black levels |
-| EOS D30 | `0x0032`, 768 bytes | Table of reciprocal values, RGGB |
-| PowerShot Pro90 IS, G1 | `0x102c` | As-shot values |
+| EOS D60, 10D, 300D | `0x10a9` | The size, then sets of RGGB, then the black levels |
+| EOS D30 | `0x0032`, 768 bytes | Sets of RGGB, as levels of neutral light instead of factors. The one of the picture is at index 36 |
+| PowerShot Pro90 IS, G1 | `0x102c` | As-shot values, for complementary colours. The first value is above 512 |
 | PowerShot G2, S30, S40 | `0x102c`, and `0x0032` for the presets | As-shot values, GRBG; the presets are not encrypted |
 | PowerShot G3, G5, S45, S50 | `0x0032`, 2048 bytes | Table of presets, GRBG, not encrypted |
 | PowerShot G6, S60, S70, Pro1 | `0x0032`, 3072 bytes (Pro1: 2048) | The same, encrypted |
@@ -61,73 +65,171 @@ In `0x0032`, a first word of `0x0410` marks an encrypted table and zero a plain 
 In `0x1030`, the samples are packed MSB-first into those words, at 10 or 12 bits
 each. See `ciff_block_1030` in [LibRaw].
 
+The sets of `0x10a9` are, in this order: automatic, daylight, shade, cloudy, tungsten,
+fluorescent, flash, custom, and kelvin ([ExifTool], `ColorBalance` in `Canon.pm`). The D60 has
+no set for the last two. The camera setting is that of ShotInfo: 0 automatic, 1 daylight,
+2 cloudy, 3 tungsten, 4 fluorescent, 5 flash, 6 custom, 7 black and white, 8 shade, 9 kelvin,
+14 daylight fluorescent, 17 underwater ([ExifTool]).
+
+The sets of `0x0032` in PowerShots start with two custom ones, at these indices:
+
+| First word | Size | Start | Sets, counted from 0 |
+| --- | --- | --- | --- |
+| 0 | 2048 bytes | 40 | Daylight 2, cloudy 3, tungsten 4, fluorescent 5, flash 7 |
+| `0x0410` | 2048 bytes (Pro1) | 44 | The same |
+| `0x0410` | 3072 bytes | 48 | Daylight 2, cloudy 3, tungsten 4, fluorescent 5, daylight fluorescent 6, underwater 8, flash 10 |
+
+They are from `wblists.cpp` and `ciff.cpp` in [LibRaw]. In the files of the PowerShot G5 and G6
+the presets are in the expected order: red is weakest and blue strongest in tungsten light, and
+the other way round in cloudy light and with flash. No file with a preset was found. LibRaw does
+not use the presets of an unencrypted table if the firmware is older than 1.02, and gives no
+reason. The G5 file has firmware 1.00 and a plausible table, so rawshift has no such condition.
+
+**An automatic white balance is not in these tables**, except in `0x10a9` and `0x102c`. [LibRaw]
+reports none for the D30, G5, and G6 files, while [rawspeed] takes a fixed set for it. rawshift
+compared such sets with the preview in the file ([rawshift#158]): where the preview is grey,
+the raw values of green over red and over blue are the factors that the camera used.
+
+| File | From the preview, red and blue | Set in the file |
+| --- | --- | --- |
+| EOS 10D, entry 3165 | 1.93, 1.13 | 1.98, 1.12 (`0x10a9`) |
+| EOS 300D, entry 1983 | 1.90, 1.26 | 1.96, 1.26 (`0x10a9`) |
+| EOS D30, entry 1307 | 1.12, 2.27 | 1.58, 1.16 (`0x0032`, index 36) |
+| PowerShot G5, entry 1746 | 1.84, 1.25 | 1.66, 2.37 (index 60, which rawspeed reads) |
+| PowerShot G6, entry 4226 | 1.97, 1.45 | 1.61, 1.83 (index 48, which rawspeed reads) |
+
+The first two show that the method works. No four neighbouring values of the other three
+files fit it at the same place in the G5 and G6.
+
+### Black levels
+
+- **EOS D60, 10D, 300D:** the last four values of `0x10a9`, RGGB. LibRaw and [ExifTool] read
+  them there.
+- **EOS D30:** four values at index 55 of WhiteSample ([ExifTool], which also names the D60, whose
+  file has no WhiteSample). In the D30 file they are 127, 128, 128, and 128, and the mean of
+  the masked area that SensorInfo states is 128.2.
+- **PowerShots:** zeros at that place in the G5 and G6 files, whose masked areas have a mean of
+  129.6 and 129.5. LibRaw measures the masked area.
+
+No tag is known for the white level. LibRaw has a table of models.
+
 ## Sensor data
 
 Tag `0x2005` holds, in order:
 
-1. **Low bits**, on most bodies: 2 bits per pixel, four pixels to a byte, for
-   `width x height / 4` bytes.
-2. **514 bytes** of unknown content.
+1. **Low bits**, on most bodies: 2 bits per pixel, four pixels to a byte with the first in
+   the lowest bits, for `width x height / 4` bytes.
+2. **514 bytes**, which is the offset that DecoderTable states. They are zero in the files of
+   EOS bodies and the G1. In those of the PowerShot G5 and G6 they are the
+   header of a baseline JPEG: quantisers of 1, a frame of 8 bits with the size of the sensor,
+   and the two Huffman tables that the stream uses ([rawshift#158]).
 3. **The compressed stream**, giving the upper 10 bits, or all of them on bodies
-   without low bits.
+   without low bits. A PowerShot ends it with the marker `0xffd9`.
+
+**Which files have low bits.** WhiteSample states 10 bits in the G1 file, which has none, and
+12 in the D30, G5, and G6 files, which have them. The other files, of the EOS D60, 10D, and 300D,
+have no WhiteSample, and have low bits. [rawspeed] lists the G1, G2, S30, and S40 as bodies
+without them. [LibRaw] guesses from whether each `0xff` near the start is followed by zero, as it
+is in compressed data.
+
+The length in DecoderTable does not tell. It leaves the low bits out in files of EOS bodies,
+and includes them in those of the G5 and G6. Two or three bytes follow the stated end
+([rawshift#158]).
 
 The compressed stream is close to baseline JPEG entropy coding, but without a DCT
 and without markers. Bits are read MSB-first, and a zero byte follows each `0xff`.
 
 - Pixels come in blocks of 64 in reading order. The first value uses one Huffman
-  table and the other 63 use another. The table number (0 to 2) picks the pair.
+  table and the other 63 use another. The table number (0 to 2) picks the pair. The
+  tables are in `crw_init_tables` in [LibRaw] and `initHuffTables` in [rawspeed]. Those of
+  numbers 0 and 1 were checked against the JPEG header in the G6 and G5 files. The symbols that
+  are `0xff` in these decoders are not in it, and no file uses them.
 - A symbol holds a zero-run length and a bit count, as in JPEG. Values are
   differences, not frequency coefficients.
 - Each value is added to the previous one of the same column parity. Both
   predictors restart at 512 on each row. The first difference of a block also
-  accumulates from block to block.
+  accumulates from block to block. Blocks run from one row into the next.
 
 With low bits present, the final 12-bit value is the 10-bit value times 4, plus the
-low bits. See `CrwDecompressor.cpp` in [rawspeed] and `canon_load_raw` in
-[LibRaw], which derives from Dave Coffin's dcraw.
+low bits. On sensors 2672 pixels wide (PowerShot G5, S50, and S60), 2 is added to results below
+512. Both decoders do that, and neither says why. See `CrwDecompressor.cpp` in [rawspeed]
+and `canon_load_raw` in [LibRaw], which derives from Dave Coffin's dcraw.
 
-Nothing is known in the file that declares the low bits. LibRaw guesses from
-whether each `0xff` near the start is followed by zero, and rawspeed uses a list of
-cameras.
+### CHDK raw dumps
+
+CHDK, a firmware add-on for PowerShots, can write the memory of the sensor to a file with the
+extension `.CRW`. It has no header: packed samples of 10 or 12 bits start at the first byte. LibRaw
+finds the camera by the size of the file. See the entries marked `chdk hack` in `identify.cpp`
+in [LibRaw].
 
 ## rawshift today
 
-As of [rawshift#95], in `crates/rawshift-image-crw/src/decoder.rs`:
+As of [rawshift#158], in `crates/rawshift-image-crw/src`:
 
-- Reads the header length, then walks the root block and those nested in it.
-- Reports make, model, the sensor size and image area from SensorInfo, and where
-  the sensor data is. A file without SensorInfo is refused.
-- Assumes 12 bits, RGGB, and black 0. Does not read the decoder table, white
-  balance, or the embedded JPEGs.
-- `decode_raw` always returns `Unsupported`.
+- Walks the root block and those nested in it, and refuses a file without SensorInfo.
+- Decodes the sensor data with the three tables, with low bits and without.
+- Reports make and model, the sensor size and image area from SensorInfo, the bit depth, and
+  the [black levels](#black-levels) that the file states, or 0. White is the highest value of the bit
+  depth.
+- Reports the [white balance](#white-balance) of the picture where the file states it: always
+  on the EOS D60, 10D, 300D, and the PowerShot G2, S30, and S40, and for presets on the others.
+- Assumes RGGB. Refuses the sensor data of the Pro90 IS and G1, whose complementary colours it
+  cannot describe.
+- Does not read the rotation, the exposure, the embedded JPEGs, or the WhiteSample values.
+- Refuses CHDK raw dumps, which have no CIFF signature.
 
-Files of the EOS D30 and 10D and the PowerShot G5 and G6 are in the fixtures
-([rawshift#88]). Make, model, sensor size, and bit depth are tested on them against
-[LibRaw]. Sensor data is [rawshift#158].
+The sensor values of `EOS_D30.CRW`, `EOS_10D_table2.CRW`, `PowerShot_G5.CRW`, and
+`PowerShot_G6.CRW` in the fixtures ([rawshift#88]) are tested against [LibRaw] 0.22.3. So are their image
+areas, and the levels of the D30 and 10D.
+
+Seven more files were compared once with LibRaw 0.22.3, and are not tested, because they are not
+published as fixtures. All sensor values are equal. So are the black levels and the white balance
+of the 10D, 300D, and D60. They are CC0 entries of [raw.pixls.us][pixls]:
+
+| Table | Bodies | Entries |
+| --- | --- | --- |
+| 0 | EOS D60 | 2010 |
+| 0 | EOS 300D, Digital Rebel | 1308, 1983 |
+| 0 | EOS 10D | 2027 |
+| 1 | PowerShot G1 | 2073, with the refusal turned off for the comparison |
+| 2 | EOS 300D | 3162 |
+| 2 | EOS 10D | 3165 |
+
+Seven files with the extension `.CRW` that are not CIFF, of CHDK as their pages say, were refused:
+entries 1267, 1271, 1981, 2026, 2889, 4729, and 4811. The first four and 4729 are raw dumps, 2889 is
+a bzip2 archive, and 4811 is a TIFF file.
+
+Not compared, for want of a CC0 file: PowerShot Pro90 IS, G2, G3, S30, S40, S45, S50, S60, S70,
+and Pro1. The white balance of the G2, S30, and S40, the presets of all PowerShots and the D30, and
+files in big-endian order are tested only on values that the tests write themselves.
 
 ## Open questions
 
 | ID | Question | Status | Notes |
 | --- | --- | --- | --- |
-| CRW-1 | Which field declares the low bits? | Open | Both decoders work around it. Compare the metadata of bodies with and without them. |
-| CRW-2 | What are the 514 bytes before the compressed stream? | Open | Every decoder skips them. |
+| CRW-1 | Which field declares the low bits? | Resolved | The bits per sample in WhiteSample, in the four bodies with that tag and a CC0 file. The three bodies without it have low bits. [See above](#sensor-data). A file of a G2, S30, or S40 would confirm it for those. |
+| CRW-2 | What are the 514 bytes before the compressed stream? | Resolved | Zeros, or the header of a JPEG file. [See above](#sensor-data). |
 | CRW-3 | What do tag locations 2 and 3 (`0x8000`, `0xc000`) mean? | Open | Not described by the sources, and not needed. |
 | CRW-4 | How are the WhiteSample values encrypted? | Resolved | XORed with two alternating 16-bit keys. [See above](#white-balance), from `ciff_block_1030` in [LibRaw]. |
+| CRW-5 | Why are values below 512 too low by 2 on sensors 2672 pixels wide? | Open | [LibRaw] and [rawspeed] both correct it. Files of these bodies with a flat dark area may show the reason. |
+| CRW-6 | Where is an automatic white balance in files of the EOS D30 and the PowerShots from the G3 on? | Open | Not in the known tables. [See above](#white-balance). Two files of the same body under different light would show which values change. |
 
 ## Sources
 
 - [canon-raw]: Phil Harvey, "The Canon RAW (CRW) File Format", revised
   21 March 2018. It cites Canon's own CIFF specification.
 - [ExifTool], Phil Harvey and contributors: `CanonRaw.pm`, at `e326221`.
-- [LibRaw], building on dcraw: `src/metadata/ciff.cpp` and
-  `src/decoders/decoders_dcraw.cpp`, at `a8f6488`.
-- [rawspeed], the darktable project: `CiffParser.cpp`, `CrwDecoder.cpp`, and
-  `CrwDecompressor.cpp`, at `e45d109`.
+- [LibRaw], building on dcraw: `src/metadata/ciff.cpp`, `src/metadata/identify.cpp`,
+  `src/tables/wblists.cpp`, and `src/decoders/decoders_dcraw.cpp`, at `a8f6488`.
+- [rawspeed], the darktable project: `CiffParser.cpp`, `CrwDecoder.cpp`,
+  `CrwDecompressor.cpp`, and `data/cameras.xml`, at `e45d109`.
+- [rawshift#158], Justin Chung: what the files listed under
+  [rawshift today](#rawshift-today) hold.
 
 [canon-raw]: https://exiftool.org/canon_raw.html
 [ExifTool]: https://github.com/exiftool/exiftool/blob/e326221318b6a720bc2009e9594a32975968f3da/lib/Image/ExifTool/CanonRaw.pm
 [LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
 [rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
-[rawshift#95]: https://github.com/visualcommons/rawshift/issues/95
 [rawshift#158]: https://github.com/visualcommons/rawshift/issues/158
+[pixls]: https://raw.pixls.us/

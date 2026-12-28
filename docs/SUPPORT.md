@@ -225,7 +225,7 @@ on a machine without FFmpeg, and `RawError::Unsupported` for a codec, compressio
 here decodes, such as LZW in a DNG. It is false for a malformed file and
 for a refused budget.
 
-`ArwFile`, `Cr2File`, `Cr3File`, `NefFile`, and `RafFile` hold `decode_raw` to a
+`ArwFile`, `Cr2File`, `Cr3File`, `CrwFile`, `NefFile`, and `RafFile` hold `decode_raw` to a
 `DecodeLimits` budget, set through `with_limits`.
 
 ## Camera RAW
@@ -246,6 +246,7 @@ LibRaw 0.22.3 unless the table names another one.
 | CR3 | RAW (lossless), in one tile or two | Canon EOS R6 `EOS_R6_RAW.CR3`; Canon EOS M50 `EOS_M50_RAW.CR3` |
 | CR3 | C-RAW (lossy), codec version `0x100` | Canon EOS M50 `EOS_M50_CRAW.CR3` |
 | CR3 | C-RAW (lossy), codec version `0x200`, in 1.6x crop mode | Canon EOS R6 `EOS_R6_CRAW_crop.CR3` |
+| CRW | 12 bits, with the decoder tables 0, 1, and 2 | Canon PowerShot G6 `PowerShot_G6.CRW` (0); Canon EOS D30 `EOS_D30.CRW` and PowerShot G5 `PowerShot_G5.CRW` (1); Canon EOS 10D `EOS_10D_table2.CRW` (2) |
 | DNG | Demosaiced (LinearRaw), lossless JPEG | Apple iPhone 12 Pro `iPhone_12_Pro.DNG` (ProRAW) |
 | DNG | Demosaiced (LinearRaw), JPEG XL | Samsung SM-S901E `SM-S901E_JXL.DNG`, compared with libjxl's `djxl` 0.11.2 |
 | NEF | Unpacked, one sample per 16 bits | Nikon D300 `D300_14bit_uncompressed.NEF` |
@@ -268,13 +269,17 @@ are not claimed as supported:
   with LibRaw, on 86 files that CI does not have.
 - CR3 that starts with green or blue, and the first frame of a CR3 track with several. No
   such file was found. Synthetic files test the colour patterns.
+- CRW of 10 bits, from the PowerShot G2, S30, and S40, for which no CC0 file was found, and
+  CRW from the EOS D60 and 300D. The latter were
+  [compared once](../references/canon-crw/README.md#rawshift-today) with LibRaw.
 - DNG with a CFA mosaic, and DNG with uncompressed, Deflate, or lossy JPEG data. gamut
   decodes them.
 
 Everything else is refused, and the metadata stays readable:
 
-- **CRW** ([#158]) has no pixel decode. Detection and metadata are tested on files from the
-  Canon EOS D30 and 10D and the PowerShot G5 and G6.
+- **CRW:** the PowerShot Pro90 IS and G1, whose filters are cyan, yellow, magenta, and green.
+  A raw dump of CHDK, which shares the extension and nothing else, is not a CRW and has no
+  metadata either.
 - **CR3:** RAW burst and samples of other than 14 bits, for which no sample file was found, and
   [variants of the codec](../references/canon-cr3/README.md#rawshift-today) that no file uses.
 - **CR2:** sRaw and mRaw, which hold YCbCr. `EOS_5D_Mark_II_sRAW1.CR2` proves that such a
@@ -295,15 +300,19 @@ states. No model table fills in for a file that states none:
 | --- | --- | --- | --- |
 | CR2 | Stated | Stated, or 0 (PowerShot G9) | Stated, or the highest value of the bit depth (EOS 40D, PowerShot G9, and older) |
 | CR3 | Stated | Stated | Stated |
+| CRW | Stated | Stated by the EOS bodies, or 0 (PowerShots) | Highest value of the bit depth |
 | NEF | Stated by the Z 6, or the full sensor. The D300 keeps 32 masked columns on the right | Stated by the Z 6, or 0 | Highest value of the bit depth |
 | RAF | Stated | Stated | Highest value of the bit depth |
 
-`raw_decode_fixtures` compares the areas, and the CR2 and CR3 levels, with ExifTool and LibRaw
-0.22.3 on CR2, CR3, NEF, and RAF files above. For X-Trans, LibRaw starts the area at the next
+`raw_decode_fixtures` compares the areas, and the CR2, CR3, and CRW levels, with ExifTool and LibRaw
+0.22.3 on CR2, CR3, CRW, NEF, and RAF files above. For X-Trans, LibRaw starts the area at the next
 multiple of 6, and rawshift keeps the stated start. Finding the missing values is [#191].
 
+`DngColorInfo::as_shot_neutral` is set for a CRW whose white balance is known. The EOS D60, 10D,
+and 300D state it. The EOS D30 and the PowerShots from the G3 on state only presets, so a
+picture taken with an automatic white balance has none, as in the D30, G5, and G6 files above.
+
 [rawshift-test-fixtures]: https://github.com/visualcommons/rawshift-test-fixtures
-[#158]: https://github.com/visualcommons/rawshift/issues/158
 [#177]: https://github.com/visualcommons/rawshift/issues/177
 [#191]: https://github.com/visualcommons/rawshift/issues/191
 
@@ -311,8 +320,7 @@ multiple of 6, and rawshift keeps the stated start. Finding the missing values i
 
 | Area | Evidence |
 | --- | --- |
-| ARW, CR2, CR3, DNG, NEF, RAF | Camera files, compared with an independent decoder. [Camera RAW](#camera-raw) lists each one |
-| CRW | Detection and metadata, on camera files |
+| ARW, CR2, CR3, CRW, DNG, NEF, RAF | Camera files, compared with an independent decoder. [Camera RAW](#camera-raw) lists each one |
 | JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with gamut's encoders. No corpus from other encoders |
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. Pixels through FFmpeg 7, 8, and 9, equal to what its command line decodes: single images and grids, 8 and 10 bits, 4:2:0 and 4:2:2, with and without scaling lists, all encoded by libx265. No camera file. **Pixel decode on a GPU was not run** |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |

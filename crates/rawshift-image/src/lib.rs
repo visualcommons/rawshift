@@ -34,14 +34,14 @@
 //!
 //! ### RAW Formats
 //!
-//! All but CRW are tested on camera files, and decode only the storage variants listed in
+//! All are tested on camera files, and decode only the storage variants listed in
 //! `docs/SUPPORT.md`.
 //! - Sony ARW (lossless, uncompressed, and lossy ARW 2; not ARW 1, ARW 6, M/S
 //!   sizes, or pixel shift)
 //! - Adobe DNG (v1.7, including Apple ProRAW)
 //! - Canon CR2
 //! - Canon CR3 (RAW and C-RAW)
-//! - Canon CRW (metadata only)
+//! - Canon CRW (not the PowerShot Pro90 IS or G1)
 //! - Nikon NEF
 //! - Fujifilm RAF
 //!
@@ -79,8 +79,8 @@
 //! - `RawFile::open_as` refuses a file that is not of the RAW family named.
 //! - `DngContainer::open` reports every image a DNG declares without decoding
 //!   it, and `DngContainer::decode` holds all of them to one budget.
-//! - `ArwFile`, `Cr2File`, `Cr3File`, `NefFile`, and `RafFile` hold `decode_raw` to a
-//!   budget, set through `with_limits`.
+//! - `ArwFile`, `Cr2File`, `Cr3File`, `CrwFile`, `NefFile`, and `RafFile` hold `decode_raw`
+//!   to a budget, set through `with_limits`.
 //! - `AvifDecodeConfig`, `HeicDecodeConfig`, and `TiffDecodeConfig` hold a decode to a budget, checked
 //!   against the size the codestream declares.
 //!
@@ -91,7 +91,7 @@
 //! ## Processing Pipeline
 //!
 //! Raw images go through these steps:
-//! 1. Format decoding (ARW, DNG, CR2, CR3, NEF, RAF)
+//! 1. Format decoding (ARW, DNG, CR2, CR3, CRW, NEF, RAF)
 //! 2. Black level subtraction
 //! 3. White balance
 //! 4. Demosaicing (AMaZE, RCD, LMMSE, Markesteijn)
@@ -103,8 +103,7 @@
 //! Cargo features are organised in tiers, high-level to low-level. Each tier
 //! is defined in terms of the tier below.
 //!
-//! 1. **Bundles** — `default`, `full`, `experimental`, `raw-stabilizing`,
-//!    `raw-incomplete`.
+//! 1. **Bundles** — `default`, `full`, `experimental`, `raw-stabilizing`.
 //! 2. **Formats** — `jpeg`, `png`, `webp`, `jxl`, `avif`, `dng`, `gif`, `tiff`,
 //!    `heic`, `svg`, `arw`, `cr2`, `cr3`, `crw`, `nef`, `raf` (decode
 //!    for that format).

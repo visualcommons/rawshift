@@ -353,7 +353,8 @@ fn cr2_matches_libraw() {
 }
 
 /// The expected values are the ones ExifTool reads from the same files, as
-/// `PerChannelBlackLevel` and `SpecularWhiteLevel`. LibRaw 0.22.3 reads the same ones.
+/// `PerChannelBlackLevel` and `SpecularWhiteLevel`. LibRaw 0.22.3 reads the same ones. A CRW
+/// has black in `BlackLevels` or `WB_RGGBBlackLevels`, and states no white level.
 #[test]
 fn canon_levels() {
     for (path, black_levels, white_level) in [
@@ -377,6 +378,22 @@ fn canon_levels() {
             "Canon/Canon_EOS_R6/EOS_R6_CRAW_crop.CR3",
             [512, 512, 512, 512],
             14008,
+        ),
+        (
+            "Canon/Canon_EOS_D30/EOS_D30.CRW",
+            [127, 128, 128, 128],
+            4095,
+        ),
+        (
+            "Canon/Canon_EOS_10D/EOS_10D_table2.CRW",
+            [125, 124, 125, 124],
+            4095,
+        ),
+        // PowerShots write zeros, which stand for nothing.
+        (
+            "Canon/Canon_PowerShot_G5/PowerShot_G5.CRW",
+            [0, 0, 0, 0],
+            4095,
         ),
     ] {
         let (_, format) = path.rsplit_once('.').unwrap();
@@ -418,6 +435,30 @@ fn image_areas_match_libraw() {
             "CR3",
             (156, 108, 3408, 2272),
             Some((156, 108, 3408, 2272)),
+        ),
+        (
+            "Canon/Canon_EOS_D30/EOS_D30.CRW",
+            "CRW",
+            (56, 12, 2160, 1440),
+            Some((56, 12, 2160, 1440)),
+        ),
+        (
+            "Canon/Canon_EOS_10D/EOS_10D_table2.CRW",
+            "CRW",
+            (72, 16, 3072, 2048),
+            Some((72, 16, 3072, 2048)),
+        ),
+        (
+            "Canon/Canon_PowerShot_G5/PowerShot_G5.CRW",
+            "CRW",
+            (24, 14, 2592, 1944),
+            Some((24, 14, 2592, 1944)),
+        ),
+        (
+            "Canon/Canon_PowerShot_G6/PowerShot_G6.CRW",
+            "CRW",
+            (64, 24, 3072, 2304),
+            Some((64, 24, 3072, 2304)),
         ),
         (
             "NIKON_CORPORATION/NIKON_Z_6/Z_6_14bit_lossless.NEF",
@@ -508,6 +549,7 @@ fn developed_pictures_have_no_masked_border() {
         ("Canon/Canon_EOS_80D/EOS_80D_RAW.CR2", "CR2", bayer),
         ("Canon/Canon_EOS_M50/EOS_M50_CRAW.CR3", "CR3", bayer),
         ("Canon/Canon_EOS_R6/EOS_R6_CRAW_crop.CR3", "CR3", bayer),
+        ("Canon/Canon_EOS_10D/EOS_10D_table2.CRW", "CRW", bayer),
         (
             "NIKON_CORPORATION/NIKON_Z_6/Z_6_14bit_lossless.NEF",
             "NEF",
@@ -606,23 +648,75 @@ fn a_damaged_cr3_does_not_panic() {
     }
 }
 
-/// No pixel decode yet: rawshift#158.
+const CRW_FILES: [&str; 4] = [
+    "Canon/Canon_EOS_D30/EOS_D30.CRW",
+    "Canon/Canon_EOS_10D/EOS_10D_table2.CRW",
+    "Canon/Canon_PowerShot_G5/PowerShot_G5.CRW",
+    "Canon/Canon_PowerShot_G6/PowerShot_G6.CRW",
+];
+
 #[test]
-fn crw_metadata() {
-    for path in [
-        "Canon/Canon_EOS_D30/EOS_D30.CRW",
-        "Canon/Canon_EOS_10D/EOS_10D_table2.CRW",
-        "Canon/Canon_PowerShot_G5/PowerShot_G5.CRW",
-        "Canon/Canon_PowerShot_G6/PowerShot_G6.CRW",
-    ] {
-        let Some((raw, gt)) = open_camera_file(path, "CRW") else {
+fn crw_matches_libraw() {
+    for path in CRW_FILES {
+        assert_matches_libraw(path, "CRW");
+    }
+}
+
+/// All four pictures have an automatic white balance, which only the 10D states. ExifTool
+/// reads `WB_RGGBLevelsAuto` as 1512, 832, 831, and 1125, and LibRaw 0.22.3 the same. LibRaw
+/// also has none for the others.
+#[test]
+fn crw_white_balance() {
+    for path in CRW_FILES {
+        let Some((raw, _)) = open_camera_file(path, "CRW") else {
+            return;
+        };
+        let expected = path
+            .contains("10D")
+            .then_some([831.5 / 1512.0, 1.0, 831.5 / 1125.0]);
+        assert_eq!(raw.metadata().dng_color.as_shot_neutral, expected, "{path}");
+    }
+}
+
+/// Cuts a CRW and changes bits in it, in its low bits, in the compressed stream, and in the
+/// blocks of metadata behind it. None of it may panic, and a file that is cut is always an
+/// error, because it ends with the offset of its directory.
+#[test]
+fn a_damaged_crw_does_not_panic() {
+    for path in CRW_FILES {
+        let Some((raw, _)) = open_camera_file(path, "CRW") else {
             return;
         };
         let RawFile::Crw(file) = &raw else {
             unreachable!()
         };
         let metadata = file.metadata().unwrap();
-        assert_sensor(path, metadata.sensor_size, metadata.bit_depth, &gt);
+        let end = (metadata.raw_data_offset + metadata.raw_data_size) as usize;
+        let mut data = Vec::new();
+        open_fixture(path).unwrap().read_to_end(&mut data).unwrap();
+        let decode = |data: &[u8]| RawFile::open(Cursor::new(data))?.decode_raw();
+
+        let step = data.len() / 40;
+        for length in (0..data.len()).step_by(step).chain([end, data.len() - 1]) {
+            assert!(
+                decode(&data[..length]).is_err(),
+                "{path}: cut to {length} bytes"
+            );
+        }
+
+        let header = 0..26;
+        let sensor_data = (26..end).step_by((end - 26) / 12);
+        // The blocks behind the previews.
+        let blocks = (data.len() - 4000..data.len()).step_by(131);
+        for at in header.chain(sensor_data).chain(blocks) {
+            let bits = 1 << (at % 8);
+            data[at] ^= bits;
+            if let Ok(image) = decode(&data) {
+                let pixels = image.width() as usize * image.height() as usize;
+                assert_eq!(image.data.len(), pixels, "{path}: {at}");
+            }
+            data[at] ^= bits;
+        }
     }
 }
 

@@ -23,7 +23,7 @@ types and `FormatSniffer`/`ImageDecoder` contracts from `rawshift-image-core`.
 | Sony ARW     | [gamut-ifd](https://github.com/visualcommons/gamut) structure + in-repo LJPEG (Stabilizing) | Lossless, uncompressed, and lossy (ARW 2). ARW 1, ARW 6, M/S sizes, and pixel shift are unsupported. |
 | Canon CR2    | [gamut-ifd](https://github.com/visualcommons/gamut) structure + in-repo LJPEG (Stabilizing)  | No sRaw or mRaw. See [Camera RAW](../../docs/SUPPORT.md#camera-raw). |
 | Canon CR3    | [gamut-isobmff](https://github.com/visualcommons/gamut) boxes + [gamut-ifd](https://github.com/visualcommons/gamut) for embedded TIFF + in-repo CRX codec (Stabilizing) | RAW and C-RAW. No RAW burst. See [Camera RAW](../../docs/SUPPORT.md#camera-raw). |
-| Canon CRW    | Custom CIFF parser (Incomplete)                                                          | Metadata only. No pixel decode.           |
+| Canon CRW    | In-repo CIFF parser and decompressor (Stabilizing)                                       | Not the PowerShot Pro90 IS or G1. See [Camera RAW](../../docs/SUPPORT.md#camera-raw). |
 | Adobe DNG    | [gamut-dng](https://github.com/visualcommons/gamut) (Stabilizing)                          | Includes Apple ProRAW (DNG 1.7 + JXL).    |
 | Nikon NEF    | [gamut-ifd](https://github.com/visualcommons/gamut) structure + in-repo decompressor (Stabilizing)                  | Uncompressed, lossless, and lossy. No sNEF or High Efficiency. See [Camera RAW](../../docs/SUPPORT.md#camera-raw). |
 | Fujifilm RAF | Custom RAF parser and decompressor (Stabilizing)                                                           | Uncompressed, and compressed X-Trans. No compressed Bayer and no Super CCD. See [Camera RAW](../../docs/SUPPORT.md#camera-raw). |
@@ -74,9 +74,8 @@ layer has collapsed to three retained aliases — the permanent exceptions
 1. **Bundle features** — coarse, ready-made groupings.
    - `default` — `jpeg`, `png`, `webp`, `jxl`, `gif`, `tiff`, `ppm`.
    - `full` — every format, `serde`, all RAW formats, `hw`, and `libav`.
-   - `experimental` — all RAW formats (`raw-stabilizing` + `raw-incomplete`).
-   - `raw-stabilizing` — RAW formats whose decoded samples are proven on camera files (ARW, CR2, CR3, DNG, NEF, RAF).
-   - `raw-incomplete` — RAW formats with metadata but no pixel decode yet (CRW).
+   - `experimental` — all RAW formats (`raw-stabilizing`).
+   - `raw-stabilizing` — RAW formats whose decoded samples are proven on camera files (ARW, CR2, CR3, CRW, DNG, NEF, RAF).
 2. **Format features** — one per image format.
    - `jpeg`, `png`, `webp`, `jxl`, `avif`, `tiff`, `gif`, `heic`, `svg`, `ppm`
    - `arw`, `cr2`, `cr3`, `crw`, `dng`, `nef`, `raf` — RAW

@@ -222,7 +222,7 @@ impl<R: Read + Seek> RawFile<R> {
     /// `dng-decode` feature).
     ///
     /// The images of the other families are decoded later, within the same
-    /// default. To set another budget for an ARW, CR2, NEF, or RAF, call
+    /// default. To set another budget for an ARW, CR2, CR3, CRW, NEF, or RAF, call
     /// `with_limits` on the file inside its variant.
     pub fn open(mut reader: R) -> RawResult<Self> {
         let format = Self::detect_format(&mut reader)?;
@@ -627,7 +627,9 @@ impl<R: Read + Seek> RawFile<R> {
 
         if !is_tiff {
             return Err(RawError::Unsupported(
-                "Not a TIFF-based RAW file".to_string(),
+                "Not a RAW file of a supported format. A raw dump of CHDK, which may be named \
+                 .CRW, has no header and is not supported"
+                    .to_string(),
             ));
         }
 
