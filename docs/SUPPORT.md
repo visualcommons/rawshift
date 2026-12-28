@@ -411,10 +411,8 @@ A note is taken for Apple's by its signature, also in a file without `Make`. App
 UUID, but any text of up to 128 bytes without control characters counts, unchanged. Anything
 else is no value.
 
-Two published Live Photos were checked by hand: a HEIC and a MOV
-[from an iPhone 15 Plus](https://github.com/gwy15/Apple-photo-to-UltraHDR-motion-photo/tree/64dcd0d5e4bd62381f5b64104cfa182a83f765e0/tests),
-and a JPEG, which is named `.HEIC`, and a MOV
-[that state no camera](https://github.com/chris01b/LivePhotoWallpaper/tree/f730a354ddbfa0b3061b339528940c9b73b8e3db/LivePhotosApp/LivePhotosApp).
-The two files of each gave the same identifier, which is also the one that ExifTool prints.
-For privacy they are not test fixtures. The tests build their files, with a made-up
-identifier. **No DNG of a Live Photo was found**, so that one was tested only on such a file.
+Two Live Photos were checked by hand: a HEIC with a MOV, and a JPEG with a MOV. The two files
+of each gave the same identifier, which is also the one that ExifTool prints. They are personal
+photos, so they are neither linked here nor test fixtures. The tests build their files, with a
+made-up identifier. **No DNG of a Live Photo was found**, so that one was tested only on such a
+file.
