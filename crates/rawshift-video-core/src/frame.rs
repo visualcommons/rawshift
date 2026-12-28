@@ -47,6 +47,26 @@ pub enum FramePixelFormat {
     /// 10-bit 4:2:2 planar Y, Cb, Cr in 16-bit words, value in the **least**
     /// significant bits. Three planes.
     I210,
+    /// 12-bit 4:2:2, otherwise like [`I210`](Self::I210). Three planes.
+    I212,
+    /// 10-bit 4:4:4, otherwise like [`I210`](Self::I210): the chroma planes are as large
+    /// as the Y plane. Three planes.
+    I410,
+    /// 12-bit 4:4:4, otherwise like [`I410`](Self::I410). Three planes.
+    I412,
+    /// [`I210`](Self::I210) and an alpha plane, which is like the Y plane. Zero is
+    /// transparent, and the largest value of the bit depth opaque, whatever the range of the
+    /// colours is. Four planes.
+    I210Alpha,
+    /// [`I212`](Self::I212) and an alpha plane, as in [`I210Alpha`](Self::I210Alpha).
+    /// Four planes.
+    I212Alpha,
+    /// [`I410`](Self::I410) and an alpha plane, as in [`I210Alpha`](Self::I210Alpha).
+    /// Four planes.
+    I410Alpha,
+    /// [`I412`](Self::I412) and an alpha plane, as in [`I210Alpha`](Self::I210Alpha).
+    /// Four planes.
+    I412Alpha,
 }
 
 impl FramePixelFormat {
@@ -55,7 +75,13 @@ impl FramePixelFormat {
     pub const fn chroma_subsampling(self) -> ChromaSubsampling {
         match self {
             Self::Nv12 | Self::P010 | Self::I420 | Self::I010 => ChromaSubsampling::Cs420,
-            Self::P210 | Self::I422 | Self::I210 => ChromaSubsampling::Cs422,
+            Self::P210
+            | Self::I422
+            | Self::I210
+            | Self::I212
+            | Self::I210Alpha
+            | Self::I212Alpha => ChromaSubsampling::Cs422,
+            Self::I410 | Self::I412 | Self::I410Alpha | Self::I412Alpha => ChromaSubsampling::Cs444,
         }
     }
 
@@ -64,16 +90,39 @@ impl FramePixelFormat {
     pub const fn plane_count(self) -> usize {
         match self {
             Self::Nv12 | Self::P010 | Self::P210 => 2,
-            Self::I420 | Self::I010 | Self::I422 | Self::I210 => 3,
+            Self::I420
+            | Self::I010
+            | Self::I422
+            | Self::I210
+            | Self::I212
+            | Self::I410
+            | Self::I412 => 3,
+            Self::I210Alpha | Self::I212Alpha | Self::I410Alpha | Self::I412Alpha => 4,
         }
     }
 
-    /// Bytes per sample: 1 for the 8-bit layouts, 2 for the 10-bit ones.
+    /// Whether the last plane holds alpha.
+    #[must_use]
+    pub const fn has_alpha(self) -> bool {
+        self.plane_count() == 4
+    }
+
+    /// Bytes per sample: 1 for the 8-bit layouts, 2 for the 10- and 12-bit ones.
     #[must_use]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
             Self::Nv12 | Self::I420 | Self::I422 => 1,
-            Self::P010 | Self::I010 | Self::P210 | Self::I210 => 2,
+            Self::P010
+            | Self::I010
+            | Self::P210
+            | Self::I210
+            | Self::I212
+            | Self::I410
+            | Self::I412
+            | Self::I210Alpha
+            | Self::I212Alpha
+            | Self::I410Alpha
+            | Self::I412Alpha => 2,
         }
     }
 
@@ -87,12 +136,23 @@ impl FramePixelFormat {
     /// How far to shift a stored 16-bit word right to recover the sample.
     ///
     /// `P010` and `P210` park the 10-bit value in the top of the word; `I010`
-    /// and `I210` store it at the bottom. Zero for the 8-bit layouts.
+    /// and the other planar layouts store it at the bottom. Zero for the 8-bit layouts.
     #[must_use]
     pub const fn sample_shift(self) -> u32 {
         match self {
             Self::P010 | Self::P210 => 6,
-            Self::Nv12 | Self::I420 | Self::I010 | Self::I422 | Self::I210 => 0,
+            Self::Nv12
+            | Self::I420
+            | Self::I422
+            | Self::I010
+            | Self::I210
+            | Self::I212
+            | Self::I410
+            | Self::I412
+            | Self::I210Alpha
+            | Self::I212Alpha
+            | Self::I410Alpha
+            | Self::I412Alpha => 0,
         }
     }
 }
@@ -213,7 +273,8 @@ impl VideoFrame {
 
         for (index, plane) in planes.iter().enumerate() {
             let (min_row_bytes, rows) = match (index, format.is_semi_planar()) {
-                (0, _) => (width * bps, height),
+                // Luma, and alpha.
+                (0 | 3, _) => (width * bps, height),
                 // Interleaved CbCr: one row holds both components.
                 (_, true) => (chroma_width * 2 * bps, chroma_height),
                 (_, false) => (chroma_width * bps, chroma_height),
@@ -278,7 +339,7 @@ impl VideoFrame {
         self.format
     }
 
-    /// Bits per sample — 8 or 10 for the layouts rawshift decodes.
+    /// Bits per sample — 8, 10, or 12 for the layouts rawshift decodes.
     #[must_use]
     pub const fn bit_depth(&self) -> u8 {
         self.bit_depth
@@ -437,6 +498,44 @@ mod tests {
             assert!(frame(&[plane(3, 3), plane(3, 2)]).is_err(), "{format:?}");
             assert!(frame(&[plane(2, 3), plane(3, 3)]).is_err(), "{format:?}");
             assert!(frame(&[plane(3, 3)]).is_err(), "{format:?}");
+        }
+    }
+
+    #[test]
+    fn planar_444_and_alpha_planes_are_as_large_as_luma() {
+        use FramePixelFormat::*;
+        for (format, chroma, planes) in [
+            (I212, 3, 3),
+            (I410, 5, 3),
+            (I412, 5, 3),
+            (I210Alpha, 3, 4),
+            (I212Alpha, 3, 4),
+            (I410Alpha, 5, 4),
+            (I412Alpha, 5, 4),
+        ] {
+            assert_eq!(format.plane_count(), planes, "{format:?}");
+            assert_eq!(format.has_alpha(), planes == 4, "{format:?}");
+            assert_eq!(format.bytes_per_sample(), 2, "{format:?}");
+            assert_eq!(format.sample_shift(), 0, "{format:?}");
+            assert!(!format.is_semi_planar(), "{format:?}");
+            // 5x3, with one plane at a time a column or a row too small.
+            let plane = |columns: usize, rows: usize| Plane {
+                data: vec![0; columns * 2 * rows],
+                stride: columns * 2,
+            };
+            let widths = &[5, chroma, chroma, 5][..planes];
+            let whole: Vec<_> = widths.iter().map(|&width| plane(width, 3)).collect();
+            assert!(
+                frame_from(whole.clone(), format, 5, 3).is_ok(),
+                "{format:?}"
+            );
+            for (index, &width) in widths.iter().enumerate() {
+                for small in [plane(width - 1, 3), plane(width, 2)] {
+                    let mut planes = whole.clone();
+                    planes[index] = small;
+                    assert!(frame_from(planes, format, 5, 3).is_err(), "{format:?}");
+                }
+            }
         }
     }
 
