@@ -35,10 +35,10 @@ fn find_api(codec: Codec) -> Result<&'static Api, LibavError> {
 /// Decoding is strict: a stream FFmpeg finds an error in fails, where the `ffmpeg`
 /// command line would conceal it. In H.264 it may report a missing slice only when the
 /// picture is output, after pictures that refer to it, and it does not always notice when a
-/// slice is cut short after its header. In HEVC it does not notice a missing slice at all,
-/// and its samples are then zero, or those of an earlier picture of the stream. Nor does it
-/// always notice when a slice is cut short: unless the slice has entry points for its rows
-/// of blocks, the samples after the cut are arbitrary.
+/// slice is cut short. In HEVC it does not notice a missing slice at all, and its samples
+/// are then zero, or those of an earlier picture of the stream. Nor does it always notice
+/// when a slice is cut short: unless the slice has entry points for its rows of blocks, the
+/// samples after the cut are arbitrary.
 ///
 /// After an error the pictures that refer to the damaged one can still come out, and look
 /// intact. A caller that cannot accept that calls [`reset`](Self::reset) and goes on from

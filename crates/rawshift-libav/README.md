@@ -39,8 +39,8 @@ feature. Applications normally do not depend on this crate directly.
 - After an H.264 recovery point, a caller that has read the slice headers can let packets
   through that name pictures from before it (`Decoder::allow_unknown_pictures`). FFmpeg then
   does not report every damaged slice header, so the caller has to refuse those itself.
-- In H.264, with and without that, FFmpeg may not notice a slice that is cut short after its
-  header, and the frame is then wrong.
+- In H.264, with and without that, FFmpeg may not notice a slice that is cut short, and the
+  frame is then wrong.
 - Each decoder runs on the calling thread and changes no state of the process, the log
   level of FFmpeg included.
 
