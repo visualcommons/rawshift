@@ -53,9 +53,10 @@ H.264. Frames between them are
 [#69](https://github.com/visualcommons/rawshift/issues/69), and
 `HwDecodeError::Unavailable` until then. In H.264 a random access point is an IDR
 picture, or a recovery point that promises exact pictures from there on, coded as a
-frame, with or without field macroblocks (MBAFF). Field pictures, slice groups, arbitrary
-slice order, data partitioning, more than 8 bits, and chroma formats other than 4:2:0
-are `Unavailable`. On VideoToolbox and MediaCodec builds, `video_decoder()` returns
+frame, with or without field macroblocks (MBAFF). Field pictures, slice groups, slices of one
+picture with different picture parameter sets, arbitrary slice order, switching slices,
+data partitioning, lossless, more than 8 bits, and chroma formats other than 4:2:0 are
+`Unavailable`. On VideoToolbox and MediaCodec builds, `video_decoder()` returns
 `Unavailable` for both codecs, and `available_video_codecs()` is empty.
 
 VAAPI covers Intel and AMD natively, **and NVIDIA via the maintained
