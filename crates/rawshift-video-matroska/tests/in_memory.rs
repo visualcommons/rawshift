@@ -598,10 +598,20 @@ struct Undamaged {
     times: HashMap<Vec<u8>, i64>,
 }
 
-fn undamaged() -> Undamaged {
+/// The pair of bytes `k` of frame `n`: much that looks like the relative position of a cue.
+fn relative_positions(n: u8, k: u8) -> [u8; 2] {
+    [0xf0, 0x80 | ((n + k) % 3)]
+}
+
+/// The same with a `Void` after each.
+fn relative_positions_and_voids(_: u8, k: u8) -> [u8; 2] {
+    [if k.is_multiple_of(2) { 0xf0 } else { 0xec }, 0x80]
+}
+
+/// Files whose frames consist of the pairs that `content` gives.
+fn undamaged(content: fn(u8, u8) -> [u8; 2]) -> Undamaged {
     let mut times = HashMap::new();
-    // A keyframe every second, in clusters longer than their own start time. The frames hold
-    // much that looks like the relative position of a cue.
+    // A keyframe every second, in clusters longer than their own start time.
     let clusters: Vec<_> = [0..1, 1..6, 6..14u8]
         .into_iter()
         .map(|seconds| {
@@ -609,7 +619,7 @@ fn undamaged() -> Undamaged {
             let blocks = seconds.map(|n| {
                 let mut frame = av1(true, n).to_vec();
                 for k in 0..12 {
-                    frame.extend([0xf0, 0x80 | ((n + k) % 3)]);
+                    frame.extend(content(n, k));
                 }
                 times.insert(frame.clone(), i64::from(n) * 1_000);
                 block(VIDEO, i16::from(n - start) * 1_000, &frame)
@@ -717,7 +727,7 @@ fn tags_and_cluster(file: &[u8], bodies: &[Range<usize>]) -> (usize, usize) {
 /// The first cluster is lost, so reading from the start gives no packets.
 #[test]
 fn a_seek_keeps_the_times_after_damage_in_front_of_the_clusters() {
-    let Undamaged { files, times } = undamaged();
+    let Undamaged { files, times } = undamaged(relative_positions);
     let mut only_after_seeks = 0;
     for (n, (file, bodies)) in files.iter().enumerate() {
         let (tags, cluster) = tags_and_cluster(file, bodies);
@@ -746,17 +756,60 @@ fn a_seek_keeps_the_times_after_damage_in_front_of_the_clusters() {
     assert!(only_after_seeks >= 20, "{only_after_seeks}");
 }
 
+/// The first cluster as an unknown element, with every size that ends it within the second one,
+/// where the search for the cues then goes on.
+///
+/// Two cases are left out, because the packet is changed there. In its last six bytes, what looks
+/// like a relative position and a `Void` has a cluster after it, as at the end of cues that are
+/// too short. And in an element of open size, everything up to the next cluster counts as part
+/// of it.
+#[test]
+fn an_element_that_ends_in_a_packet_changes_no_packet() {
+    for content in [relative_positions, relative_positions_and_voids] {
+        let Undamaged { files, times } = undamaged(content);
+        let mut with_packets = 0;
+        // The last file of each layout has elements of open size in front of the clusters.
+        for (n, (file, bodies)) in files.iter().enumerate().filter(|(n, _)| n % 4 != 3) {
+            let body = bodies[0].start;
+            for end in bodies[1].start..bodies[1].end - 6 {
+                let size = (end - body) as u32 | 0x1000_0000;
+                let mut damaged = file.clone();
+                damaged[body - 7] = 0xa1;
+                damaged[body - 4..body].copy_from_slice(&size.to_be_bytes());
+                let outcome = outcome(damaged, &times);
+                let what = format!(
+                    "file {n}, {} from its end: {outcome:?}",
+                    bodies[1].end - end
+                );
+                assert_eq!((outcome.wrong_bytes, outcome.wrong_times), (0, 0), "{what}");
+                with_packets += usize::from(outcome.after_seeks > 0);
+            }
+        }
+        eprintln!("{with_packets} files with packets after seeks");
+        assert!(with_packets >= 20, "{with_packets}");
+    }
+}
+
+#[test]
+fn packets_of_randomly_damaged_files_are_those_of_the_undamaged_file() {
+    check_randomly_damaged(undamaged(relative_positions));
+}
+
+/// A `Void` in a packet does not show that a relative position is in the cues.
+#[test]
+fn packets_of_randomly_damaged_files_with_voids_in_the_frames_are_those_of_the_undamaged_file() {
+    check_randomly_damaged(undamaged(relative_positions_and_voids));
+}
+
 /// Damages everything but the bodies of the clusters, and compares every packet with the
 /// undamaged file, because a damaged one can have no packets to read from its start.
 ///
 /// `RAWSHIFT_DAMAGED_FILES` sets how many files to try, for a longer check.
-#[test]
-fn packets_of_randomly_damaged_files_are_those_of_the_undamaged_file() {
+fn check_randomly_damaged(Undamaged { files, times }: Undamaged) {
     const SEED: u64 = 237;
     const THREADS: u64 = 4;
     let count = std::env::var("RAWSHIFT_DAMAGED_FILES")
         .map_or(40_000, |count| count.parse().expect("a number of files"));
-    let Undamaged { files, times } = undamaged();
     for (n, (file, _)) in files.iter().enumerate() {
         let outcome = outcome(file.clone(), &times);
         assert_eq!((outcome.wrong_bytes, outcome.wrong_times), (0, 0), "{n}");
