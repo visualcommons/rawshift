@@ -1,8 +1,7 @@
 //! H.264 parameter sets and slice headers, and the VAAPI buffers made from them.
 //!
-//! Section numbers are those of ITU-T H.264 (V14, 08/2021). Slice headers of every type are
-//! read whole, as decoding the pictures between random access points will need them. The
-//! buffers are filled for pictures of I slices only, which is what the backend decodes.
+//! Section numbers are those of ITU-T H.264 (V14, 08/2021). What a picture refers to, and
+//! when it is output, is worked out in [`dpb`](super::dpb).
 //!
 //! A parameter set is kept as bytes and read when a picture uses it, so one that nothing
 //! uses cannot fail a stream. Reading reports what is malformed. Whether the backend decodes
@@ -12,6 +11,8 @@
 use std::collections::HashMap;
 
 use super::bits::{BitReader, OutOfScope, PResult, ParseError, Rbsp, rbsp_from_nal_payload};
+#[cfg(hwdec_backend = "vaapi")]
+use super::dpb::{H264Plan, H264Reference, List};
 use crate::VideoSignal;
 #[cfg(hwdec_backend = "vaapi")]
 use crate::vaapi::sys;
@@ -139,9 +140,8 @@ impl ParameterSets {
         Ok((sps, pps))
     }
 
-    /// Reads the picture in `nals`, one access unit, and checks that it decodes with no
-    /// other picture.
-    pub fn intra_picture<'a>(&self, nals: &[&'a [u8]]) -> PResult<Picture<'a>> {
+    /// Reads the picture in `nals`, one access unit.
+    pub fn picture<'a>(&self, nals: &[&'a [u8]]) -> PResult<Picture<'a>> {
         let mut active: Option<(Sps, Pps)> = None;
         let mut slices: Vec<Slice<'a>> = Vec::new();
         for &nal in nals {
@@ -173,24 +173,19 @@ impl ParameterSets {
             if header.field.is_some() {
                 return Err(OutOfScope("H.264 field pictures (PAFF)"));
             }
-            match header.kind {
-                SliceKind::I => {}
-                SliceKind::P | SliceKind::B => {
-                    return Err(OutOfScope(
-                        "an H.264 picture that refers to others needs the decoded picture \
-                         buffer, which is not implemented yet",
-                    ));
-                }
-                SliceKind::Sp | SliceKind::Si => {
-                    return Err(OutOfScope("H.264 switching slices"));
-                }
+            if matches!(header.kind, SliceKind::Sp | SliceKind::Si) {
+                return Err(OutOfScope("H.264 switching slices"));
             }
+            if slices.len() == super::MOST_SLICES {
+                return Err(super::TOO_MANY_SLICES);
+            }
+            let slice = Slice { nal, header };
             if let Some(first) = slices.first()
-                && (is_idr(first.nal), first.header.frame_num) != (is_idr(nal), header.frame_num)
+                && !first.is_of_same_picture(&slice)
             {
                 return Err(ParseError("H.264 access unit with slices of two pictures"));
             }
-            slices.push(Slice { nal, header });
+            slices.push(slice);
         }
         let (Some((sps, pps)), Some(first)) = (active, slices.first()) else {
             return Err(ParseError("H.264 access unit without a slice"));
@@ -201,9 +196,13 @@ impl ParameterSets {
         if !slices.is_sorted_by(|a, b| a.header.first_mb < b.header.first_mb) {
             return Err(OutOfScope("H.264 slices in arbitrary order"));
         }
+        let is_reference = is_reference(first.nal);
+        if is_idr(first.nal) && !is_reference {
+            return Err(ParseError("an H.264 IDR picture that is no reference"));
+        }
         Ok(Picture {
-            is_reference: is_reference(first.nal),
-            order_counts: first_order_counts(&sps, &first.header, is_reference(first.nal)),
+            is_reference,
+            is_random_access_point: is_random_access_point(nals),
             sps,
             pps,
             slices,
@@ -219,6 +218,13 @@ fn is_idr(nal: &[u8]) -> bool {
 pub fn has_slice(nals: &[&[u8]]) -> bool {
     nals.iter()
         .any(|nal| matches!(nal_type(nal), Ok(NAL_SLICE..=NAL_IDR)))
+}
+
+/// Whether other pictures can refer to the one in `nals`, as far as the first bytes of its
+/// slices tell.
+pub fn can_be_reference(nals: &[&[u8]]) -> bool {
+    nals.iter()
+        .any(|nal| matches!(nal_type(nal), Ok(NAL_SLICE..=NAL_IDR)) && is_reference(nal))
 }
 
 /// Whether decoding can start on `nals`, one access unit: an IDR picture, or a reference
@@ -468,7 +474,7 @@ pub struct Reordering {
 }
 
 /// A sequence parameter set (§7.3.2.1.1).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sps {
     pub profile_idc: u8,
     /// `constraint_set0_flag` is the highest bit.
@@ -917,6 +923,33 @@ pub struct SliceHeader {
     pub data_bit_offset: u16,
 }
 
+impl SliceHeader {
+    /// What decoding assumes of a reference frame that a gap in `frame_num` leaves out
+    /// (§8.2.5.2).
+    pub fn of_frame_left_out(frame_num: u32) -> Self {
+        Self {
+            first_mb: 0,
+            kind: SliceKind::P,
+            frame_num,
+            field: None,
+            order_count_lsb: 0,
+            order_count_deltas: [0; 2],
+            redundant_pic_cnt: 0,
+            direct_spatial_mv_pred: false,
+            ref_counts: [0; 2],
+            list_modifications: [Vec::new(), Vec::new()],
+            weights: None,
+            marking: Marking::SlidingWindow,
+            cabac_init_idc: 0,
+            qp_delta: 0,
+            disable_deblocking_filter_idc: 0,
+            alpha_c0_offset_div2: 0,
+            beta_offset_div2: 0,
+            data_bit_offset: 0,
+        }
+    }
+}
+
 /// The id of the PPS that a slice uses.
 fn slice_pps_id(rbsp: &Rbsp) -> PResult<u32> {
     let mut r = BitReader::new(&rbsp.data);
@@ -1005,11 +1038,15 @@ fn parse_slice_header(nal: &[u8], rbsp: &Rbsp, sps: &Sps, pps: &Pps) -> PResult<
         }
     }
     let mut list_modifications = [Vec::new(), Vec::new()];
-    for list in &mut list_modifications[..lists] {
+    for (list, &count) in list_modifications[..lists].iter_mut().zip(&ref_counts) {
         if !r.flag()? {
             continue;
         }
         loop {
+            // `count` entries and the end.
+            if list.len() > count as usize {
+                return Err(ParseError("too many H.264 list modifications"));
+            }
             // The operand is one less than a difference, which fits as `ue` ends below the
             // largest number.
             list.push(match r.ue()? {
@@ -1136,8 +1173,13 @@ fn parse_marking(r: &mut BitReader<'_>, idr: bool) -> PResult<Marking> {
     if !r.flag()? {
         return Ok(Marking::SlidingWindow);
     }
+    // More than any picture needs: two for each of 16 frames, and one of each other kind.
+    const MOST_OPERATIONS: usize = 66;
     let mut operations = Vec::new();
     loop {
+        if operations.len() > MOST_OPERATIONS {
+            return Err(ParseError("too many H.264 marking operations"));
+        }
         operations.push(match r.ue()? {
             0 => return Ok(Marking::Adaptive(operations)),
             1 => MarkingOperation::ForgetShortTerm(r.ue()? + 1),
@@ -1166,78 +1208,94 @@ pub struct Slice<'a> {
     pub header: SliceHeader,
 }
 
-/// A frame of I slices, with what decodes it.
+impl Slice<'_> {
+    /// Whether the two are slices of one picture (§7.4.1.2.4), without field pictures.
+    fn is_of_same_picture(&self, other: &Slice<'_>) -> bool {
+        let of_picture = |slice: &Slice<'_>| {
+            let header = &slice.header;
+            (
+                is_idr(slice.nal),
+                is_reference(slice.nal),
+                header.frame_num,
+                header.order_count_lsb,
+                header.order_count_deltas,
+            )
+        };
+        of_picture(self) == of_picture(other) && self.header.marking == other.header.marking
+    }
+}
+
+/// A frame, with what decodes it.
 #[derive(Debug)]
 pub struct Picture<'a> {
     pub sps: Sps,
     pub pps: Pps,
+    /// At least one.
     pub slices: Vec<Slice<'a>>,
     pub is_reference: bool,
-    /// `TopFieldOrderCnt` and `BottomFieldOrderCnt`.
-    pub order_counts: [i32; 2],
+    pub is_random_access_point: bool,
 }
 
-/// The order counts (§8.2.1) of a frame that decoding starts on: an IDR picture, or one at a
-/// recovery point, before which there is nothing to count from. Nothing but the order of
-/// output depends on them in a picture of I slices.
-fn first_order_counts(sps: &Sps, header: &SliceHeader, is_reference: bool) -> [i32; 2] {
-    let deltas = header.order_count_deltas;
-    match &sps.order_count {
-        OrderCountCoding::Lsb { bits } => {
-            // The previous count is 0, and the high bits make the difference to it small.
-            let (lsb, limit) = (header.order_count_lsb as i32, 1 << bits);
-            let top = if lsb > limit / 2 { lsb - limit } else { lsb };
-            [top, top.wrapping_add(deltas[0])]
-        }
-        OrderCountCoding::Cycle {
-            offset_for_non_ref_pic,
-            offset_for_top_to_bottom_field,
-            offsets,
-            ..
-        } => {
-            let mut frames = if offsets.is_empty() {
-                0
-            } else {
-                header.frame_num as usize
-            };
-            if !is_reference {
-                frames = frames.saturating_sub(1);
-            }
-            let mut top = offsets
-                .iter()
-                .cycle()
-                .take(frames)
-                .fold(0i32, |sum, &offset| sum.wrapping_add(offset));
-            if !is_reference {
-                top = top.wrapping_add(*offset_for_non_ref_pic);
-            }
-            top = top.wrapping_add(deltas[0]);
-            let bottom = top
-                .wrapping_add(*offset_for_top_to_bottom_field)
-                .wrapping_add(deltas[1]);
-            [top, bottom]
-        }
-        OrderCountCoding::FrameNum => {
-            let count = 2 * header.frame_num as i32 - i32::from(!is_reference);
-            [count.max(0); 2]
-        }
+impl Picture<'_> {
+    /// The header of the first slice. What is the same for the whole picture is read there.
+    pub fn header(&self) -> &SliceHeader {
+        &self.slices[0].header
+    }
+
+    pub fn is_idr(&self) -> bool {
+        is_idr(self.slices[0].nal)
     }
 }
 
 // ── VAAPI buffers ───────────────────────────────────────────────────────────
 
-/// Fills `VAPictureParameterBufferH264` for a picture that decodes into `surface`.
+/// `VAPictureH264` of a reference picture.
+#[cfg(hwdec_backend = "vaapi")]
+fn va_reference(
+    reference: &H264Reference,
+    surfaces: &[sys::VASurfaceID],
+) -> PResult<sys::VAPictureH264> {
+    Ok(sys::VAPictureH264 {
+        picture_id: surface_of(surfaces, reference.surface)?,
+        frame_idx: reference.number,
+        flags: if reference.is_long_term {
+            sys::VA_PICTURE_H264_LONG_TERM_REFERENCE
+        } else {
+            sys::VA_PICTURE_H264_SHORT_TERM_REFERENCE
+        },
+        TopFieldOrderCnt: reference.order_counts[0],
+        BottomFieldOrderCnt: reference.order_counts[1],
+        va_reserved: [0; sys::VA_PADDING_LOW],
+    })
+}
+
+/// The surface with a number of the decoded picture buffer.
+#[cfg(hwdec_backend = "vaapi")]
+pub(super) fn surface_of(
+    surfaces: &[sys::VASurfaceID],
+    number: usize,
+) -> PResult<sys::VASurfaceID> {
+    let surface = surfaces.get(number).copied();
+    surface.ok_or(ParseError("a picture without a surface"))
+}
+
+/// Fills `VAPictureParameterBufferH264`. `surfaces` are those that `plan` counts.
 #[cfg(hwdec_backend = "vaapi")]
 pub fn build_pic_param(
     picture: &Picture<'_>,
-    surface: sys::VASurfaceID,
+    plan: &H264Plan,
+    surfaces: &[sys::VASurfaceID],
 ) -> PResult<sys::VAPictureParameterBufferH264> {
     let Picture { sps, pps, .. } = picture;
     let side = |mbs: u32| {
         u16::try_from(mbs - 1).map_err(|_| OutOfScope("an H.264 picture too large for VAAPI"))
     };
-    let frame_num = picture.slices.first().map_or(0, |s| s.header.frame_num);
-    let [top, bottom] = picture.order_counts;
+    let frame_num = picture.header().frame_num;
+    let [top, bottom] = plan.order_counts;
+    let mut references = [sys::VAPictureH264::invalid(); 16];
+    for (entry, reference) in references.iter_mut().zip(&plan.references) {
+        *entry = va_reference(reference, surfaces)?;
+    }
 
     let (mut order_type, mut lsb_bits, mut no_deltas) = (2, 4, false);
     match &sps.order_count {
@@ -1273,7 +1331,7 @@ pub fn build_pic_param(
 
     Ok(sys::VAPictureParameterBufferH264 {
         CurrPic: sys::VAPictureH264 {
-            picture_id: surface,
+            picture_id: surface_of(surfaces, plan.surface)?,
             frame_idx: frame_num,
             flags: if picture.is_reference {
                 sys::VA_PICTURE_H264_SHORT_TERM_REFERENCE
@@ -1284,7 +1342,7 @@ pub fn build_pic_param(
             BottomFieldOrderCnt: bottom,
             va_reserved: [0; sys::VA_PADDING_LOW],
         },
-        ReferenceFrames: [sys::VAPictureH264::invalid(); 16],
+        ReferenceFrames: references,
         picture_width_in_mbs_minus1: side(sps.width_in_mbs)?,
         picture_height_in_mbs_minus1: side(sps.height_in_mbs)?,
         bit_depth_luma_minus8: sps.bit_depth_luma as u8 - 8,
@@ -1318,12 +1376,54 @@ pub fn build_iq_matrix(pps: &Pps) -> sys::VAIQMatrixBufferH264 {
     }
 }
 
-/// Fills `VASliceParameterBufferH264` for an I slice at the start of its own data buffer,
-/// which holds the whole NAL unit.
+/// `VASliceParameterBufferH264` wants each weight of a list, also those that the stream
+/// leaves out. Its flags say whether the stream codes any.
 #[cfg(hwdec_backend = "vaapi")]
-pub fn build_slice_param(slice: &Slice<'_>) -> PResult<sys::VASliceParameterBufferH264> {
+fn va_weights(table: &WeightTable, list: &[[Weight; 3]]) -> sys::VAWeightsH264 {
+    let mut weights = sys::VAWeightsH264::NONE;
+    let default = |log2: u32| Weight {
+        weight: 1 << log2,
+        offset: 0,
+    };
+    let luma_default = default(table.luma_log2_denominator);
+    let chroma_default = default(table.chroma_log2_denominator);
+    for (i, [luma, cb, cr]) in list.iter().enumerate().take(32) {
+        weights.luma_weight_flag |= u8::from(*luma != luma_default);
+        weights.luma_weight[i] = luma.weight;
+        weights.luma_offset[i] = luma.offset;
+        weights.chroma_weight_flag |= u8::from([*cb, *cr] != [chroma_default; 2]);
+        weights.chroma_weight[i] = [cb.weight, cr.weight];
+        weights.chroma_offset[i] = [cb.offset, cr.offset];
+    }
+    weights
+}
+
+/// Fills `VASliceParameterBufferH264` for a slice at the start of its own data buffer, which
+/// holds the whole NAL unit. `lists` are those of the slice in `plan`.
+#[cfg(hwdec_backend = "vaapi")]
+pub fn build_slice_param(
+    slice: &Slice<'_>,
+    plan: &H264Plan,
+    lists: &[List; 2],
+    surfaces: &[sys::VASurfaceID],
+) -> PResult<sys::VASliceParameterBufferH264> {
     const TOO_LARGE: super::bits::HeaderError = OutOfScope("an H.264 slice too large for VAAPI");
     let header = &slice.header;
+    let mut va_lists = [[sys::VAPictureH264::invalid(); 32]; 2];
+    for (va_list, list) in va_lists.iter_mut().zip(lists) {
+        for (entry, &position) in va_list.iter_mut().zip(list) {
+            let reference = plan.references.get(usize::from(position));
+            let reference = reference.ok_or(ParseError("an H.264 list without its picture"))?;
+            *entry = va_reference(reference, surfaces)?;
+        }
+    }
+    let last_of = |list: usize| header.ref_counts[list].saturating_sub(1) as u8;
+    let mut weights = [sys::VAWeightsH264::NONE; 2];
+    let mut denominators = [0; 2];
+    if let Some(table) = &header.weights {
+        weights = table.lists.each_ref().map(|list| va_weights(table, list));
+        denominators = [table.luma_log2_denominator, table.chroma_log2_denominator];
+    }
     Ok(sys::VASliceParameterBufferH264 {
         slice_data_size: u32::try_from(slice.nal.len()).map_err(|_| TOO_LARGE)?,
         slice_data_offset: 0,
@@ -1334,21 +1434,21 @@ pub fn build_slice_param(slice: &Slice<'_>) -> PResult<sys::VASliceParameterBuff
         slice_data_bit_offset: header.data_bit_offset,
         first_mb_in_slice: u16::try_from(header.first_mb).map_err(|_| TOO_LARGE)?,
         slice_type: header.kind as u8,
-        direct_spatial_mv_pred_flag: 0,
-        num_ref_idx_l0_active_minus1: 0,
-        num_ref_idx_l1_active_minus1: 0,
+        direct_spatial_mv_pred_flag: header.direct_spatial_mv_pred.into(),
+        num_ref_idx_l0_active_minus1: last_of(0),
+        num_ref_idx_l1_active_minus1: last_of(1),
         cabac_init_idc: header.cabac_init_idc,
         slice_qp_delta: header.qp_delta,
         disable_deblocking_filter_idc: header.disable_deblocking_filter_idc,
         slice_alpha_c0_offset_div2: header.alpha_c0_offset_div2,
         slice_beta_offset_div2: header.beta_offset_div2,
         padding: [0; 3],
-        RefPicList0: [sys::VAPictureH264::invalid(); 32],
-        RefPicList1: [sys::VAPictureH264::invalid(); 32],
-        luma_log2_weight_denom: 0,
-        chroma_log2_weight_denom: 0,
-        weights_l0: sys::VAWeightsH264::NONE,
-        weights_l1: sys::VAWeightsH264::NONE,
+        RefPicList0: va_lists[0],
+        RefPicList1: va_lists[1],
+        luma_log2_weight_denom: denominators[0] as u8,
+        chroma_log2_weight_denom: denominators[1] as u8,
+        weights_l0: weights[0],
+        weights_l1: weights[1],
         padding_end: [0; 2],
         va_reserved: [0; sys::VA_PADDING_LOW],
     })
@@ -1827,6 +1927,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_picture_has_no_more_marking_operations_than_it_can_need() {
+        let read = |count: usize| {
+            let forget = ue(1) + &ue(0);
+            let bits = pack(&["1", &forget.repeat(count), &ue(0)].concat());
+            parse_marking(&mut BitReader::new(&bits), false)
+        };
+        let marking = Marking::Adaptive(vec![MarkingOperation::ForgetShortTerm(1); 66]);
+        assert_eq!(read(66), Ok(marking));
+        assert!(read(67).is_err());
+    }
+
+    #[test]
     fn slices_that_refer_to_other_pictures_are_read_whole() {
         let p = header(SPS_GOP, PPS_GOP, SLICE_P).expect("reads");
         assert_eq!(
@@ -1908,15 +2020,14 @@ pub(crate) mod tests {
     fn a_frame_with_field_macroblocks_is_a_picture() {
         let sets = sets(&[SPS_MBAFF, PPS_MBAFF]);
         let picture = sets
-            .intra_picture(&[SLICE_MBAFF_0, SLICE_MBAFF_1])
+            .picture(&[SLICE_MBAFF_0, SLICE_MBAFF_1])
             .expect("a picture");
         // 9 macroblocks to a row, and an address for each pair of them.
         assert_eq!(picture.slices[1].header.first_mb, 18);
         assert_eq!(picture.slices[1].header.data_bit_offset, 54);
-        assert_eq!(picture.order_counts, [1, 0]);
-        assert!(picture.is_reference);
+        assert!(picture.is_reference && picture.is_idr() && picture.is_random_access_point);
 
-        let error = |nals: &[&[u8]]| sets.intra_picture(nals).expect_err("no picture");
+        let error = |nals: &[&[u8]]| sets.picture(nals).expect_err("no picture");
         assert!(matches!(error(&[SLICE_MBAFF_1]), ParseError(_)));
         assert!(matches!(
             error(&[SLICE_MBAFF_1, SLICE_MBAFF_0]),
@@ -1936,7 +2047,7 @@ pub(crate) mod tests {
             (SPS_GRAY, "4:2:0"),
             (SPS_LOSSLESS, "lossless"),
         ] {
-            let error = sets(&[sps, PPS_PLAIN]).intra_picture(&[SLICE_CQM]);
+            let error = sets(&[sps, PPS_PLAIN]).picture(&[SLICE_CQM]);
             let error = error.expect_err("not decoded");
             assert!(
                 matches!(error, OutOfScope(reason) if reason.contains(expected)),
@@ -1976,21 +2087,15 @@ pub(crate) mod tests {
 
         // Two slice groups.
         let groups = nal(0x68, &(ue(0) + &ue(0) + "10" + &ue(1) + &ue(0)));
-        let error = sets(&[SPS_CQM, &groups]).intra_picture(&[SLICE_CQM]);
+        let error = sets(&[SPS_CQM, &groups]).picture(&[SLICE_CQM]);
         assert!(matches!(error, Err(OutOfScope(reason)) if reason.contains("groups")));
-
-        // Pictures that refer to others.
-        for slice in [SLICE_P, SLICE_B] {
-            let error = sets(&[SPS_GOP, PPS_GOP]).intra_picture(&[slice]);
-            assert!(matches!(error, Err(OutOfScope(reason)) if reason.contains("refers")));
-        }
 
         // The header of SLICE_MBAFF_0 as that of a bottom field.
         let bits = ue(0) + &ue(7) + &ue(0) + "0000" + "11" + &ue(0) + "0001" + "00";
         let field = nal(0x65, &(bits + &se(2) + &ue(0) + &se(0) + &se(0) + "1111"));
         let read = header(SPS_MBAFF, PPS_MBAFF, &field).expect("reads");
         assert_eq!(read.field, Some(Field::Bottom));
-        let error = sets(&[SPS_MBAFF, PPS_MBAFF]).intra_picture(&[&field]);
+        let error = sets(&[SPS_MBAFF, PPS_MBAFF]).picture(&[&field]);
         assert!(matches!(error, Err(OutOfScope(reason)) if reason.contains("field")));
     }
 
@@ -2033,14 +2138,42 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn slices_that_do_not_make_one_picture_of_i_slices_are_refused() {
+    fn a_picture_has_no_more_slices_than_the_buffers_for_them_may_take() {
+        // 128x65 macroblocks, by x264.
+        let sps: &[u8] = &[
+            0x67, 0x4d, 0x40, 0x2a, 0xec, 0xa0, 0x10, 0x00, 0x41, 0xd8, 0x08, 0x80, 0x00, 0x00,
+            0x03, 0x00, 0x80, 0x00, 0x00, 0x19, 0x07, 0x8c, 0x18, 0xcb,
+        ];
+        let sets = sets(&[sps, &plain_pps(0)]);
+        let read = parse_sps(sps).expect("reads");
+        let OrderCountCoding::Lsb { bits } = read.order_count else {
+            panic!("{:?}", read.order_count);
+        };
+        let zeros = "0".repeat((read.frame_num_bits + bits) as usize);
+        let slice = |first_mb| {
+            let start = ue(first_mb) + &ue(7) + &ue(0);
+            nal(0x01, &(start + &zeros + &slice_end("")))
+        };
+        let slices: Vec<_> = (0..8193).map(slice).collect();
+        let mut nals: Vec<_> = slices.iter().map(Vec::as_slice).collect();
+        let error = sets.picture(&nals);
+        assert!(
+            matches!(error, Err(OutOfScope(m)) if m.contains("8192")),
+            "{error:?}"
+        );
+        nals.pop();
+        assert_eq!(sets.picture(&nals).expect("a picture").slices.len(), 8192);
+    }
+
+    #[test]
+    fn slices_that_do_not_make_one_picture_are_refused() {
         let sets = sets(&[&plain_sps(31, &by_lsb()), &plain_pps(0), &plain_pps(1)]);
         let first = plain_slice(0, 0, 19);
         let (same, other_pps) = (plain_slice(1, 0, 19), plain_slice(1, 1, 19));
-        let picture = sets.intra_picture(&[&first, &same]).expect("a picture");
+        let picture = sets.picture(&[&first, &same]).expect("a picture");
         assert_eq!(picture.slices.len(), 2);
 
-        let error = sets.intra_picture(&[&first, &other_pps]);
+        let error = sets.picture(&[&first, &other_pps]);
         assert!(
             matches!(error, Err(OutOfScope(reason)) if reason.contains("different PPSs")),
             "{error:?}"
@@ -2054,7 +2187,7 @@ pub(crate) mod tests {
             let slice = nal(0x01, &bits);
             let read = header(&plain_sps(31, &by_lsb()), &plain_pps(0), &slice);
             assert_eq!(read.expect("reads").kind, kind);
-            let error = sets.intra_picture(&[&slice]);
+            let error = sets.picture(&[&slice]);
             assert!(
                 matches!(error, Err(OutOfScope(reason)) if reason.contains("switching")),
                 "{error:?}"
@@ -2065,7 +2198,7 @@ pub(crate) mod tests {
         let idr = slice_start(1, 7, 0, 19) + &ue(0) + "0000110" + "00" + &slice_end("");
         for second in [plain_slice(1, 0, 20), nal(0x65, &idr)] {
             assert!(header(&plain_sps(31, &by_lsb()), &plain_pps(0), &second).is_ok());
-            let error = sets.intra_picture(&[&first, &second]);
+            let error = sets.picture(&[&first, &second]);
             assert!(
                 matches!(error, Err(ParseError(reason)) if reason.contains("two pictures")),
                 "{error:?}"
@@ -2091,7 +2224,7 @@ pub(crate) mod tests {
     fn broken_streams_are_malformed() {
         let missing = [sets(&[]), sets(&[SPS_CQM]), sets(&[PPS_CQM])];
         for sets in missing {
-            let error = sets.intra_picture(&[SLICE_CQM]);
+            let error = sets.picture(&[SLICE_CQM]);
             assert!(matches!(error, Err(ParseError(_))));
         }
         for length in 1..SPS_CRAFTED.len() - 1 {
@@ -2122,9 +2255,9 @@ pub(crate) mod tests {
         };
         let (primary, copy) = (bits(0), bits(1));
         let sets = sets(&[SPS_CRAFTED, PPS_CRAFTED]);
-        let picture = sets.intra_picture(&[&primary, &copy]).expect("a picture");
+        let picture = sets.picture(&[&primary, &copy]).expect("a picture");
         assert_eq!(picture.slices.len(), 1);
-        assert!(sets.intra_picture(&[&copy]).is_err());
+        assert!(sets.picture(&[&copy]).is_err());
     }
 
     #[test]
@@ -2168,69 +2301,139 @@ pub(crate) mod tests {
         assert_eq!(recovers_at_once(&unit), Ok(true));
     }
 
-    #[test]
-    fn order_counts_of_all_three_types() {
-        let sps = |order_count| Sps {
-            order_count,
-            ..parse_sps(SPS_GOP).expect("reads")
-        };
-        let coded = |frame_num, order_count_lsb, order_count_deltas| SliceHeader {
-            frame_num,
-            order_count_lsb,
-            order_count_deltas,
-            ..header(SPS_CQM, PPS_CQM, SLICE_CQM).expect("reads")
-        };
-        // Type 0, with 4 bits: 8 is the largest count that is not negative.
-        let lsb = sps(OrderCountCoding::Lsb { bits: 4 });
-        for (code, count) in [(0, 0), (8, 8), (9, -7), (15, -1)] {
-            assert_eq!(
-                first_order_counts(&lsb, &coded(0, code, [3, 0]), true),
-                [count, count + 3]
-            );
-        }
-        // Type 1: the third reference picture is one whole cycle of 10 and an offset of 4.
-        let cycle = |offsets| {
-            sps(OrderCountCoding::Cycle {
-                no_deltas: false,
-                offset_for_non_ref_pic: -3,
-                offset_for_top_to_bottom_field: 2,
-                offsets,
-            })
-        };
-        for (frame_num, is_reference, count) in
-            [(0, true, 0), (3, true, 14), (4, false, 11), (0, false, -3)]
-        {
-            assert_eq!(
-                first_order_counts(
-                    &cycle(vec![4, 6]),
-                    &coded(frame_num, 0, [100, 20]),
-                    is_reference
-                ),
-                [count + 100, count + 122]
-            );
-        }
-        let none = first_order_counts(&cycle(vec![]), &coded(5, 0, [1, 0]), true);
-        assert_eq!(none, [1, 3]);
-        // Type 2.
-        let by_number = sps(OrderCountCoding::FrameNum);
-        for (frame_num, is_reference, count) in [(0, true, 0), (3, true, 6), (3, false, 5)] {
-            assert_eq!(
-                first_order_counts(&by_number, &coded(frame_num, 0, [0; 2]), is_reference),
-                [count; 2]
-            );
+    // ── VAAPI buffers ───────────────────────────────────────────────────────
+
+    /// The plan of a picture that refers to no other.
+    #[cfg(hwdec_backend = "vaapi")]
+    fn alone(picture: &Picture<'_>, order_counts: [i32; 2]) -> H264Plan {
+        H264Plan {
+            surfaces: 1,
+            surface: 0,
+            order_counts,
+            references: Vec::new(),
+            lists: vec![Default::default(); picture.slices.len()],
         }
     }
 
-    // ── VAAPI buffers ───────────────────────────────────────────────────────
+    #[cfg(hwdec_backend = "vaapi")]
+    fn slice_param_alone(slice: &Slice<'_>, plan: &H264Plan) -> sys::VASliceParameterBufferH264 {
+        build_slice_param(slice, plan, &Default::default(), &[42]).expect("fits")
+    }
+
+    /// An inter slice of `kind` with explicit weights, and a plan with a short-term and a
+    /// long-term reference.
+    #[cfg(hwdec_backend = "vaapi")]
+    #[test]
+    fn buffers_hold_references_lists_and_weights() {
+        let sets = sets(&[SPS_CRAFTED, PPS_CRAFTED]);
+        let (sps, pps) = sets.active(5).expect("sets");
+        let slice = Slice {
+            nal: SLICE_B_CRAFTED,
+            header: header(SPS_CRAFTED, PPS_CRAFTED, SLICE_B_CRAFTED).expect("reads"),
+        };
+        let picture = Picture {
+            sps,
+            pps,
+            slices: vec![slice],
+            is_reference: true,
+            is_random_access_point: false,
+        };
+        let plan = H264Plan {
+            surfaces: 5,
+            surface: 4,
+            order_counts: [20, 21],
+            references: vec![
+                H264Reference {
+                    surface: 3,
+                    is_long_term: false,
+                    number: 7,
+                    order_counts: [10, 11],
+                },
+                H264Reference {
+                    surface: 1,
+                    is_long_term: true,
+                    number: 2,
+                    order_counts: [4, 5],
+                },
+            ],
+            lists: vec![[vec![1, 0], vec![0]]],
+        };
+        let surfaces = [50, 51, 52, 53, 54];
+        let fields = |p: &sys::VAPictureH264| {
+            let counts = (p.TopFieldOrderCnt, p.BottomFieldOrderCnt);
+            (p.picture_id, p.frame_idx, p.flags, counts)
+        };
+        let short = (53, 7, 0x8, (10, 11));
+        let long = (51, 2, 0x10, (4, 5));
+        let none = (sys::VA_INVALID_SURFACE, 0, 1, (0, 0));
+
+        let pic = build_pic_param(&picture, &plan, &surfaces).expect("fits");
+        assert_eq!(fields(&pic.CurrPic), (54, 9, 0x8, (20, 21)));
+        let references = pic.ReferenceFrames.each_ref().map(fields);
+        assert_eq!(references[..3], [short, long, none]);
+
+        let param = |header: SliceHeader| {
+            let nal = SLICE_B_CRAFTED;
+            let slice = Slice { nal, header };
+            build_slice_param(&slice, &plan, &plan.lists[0], &surfaces).expect("fits")
+        };
+        let coded = &picture.slices[0].header;
+        let slice = param(coded.clone());
+        assert_eq!(slice.slice_type, 1);
+        assert_eq!(
+            slice.RefPicList0.each_ref().map(fields)[..3],
+            [long, short, none]
+        );
+        assert_eq!(slice.RefPicList1.each_ref().map(fields)[..2], [short, none]);
+        assert_eq!(
+            (
+                slice.num_ref_idx_l0_active_minus1,
+                slice.num_ref_idx_l1_active_minus1
+            ),
+            (1, 0)
+        );
+        assert_eq!(slice.cabac_init_idc, 2);
+        assert_eq!(
+            slice.direct_spatial_mv_pred_flag,
+            u8::from(coded.direct_spatial_mv_pred)
+        );
+        let flipped = param(SliceHeader {
+            direct_spatial_mv_pred: !coded.direct_spatial_mv_pred,
+            ..coded.clone()
+        });
+        assert_ne!(
+            flipped.direct_spatial_mv_pred_flag,
+            slice.direct_spatial_mv_pred_flag
+        );
+
+        assert_eq!(
+            (slice.luma_log2_weight_denom, slice.chroma_log2_weight_denom),
+            (5, 6)
+        );
+        let (l0, l1) = (&slice.weights_l0, &slice.weights_l1);
+        assert_eq!((l0.luma_weight_flag, l0.chroma_weight_flag), (1, 1));
+        assert_eq!((l1.luma_weight_flag, l1.chroma_weight_flag), (0, 0));
+        assert_eq!(l0.luma_weight[..3], [-128, 32, 0]);
+        assert_eq!(l0.luma_offset[..3], [127, 0, 0]);
+        assert_eq!(l0.chroma_weight[..3], [[64, 64], [1, 3], [0, 0]]);
+        assert_eq!(l0.chroma_offset[..3], [[0, 0], [-2, -4], [0, 0]]);
+        assert_eq!((l1.luma_weight[0], l1.chroma_weight[0]), (32, [64, 64]));
+
+        // A reference without a surface is an error, not another surface.
+        assert!(build_pic_param(&picture, &plan, &surfaces[..3]).is_err());
+        let slice = &picture.slices[0];
+        assert!(build_slice_param(slice, &plan, &[vec![2], vec![]], &surfaces).is_err());
+    }
 
     #[cfg(hwdec_backend = "vaapi")]
     #[test]
     fn buffers_hold_what_the_headers_state() {
         let sets = sets(&[SPS_MBAFF, PPS_MBAFF, SPS_CRAFTED, PPS_CRAFTED]);
         let picture = sets
-            .intra_picture(&[SLICE_MBAFF_0, SLICE_MBAFF_1])
+            .picture(&[SLICE_MBAFF_0, SLICE_MBAFF_1])
             .expect("a picture");
-        let pic = build_pic_param(&picture, 42).expect("fits");
+        let plan = alone(&picture, [1, 0]);
+        let pic = build_pic_param(&picture, &plan, &[42]).expect("fits");
         assert_eq!(pic.CurrPic.picture_id, 42);
         assert_eq!(pic.CurrPic.flags, sys::VA_PICTURE_H264_SHORT_TERM_REFERENCE);
         assert_eq!(
@@ -2261,7 +2464,7 @@ pub(crate) mod tests {
         );
         assert_eq!(build_iq_matrix(&picture.pps).ScalingList8x8, [[16; 64]; 2]);
 
-        let slice = build_slice_param(&picture.slices[1]).expect("fits");
+        let slice = slice_param_alone(&picture.slices[1], &plan);
         assert_eq!(slice.slice_data_size, SLICE_MBAFF_1.len() as u32);
         assert_eq!(
             (slice.slice_data_bit_offset, slice.first_mb_in_slice),
@@ -2270,8 +2473,9 @@ pub(crate) mod tests {
         assert_eq!((slice.slice_type, slice.slice_qp_delta), (2, -18));
         assert_eq!(slice.disable_deblocking_filter_idc, 0);
 
-        let picture = sets.intra_picture(&[SLICE_ESCAPED]).expect("a picture");
-        let pic = build_pic_param(&picture, 0).expect("fits");
+        let picture = sets.picture(&[SLICE_ESCAPED]).expect("a picture");
+        let plan = alone(&picture, [7, 4]);
+        let pic = build_pic_param(&picture, &plan, &[0]).expect("fits");
         // As above, and gaps, frames only, level 4.1, 16 bits of frame_num, and type 1.
         assert_eq!(
             pic.seq_fields,
@@ -2290,7 +2494,7 @@ pub(crate) mod tests {
             ),
             (7, 4)
         );
-        let slice = build_slice_param(&picture.slices[0]).expect("fits");
+        let slice = slice_param_alone(&picture.slices[0], &plan);
         assert_eq!(slice.slice_data_bit_offset, 109);
         assert_eq!(
             (
@@ -2305,7 +2509,7 @@ pub(crate) mod tests {
             for set in [SPS_CQM, PPS_CQM] {
                 sets.store(set).expect("a parameter set");
             }
-            sets.intra_picture(&[SLICE_CQM]).expect("a picture")
+            sets.picture(&[SLICE_CQM]).expect("a picture")
         };
         let matrices = build_iq_matrix(&picture.pps);
         assert_eq!(matrices.ScalingList4x4[3][..4], [12, 17, 22, 27]);
@@ -2319,8 +2523,8 @@ pub(crate) mod tests {
         let slice = plain_slice(0, 0, 19);
         let pic_param = |sps: &[u8], slice: &[u8]| {
             let sets = sets(&[sps, &plain_pps(0)]);
-            let picture = sets.intra_picture(&[slice]).expect("a picture");
-            build_pic_param(&picture, 0).expect("fits")
+            let picture = sets.picture(&[slice]).expect("a picture");
+            build_pic_param(&picture, &alone(&picture, [0; 2]), &[0]).expect("fits")
         };
         // 4:2:0, frames only, direct_8x8_inference, 5 bits of frame_num, and type 0 with 7.
         let common = 1 | 1 << 4 | 1 << 6 | 1 << 8;
@@ -2354,8 +2558,8 @@ pub(crate) mod tests {
         );
 
         let sets = sets(&[&plain_sps(31, &by_lsb()), &plain_pps(0)]);
-        let picture = sets.intra_picture(&[&slice]).expect("a picture");
-        let param = build_slice_param(&picture.slices[0]).expect("fits");
+        let picture = sets.picture(&[&slice]).expect("a picture");
+        let param = slice_param_alone(&picture.slices[0], &alone(&picture, [0; 2]));
         assert_eq!(param.disable_deblocking_filter_idc, 2);
         assert_eq!(
             (

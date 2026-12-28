@@ -1,50 +1,121 @@
-//! HEVC still-picture header parsing shared by hardware backends — **safe
-//! Rust only** (no `unsafe`; platform FFI stays in backend modules).
+//! HEVC parameter sets and slice segment headers, and the VAAPI buffers made from them, for
+//! still pictures and for sequences. **Safe Rust only** (no `unsafe`; platform FFI stays in
+//! backend modules).
 //!
 //! ## Scope
 //!
-//! This parser covers exactly what a HEIF/HEIC still image is (ISO/IEC
-//! 23008-12 §7.2: an IRAP intra picture, Main / Main 10 / Main Still
-//! Picture / Main 4:2:2 10 profile):
+//! - Main, Main 10, Main Still Picture, and Main 4:2:2 10: 4:2:0 or monochrome at 8 or 10
+//!   bits, and 4:2:2 at 10 bits.
+//! - Multiple slice segments (including dependent segments), tiles, wavefronts, scaling
+//!   lists, and, in 4:2:2, the range extensions are supported; SCC extensions and
+//!   `separate_colour_plane_flag` are **not** - such streams fail with a clear
+//!   `HwDecodeError::Unavailable` reason rather than decoding incorrectly.
+//! - The base layer only. NAL units of other layers are skipped, as H.265 asks for.
 //!
-//! - IRAP slices only (`nal_unit_type` 16..=23: BLA/IDR/CRA), I-slice type,
-//!   4:2:0 or monochrome chroma at 8 or 10 bits, and 4:2:2 at 10 bits.
-//! - Multiple slice segments (including dependent segments), tiles,
-//!   wavefronts, scaling lists, and, in 4:2:2, the range extensions are
-//!   supported; SCC extensions and `separate_colour_plane_flag` are **not** —
-//!   such streams fail with a clear `HwDecodeError::Unavailable` reason rather
-//!   than decoding incorrectly.
-//!
-//! Structures parsed: the `hvcC` HEVCDecoderConfigurationRecord (ISO/IEC
-//! 14496-15 §8.3.3.1), SPS/PPS NAL units (ITU-T H.265 §7.3.2), and slice
-//! segment headers (§7.3.6) precisely far enough to fill VAAPI's
-//! `VAPictureParameterBufferHEVC` + `VAIQMatrixBufferHEVC` +
-//! `VASliceParameterBufferHEVC` long-format buffers, including `slice_data_byte_offset` (RBSP byte offset of
-//! `slice_data()`) and the emulation-prevention-byte count VAAPI wants.
+//! Structures parsed: the `hvcC` HEVCDecoderConfigurationRecord (ISO/IEC 14496-15
+//! §8.3.3.1), SPS/PPS NAL units (ITU-T H.265 §7.3.2), and slice segment headers (§7.3.6)
+//! precisely far enough to fill VAAPI's `VAPictureParameterBufferHEVC` +
+//! `VAIQMatrixBufferHEVC` + `VASliceParameterBufferHEVC` long-format buffers, including
+//! `slice_data_byte_offset` (RBSP byte offset of `slice_data()`) and the
+//! emulation-prevention-byte count VAAPI wants. What a picture refers to, and when it is
+//! output, is worked out in [`dpb`](super::dpb).
+
+use std::collections::{HashMap, HashSet};
 
 use super::bits::{BitReader, OutOfScope, PResult, ParseError, Rbsp, rbsp_from_nal_payload};
+#[cfg(hwdec_backend = "vaapi")]
+use super::dpb::{HevcPlan, List, Role};
 use crate::VideoSignal;
 #[cfg(hwdec_backend = "vaapi")]
 use crate::vaapi::sys;
 
 // ── NAL classification ──────────────────────────────────────────────────────
 
+const NAL_RADL_N: u8 = 6;
+const NAL_RADL_R: u8 = 7;
+const NAL_RASL_N: u8 = 8;
+const NAL_RASL_R: u8 = 9;
+/// The last of the types of pictures that are no random access points and that nothing in
+/// their temporal sub-layer refers to, if it is even.
+const NAL_RSV_VCL_N14: u8 = 14;
 pub const NAL_BLA_W_LP: u8 = 16;
 pub const NAL_IDR_W_RADL: u8 = 19;
 pub const NAL_IDR_N_LP: u8 = 20;
-pub const NAL_RSV_IRAP_VCL23: u8 = 23;
+pub const NAL_CRA: u8 = 21;
 pub const NAL_SPS: u8 = 33;
 pub const NAL_PPS: u8 = 34;
+const NAL_END_OF_SEQUENCE: u8 = 36;
+const NAL_END_OF_BITSTREAM: u8 = 37;
 
-/// Whether `nal_type` is an IRAP VCL type (16..=23) — the only coded-slice
-/// types in still-picture scope.
+/// Whether `nal_type` is a random access point: BLA, IDR, or CRA. Types 22 and 23 are
+/// reserved for more of them, and a decoder has to skip those.
 pub fn is_irap(nal_type: u8) -> bool {
-    (NAL_BLA_W_LP..=NAL_RSV_IRAP_VCL23).contains(&nal_type)
+    (NAL_BLA_W_LP..=NAL_CRA).contains(&nal_type)
 }
 
 /// Whether `nal_type` is IDR (no POC / short-term RPS in the slice header).
 pub fn is_idr(nal_type: u8) -> bool {
     nal_type == NAL_IDR_W_RADL || nal_type == NAL_IDR_N_LP
+}
+
+/// Whether `nal_type` is a coded slice segment. The reserved types are none.
+pub fn is_slice(nal_type: u8) -> bool {
+    nal_type <= NAL_RASL_R || is_irap(nal_type)
+}
+
+/// Whether a NAL unit is of the base layer, which is all that is decoded.
+pub fn is_base_layer(nal: &[u8]) -> bool {
+    // `nuh_layer_id`, the 6 bits after the type.
+    matches!(nal, [first, second, ..] if first & 1 == 0 && second >> 3 == 0)
+}
+
+/// `TemporalId`.
+fn temporal_id(nal: &[u8]) -> PResult<u8> {
+    let plus1 = nal.get(1).ok_or(ParseError("HEVC NAL unit too short"))? & 7;
+    plus1
+        .checked_sub(1)
+        .ok_or(ParseError("HEVC NAL unit with a temporal id of 0"))
+}
+
+/// Whether `nals`, one access unit, hold a slice of the base layer.
+pub fn has_slice(nals: &[&[u8]]) -> bool {
+    let mut base = nals.iter().filter(|nal| is_base_layer(nal));
+    base.any(|nal| nal_type(nal).is_ok_and(is_slice))
+}
+
+/// Whether `nals`, one access unit, are a random access point.
+pub fn is_random_access_point(nals: &[&[u8]]) -> bool {
+    let mut base = nals.iter().filter(|nal| is_base_layer(nal));
+    base.any(|nal| nal_type(nal).is_ok_and(is_irap))
+}
+
+/// Whether other pictures can need the one in `nals`, as far as its NAL unit headers tell.
+pub fn can_be_needed(nals: &[&[u8]]) -> bool {
+    let mut base = nals.iter().filter(|nal| is_base_layer(nal));
+    base.any(|nal| nal_type(nal).is_ok_and(|kind| is_slice(kind) && is_needed(kind)))
+}
+
+/// Whether the loss of a picture of `nal_type` can reach the pictures up to the next random
+/// access point. A picture that is not needed can still be named by others, of a higher
+/// sub-layer or RASL ones. Those fail by themselves then.
+fn is_needed(nal_type: u8) -> bool {
+    let is_sub_layer_non_reference = nal_type <= NAL_RSV_VCL_N14 && nal_type.is_multiple_of(2);
+    !is_sub_layer_non_reference && nal_type != NAL_RASL_R
+}
+
+/// Whether a sequence ends before and after the picture in `nals`.
+///
+/// Such a NAL unit belongs to the packet of the picture before it, but some demuxers put it at
+/// the start of the next one.
+pub fn sequence_ends(nals: &[&[u8]]) -> (bool, bool) {
+    let has_end = |nals: &[&[u8]]| {
+        let ends = [NAL_END_OF_SEQUENCE, NAL_END_OF_BITSTREAM];
+        let mut base = nals.iter().filter(|nal| is_base_layer(nal));
+        base.any(|nal| nal_type(nal).is_ok_and(|kind| ends.contains(&kind)))
+    };
+    let slice = nals.iter().position(|nal| has_slice(&[nal]));
+    let (before, after) = nals.split_at(slice.unwrap_or(0));
+    (has_end(before), has_end(after))
 }
 
 /// The six-bit `nal_unit_type` from the first NAL header byte.
@@ -130,6 +201,160 @@ pub fn split_length_prefixed(payload: &[u8], length_size: usize) -> PResult<Vec<
         nals.push(nal);
     }
     Ok(nals)
+}
+
+// ── Parameter set storage ───────────────────────────────────────────────────
+
+/// The parameter sets of a stream, by their ids. A later one replaces an earlier one.
+///
+/// They are kept as bytes and read when a picture uses them, so one that nothing uses cannot
+/// fail a stream.
+#[derive(Debug, Clone, Default)]
+pub struct ParameterSets {
+    sequences: HashMap<u32, Vec<u8>>,
+    pictures: HashMap<u32, Vec<u8>>,
+}
+
+impl ParameterSets {
+    /// Keeps `nal` if it is a parameter set of the base layer, and ignores it if not.
+    pub fn store(&mut self, nal: &[u8]) -> PResult<()> {
+        let nal_type = nal_type(nal)?;
+        if !is_base_layer(nal) {
+            return Ok(());
+        }
+        match nal_type {
+            NAL_SPS => {
+                let rbsp = sps_rbsp(nal)?;
+                let id = read_sps_id(&mut BitReader::new(&rbsp.data))?.0;
+                self.sequences.insert(id, nal.to_vec());
+            }
+            NAL_PPS => {
+                let rbsp = rbsp_from_nal_payload(&nal[2..]);
+                let id = BitReader::new(&rbsp.data).ue_max(63, PPS_ID_RANGE)?;
+                self.pictures.insert(id, nal.to_vec());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The sequence parameter sets, read, in the order of their ids.
+    pub fn sequences(&self) -> impl Iterator<Item = PResult<Sps>> {
+        let mut ids: Vec<_> = self.sequences.iter().collect();
+        ids.sort_unstable_by_key(|(id, _)| **id);
+        ids.into_iter().map(|(_, nal)| parse_sps(nal))
+    }
+
+    /// The two sets that the picture parameter set `id` selects.
+    fn active(&self, id: u32) -> PResult<(Sps, Pps)> {
+        let pps = self.pictures.get(&id);
+        let pps = parse_pps(pps.ok_or(ParseError("slice references an unknown PPS"))?)?;
+        let sps = self.sequences.get(&pps.sps_id);
+        let sps = parse_sps(sps.ok_or(ParseError("PPS references an unknown SPS"))?)?;
+        Ok((sps, pps))
+    }
+
+    /// Reads the picture in `nals`, one access unit.
+    pub fn picture<'a>(&self, nals: &[&'a [u8]]) -> PResult<Picture<'a>> {
+        let mut active: Option<(Sps, Pps)> = None;
+        let mut slices: Vec<Slice<'a>> = Vec::new();
+        let mut addresses = HashSet::new();
+        for &nal in nals {
+            let kind = nal_type(nal)?;
+            if !is_slice(kind) || !is_base_layer(nal) {
+                continue;
+            }
+            let (sps, pps) = match &mut active {
+                Some(active) => active,
+                none => none.insert(self.active(slice_pps_id(nal)?)?),
+            };
+            let previous = slices.last();
+            let header = parse_slice_header(nal, sps, pps, previous.map(|s| &s.header))?;
+            let follows = match previous {
+                None => header.first_slice_in_pic,
+                Some(previous) => {
+                    nal[..2] == previous.nal[..2]
+                        && header.is_of_same_picture(&previous.header)
+                        // Tiles are coded one after the other, and addresses count by rows
+                        // of the whole picture.
+                        && (pps.tiles_enabled
+                            || header.slice_segment_address
+                                > previous.header.slice_segment_address)
+                }
+            };
+            if slices.len() == super::MOST_SLICES {
+                return Err(super::TOO_MANY_SLICES);
+            }
+            if !follows || !addresses.insert(header.slice_segment_address) {
+                return Err(ParseError(
+                    "an HEVC picture without its first slice, or with a slice of another one",
+                ));
+            }
+            slices.push(Slice { nal, header });
+        }
+        let (Some((sps, pps)), Some(first)) = (active, slices.first()) else {
+            return Err(ParseError("stream carries no coded slice"));
+        };
+        Ok(Picture {
+            nal_type: nal_type(first.nal)?,
+            temporal_id: temporal_id(first.nal)?,
+            sps,
+            pps,
+            slices,
+        })
+    }
+}
+
+/// One slice segment of a picture.
+#[derive(Debug)]
+pub struct Slice<'a> {
+    /// The whole NAL unit, with its emulation prevention bytes.
+    pub nal: &'a [u8],
+    pub header: SliceHeader,
+}
+
+/// A picture, with what decodes it.
+#[derive(Debug)]
+pub struct Picture<'a> {
+    pub sps: Sps,
+    pub pps: Pps,
+    /// At least one.
+    pub slices: Vec<Slice<'a>>,
+    pub nal_type: u8,
+    pub temporal_id: u8,
+}
+
+impl Picture<'_> {
+    /// The header of the first slice. What is the same for the whole picture is read there.
+    pub fn header(&self) -> &SliceHeader {
+        &self.slices[0].header
+    }
+
+    pub fn is_cra(&self) -> bool {
+        self.nal_type == NAL_CRA
+    }
+
+    pub fn is_rasl(&self) -> bool {
+        matches!(self.nal_type, NAL_RASL_N | NAL_RASL_R)
+    }
+
+    /// Whether the picture comes before its random access point in output order. All of those
+    /// come before the others in decoding order (§7.4.2.4.5).
+    pub fn is_leading(&self) -> bool {
+        (NAL_RADL_N..=NAL_RASL_R).contains(&self.nal_type)
+    }
+
+    /// Whether the loss of the picture can reach others up to the next random access point.
+    pub fn is_needed(&self) -> bool {
+        is_needed(self.nal_type)
+    }
+
+    /// Whether the order counts of the next pictures build on that of this one (§8.3.1).
+    pub fn is_order_anchor(&self) -> bool {
+        self.temporal_id == 0
+            && self.is_needed()
+            && !matches!(self.nal_type, NAL_RADL_N | NAL_RADL_R)
+    }
 }
 
 // ── Scaling lists ───────────────────────────────────────────────────────────
@@ -257,7 +482,7 @@ pub fn active_scaling_lists<'a>(sps: &'a Sps, pps: &'a Pps) -> Option<&'a Scalin
 
 /// The SPS fields the VAAPI buffers and the slice-header parser need
 /// (H.265 §7.3.2.2.1).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sps {
     pub sps_id: u32,
     pub chroma_format_idc: u32,
@@ -272,7 +497,12 @@ pub struct Sps {
     pub bit_depth_luma: u8,
     pub bit_depth_chroma: u8,
     pub log2_max_pic_order_cnt_lsb: u32,
+    /// This and the next two are those of the highest temporal sub-layer.
     pub sps_max_dec_pic_buffering_minus1: u8,
+    /// `sps_max_num_reorder_pics`.
+    pub max_num_reorder: u8,
+    /// `sps_max_latency_increase_plus1`.
+    pub max_latency_increase_plus1: u32,
     pub log2_min_luma_coding_block_size_minus3: u8,
     pub log2_diff_max_min_luma_coding_block_size: u8,
     pub log2_min_transform_block_size_minus2: u8,
@@ -290,12 +520,11 @@ pub struct Sps {
     pub log2_min_pcm_luma_coding_block_size_minus3: u8,
     pub log2_diff_max_min_pcm_luma_coding_block_size: u8,
     pub pcm_loop_filter_disabled: bool,
-    pub num_short_term_ref_pic_sets: u8,
-    /// NumDeltaPocs of each SPS short-term RPS (needed to parse a slice
-    /// header's explicit `st_ref_pic_set`).
-    pub num_delta_pocs: Vec<u32>,
+    /// `st_ref_pic_set()` for each index, at most 64.
+    pub short_term_sets: Vec<ShortTermSet>,
     pub long_term_ref_pics_present: bool,
-    pub num_long_term_ref_pics_sps: u32,
+    /// `lt_ref_pic_poc_lsb_sps` and `used_by_curr_pic_lt_sps_flag`, at most 32.
+    pub long_term_pictures: Vec<(u32, bool)>,
     pub sps_temporal_mvp_enabled: bool,
     pub strong_intra_smoothing_enabled: bool,
     /// The VUI `video_signal_type` fields, when present.
@@ -438,44 +667,83 @@ fn skip_profile_tier_level(r: &mut BitReader<'_>, max_sub_layers_minus1: u32) ->
     Ok(())
 }
 
-/// Parse one `st_ref_pic_set(stRpsIdx)` (H.265 §7.3.7), returning the
-/// derived `NumDeltaPocs[stRpsIdx]`. `num_delta_pocs` holds the values for
-/// all lower-indexed sets; `num_sets` is `num_short_term_ref_pic_sets`.
+/// A picture that a short-term reference picture set names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortTermReference {
+    /// Its order count, less that of the current picture.
+    pub delta: i32,
+    /// Whether the current picture can refer to it, and not only later ones.
+    pub is_used: bool,
+}
+
+/// `st_ref_pic_set()` (H.265 §7.4.8), with the prediction from another one resolved.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShortTermSet {
+    /// Before the current picture in output order, the closest first.
+    pub before: Vec<ShortTermReference>,
+    /// After it, the closest first.
+    pub after: Vec<ShortTermReference>,
+}
+
+/// The most pictures that a buffer holds beside the current one, and so a set.
+const MOST_REFERENCES: usize = 16;
+
+/// Parse `st_ref_pic_set(earlier.len())` (H.265 §7.3.7). `earlier` holds the sets of the SPS
+/// before this one, or all of them for the one in a slice header (`is_in_slice`).
 fn parse_st_ref_pic_set(
     r: &mut BitReader<'_>,
-    st_rps_idx: u32,
-    num_sets: u32,
-    num_delta_pocs: &[u32],
-) -> PResult<u32> {
-    let inter_pred = if st_rps_idx != 0 { r.flag()? } else { false };
-    if inter_pred {
-        let delta_idx_minus1 = if st_rps_idx == num_sets { r.ue()? } else { 0 };
-        let ref_idx = st_rps_idx
-            .checked_sub(delta_idx_minus1 + 1)
-            .ok_or(ParseError("st_ref_pic_set delta_idx out of range"))?;
-        let _delta_rps_sign = r.bit()?;
-        let _abs_delta_rps_minus1 = r.ue()?;
-        let ref_num = *num_delta_pocs
-            .get(ref_idx as usize)
-            .ok_or(ParseError("st_ref_pic_set references an unparsed set"))?;
-        let mut derived = 0u32;
-        for _ in 0..=ref_num {
-            let used_by_curr = r.flag()?;
-            let use_delta = if used_by_curr { true } else { r.flag()? };
-            if used_by_curr || use_delta {
-                derived += 1;
+    earlier: &[ShortTermSet],
+    is_in_slice: bool,
+) -> PResult<ShortTermSet> {
+    let mut set = ShortTermSet::default();
+    if !earlier.is_empty() && r.flag()? {
+        let back = if is_in_slice {
+            r.ue()?.saturating_add(1)
+        } else {
+            1
+        };
+        let source = earlier.len().checked_sub(back as usize);
+        let source = source.ok_or(ParseError("st_ref_pic_set delta_idx out of range"))?;
+        let source = &earlier[source];
+        let is_negative = r.flag()?;
+        let magnitude = 1 + r.ue_max(0x7fff, "st_ref_pic_set delta out of range")? as i32;
+        let shift = if is_negative { -magnitude } else { magnitude };
+
+        // Each picture of the source moves by `shift`, and so does the one that it was for.
+        let own = ShortTermReference {
+            delta: 0,
+            is_used: false,
+        };
+        let sources = source.before.iter().chain(&source.after).chain([&own]);
+        let mut moved = Vec::with_capacity(MOST_REFERENCES + 1);
+        for reference in sources {
+            let is_used = r.flag()?; // used_by_curr_pic_flag
+            let is_kept = is_used || r.flag()?; // use_delta_flag
+            let delta = reference.delta + shift;
+            if is_kept && delta != 0 {
+                moved.push(ShortTermReference { delta, is_used });
             }
         }
-        Ok(derived)
+        // The specification lists each half by its distance (7-61 and 7-62).
+        moved.sort_by_key(|reference| reference.delta.abs());
+        (set.before, set.after) = moved.into_iter().partition(|r| r.delta < 0);
     } else {
-        let num_negative = r.ue_max(16, "st_ref_pic_set num_negative_pics too large")?;
-        let num_positive = r.ue_max(16, "st_ref_pic_set num_positive_pics too large")?;
-        for _ in 0..num_negative + num_positive {
-            let _delta_poc_minus1 = r.ue()?;
-            let _used_by_curr = r.bit()?;
+        let before = r.ue_max(16, "st_ref_pic_set num_negative_pics too large")?;
+        let after = r.ue_max(16, "st_ref_pic_set num_positive_pics too large")?;
+        for (half, count, sign) in [(&mut set.before, before, -1), (&mut set.after, after, 1)] {
+            let mut delta = 0;
+            for _ in 0..count {
+                let step = r.ue_max(0x7fff, "st_ref_pic_set delta out of range")? as i32;
+                delta += sign * (step + 1);
+                let is_used = r.flag()?;
+                half.push(ShortTermReference { delta, is_used });
+            }
         }
-        Ok(num_negative + num_positive)
     }
+    if set.before.len() + set.after.len() > MOST_REFERENCES {
+        return Err(ParseError("st_ref_pic_set names too many pictures"));
+    }
+    Ok(set)
 }
 
 /// The RBSP of an SPS NAL unit (full NAL including the two-byte header).
@@ -497,9 +765,10 @@ pub fn parse_sps_picture_format(nal: &[u8]) -> PResult<Sps> {
     Ok(sps)
 }
 
-/// Read an SPS up to and including `bit_depth_chroma_minus8`, returning
-/// `sps_max_sub_layers_minus1`.
-fn read_sps_picture_format(r: &mut BitReader<'_>, sps: &mut Sps) -> PResult<u32> {
+const PPS_ID_RANGE: &str = "PPS id out of range";
+
+/// Read an SPS up to and including its id, returning that and `sps_max_sub_layers_minus1`.
+fn read_sps_id(r: &mut BitReader<'_>) -> PResult<(u32, u32)> {
     let _vps_id = r.bits(4)?;
     let max_sub_layers_minus1 = r.bits(3)?;
     if max_sub_layers_minus1 > 6 {
@@ -507,8 +776,14 @@ fn read_sps_picture_format(r: &mut BitReader<'_>, sps: &mut Sps) -> PResult<u32>
     }
     let _temporal_id_nesting = r.bit()?;
     skip_profile_tier_level(r, max_sub_layers_minus1)?;
+    Ok((r.ue_max(15, "SPS id out of range")?, max_sub_layers_minus1))
+}
 
-    sps.sps_id = r.ue_max(15, "SPS id out of range")?;
+/// Read an SPS up to and including `bit_depth_chroma_minus8`, returning
+/// `sps_max_sub_layers_minus1`.
+fn read_sps_picture_format(r: &mut BitReader<'_>, sps: &mut Sps) -> PResult<u32> {
+    let max_sub_layers_minus1;
+    (sps.sps_id, max_sub_layers_minus1) = read_sps_id(r)?;
     sps.chroma_format_idc = r.ue_max(3, "SPS chroma_format_idc out of range")?;
     if sps.chroma_format_idc == 3 {
         let separate = r.flag()?;
@@ -562,10 +837,13 @@ pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
     };
     for i in first..=max_sub_layers_minus1 {
         let max_dec_pic_buffering_minus1 = r.ue_max(15, "SPS dec_pic_buffering out of range")?;
-        let _max_num_reorder = r.ue()?;
-        let _max_latency = r.ue()?;
+        let max_num_reorder = r.ue()?;
+        let max_latency_increase_plus1 = r.ue()?;
         if i == max_sub_layers_minus1 {
             sps.sps_max_dec_pic_buffering_minus1 = max_dec_pic_buffering_minus1 as u8;
+            // It shall not be more than the buffer holds.
+            sps.max_num_reorder = max_num_reorder.min(max_dec_pic_buffering_minus1) as u8;
+            sps.max_latency_increase_plus1 = max_latency_increase_plus1;
         }
     }
 
@@ -600,18 +878,16 @@ pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
     }
 
     let num_sets = r.ue_max(64, "SPS num_short_term_ref_pic_sets out of range")?;
-    sps.num_short_term_ref_pic_sets = num_sets as u8;
-    for i in 0..num_sets {
-        let n = parse_st_ref_pic_set(r, i, num_sets, &sps.num_delta_pocs)?;
-        sps.num_delta_pocs.push(n);
+    for _ in 0..num_sets {
+        let set = parse_st_ref_pic_set(r, &sps.short_term_sets, false)?;
+        sps.short_term_sets.push(set);
     }
 
     sps.long_term_ref_pics_present = r.flag()?;
     if sps.long_term_ref_pics_present {
-        sps.num_long_term_ref_pics_sps = r.ue_max(32, "SPS num_long_term out of range")?;
-        for _ in 0..sps.num_long_term_ref_pics_sps {
-            r.skip(sps.log2_max_pic_order_cnt_lsb as usize)?; // lt_ref_pic_poc_lsb_sps
-            let _used_by_curr = r.bit()?;
+        for _ in 0..r.ue_max(32, "SPS num_long_term out of range")? {
+            let lsb = r.bits(sps.log2_max_pic_order_cnt_lsb)?;
+            sps.long_term_pictures.push((lsb, r.flag()?));
         }
     }
     sps.sps_temporal_mvp_enabled = r.flag()?;
@@ -855,7 +1131,7 @@ pub fn parse_pps(nal: &[u8]) -> PResult<Pps> {
     let r = &mut BitReader::new(&rbsp.data);
     let mut pps = Pps::default();
 
-    pps.pps_id = r.ue_max(63, "PPS id out of range")?;
+    pps.pps_id = r.ue_max(63, PPS_ID_RANGE)?;
     pps.sps_id = r.ue_max(15, "PPS sps id out of range")?;
     pps.dependent_slice_segments_enabled = r.flag()?;
     pps.output_flag_present = r.flag()?;
@@ -938,16 +1214,70 @@ fn clip_i8(v: i32, what: &'static str) -> PResult<i8> {
 
 // ── Slice segment header ────────────────────────────────────────────────────
 
-/// The parsed slice-segment-header values VAAPI's long-format slice
-/// parameter buffer needs (H.265 §7.3.6.1, I-slices only).
+// `slice_type` (H.265 Table 7-7), whose numbers the drivers use too.
+pub const SLICE_B: u32 = 0;
+pub const SLICE_P: u32 = 1;
+pub const SLICE_I: u32 = 2;
+
+/// A picture that a slice header names as a long-term reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongTermReference {
+    /// `PocLsbLt`.
+    pub order_count_lsb: u32,
+    /// `DeltaPocMsbCycleLt`, where the low bits alone do not tell the pictures apart.
+    pub msb_cycle: Option<u32>,
+    /// Whether the current picture can refer to it, and not only later ones.
+    pub is_used: bool,
+}
+
+/// The weights of one reference picture in `pred_weight_table()`. Those that the stream
+/// leaves out are 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Weights {
+    pub delta_luma: i8,
+    pub luma_offset: i16,
+    /// Cb and Cr.
+    pub delta_chroma: [i8; 2],
+    /// `ChromaOffsetL0` or `ChromaOffsetL1`, not the difference that the stream codes.
+    pub chroma_offset: [i16; 2],
+}
+
+/// `pred_weight_table()` (H.265 §7.3.6.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WeightTable {
+    pub luma_log2_denominator: u8,
+    pub delta_chroma_log2_denominator: i8,
+    /// For each list and reference.
+    pub lists: [Vec<Weights>; 2],
+}
+
+/// The parsed slice-segment-header values the decoded picture buffer and VAAPI's long-format
+/// slice parameter buffer need (H.265 §7.3.6.1). A dependent segment has those of the slice
+/// that it continues.
 #[derive(Debug, Clone, Default)]
 pub struct SliceHeader {
     pub first_slice_in_pic: bool,
+    pub no_output_of_prior_pics: bool,
     pub dependent_slice_segment: bool,
     pub slice_segment_address: u32,
-    pub pps_id: u32,
-    /// Always 2 (I) in still-picture scope.
+    /// One of [`SLICE_B`], [`SLICE_P`], and [`SLICE_I`].
     pub slice_type: u32,
+    /// `pic_output_flag`.
+    pub is_output: bool,
+    /// `slice_pic_order_cnt_lsb`, or 0.
+    pub order_count_lsb: u32,
+    pub short_term: ShortTermSet,
+    pub long_term: Vec<LongTermReference>,
+    /// How many pictures each list has: 0 for a list that the slice does not use.
+    pub ref_counts: [u8; 2],
+    /// `list_entry_l0` and `list_entry_l1`, where the stream codes them.
+    pub list_entries: [Option<Vec<u8>>; 2],
+    pub mvd_l1_zero: bool,
+    pub cabac_init: bool,
+    pub collocated_from_l0: bool,
+    pub collocated_ref_idx: u8,
+    pub weights: Option<WeightTable>,
+    pub five_minus_max_num_merge_cand: u8,
     pub slice_sao_luma: bool,
     pub slice_sao_chroma: bool,
     pub slice_temporal_mvp_enabled: bool,
@@ -960,8 +1290,8 @@ pub struct SliceHeader {
     pub slice_tc_offset_div2: i8,
     pub slice_loop_filter_across_slices_enabled: bool,
     pub num_entry_point_offsets: u32,
-    /// Bits of an explicit `st_ref_pic_set` carried by this (CRA) slice
-    /// header — VAAPI's `st_rps_bits`.
+    /// Bits of an explicit `st_ref_pic_set` carried by this slice header -
+    /// VAAPI's `st_rps_bits`.
     pub st_rps_bits: u32,
     /// VAAPI `slice_data_byte_offset`: bytes from the start of the NAL unit
     /// (header included) to `slice_data()`, counted on the de-escaped RBSP.
@@ -970,133 +1300,70 @@ pub struct SliceHeader {
     pub num_emu_prevn_bytes: u32,
 }
 
-/// Parse the slice segment header of an IRAP I-slice NAL.
-// Fields are assigned in the spec's exact syntax order (see parse_pps).
-#[allow(clippy::field_reassign_with_default)]
-pub fn parse_slice_header(nal: &[u8], sps: &Sps, pps: &Pps) -> PResult<SliceHeader> {
-    let nut = nal_type(nal)?;
-    if !is_irap(nut) {
-        return Err(OutOfScope(
-            "HEVC non-IRAP coded slice is outside the still-picture scope",
-        ));
+impl SliceHeader {
+    /// Whether this is a later slice segment of the picture that `previous` is part of.
+    fn is_of_same_picture(&self, previous: &SliceHeader) -> bool {
+        !self.first_slice_in_pic
+            && self.order_count_lsb == previous.order_count_lsb
+            && self.is_output == previous.is_output
+            && self.short_term == previous.short_term
+            && self.long_term == previous.long_term
     }
+}
+
+/// The id of the PPS that a slice uses.
+fn slice_pps_id(nal: &[u8]) -> PResult<u32> {
+    // One or two flags and a code of at most 11 bits, with room for escapes.
+    let payload = nal.get(2..nal.len().min(8));
+    let rbsp = rbsp_from_nal_payload(payload.ok_or(ParseError("slice NAL too short"))?);
+    let r = &mut BitReader::new(&rbsp.data);
+    r.skip(if is_irap(nal_type(nal)?) { 2 } else { 1 })?;
+    r.ue_max(63, "slice pps id out of range")
+}
+
+/// Parse a slice segment header. `previous` is that of the segment before in the picture.
+pub fn parse_slice_header(
+    nal: &[u8],
+    sps: &Sps,
+    pps: &Pps,
+    previous: Option<&SliceHeader>,
+) -> PResult<SliceHeader> {
+    let nut = nal_type(nal)?;
     if nal.len() < 3 {
         return Err(ParseError("slice NAL too short"));
     }
     let rbsp: Rbsp = rbsp_from_nal_payload(&nal[2..]);
     let r = &mut BitReader::new(&rbsp.data);
-    let mut sh = SliceHeader::default();
 
-    sh.first_slice_in_pic = r.flag()?;
-    // IRAP (16..=23): no_output_of_prior_pics_flag.
-    let _no_output_of_prior_pics = r.bit()?;
-    sh.pps_id = r.ue_max(63, "slice pps id out of range")?;
-    if sh.pps_id != pps.pps_id {
+    let first_slice_in_pic = r.flag()?;
+    let no_output_of_prior_pics = is_irap(nut) && r.flag()?;
+    if r.ue_max(63, "slice pps id out of range")? != pps.pps_id {
         return Err(ParseError("slice references an unknown PPS"));
     }
-
-    if !sh.first_slice_in_pic {
-        if pps.dependent_slice_segments_enabled {
-            sh.dependent_slice_segment = r.flag()?;
-        }
+    let mut dependent_slice_segment = false;
+    let mut slice_segment_address = 0;
+    if !first_slice_in_pic {
+        dependent_slice_segment = pps.dependent_slice_segments_enabled && r.flag()?;
         let (_, _, pic_size_in_ctbs) = sps.pic_size_in_ctbs();
-        let addr_bits = ceil_log2(pic_size_in_ctbs);
-        sh.slice_segment_address = r.bits(addr_bits)?;
+        slice_segment_address = r.bits(ceil_log2(pic_size_in_ctbs))?;
+        if slice_segment_address >= pic_size_in_ctbs {
+            return Err(ParseError("HEVC slice starts outside the picture"));
+        }
     }
 
-    if !sh.dependent_slice_segment {
+    let mut sh = if dependent_slice_segment {
+        let previous = previous.cloned();
+        previous.ok_or(ParseError("dependent slice segment without its slice"))?
+    } else {
         r.skip(usize::from(pps.num_extra_slice_header_bits))?;
-        sh.slice_type = r.ue_max(2, "slice_type out of range")?;
-        if sh.slice_type != 2 {
-            return Err(OutOfScope(
-                "HEVC non-I slice is outside the still-picture scope",
-            ));
-        }
-        if pps.output_flag_present {
-            let _pic_output_flag = r.bit()?;
-        }
-        // separate_colour_plane_flag was rejected at SPS parse, so no
-        // colour_plane_id here.
-        if !is_idr(nut) {
-            // CRA/BLA: POC lsb + short-term RPS.
-            r.skip(sps.log2_max_pic_order_cnt_lsb as usize)?;
-            let sps_rps = r.flag()?;
-            if !sps_rps {
-                let start = r.bit_pos();
-                parse_st_ref_pic_set(
-                    r,
-                    u32::from(sps.num_short_term_ref_pic_sets),
-                    u32::from(sps.num_short_term_ref_pic_sets),
-                    &sps.num_delta_pocs,
-                )?;
-                sh.st_rps_bits = (r.bit_pos() - start) as u32;
-            } else if sps.num_short_term_ref_pic_sets > 1 {
-                r.skip(ceil_log2(u32::from(sps.num_short_term_ref_pic_sets)) as usize)?;
-            }
-            if sps.long_term_ref_pics_present {
-                let num_long_term_sps = if sps.num_long_term_ref_pics_sps > 0 {
-                    r.ue_max(sps.num_long_term_ref_pics_sps, "num_long_term_sps")?
-                } else {
-                    0
-                };
-                let num_long_term_pics = r.ue_max(32, "num_long_term_pics")?;
-                for i in 0..num_long_term_sps + num_long_term_pics {
-                    if i < num_long_term_sps {
-                        if sps.num_long_term_ref_pics_sps > 1 {
-                            r.skip(ceil_log2(sps.num_long_term_ref_pics_sps) as usize)?;
-                        }
-                    } else {
-                        r.skip(sps.log2_max_pic_order_cnt_lsb as usize)?; // poc_lsb_lt
-                        let _used_by_curr_pic_lt = r.bit()?;
-                    }
-                    if r.flag()? {
-                        // delta_poc_msb_present_flag
-                        let _delta_poc_msb_cycle_lt = r.ue()?;
-                    }
-                }
-            }
-            if sps.sps_temporal_mvp_enabled {
-                sh.slice_temporal_mvp_enabled = r.flag()?;
-            }
-        }
-        if sps.sample_adaptive_offset_enabled {
-            sh.slice_sao_luma = r.flag()?;
-            if sps.chroma_format_idc != 0 {
-                sh.slice_sao_chroma = r.flag()?;
-            }
-        }
-        // slice_type == I: no reference-list / prediction-weight syntax.
-        sh.slice_qp_delta = clip_i8(r.se()?, "slice_qp_delta out of range")?;
-        if pps.pps_slice_chroma_qp_offsets_present {
-            sh.slice_cb_qp_offset = clip_i8(r.se()?, "slice_cb_qp_offset")?;
-            sh.slice_cr_qp_offset = clip_i8(r.se()?, "slice_cr_qp_offset")?;
-        }
-        if pps.range_extension.chroma_qp_offset_list_enabled {
-            sh.cu_chroma_qp_offset_enabled = r.flag()?;
-        }
-        let mut deblocking_override = false;
-        if pps.deblocking_filter_control_present {
-            if pps.deblocking_filter_override_enabled {
-                deblocking_override = r.flag()?;
-            }
-            if deblocking_override {
-                sh.slice_deblocking_filter_disabled = r.flag()?;
-                if !sh.slice_deblocking_filter_disabled {
-                    sh.slice_beta_offset_div2 = clip_i8(r.se()?, "slice_beta_offset")?;
-                    sh.slice_tc_offset_div2 = clip_i8(r.se()?, "slice_tc_offset")?;
-                }
-            } else {
-                sh.slice_deblocking_filter_disabled = pps.pps_deblocking_filter_disabled;
-            }
-        }
-        sh.slice_loop_filter_across_slices_enabled = pps.pps_loop_filter_across_slices_enabled;
-        if pps.pps_loop_filter_across_slices_enabled
-            && (sh.slice_sao_luma || sh.slice_sao_chroma || !sh.slice_deblocking_filter_disabled)
-        {
-            sh.slice_loop_filter_across_slices_enabled = r.flag()?;
-        }
-    }
+        parse_independent_header(r, nut, sps, pps)?
+    };
+    sh.first_slice_in_pic = first_slice_in_pic;
+    sh.no_output_of_prior_pics = no_output_of_prior_pics;
+    sh.dependent_slice_segment = dependent_slice_segment;
+    sh.slice_segment_address = slice_segment_address;
 
+    sh.num_entry_point_offsets = 0;
     if pps.tiles_enabled || pps.entropy_coding_sync_enabled {
         sh.num_entry_point_offsets = r.ue_max(440, "too many entry point offsets")?;
         if sh.num_entry_point_offsets > 0 {
@@ -1122,6 +1389,252 @@ pub fn parse_slice_header(nal: &[u8], sps: &Sps, pps: &Pps) -> PResult<SliceHead
     Ok(sh)
 }
 
+/// Parse what a slice segment header has unless it is a dependent one, from `slice_type` to
+/// `slice_loop_filter_across_slices_enabled_flag`.
+// Fields are assigned in the spec's exact syntax order (see parse_pps).
+#[allow(clippy::field_reassign_with_default)]
+fn parse_independent_header(
+    r: &mut BitReader<'_>,
+    nut: u8,
+    sps: &Sps,
+    pps: &Pps,
+) -> PResult<SliceHeader> {
+    let mut sh = SliceHeader::default();
+    sh.slice_type = r.ue_max(2, "slice_type out of range")?;
+    if is_irap(nut) && sh.slice_type != SLICE_I {
+        return Err(ParseError(
+            "HEVC random access point with a slice that refers to other pictures",
+        ));
+    }
+    sh.is_output = !pps.output_flag_present || r.flag()?;
+    // separate_colour_plane_flag was rejected at SPS parse, so no
+    // colour_plane_id here.
+    if !is_idr(nut) {
+        parse_reference_picture_sets(r, sps, &mut sh)?;
+        if sps.sps_temporal_mvp_enabled {
+            sh.slice_temporal_mvp_enabled = r.flag()?;
+        }
+    }
+    if sps.sample_adaptive_offset_enabled {
+        sh.slice_sao_luma = r.flag()?;
+        if sps.chroma_format_idc != 0 {
+            sh.slice_sao_chroma = r.flag()?;
+        }
+    }
+    // Inferred, also in an I slice, where nothing uses it (§7.4.7.1). FFmpeg gives it to the
+    // drivers.
+    sh.collocated_from_l0 = true;
+    if sh.slice_type != SLICE_I {
+        parse_inter_header(r, sps, pps, &mut sh)?;
+    }
+    sh.slice_qp_delta = clip_i8(r.se()?, "slice_qp_delta out of range")?;
+    if pps.pps_slice_chroma_qp_offsets_present {
+        sh.slice_cb_qp_offset = clip_i8(r.se()?, "slice_cb_qp_offset")?;
+        sh.slice_cr_qp_offset = clip_i8(r.se()?, "slice_cr_qp_offset")?;
+    }
+    if pps.range_extension.chroma_qp_offset_list_enabled {
+        sh.cu_chroma_qp_offset_enabled = r.flag()?;
+    }
+    // Those of the PPS hold unless the slice has its own.
+    sh.slice_deblocking_filter_disabled = pps.pps_deblocking_filter_disabled;
+    sh.slice_beta_offset_div2 = pps.pps_beta_offset_div2;
+    sh.slice_tc_offset_div2 = pps.pps_tc_offset_div2;
+    if pps.deblocking_filter_override_enabled && r.flag()? {
+        sh.slice_deblocking_filter_disabled = r.flag()?;
+        if !sh.slice_deblocking_filter_disabled {
+            sh.slice_beta_offset_div2 = clip_i8(r.se()?, "slice_beta_offset")?;
+            sh.slice_tc_offset_div2 = clip_i8(r.se()?, "slice_tc_offset")?;
+        }
+    }
+    sh.slice_loop_filter_across_slices_enabled = pps.pps_loop_filter_across_slices_enabled;
+    if pps.pps_loop_filter_across_slices_enabled
+        && (sh.slice_sao_luma || sh.slice_sao_chroma || !sh.slice_deblocking_filter_disabled)
+    {
+        sh.slice_loop_filter_across_slices_enabled = r.flag()?;
+    }
+    Ok(sh)
+}
+
+/// Parse the order count and the reference picture sets of a slice header.
+fn parse_reference_picture_sets(
+    r: &mut BitReader<'_>,
+    sps: &Sps,
+    sh: &mut SliceHeader,
+) -> PResult<()> {
+    let lsb_bits = sps.log2_max_pic_order_cnt_lsb;
+    sh.order_count_lsb = r.bits(lsb_bits)?;
+    if r.flag()? {
+        // short_term_ref_pic_set_sps_flag
+        let index = r.bits(ceil_log2(sps.short_term_sets.len() as u32))?;
+        let set = sps.short_term_sets.get(index as usize);
+        let set = set.ok_or(ParseError("slice names a missing reference picture set"))?;
+        sh.short_term = set.clone();
+    } else {
+        let start = r.bit_pos();
+        sh.short_term = parse_st_ref_pic_set(r, &sps.short_term_sets, true)?;
+        sh.st_rps_bits = (r.bit_pos() - start) as u32;
+    }
+    if !sps.long_term_ref_pics_present {
+        return Ok(());
+    }
+    let known = sps.long_term_pictures.len() as u32;
+    let num_long_term_sps = if known > 0 {
+        r.ue_max(known, "num_long_term_sps")?
+    } else {
+        0
+    };
+    let num_long_term_pics = r.ue_max(32, "num_long_term_pics")?;
+    let mut msb_cycle = 0u32;
+    for i in 0..num_long_term_sps + num_long_term_pics {
+        let (order_count_lsb, is_used) = if i < num_long_term_sps {
+            let index = r.bits(ceil_log2(known))?;
+            let picture = sps.long_term_pictures.get(index as usize);
+            *picture.ok_or(ParseError("slice names a missing long-term picture"))?
+        } else {
+            (r.bits(lsb_bits)?, r.flag()?)
+        };
+        if i == num_long_term_sps {
+            // Each half counts from 0 (7-52).
+            msb_cycle = 0;
+        }
+        let has_msb = r.flag()?; // delta_poc_msb_present_flag
+        if has_msb {
+            msb_cycle = msb_cycle.wrapping_add(r.ue()?);
+        }
+        sh.long_term.push(LongTermReference {
+            order_count_lsb,
+            msb_cycle: has_msb.then_some(msb_cycle),
+            is_used,
+        });
+    }
+    Ok(())
+}
+
+/// Parse the part of a slice header that only P and B slices have.
+fn parse_inter_header(
+    r: &mut BitReader<'_>,
+    sps: &Sps,
+    pps: &Pps,
+    sh: &mut SliceHeader,
+) -> PResult<()> {
+    let is_b = sh.slice_type == SLICE_B;
+    let lists = if is_b { 2 } else { 1 };
+    let defaults = [
+        pps.num_ref_idx_l0_default_active_minus1,
+        pps.num_ref_idx_l1_default_active_minus1,
+    ];
+    let has_counts = r.flag()?; // num_ref_idx_active_override_flag
+    for (count, default) in sh.ref_counts[..lists].iter_mut().zip(defaults) {
+        *count = 1 + if has_counts {
+            r.ue_max(14, "HEVC reference count out of range")? as u8
+        } else {
+            default
+        };
+    }
+
+    // `NumPicTotalCurr`.
+    let short_term = sh.short_term.before.iter().chain(&sh.short_term.after);
+    let candidates = short_term.filter(|reference| reference.is_used).count()
+        + sh.long_term.iter().filter(|r| r.is_used).count();
+    if candidates == 0 {
+        return Err(ParseError(
+            "HEVC slice that refers to other pictures and names none",
+        ));
+    }
+    if pps.lists_modification_present && candidates > 1 {
+        for list in 0..lists {
+            if !r.flag()? {
+                continue;
+            }
+            let entries = (0..sh.ref_counts[list]).map(|_| {
+                let entry = r.bits(ceil_log2(candidates as u32))?;
+                if entry as usize >= candidates {
+                    return Err(ParseError("HEVC list entry out of range"));
+                }
+                Ok(entry as u8)
+            });
+            sh.list_entries[list] = Some(entries.collect::<PResult<_>>()?);
+        }
+    }
+
+    sh.mvd_l1_zero = is_b && r.flag()?;
+    sh.cabac_init = pps.cabac_init_present && r.flag()?;
+    if sh.slice_temporal_mvp_enabled {
+        sh.collocated_from_l0 = !is_b || r.flag()?;
+        let count = sh.ref_counts[usize::from(!sh.collocated_from_l0)];
+        if count > 1 {
+            let last = u32::from(count) - 1;
+            sh.collocated_ref_idx = r.ue_max(last, "HEVC collocated picture out of range")? as u8;
+        }
+    }
+    if (is_b && pps.weighted_bipred) || (!is_b && pps.weighted_pred) {
+        sh.weights = Some(parse_weights(r, sps, &sh.ref_counts[..lists])?);
+    }
+    sh.five_minus_max_num_merge_cand =
+        r.ue_max(4, "HEVC merge candidate count out of range")? as u8;
+    Ok(())
+}
+
+/// Parse `pred_weight_table()`.
+fn parse_weights(r: &mut BitReader<'_>, sps: &Sps, ref_counts: &[u8]) -> PResult<WeightTable> {
+    const WEIGHT_RANGE: &str = "HEVC weight or offset out of range";
+    const DENOMINATOR_RANGE: &str = "HEVC weight denominator out of range";
+    let has_chroma = sps.chroma_format_idc != 0;
+    let luma_log2 = r.ue_max(7, DENOMINATOR_RANGE)? as i32;
+    let delta_log2 = if has_chroma { r.se()? } else { 0 };
+    let chroma_log2 = luma_log2.saturating_add(delta_log2);
+    if !(0..=7).contains(&chroma_log2) {
+        return Err(ParseError(DENOMINATOR_RANGE));
+    }
+    // `WpOffsetHalfRangeY` and `WpOffsetHalfRangeC`.
+    let half_range = |bit_depth: u8| match sps.range_extension.high_precision_offsets_enabled {
+        true => 1i32 << (bit_depth - 1),
+        false => 1 << 7,
+    };
+    let (luma_half, chroma_half) = (
+        half_range(sps.bit_depth_luma),
+        half_range(sps.bit_depth_chroma),
+    );
+    let se = |r: &mut BitReader<'_>, low: i32, high: i32| match r.se()? {
+        value if (low..=high).contains(&value) => Ok(value),
+        _ => Err(ParseError(WEIGHT_RANGE)),
+    };
+
+    let mut table = WeightTable {
+        luma_log2_denominator: luma_log2 as u8,
+        delta_chroma_log2_denominator: delta_log2 as i8,
+        lists: Default::default(),
+    };
+    for (list, &count) in table.lists.iter_mut().zip(ref_counts) {
+        let flags = |r: &mut BitReader<'_>, present: bool| -> PResult<Vec<bool>> {
+            (0..count).map(|_| Ok(present && r.flag()?)).collect()
+        };
+        let has_luma = flags(r, true)?;
+        let has_chroma = flags(r, has_chroma)?;
+        for (has_luma, has_chroma) in has_luma.into_iter().zip(has_chroma) {
+            let mut weights = Weights::default();
+            if has_luma {
+                weights.delta_luma = se(r, -128, 127)? as i8;
+                weights.luma_offset = se(r, -luma_half, luma_half - 1)? as i16;
+            }
+            if has_chroma {
+                for plane in 0..2 {
+                    let delta = se(r, -128, 127)?;
+                    let coded = se(r, -4 * chroma_half, 4 * chroma_half - 1)?;
+                    // Relative to what the weight does to a grey sample (7-56).
+                    let weight = (1 << chroma_log2) + delta;
+                    let offset = chroma_half + coded - ((chroma_half * weight) >> chroma_log2);
+                    weights.delta_chroma[plane] = delta as i8;
+                    weights.chroma_offset[plane] =
+                        offset.clamp(-chroma_half, chroma_half - 1) as i16;
+                }
+            }
+            list.push(weights);
+        }
+    }
+    Ok(table)
+}
+
 /// `Ceil(Log2(x))` for `x >= 1`.
 fn ceil_log2(x: u32) -> u32 {
     if x <= 1 {
@@ -1133,6 +1646,10 @@ fn ceil_log2(x: u32) -> u32 {
 
 // ── VAAPI buffer construction ───────────────────────────────────────────────
 
+/// The surface with a number of the decoded picture buffer.
+#[cfg(hwdec_backend = "vaapi")]
+use super::h264::surface_of;
+
 /// Uniform tile partition of `total` CTBs into `count` parts, as the
 /// `minus1` sizes VAAPI wants (H.265 §6.5.1 derivation).
 #[cfg(hwdec_backend = "vaapi")]
@@ -1142,17 +1659,51 @@ fn uniform_partition_minus1(total: u32, count: u32) -> Vec<u16> {
         .collect()
 }
 
-/// Fill `VAPictureParameterBufferHEVC` for a still picture decoded into
-/// `surface`. `nut` is the slice NAL type; `st_rps_bits` comes from the
-/// first independent slice header.
+/// The sizes, less 1, of the tile columns or rows that cover `total` CTBs: `count` equal ones,
+/// or `coded` ones and the rest.
+#[cfg(hwdec_backend = "vaapi")]
+fn tile_sizes<const MOST: usize>(
+    total: u32,
+    count: u32,
+    is_uniform: bool,
+    coded: &[u32],
+) -> PResult<[u16; MOST]> {
+    const TOO_MANY: super::bits::HeaderError = ParseError("tiles exceed the picture");
+    if count > total {
+        return Err(TOO_MANY);
+    }
+    let sizes = if is_uniform {
+        uniform_partition_minus1(total, count)
+    } else {
+        let mut left = total;
+        let mut sizes = Vec::with_capacity(coded.len() + 1);
+        for &size in coded {
+            left = left
+                .checked_sub(size)
+                .and_then(|left| left.checked_sub(1))
+                .ok_or(TOO_MANY)?;
+            sizes.push(size as u16);
+        }
+        sizes.push(left.checked_sub(1).ok_or(TOO_MANY)? as u16);
+        sizes
+    };
+    let mut buffer = [0; MOST];
+    let places = buffer.get_mut(..sizes.len()).ok_or(TOO_MANY)?;
+    places.copy_from_slice(&sizes);
+    Ok(buffer)
+}
+
+/// Fill `VAPictureParameterBufferHEVC`. `surfaces` are those that `plan` counts. A `still`
+/// picture is a sequence of its own.
 #[cfg(hwdec_backend = "vaapi")]
 pub fn build_pic_param(
-    sps: &Sps,
-    pps: &Pps,
-    nut: u8,
-    st_rps_bits: u32,
-    surface: sys::VASurfaceID,
+    picture: &Picture<'_>,
+    plan: &HevcPlan,
+    surfaces: &[sys::VASurfaceID],
+    is_still: bool,
 ) -> PResult<sys::VAPictureParameterBufferHEVC> {
+    let Picture { sps, pps, .. } = picture;
+    let nut = picture.nal_type;
     let (ctbs_w, ctbs_h, _) = sps.pic_size_in_ctbs();
 
     let mut pic_fields = 0u32;
@@ -1180,8 +1731,8 @@ pub fn build_pic_param(
     set(16, pps.pps_loop_filter_across_slices_enabled);
     set(17, pps.loop_filter_across_tiles_enabled);
     set(18, sps.pcm_loop_filter_disabled);
-    set(19, true); // NoPicReorderingFlag: single still picture
-    set(20, true); // NoBiPredFlag: intra only
+    set(19, is_still); // NoPicReorderingFlag
+    set(20, is_still); // NoBiPredFlag: known of an intra picture only
 
     let mut slice_parsing = 0u32;
     let mut set = |bit: u32, on: bool| {
@@ -1200,52 +1751,52 @@ pub fn build_pic_param(
     set(8, pps.deblocking_filter_override_enabled);
     set(9, pps.pps_deblocking_filter_disabled);
     set(10, pps.slice_segment_header_extension_present);
-    set(11, (16..=21).contains(&nut)); // RapPicFlag
+    set(11, is_irap(nut)); // RapPicFlag
     set(12, is_idr(nut)); // IdrPicFlag
-    set(13, true); // IntraPicFlag
+    set(13, is_irap(nut)); // IntraPicFlag
 
     let mut column_width_minus1 = [0u16; 19];
     let mut row_height_minus1 = [0u16; 21];
     if pps.tiles_enabled {
-        let cols = u32::from(pps.num_tile_columns_minus1) + 1;
+        let columns = u32::from(pps.num_tile_columns_minus1) + 1;
         let rows = u32::from(pps.num_tile_rows_minus1) + 1;
-        if pps.uniform_spacing {
-            for (i, w) in uniform_partition_minus1(ctbs_w, cols).iter().enumerate() {
-                column_width_minus1[i] = *w;
-            }
-            for (i, h) in uniform_partition_minus1(ctbs_h, rows).iter().enumerate() {
-                row_height_minus1[i] = *h;
-            }
-        } else {
-            let mut used_w = 0u32;
-            for (i, w) in pps.column_widths_minus1.iter().enumerate() {
-                column_width_minus1[i] = *w as u16;
-                used_w += w + 1;
-            }
-            column_width_minus1[pps.column_widths_minus1.len()] = ctbs_w
-                .checked_sub(used_w + 1)
-                .ok_or(ParseError("tile column widths exceed the picture"))?
-                as u16;
-            let mut used_h = 0u32;
-            for (i, h) in pps.row_heights_minus1.iter().enumerate() {
-                row_height_minus1[i] = *h as u16;
-                used_h += h + 1;
-            }
-            row_height_minus1[pps.row_heights_minus1.len()] = ctbs_h
-                .checked_sub(used_h + 1)
-                .ok_or(ParseError("tile row heights exceed the picture"))?
-                as u16;
-        }
+        column_width_minus1 = tile_sizes(
+            ctbs_w,
+            columns,
+            pps.uniform_spacing,
+            &pps.column_widths_minus1,
+        )?;
+        row_height_minus1 = tile_sizes(ctbs_h, rows, pps.uniform_spacing, &pps.row_heights_minus1)?;
+    }
+
+    let mut references = [sys::VAPictureHEVC::invalid(); 15];
+    for (entry, reference) in references.iter_mut().zip(&plan.references) {
+        let role = match reference.role {
+            Role::Before => sys::VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE,
+            Role::After => sys::VA_PICTURE_HEVC_RPS_ST_CURR_AFTER,
+            Role::LongTerm => sys::VA_PICTURE_HEVC_RPS_LT_CURR,
+            Role::Later => 0,
+        };
+        let long_term = match reference.is_long_term {
+            true => sys::VA_PICTURE_HEVC_LONG_TERM_REFERENCE,
+            false => 0,
+        };
+        *entry = sys::VAPictureHEVC {
+            picture_id: surface_of(surfaces, reference.surface)?,
+            pic_order_cnt: reference.order_count,
+            flags: role | long_term,
+            va_reserved: [0; sys::VA_PADDING_LOW],
+        };
     }
 
     Ok(sys::VAPictureParameterBufferHEVC {
         CurrPic: sys::VAPictureHEVC {
-            picture_id: surface,
-            pic_order_cnt: 0,
+            picture_id: surface_of(surfaces, plan.surface)?,
+            pic_order_cnt: plan.order_count,
             flags: 0,
             va_reserved: [0; sys::VA_PADDING_LOW],
         },
-        ReferenceFrames: [sys::VAPictureHEVC::invalid(); 15],
+        ReferenceFrames: references,
         pic_width_in_luma_samples: sps.pic_width_in_luma_samples as u16,
         pic_height_in_luma_samples: sps.pic_height_in_luma_samples as u16,
         pic_fields,
@@ -1274,14 +1825,14 @@ pub fn build_pic_param(
         row_height_minus1,
         slice_parsing_fields: slice_parsing,
         log2_max_pic_order_cnt_lsb_minus4: (sps.log2_max_pic_order_cnt_lsb - 4) as u8,
-        num_short_term_ref_pic_sets: sps.num_short_term_ref_pic_sets,
-        num_long_term_ref_pic_sps: sps.num_long_term_ref_pics_sps as u8,
+        num_short_term_ref_pic_sets: sps.short_term_sets.len() as u8,
+        num_long_term_ref_pic_sps: sps.long_term_pictures.len() as u8,
         num_ref_idx_l0_default_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
         num_ref_idx_l1_default_active_minus1: pps.num_ref_idx_l1_default_active_minus1,
         pps_beta_offset_div2: pps.pps_beta_offset_div2,
         pps_tc_offset_div2: pps.pps_tc_offset_div2,
         num_extra_slice_header_bits: pps.num_extra_slice_header_bits,
-        st_rps_bits,
+        st_rps_bits: picture.header().st_rps_bits,
         va_reserved: [0; sys::VA_PADDING_MEDIUM],
     })
 }
@@ -1342,17 +1893,24 @@ pub fn extend_pic_param(
 /// range extensions.
 #[cfg(hwdec_backend = "vaapi")]
 pub fn extend_slice_param(
-    base: sys::VASliceParameterBufferHEVC,
+    mut base: sys::VASliceParameterBufferHEVC,
     sh: &SliceHeader,
 ) -> sys::VASliceParameterBufferHEVCExtension {
+    // The wider offsets replace those of the base.
+    base.luma_offset_l0 = [0; 15];
+    base.luma_offset_l1 = [0; 15];
+    base.ChromaOffsetL0 = [[0; 2]; 15];
+    base.ChromaOffsetL1 = [[0; 2]; 15];
+    let weights = sh.weights.as_ref();
+    let luma = |list: usize| weight_fields(weights, list, |w| w.luma_offset);
+    let chroma = |list: usize| weight_fields(weights, list, |w| w.chroma_offset);
     sys::VASliceParameterBufferHEVCExtension {
         base,
         rext: sys::VASliceParameterBufferHEVCRext {
-            // Weighted prediction, which I slices do not have.
-            luma_offset_l0: [0; 15],
-            ChromaOffsetL0: [[0; 2]; 15],
-            luma_offset_l1: [0; 15],
-            ChromaOffsetL1: [[0; 2]; 15],
+            luma_offset_l0: luma(0),
+            ChromaOffsetL0: chroma(0),
+            luma_offset_l1: luma(1),
+            ChromaOffsetL1: chroma(1),
             slice_ext_flags: u32::from(sh.cu_chroma_qp_offset_enabled),
             slice_act_y_qp_offset: 0,
             slice_act_cb_qp_offset: 0,
@@ -1360,6 +1918,17 @@ pub fn extend_slice_param(
             padding: 0,
         },
     }
+}
+
+/// One field of the weights of a list, for each reference picture, and 0 past the last one.
+#[cfg(hwdec_backend = "vaapi")]
+fn weight_fields<T: Copy + Default>(
+    table: Option<&WeightTable>,
+    list: usize,
+    field: impl Fn(&Weights) -> T,
+) -> [T; 15] {
+    let weights = table.map_or(&[][..], |table| &table.lists[list]);
+    std::array::from_fn(|i| weights.get(i).map(&field).unwrap_or_default())
 }
 
 /// `coded`, which is in up-right diagonal scan order (H.265 §6.5.3), as rows of
@@ -1403,15 +1972,30 @@ pub fn build_iq_matrix(sps: &Sps, pps: &Pps) -> Option<sys::VAIQMatrixBufferHEVC
     })
 }
 
-/// Fill `VASliceParameterBufferHEVC` for one coded slice NAL of
-/// `slice_data_size` bytes at offset 0 of its own data buffer.
+/// Fill `VASliceParameterBufferHEVC` for a slice segment at offset 0 of its own data buffer.
+/// `lists` are those of the segment in its plan.
 #[cfg(hwdec_backend = "vaapi")]
 pub fn build_slice_param(
-    sh: &SliceHeader,
-    pps: &Pps,
-    slice_data_size: u32,
+    slice: &Slice<'_>,
+    lists: &[List; 2],
     last_slice_of_pic: bool,
-) -> sys::VASliceParameterBufferHEVC {
+) -> PResult<sys::VASliceParameterBufferHEVC> {
+    let sh = &slice.header;
+    let slice_data_size = u32::try_from(slice.nal.len())
+        .map_err(|_| OutOfScope("an HEVC slice too large for VAAPI"))?;
+    let mut ref_pic_list = [[0xff; 15]; 2];
+    for (entries, list) in ref_pic_list.iter_mut().zip(lists) {
+        for (entry, &position) in entries.iter_mut().zip(list) {
+            *entry = position;
+        }
+    }
+    let table = sh.weights.as_ref();
+    let luma = |list| weight_fields(table, list, |w| w.delta_luma);
+    // 8 bits hold every offset of the profiles that use these.
+    let luma_offset = |list| weight_fields(table, list, |w| w.luma_offset as i8);
+    let chroma = |list| weight_fields(table, list, |w| w.delta_chroma);
+    let chroma_offset =
+        |list| weight_fields(table, list, |w| w.chroma_offset.map(|offset| offset as i8));
     let mut flags = 0u32;
     // slice_type (2 bits at 2): I = 2; color_plane_id (2 bits at 4): 0.
     flags |= (sh.slice_type & 0x3) << 2;
@@ -1424,45 +2008,51 @@ pub fn build_slice_param(
     set(1, sh.dependent_slice_segment);
     set(6, sh.slice_sao_luma);
     set(7, sh.slice_sao_chroma);
-    set(8, false); // mvd_l1_zero_flag: N/A for I slices
-    set(9, false); // cabac_init_flag: not present in I slices
+    set(8, sh.mvd_l1_zero);
+    set(9, sh.cabac_init);
     set(10, sh.slice_temporal_mvp_enabled);
     set(11, sh.slice_deblocking_filter_disabled);
-    set(12, false); // collocated_from_l0_flag
+    set(12, sh.collocated_from_l0);
     set(13, sh.slice_loop_filter_across_slices_enabled);
 
-    sys::VASliceParameterBufferHEVC {
+    Ok(sys::VASliceParameterBufferHEVC {
         slice_data_size,
         slice_data_offset: 0,
         slice_data_flag: sys::VA_SLICE_DATA_FLAG_ALL,
         slice_data_byte_offset: sh.slice_data_byte_offset,
         slice_segment_address: sh.slice_segment_address,
-        RefPicList: [[0xff; 15]; 2],
+        RefPicList: ref_pic_list,
         LongSliceFlags: flags,
-        collocated_ref_idx: 0xff,
-        num_ref_idx_l0_active_minus1: pps.num_ref_idx_l0_default_active_minus1,
-        num_ref_idx_l1_active_minus1: pps.num_ref_idx_l1_default_active_minus1,
+        // 0 in I slices of a picture that has it on, which FFmpeg gives the drivers too.
+        collocated_ref_idx: if sh.slice_temporal_mvp_enabled {
+            sh.collocated_ref_idx
+        } else {
+            0xff
+        },
+        // 0 in I slices too, and not the default of the parameter set, as from FFmpeg.
+        num_ref_idx_l0_active_minus1: sh.ref_counts[0].saturating_sub(1),
+        num_ref_idx_l1_active_minus1: sh.ref_counts[1].saturating_sub(1),
         slice_qp_delta: sh.slice_qp_delta,
         slice_cb_qp_offset: sh.slice_cb_qp_offset,
         slice_cr_qp_offset: sh.slice_cr_qp_offset,
         slice_beta_offset_div2: sh.slice_beta_offset_div2,
         slice_tc_offset_div2: sh.slice_tc_offset_div2,
-        luma_log2_weight_denom: 0,
-        delta_chroma_log2_weight_denom: 0,
-        delta_luma_weight_l0: [0; 15],
-        luma_offset_l0: [0; 15],
-        delta_chroma_weight_l0: [[0; 2]; 15],
-        ChromaOffsetL0: [[0; 2]; 15],
-        delta_luma_weight_l1: [0; 15],
-        luma_offset_l1: [0; 15],
-        delta_chroma_weight_l1: [[0; 2]; 15],
-        ChromaOffsetL1: [[0; 2]; 15],
-        five_minus_max_num_merge_cand: 0,
+        luma_log2_weight_denom: table.map_or(0, |t| t.luma_log2_denominator),
+        delta_chroma_log2_weight_denom: table.map_or(0, |t| t.delta_chroma_log2_denominator),
+        delta_luma_weight_l0: luma(0),
+        luma_offset_l0: luma_offset(0),
+        delta_chroma_weight_l0: chroma(0),
+        ChromaOffsetL0: chroma_offset(0),
+        delta_luma_weight_l1: luma(1),
+        luma_offset_l1: luma_offset(1),
+        delta_chroma_weight_l1: chroma(1),
+        ChromaOffsetL1: chroma_offset(1),
+        five_minus_max_num_merge_cand: sh.five_minus_max_num_merge_cand,
         num_entry_point_offsets: sh.num_entry_point_offsets as u16,
         entry_offset_to_subset_array: 0,
         slice_data_num_emu_prevn_bytes: sh.num_emu_prevn_bytes as u16,
         va_reserved: [0; sys::VA_PADDING_LOW - 2],
-    }
+    })
 }
 
 // A real SPS/PPS pair produced by x265 (via heif-enc) for a 64x64 8-bit
@@ -1560,7 +2150,7 @@ mod tests {
             "heif-enc marks full range"
         );
         assert_eq!(sps.cropped_size(), (64, 64));
-        assert_eq!(sps.num_short_term_ref_pic_sets, 0);
+        assert_eq!(sps.short_term_sets, []);
         assert_eq!(sps.scaling_lists, None);
     }
 
@@ -1886,7 +2476,7 @@ mod tests {
         let pps = parse_pps(PPS_422_10).unwrap();
         assert_eq!(pps.range_extension, PpsRangeExtension::default());
         assert_eq!(require_range_extensions_in_profile(&sps, &pps), Ok(()));
-        let slice = parse_slice_header(SLICE_422_10, &sps, &pps).unwrap();
+        let slice = parse_slice_header(SLICE_422_10, &sps, &pps, None).unwrap();
         assert!(!slice.cu_chroma_qp_offset_enabled);
         assert_eq!(slice.slice_qp_delta, -1);
         assert_eq!(slice.slice_data_byte_offset, 7);
@@ -1922,7 +2512,7 @@ mod tests {
             }
         );
         assert_eq!(require_range_extensions_in_profile(&sps, &pps), Ok(()));
-        let slice = parse_slice_header(SLICE_422_10_EXTENDED, &sps, &pps).unwrap();
+        let slice = parse_slice_header(SLICE_422_10_EXTENDED, &sps, &pps, None).unwrap();
         assert!(slice.cu_chroma_qp_offset_enabled);
         assert_eq!(slice.slice_qp_delta, -1);
         assert!(slice.slice_loop_filter_across_slices_enabled);
@@ -2001,14 +2591,31 @@ mod tests {
         assert!(matches!(error, ParseError(_)), "{error:?}");
     }
 
+    /// The picture parameters of an IDR picture by itself, in surface 7.
+    #[cfg(hwdec_backend = "vaapi")]
+    fn still_pic_param(sps: &Sps, pps: &Pps) -> sys::VAPictureParameterBufferHEVC {
+        let picture = Picture {
+            sps: sps.clone(),
+            pps: pps.clone(),
+            slices: vec![Slice {
+                nal: &[],
+                header: SliceHeader::default(),
+            }],
+            nal_type: NAL_IDR_N_LP,
+            temporal_id: 0,
+        };
+        build_pic_param(&picture, &HevcPlan::still(1), &[7], true).unwrap()
+    }
+
     /// The bit positions are those of the fields in `va_dec_hevc.h`.
     #[cfg(hwdec_backend = "vaapi")]
     #[test]
     fn extended_buffers_hold_the_range_extensions() {
         let sps = parse_sps(SPS_422_10_EXTENDED).unwrap();
         let pps = parse_pps(PPS_422_10_EXTENDED).unwrap();
-        let slice = parse_slice_header(SLICE_422_10_EXTENDED, &sps, &pps).unwrap();
-        let base = build_pic_param(&sps, &pps, NAL_IDR_N_LP, 0, 7).unwrap();
+        let nal = SLICE_422_10_EXTENDED;
+        let slice = parse_slice_header(nal, &sps, &pps, None).unwrap();
+        let base = still_pic_param(&sps, &pps);
         let pic = extend_pic_param(base, &sps, &pps);
         assert_eq!(pic.base.pic_fields & 0b11, 2, "chroma_format_idc");
         assert_eq!(pic.base.CurrPic.picture_id, 7);
@@ -2020,9 +2627,10 @@ mod tests {
         assert_eq!(pic.rext.cb_qp_offset_list, [-12, 3, 0, 0, 0, 0]);
         assert_eq!(pic.rext.cr_qp_offset_list, [12, -4, 5, 0, 0, 0]);
 
-        let base = build_slice_param(&slice, &pps, 99, true);
-        let extended = extend_slice_param(base, &slice);
-        assert_eq!(extended.base.slice_data_size, 99);
+        let slice = Slice { nal, header: slice };
+        let base = build_slice_param(&slice, &Default::default(), true).unwrap();
+        let extended = extend_slice_param(base, &slice.header);
+        assert_eq!(extended.base.slice_data_size, nal.len() as u32);
         assert_eq!(extended.rext.slice_ext_flags, 1);
         let off = SliceHeader::default();
         assert_eq!(extend_slice_param(base, &off).rext.slice_ext_flags, 0);
@@ -2059,7 +2667,7 @@ mod tests {
     fn pic_param_packs_bitfields() {
         let sps = parse_sps(SPS_64X64_X265).unwrap();
         let pps = parse_pps(PPS_64X64_X265).unwrap();
-        let pic = build_pic_param(&sps, &pps, NAL_IDR_N_LP, 0, 7).unwrap();
+        let pic = still_pic_param(&sps, &pps);
         assert_eq!(pic.CurrPic.picture_id, 7);
         assert_eq!(pic.pic_width_in_luma_samples, 64);
         // chroma_format_idc = 1 in bits 0..2.
@@ -2103,12 +2711,12 @@ mod tests {
         assert_eq!(iq.ScalingList32x32, [given(8, 3), given(8, 8)]);
         assert_eq!(iq.ScalingListDC32x32, [20, 25]);
 
-        let pic = build_pic_param(&sps, &pps, NAL_IDR_N_LP, 0, 7).unwrap();
+        let pic = still_pic_param(&sps, &pps);
         assert_ne!(pic.pic_fields & (1 << 4), 0, "scaling_list_enabled_flag");
         // Without scaling lists there is no such buffer.
         let sps = parse_sps(SPS_64X64_X265).unwrap();
         assert!(build_iq_matrix(&sps, &pps).is_none());
-        let pic = build_pic_param(&sps, &pps, NAL_IDR_N_LP, 0, 7).unwrap();
+        let pic = still_pic_param(&sps, &pps);
         assert_eq!(pic.pic_fields & (1 << 4), 0);
     }
 
@@ -2160,6 +2768,11 @@ mod tests {
         let parts = uniform_partition_minus1(10, 3);
         assert_eq!(parts.iter().map(|&p| u32::from(p) + 1).sum::<u32>(), 10);
         assert_eq!(parts.len(), 3);
+        assert!(tile_sizes::<4>(3, 3, true, &[]).is_ok());
+        assert!(
+            tile_sizes::<4>(2, 3, true, &[]).is_err(),
+            "a column of nothing"
+        );
     }
 
     // Exercises the VAAPI parameter-buffer builders, which only exist in a
@@ -2172,13 +2785,45 @@ mod tests {
             slice_data_byte_offset: 7,
             ..SliceHeader::default()
         };
-        let pps = Pps::default();
-        let param = build_slice_param(&sh, &pps, 123, true);
+        let slice = Slice {
+            nal: &[0; 123],
+            header: sh,
+        };
+        let param = build_slice_param(&slice, &Default::default(), true).unwrap();
         assert_eq!(param.slice_data_size, 123);
         assert_eq!(param.LongSliceFlags & 1, 1, "LastSliceOfPic");
         assert_eq!((param.LongSliceFlags >> 2) & 0x3, 2, "slice_type I");
         assert_eq!(param.slice_data_byte_offset, 7);
         assert!(param.RefPicList.iter().flatten().all(|&i| i == 0xff));
+    }
+
+    /// Nothing decodes an I slice with these fields. They hold what FFmpeg gives the drivers,
+    /// in stills and in videos, and not the defaults of the picture parameter set.
+    #[cfg(hwdec_backend = "vaapi")]
+    #[test]
+    fn an_i_slice_fills_the_fields_of_other_slices_as_ffmpeg_does() {
+        let (mut sps, mut pps) = full_sets();
+        sps.long_term_ref_pics_present = false;
+        pps.num_ref_idx_l1_default_active_minus1 = 2;
+        // Of a CRA picture, which says whether it has temporal vectors, and an IDR picture.
+        let references = |vectors| ["0110", "1", "0", vectors].concat();
+        for (nal_type, references, collocated) in [
+            (21, references("1"), 0),
+            (21, references("0"), 0xff),
+            (NAL_IDR_W_RADL, String::new(), 0xff),
+        ] {
+            let start = ["1", "0", &ue(0), &ue(SLICE_I), "1", &references, "00"].concat();
+            let end = [&se(0), &se(0), &se(0), "0", "1"].concat();
+            let nal = segment(nal_type, &(start + &end));
+            let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+            assert_eq!(nal[header.slice_data_byte_offset as usize..], [0xff]);
+            let slice = Slice { nal: &nal, header };
+            let param = build_slice_param(&slice, &Default::default(), true).unwrap();
+            assert_eq!(param.LongSliceFlags >> 12 & 1, 1, "collocated_from_l0_flag");
+            assert_eq!(param.collocated_ref_idx, collocated);
+            assert_eq!(param.num_ref_idx_l0_active_minus1, 0);
+            assert_eq!(param.num_ref_idx_l1_active_minus1, 0);
+        }
     }
 
     #[test]
@@ -2190,5 +2835,730 @@ mod tests {
         assert!(!is_idr(21));
         assert_eq!(nal_type(&[0x42, 0x01]).unwrap(), 33);
         assert!(nal_type(&[0x80, 0x00]).is_err(), "forbidden bit");
+    }
+
+    /// The types whose loss does not reach other pictures, those that order counts do not
+    /// build on, and those that are no slices.
+    #[test]
+    fn nal_types_tell_what_others_need() {
+        let picture = |nal_type, temporal_id| Picture {
+            sps: Sps::default(),
+            pps: Pps::default(),
+            slices: Vec::new(),
+            nal_type,
+            temporal_id,
+        };
+        for nal_type in 0..64 {
+            let nal: &[u8] = &[nal_type << 1, 1];
+            let is_known = matches!(nal_type, 0..=9 | 16..=21);
+            let is_needed = is_known && !matches!(nal_type, 0 | 2 | 4 | 6 | 8 | 9);
+            assert_eq!(has_slice(&[nal]), is_known, "{nal_type}");
+            assert_eq!(can_be_needed(&[nal]), is_needed, "{nal_type}");
+            assert_eq!(
+                is_random_access_point(&[nal]),
+                nal_type / 16 == 1 && is_known
+            );
+            let is_anchor = is_needed && nal_type != 7;
+            if is_known {
+                assert_eq!(picture(nal_type, 0).is_order_anchor(), is_anchor);
+                assert!(!picture(nal_type, 1).is_order_anchor());
+                assert_eq!(
+                    picture(nal_type, 0).is_leading(),
+                    (6..=9).contains(&nal_type)
+                );
+            }
+            // Another layer.
+            let other: &[u8] = &[nal_type << 1, 1 << 3 | 1];
+            assert!(!has_slice(&[other]) && !is_random_access_point(&[other]));
+            assert!(!can_be_needed(&[other]));
+        }
+    }
+
+    #[test]
+    fn a_sequence_ends_before_or_after_the_picture() {
+        let (slice, end, stream_end): (&[u8], &[u8], &[u8]) = (&[2, 1], &[72, 1], &[74, 1]);
+        for (nals, expected) in [
+            (&[slice][..], (false, false)),
+            (&[end, slice], (true, false)),
+            (&[slice, slice, end], (false, true)),
+            (&[slice, stream_end], (false, true)),
+            // In a packet of its own.
+            (&[end], (false, true)),
+            // Of another layer.
+            (&[slice, &[72, 9]], (false, false)),
+        ] {
+            assert_eq!(sequence_ends(nals), expected, "{nals:?}");
+        }
+    }
+
+    /// The deltas of a set, and whether each picture is used.
+    fn pairs(set: &ShortTermSet) -> [Vec<(i32, bool)>; 2] {
+        [&set.before, &set.after].map(|half| half.iter().map(|r| (r.delta, r.is_used)).collect())
+    }
+
+    /// Pictures 1 and 3 before the current one, and 2 after it. The second is for later.
+    fn plain_set() -> String {
+        let before = [&ue(0), "1", &ue(1), "0"].concat();
+        [&ue(2), &ue(1), &before, &ue(1), "1"].concat()
+    }
+
+    #[test]
+    fn reference_picture_sets_are_predicted_from_earlier_ones() {
+        let read = |bits: &str, earlier: &[ShortTermSet], is_in_slice| {
+            let bytes = pack(bits);
+            parse_st_ref_pic_set(&mut BitReader::new(&bytes), earlier, is_in_slice)
+        };
+        let first = read(&plain_set(), &[], false).expect("a set");
+        assert_eq!(
+            pairs(&first),
+            [vec![(-1, true), (-3, false)], vec![(2, true)]]
+        );
+
+        // Two back. The picture after the current one becomes the current one, and so leaves.
+        let moved = ["1", "1", &ue(1), "1", "01", "1", "01"].concat();
+        let second = read(&moved, std::slice::from_ref(&first), false).expect("a set");
+        let expected = [vec![(-2, false), (-3, true), (-5, false)], vec![]];
+        assert_eq!(pairs(&second), expected);
+        // Two ahead, without the second one.
+        let moved = ["1", "0", &ue(1), "1", "00", "1", "1"].concat();
+        let ahead = read(&moved, std::slice::from_ref(&first), false).expect("a set");
+        assert_eq!(
+            pairs(&ahead),
+            [vec![], vec![(1, true), (2, true), (4, true)]]
+        );
+
+        // A slice can name any of them. The SPS always takes the last one.
+        let sets = [first, second];
+        let slice = |back, shift: &str| ["1", &ue(back), shift, "1", "1", "1", "1"].concat();
+        let set = read(&slice(1, "11"), &sets, true).expect("a set");
+        let expected = [vec![(-1, true), (-2, true), (-4, true)], vec![(1, true)]];
+        assert_eq!(pairs(&set), expected);
+        let set = read(&slice(0, "11"), &sets, true).expect("a set");
+        let expected = [vec![(-1, true), (-3, true), (-4, true), (-6, true)], vec![]];
+        assert_eq!(pairs(&set), expected);
+        assert!(read(&slice(2, "11"), &sets, true).is_err(), "no such set");
+        let not_predicted = ["0", &plain_set()].concat();
+        assert_eq!(read(&not_predicted, &sets, false).expect("a set"), sets[0]);
+
+        // 16 pictures are the most that a buffer keeps, however the set is coded.
+        let near = [&ue(0), "1"].concat();
+        let full = |before, after| {
+            let pictures = near.repeat((before + after) as usize);
+            read(&[&ue(before), &ue(after), &*pictures].concat(), &[], false)
+        };
+        let set = full(16, 0).expect("a set");
+        assert!(full(8, 8).is_ok());
+        assert!(full(17, 0).is_err() && full(9, 8).is_err());
+        let one_more = ["1", "1", &ue(0), &"1".repeat(17)].concat();
+        assert!(read(&one_more, &[set], false).is_err());
+    }
+
+    /// What the slices below use: every optional field that this parser reads.
+    fn full_sets() -> (Sps, Pps) {
+        let mut sps = parse_sps(SPS_BIG).expect("reads");
+        let set = pack(&plain_set());
+        sps.short_term_sets = vec![
+            ShortTermSet::default(),
+            parse_st_ref_pic_set(&mut BitReader::new(&set), &[], false).expect("a set"),
+        ];
+        sps.log2_max_pic_order_cnt_lsb = 4;
+        sps.long_term_ref_pics_present = true;
+        sps.long_term_pictures = vec![(3, true), (9, false)];
+        sps.sps_temporal_mvp_enabled = true;
+        sps.sample_adaptive_offset_enabled = true;
+        let pps = Pps {
+            dependent_slice_segments_enabled: true,
+            output_flag_present: true,
+            cabac_init_present: true,
+            num_ref_idx_l0_default_active_minus1: 1,
+            pps_slice_chroma_qp_offsets_present: true,
+            weighted_bipred: true,
+            deblocking_filter_override_enabled: true,
+            pps_beta_offset_div2: -2,
+            pps_tc_offset_div2: 4,
+            pps_loop_filter_across_slices_enabled: true,
+            lists_modification_present: true,
+            ..Pps::default()
+        };
+        (sps, pps)
+    }
+
+    /// A slice segment of `nal_type`, with a stop bit and a byte of data after `bits`.
+    fn segment(nal_type: u8, bits: &str) -> Vec<u8> {
+        let mut nal = vec![nal_type << 1, 1];
+        let mut zeros = 0;
+        for byte in pack(&[bits, "1"].concat()).into_iter().chain([0xff]) {
+            if zeros >= 2 && byte <= 3 {
+                nal.push(3);
+                zeros = 0;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            nal.push(byte);
+        }
+        nal
+    }
+
+    /// From `slice_type` to the reference pictures: the second set, one long-term picture of
+    /// the SPS, and two others.
+    fn b_slice_references() -> String {
+        [
+            &ue(SLICE_B),
+            "0",    // pic_output_flag
+            "0110", // order count
+            "1",
+            "1", // the set of the SPS
+            &ue(1),
+            &ue(2),
+            "0",
+            "1",
+            &ue(1),
+            "0101",
+            "1",
+            "1",
+            &ue(2),
+            "0111",
+            "0",
+            "1",
+            &ue(1),
+        ]
+        .concat()
+    }
+
+    fn b_slice() -> String {
+        let luma = |weight, offset| se(weight) + &se(offset);
+        let chroma =
+            |[cb, cb_offset, cr, cr_offset]: [i32; 4]| luma(cb, cb_offset) + &luma(cr, cr_offset);
+        [
+            "1",
+            &ue(0),
+            &b_slice_references(),
+            "1",  // temporal vectors
+            "10", // sample adaptive offset
+            "1",
+            &ue(2),
+            &ue(1),    // three and two pictures
+            "1110001", // the list 3, 0, 1
+            "0",
+            "1", // mvd_l1_zero_flag
+            "1", // cabac_init_flag
+            "0",
+            &ue(1), // the second picture of list 1
+            &ue(5),
+            &se(-1), // weights in 32 and in 16
+            "101",
+            "010",
+            &luma(-7, 20),
+            &chroma([3, 30, 0, -5]),
+            &luma(1, -2),
+            "00",
+            "01",
+            &chroma([-16, 10, 0, -512]),
+            &ue(2),
+            &se(-4),
+            &se(2),
+            &se(-3),
+            "1",
+            "0",
+            &se(3),
+            &se(-2),
+            "0",
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_b_slice_is_read_whole() {
+        let (sps, pps) = full_sets();
+        let nal = segment(1, &b_slice());
+        let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+        assert_eq!(nal[header.slice_data_byte_offset as usize..], [0xff]);
+        assert!(header.first_slice_in_pic && !header.no_output_of_prior_pics);
+        assert_eq!((header.slice_type, header.is_output), (SLICE_B, false));
+        assert_eq!((header.order_count_lsb, header.st_rps_bits), (6, 0));
+        assert_eq!(header.short_term, sps.short_term_sets[1]);
+        let long_term = |order_count_lsb, cycle, is_used| LongTermReference {
+            order_count_lsb,
+            msb_cycle: Some(cycle),
+            is_used,
+        };
+        // The cycles add up, and start again after those of the SPS.
+        let expected = [
+            long_term(3, 1, true),
+            long_term(5, 2, true),
+            long_term(7, 3, false),
+        ];
+        assert_eq!(header.long_term, expected);
+        assert_eq!(header.ref_counts, [3, 2]);
+        assert_eq!(header.list_entries, [Some(vec![3, 0, 1]), None]);
+        assert!(header.mvd_l1_zero && header.cabac_init);
+        assert!(header.slice_temporal_mvp_enabled && !header.collocated_from_l0);
+        assert_eq!(header.collocated_ref_idx, 1);
+        assert!(header.slice_sao_luma && !header.slice_sao_chroma);
+        assert_eq!(header.five_minus_max_num_merge_cand, 2);
+        let deltas = [header.slice_qp_delta, header.slice_cb_qp_offset];
+        assert_eq!(deltas, [-4, 2]);
+        assert_eq!(header.slice_cr_qp_offset, -3);
+        let deblocking = [header.slice_beta_offset_div2, header.slice_tc_offset_div2];
+        assert_eq!(deblocking, [3, -2]);
+        assert!(!header.slice_loop_filter_across_slices_enabled);
+
+        let weights = header.weights.as_ref().expect("weights");
+        assert_eq!(weights.luma_log2_denominator, 5);
+        assert_eq!(weights.delta_chroma_log2_denominator, -1);
+        let luma = |delta_luma, luma_offset| Weights {
+            delta_luma,
+            luma_offset,
+            ..Weights::default()
+        };
+        // 128 + 30 - (128 * 19 >> 4), and 128 - 5 - 128.
+        let first = Weights {
+            delta_chroma: [3, 0],
+            chroma_offset: [6, -5],
+            ..Weights::default()
+        };
+        // Clipped to 8 bits at both ends.
+        let second = Weights {
+            delta_chroma: [-16, 0],
+            chroma_offset: [127, -128],
+            ..Weights::default()
+        };
+        assert_eq!(weights.lists[0], [luma(-7, 20), first, luma(1, -2)]);
+        assert_eq!(weights.lists[1], [Weights::default(), second]);
+
+        // A dependent segment has all of it, and only its own place.
+        let place = format!("0{}1{:014b}", ue(0), 130);
+        let nal = segment(1, &place);
+        let dependent = parse_slice_header(&nal, &sps, &pps, Some(&header)).expect("reads");
+        assert_eq!(nal[dependent.slice_data_byte_offset as usize..], [0xff]);
+        assert!(dependent.dependent_slice_segment && !dependent.first_slice_in_pic);
+        assert_eq!(dependent.slice_segment_address, 130);
+        assert_eq!(dependent.weights, header.weights);
+        assert_eq!(dependent.slice_qp_delta, header.slice_qp_delta);
+        assert!(dependent.is_of_same_picture(&header));
+        assert!(parse_slice_header(&nal, &sps, &pps, None).is_err());
+    }
+
+    #[test]
+    fn a_slice_without_its_own_values_has_those_of_the_parameter_sets() {
+        let (mut sps, mut pps) = full_sets();
+        sps.long_term_ref_pics_present = false;
+        pps.weighted_pred = true;
+        pps.weighted_bipred = false;
+        pps.lists_modification_present = false;
+        // A P slice with a set of its own, and default counts.
+        let explicit = ["0", "0", &plain_set()].concat();
+        let start = ["1", &ue(0), &ue(SLICE_P), "1", "0110", &explicit].concat();
+        let end = ["0", "11", "0", "0", &ue(0), &se(0), "00", "00", &ue(0)].concat();
+        let qp = [&se(0), &se(0), &se(0), "0", "1"].concat();
+        let bits = [&*start, &end, &qp].concat();
+        let nal = segment(0, &bits);
+        let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+        assert_eq!(nal[header.slice_data_byte_offset as usize..], [0xff]);
+        assert_eq!(header.short_term, sps.short_term_sets[1]);
+        assert_eq!(header.st_rps_bits as usize, explicit.len() - 1);
+        assert_eq!(header.ref_counts, [2, 0]);
+        assert_eq!(header.list_entries, [None, None]);
+        assert!(header.collocated_from_l0 && !header.mvd_l1_zero);
+        let deblocking = [header.slice_beta_offset_div2, header.slice_tc_offset_div2];
+        assert_eq!(deblocking, [-2, 4], "those of the PPS");
+        assert!(header.slice_loop_filter_across_slices_enabled);
+        let weights = header.weights.expect("weights");
+        assert_eq!(weights.lists, [vec![Weights::default(); 2], vec![]]);
+        // No weights in a B slice then.
+        let bits = [
+            &["1", &ue(0), &ue(SLICE_B), "1", "0110", &explicit].concat(),
+            "0",
+            "11",
+        ];
+        let end = ["0", "0", "0", &ue(0), &qp].concat();
+        let nal = segment(0, &[&*bits.concat(), &end].concat());
+        let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+        assert_eq!((header.weights, header.ref_counts), (None, [2, 1]));
+
+        // One picture to choose from, so the slice cannot change the order.
+        pps.lists_modification_present = true;
+        let one = ["0", "0", &ue(1), &ue(0), &ue(0), "1"].concat();
+        let start = ["1", &ue(0), &ue(SLICE_B), "1", "0110", &one, "0", "11"].concat();
+        let nal = segment(0, &[&*start, &end].concat());
+        let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+        assert_eq!(nal[header.slice_data_byte_offset as usize..], [0xff]);
+        assert_eq!(header.list_entries, [None, None]);
+        assert!(!header.mvd_l1_zero && !header.cabac_init);
+    }
+
+    /// Each row changes one part of the slices above.
+    #[test]
+    fn broken_slice_headers_are_malformed() {
+        let (sps, pps) = full_sets();
+        let read = |nal_type, bits: &str| {
+            let nal = segment(nal_type, &[bits, &"1".repeat(400)].concat());
+            match parse_slice_header(&nal, &sps, &pps, None) {
+                Err(ParseError(message)) => message,
+                other => panic!("{other:?}"),
+            }
+        };
+        let start = ["1", &ue(0), &b_slice_references(), "1", "10"].concat();
+        let after = |bits: &[&str]| [&*start, &bits.concat()].concat();
+        let lists = after(&["1", &ue(2), &ue(1), "00", "1", "1", "0", &ue(0)]);
+        let weights = |bits: &[&str]| [&*lists, &bits.concat()].concat();
+        let set = |bits: &[&str]| {
+            let bits = bits.concat();
+            ["1", &ue(0), &ue(SLICE_B), "1", "0110", &bits].concat()
+        };
+        for (nal_type, bits, expected) in [
+            // A random access point that refers to others.
+            (
+                21,
+                ["1", "0", &ue(0), &ue(SLICE_P)].concat(),
+                "random access",
+            ),
+            (1, ["1", &ue(0), &ue(3)].concat(), "slice_type"),
+            (1, ["1", &ue(1)].concat(), "unknown PPS"),
+            (
+                1,
+                format!("0{}0{:014b}", ue(0), 8320),
+                "outside the picture",
+            ),
+            (1, set(&["1", "1", &ue(3)]), "num_long_term_sps"),
+            (1, set(&["1", "1", &ue(0), &ue(33)]), "num_long_term_pics"),
+            // Neither set names a picture that can be used.
+            (
+                1,
+                set(&["1", "0", &ue(0), &ue(0), "0", "00", "0"]),
+                "names none",
+            ),
+            (1, after(&["1", &ue(15)]), "reference count"),
+            // List 1 has two pictures.
+            (
+                1,
+                after(&["1", &ue(2), &ue(1), "00", "1", "1", "0", &ue(2)]),
+                "collocated",
+            ),
+            (1, weights(&[&ue(8)]), "denominator"),
+            (1, weights(&[&ue(5), &se(3)]), "denominator"),
+            (1, weights(&[&ue(5), &se(-6)]), "denominator"),
+            (
+                1,
+                weights(&[&ue(5), &se(0), "100000", &se(128)]),
+                "weight or",
+            ),
+            (
+                1,
+                weights(&[&ue(5), &se(0), "100000", &se(0), &se(-129)]),
+                "weight or",
+            ),
+            (
+                1,
+                weights(&[&ue(5), &se(0), "000100", &se(-129)]),
+                "weight or",
+            ),
+            (
+                1,
+                weights(&[&ue(5), &se(0), "000100", &se(0), &se(512)]),
+                "weight or",
+            ),
+            (1, weights(&[&ue(5), &se(0), "0000000000", &ue(5)]), "merge"),
+        ] {
+            let message = read(nal_type, &bits);
+            assert!(message.contains(expected), "{message}, not {expected}");
+        }
+
+        // Numbers past the ends of tables whose sizes are no powers of two.
+        let mut sps = sps;
+        sps.short_term_sets.push(ShortTermSet::default());
+        sps.long_term_pictures.push((1, true));
+        for (bits, expected) in [
+            (set(&["1", "11"]), "missing reference picture set"),
+            (set(&["1", "01", &ue(1), &ue(0), "11"]), "missing long-term"),
+            // Three candidates.
+            (
+                set(&[
+                    "1",
+                    "01",
+                    &ue(1),
+                    &ue(0),
+                    "00",
+                    "0",
+                    "0",
+                    "00",
+                    "0",
+                    "1",
+                    "11",
+                ]),
+                "list entry",
+            ),
+        ] {
+            let nal = segment(1, &[&*bits, &"1".repeat(400)].concat());
+            let error = parse_slice_header(&nal, &sps, &pps, None).expect_err("broken");
+            assert!(
+                matches!(error, ParseError(message) if message.contains(expected)),
+                "{error:?}, not {expected}"
+            );
+        }
+    }
+
+    // 2048x1040 with coding tree blocks of 16x16: 8320 of them. By x265, with one picture.
+    const SPS_BIG: &[u8] = &[
+        0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x78, 0xa0, 0x01, 0x00, 0x20, 0x04, 0x11, 0x65, 0x95, 0x9a, 0xaf, 0x2b, 0xc0,
+        0x5a, 0x02, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x32, 0x10,
+    ];
+    const PPS_BIG: &[u8] = &[0x44, 0x01, 0xc1, 0x73, 0xd1, 0x89];
+
+    /// A P slice of the picture above, whose order count is `lsb`.
+    fn big_slice(sets: &(Sps, Pps), address: u32, lsb: u32) -> String {
+        let (sps, pps) = sets;
+        assert!(!pps.output_flag_present && !pps.lists_modification_present);
+        assert!(!sps.long_term_ref_pics_present && !pps.cabac_init_present);
+        let one = |is_there: bool, bits: &'static str| if is_there { bits } else { "" };
+        let place = match address {
+            0 => "1".to_owned() + &ue(0),
+            _ => format!("0{}{address:014b}", ue(0)),
+        };
+        let bits = sps.log2_max_pic_order_cnt_lsb as usize;
+        // One picture before this one.
+        let set = [
+            "0",
+            one(!sps.short_term_sets.is_empty(), "0"),
+            &ue(1),
+            &ue(0),
+            &ue(0),
+            "1",
+        ];
+        let weights = match pps.weighted_pred {
+            true => [&*ue(0), &se(0), "00"].concat(),
+            false => String::new(),
+        };
+        [
+            &place,
+            &ue(SLICE_P),
+            &format!("{lsb:0bits$b}"),
+            &set.concat(),
+            one(sps.sps_temporal_mvp_enabled, "0"),
+            one(sps.sample_adaptive_offset_enabled, "11"),
+            "1",
+            &ue(0), // one picture in the list
+            &weights,
+            &ue(0),
+            &se(0),
+            one(pps.pps_slice_chroma_qp_offsets_present, "11"),
+            one(pps.deblocking_filter_override_enabled, "0"),
+            one(pps.pps_loop_filter_across_slices_enabled, "1"),
+            one(pps.entropy_coding_sync_enabled || pps.tiles_enabled, "1"),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn slices_that_do_not_make_one_hevc_picture_are_refused() {
+        let mut sets = ParameterSets::default();
+        for nal in [SPS_BIG, PPS_BIG] {
+            sets.store(nal).expect("a parameter set");
+        }
+        let active = sets.active(0).expect("both");
+        let slice = |address, lsb| segment(1, &big_slice(&active, address, lsb));
+        let read = |slices: &[Vec<u8>]| {
+            let nals: Vec<_> = slices.iter().map(Vec::as_slice).collect();
+            sets.picture(&nals).map(|picture| picture.slices.len())
+        };
+        assert_eq!(read(&[slice(0, 5), slice(128, 5), slice(300, 5)]), Ok(3));
+        // Slices of other layers are left out.
+        let mut other = slice(128, 5);
+        other[1] |= 8;
+        assert_eq!(read(&[slice(0, 5), other]), Ok(1));
+
+        let mut other_type = slice(128, 5);
+        other_type[0] = 0;
+        for slices in [
+            vec![slice(128, 5)],
+            vec![slice(0, 5), slice(0, 5)],
+            vec![slice(0, 5), slice(300, 5), slice(128, 5)],
+            vec![slice(0, 5), slice(128, 5), slice(128, 5)],
+            vec![slice(0, 5), slice(128, 6)],
+            vec![slice(0, 5), other_type],
+        ] {
+            let error = read(&slices);
+            assert!(
+                matches!(error, Err(ParseError(m)) if m.contains("another one")),
+                "{error:?}"
+            );
+        }
+        assert!(read(&[]).is_err());
+
+        // Tiles are coded one after the other, so the second of two columns starts above the
+        // end of the first one. Each place is there once still.
+        let flags = [
+            "0000000",
+            &ue(0),
+            &ue(0),
+            &se(0),
+            "000",
+            &se(0),
+            &se(0),
+            "0000",
+        ]
+        .concat();
+        let tiles = ["1", "0", &ue(1), &ue(0), "10"].concat();
+        let pps = [&ue(0), &ue(0), &*flags, &tiles, "0000", &ue(0), "00", "1"].concat();
+        let mut tiled = ParameterSets::default();
+        for nal in [SPS_BIG, &[&[0x44, 0x01], &*pack(&pps)].concat()] {
+            tiled.store(nal).expect("a parameter set");
+        }
+        let in_tiles = tiled.active(0).expect("both");
+        assert!(in_tiles.1.tiles_enabled && in_tiles.1.num_tile_columns_minus1 == 1);
+        let read_tiled = |addresses: &[u32]| {
+            let slice = |&address: &u32| segment(1, &big_slice(&in_tiles, address, 5));
+            let slices: Vec<_> = addresses.iter().map(slice).collect();
+            let nals: Vec<_> = slices.iter().map(Vec::as_slice).collect();
+            tiled.picture(&nals).map(|picture| picture.slices.len())
+        };
+        assert_eq!(read_tiled(&[0, 256, 64, 320]), Ok(4));
+        assert!(read_tiled(&[0, 256, 64, 256]).is_err());
+
+        // A header each, but no more than the buffers for them may take.
+        let mut slices: Vec<_> = (0..8192).map(|address| slice(address, 5)).collect();
+        assert_eq!(read(&slices), Ok(8192));
+        slices.push(slice(8192, 5));
+        assert!(matches!(read(&slices), Err(OutOfScope(_))));
+    }
+
+    #[cfg(hwdec_backend = "vaapi")]
+    #[test]
+    fn slice_buffers_hold_lists_and_weights() {
+        let (sps, pps) = full_sets();
+        let nal = segment(1, &b_slice());
+        let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+        let mut slice = Slice { nal: &nal, header };
+        let lists = [vec![3, 0, 1], vec![2, 4]];
+        let buffer = build_slice_param(&slice, &lists, false).expect("fills");
+        assert_eq!(buffer.RefPicList[0][..4], [3, 0, 1, 0xff]);
+        assert_eq!(buffer.RefPicList[1][..3], [2, 4, 0xff]);
+        // Bits 0 to 13 of `LongSliceFlags`: B slice, luma offset, vector difference, table,
+        // and temporal vectors, which come from list 1. The type of a B slice is 0.
+        assert_eq!(buffer.LongSliceFlags, 0b00_0111_0100_0000);
+        assert_eq!(buffer.collocated_ref_idx, 1);
+        assert_eq!(buffer.num_ref_idx_l0_active_minus1, 2);
+        assert_eq!(buffer.num_ref_idx_l1_active_minus1, 1);
+        assert_eq!(buffer.five_minus_max_num_merge_cand, 2);
+        assert_eq!((buffer.slice_qp_delta, buffer.slice_cb_qp_offset), (-4, 2));
+        assert_eq!(buffer.slice_cr_qp_offset, -3);
+        assert_eq!(
+            (buffer.slice_beta_offset_div2, buffer.slice_tc_offset_div2),
+            (3, -2)
+        );
+        assert_eq!(buffer.luma_log2_weight_denom, 5);
+        assert_eq!(buffer.delta_chroma_log2_weight_denom, -1);
+        assert_eq!(buffer.delta_luma_weight_l0[..4], [-7, 0, 1, 0]);
+        assert_eq!(buffer.luma_offset_l0[..4], [20, 0, -2, 0]);
+        assert_eq!(buffer.delta_chroma_weight_l0[..3], [[0, 0], [3, 0], [0, 0]]);
+        assert_eq!(buffer.ChromaOffsetL0[..3], [[0, 0], [6, -5], [0, 0]]);
+        assert_eq!(buffer.delta_luma_weight_l1, [0; 15]);
+        assert_eq!(buffer.luma_offset_l1, [0; 15]);
+        assert_eq!(
+            buffer.delta_chroma_weight_l1[..3],
+            [[0, 0], [-16, 0], [0, 0]]
+        );
+        assert_eq!(buffer.ChromaOffsetL1[..3], [[0, 0], [127, -128], [0, 0]]);
+
+        // The wider offsets take the place of those.
+        let wide = extend_slice_param(buffer, &slice.header);
+        assert_eq!(wide.base.luma_offset_l0, [0; 15]);
+        assert_eq!(wide.base.ChromaOffsetL0, [[0; 2]; 15]);
+        assert_eq!(wide.base.ChromaOffsetL1, [[0; 2]; 15]);
+        assert_eq!(wide.base.delta_luma_weight_l0[0], -7);
+        assert_eq!(wide.rext.luma_offset_l0[..3], [20, 0, -2]);
+        assert_eq!(wide.rext.luma_offset_l1, [0; 15]);
+        assert_eq!(wide.rext.ChromaOffsetL0[1], [6, -5]);
+        assert_eq!(wide.rext.ChromaOffsetL1[1], [127, -128]);
+
+        // The other bits, and no temporal vectors.
+        let header = &mut slice.header;
+        header.slice_type = SLICE_P;
+        header.dependent_slice_segment = true;
+        header.slice_sao_chroma = true;
+        header.slice_deblocking_filter_disabled = true;
+        header.collocated_from_l0 = true;
+        header.slice_loop_filter_across_slices_enabled = true;
+        header.slice_temporal_mvp_enabled = false;
+        (header.mvd_l1_zero, header.cabac_init) = (false, false);
+        let buffer = build_slice_param(&slice, &lists, true).expect("fills");
+        assert_eq!(buffer.LongSliceFlags, 0b11_1000_1100_0111);
+        assert_eq!(buffer.collocated_ref_idx, 0xff);
+    }
+
+    #[cfg(hwdec_backend = "vaapi")]
+    #[test]
+    fn picture_buffers_hold_the_references_with_their_roles() {
+        use crate::bitstream::dpb::HevcReference;
+
+        let (mut sps, mut pps) = full_sets();
+        sps.sps_max_dec_pic_buffering_minus1 = 5;
+        pps.tiles_enabled = true;
+        // 128 blocks in columns of 5, 100, and the rest, and 65 rows in halves.
+        pps.num_tile_columns_minus1 = 2;
+        pps.column_widths_minus1 = vec![4, 99];
+        pps.num_tile_rows_minus1 = 1;
+        pps.row_heights_minus1 = vec![31];
+        let nal = segment(1, &b_slice());
+        let mut header =
+            parse_slice_header(&segment(1, &b_slice()), &sps, &full_sets().1, None).expect("reads");
+        header.st_rps_bits = 17;
+        let picture = Picture {
+            sps,
+            pps,
+            slices: vec![Slice { nal: &nal, header }],
+            nal_type: 1,
+            temporal_id: 0,
+        };
+        let reference = |surface, order_count, is_long_term, role| HevcReference {
+            surface,
+            order_count,
+            is_long_term,
+            role,
+        };
+        let plan = HevcPlan {
+            surfaces: 6,
+            surface: 2,
+            order_count: 38,
+            references: vec![
+                reference(4, 37, false, Role::Before),
+                reference(0, 40, false, Role::After),
+                reference(1, 3, true, Role::LongTerm),
+                reference(3, 35, false, Role::Later),
+                reference(5, 7, true, Role::Later),
+            ],
+            lists: Vec::new(),
+        };
+        let surfaces = [10, 11, 12, 13, 14, 15];
+        let buffer = build_pic_param(&picture, &plan, &surfaces, false).expect("fills");
+        let entry = |p: &sys::VAPictureHEVC| (p.picture_id, p.pic_order_cnt, p.flags);
+        assert_eq!(entry(&buffer.CurrPic), (12, 38, 0));
+        // `VA_PICTURE_HEVC_*`: long-term is 8, and the sets are 0x10, 0x20, and 0x40.
+        let expected = [
+            (14, 37, 0x10),
+            (10, 40, 0x20),
+            (11, 3, 0x48),
+            (13, 35, 0),
+            (15, 7, 8),
+            (sys::VA_INVALID_SURFACE, 0, 1),
+        ];
+        assert_eq!(buffer.ReferenceFrames.each_ref().map(entry)[..6], expected);
+        assert_eq!(buffer.sps_max_dec_pic_buffering_minus1, 5);
+        assert_eq!(buffer.num_short_term_ref_pic_sets, 2);
+        assert_eq!(buffer.num_long_term_ref_pic_sps, 2);
+        assert_eq!(buffer.num_ref_idx_l0_default_active_minus1, 1);
+        assert_eq!(buffer.st_rps_bits, 17);
+        assert_eq!(buffer.column_width_minus1[..4], [4, 99, 22, 0]);
+        assert_eq!(buffer.row_height_minus1[..3], [31, 32, 0]);
+        // Not a random access point, and it can be reordered.
+        assert_eq!(buffer.slice_parsing_fields >> 11, 0);
+        assert_eq!(buffer.pic_fields >> 19, 0);
+        // A surface that is not there, and tiles that do not fit.
+        assert!(build_pic_param(&picture, &plan, &surfaces[..5], false).is_err());
+        let mut picture = picture;
+        for widths in [vec![4, 122], vec![127, 0], vec![u32::MAX, 0]] {
+            picture.pps.column_widths_minus1 = widths;
+            assert!(build_pic_param(&picture, &plan, &surfaces, false).is_err());
+        }
     }
 }

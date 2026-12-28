@@ -48,15 +48,19 @@ still-image format uses H.264 and shipping an untested path would be dishonest.
 Conversely AV1 exists only on the still seam today; hardware decode of AV1 video
 sequences is a post-v1 follow-up over the same backend.
 
-Only VAAPI implements the sequence seam so far, for random access points of HEVC and
-H.264. Frames between them are
-[#69](https://github.com/visualcommons/rawshift/issues/69), and
-`HwDecodeError::Unavailable` until then. In H.264 a random access point is an IDR
-picture, or a recovery point that promises exact pictures from there on, coded as a
-frame, with or without field macroblocks (MBAFF). Field pictures, slice groups, slices of one
-picture with different picture parameter sets, arbitrary slice order, switching slices,
-data partitioning, lossless, more than 8 bits, and chroma formats other than 4:2:0 are
-`Unavailable`. On VideoToolbox and MediaCodec builds, `video_decoder()` returns
+Only VAAPI implements the sequence seam so far. It decodes I, P, and B pictures of HEVC
+and H.264, but **no inter frame of either codec, and no H.264 frame at all, was decoded on
+a device yet**. `rawshift-video` therefore takes FFmpeg first where it is available. In
+H.264, frames decode with or without field macroblocks (MBAFF). Field pictures, slice
+groups, slices of one picture with different picture parameter sets, arbitrary slice order,
+switching slices, data partitioning, lossless, more than 8 bits, chroma formats other than
+4:2:0, and frames that list one that a gap in `frame_num` stands for are `Unavailable`. The
+last are legal if they do not predict from it, which the headers do not say. A frame whose
+reference is known to be missing fails, but H.264 does not always show that a picture was
+lost, and frames can then come out wrong without an error. The
+[README of `rawshift-hwdec`](../crates/rawshift-hwdec/README.md#vaapi-backend-linux-gnu)
+says when. Decoding starts at an IRAP picture in HEVC. In H.264 it starts at an IDR
+picture, or at a recovery point that promises exact pictures from there on. On VideoToolbox and MediaCodec builds, `video_decoder()` returns
 `Unavailable` for both codecs, and `available_video_codecs()` is empty.
 
 VAAPI covers Intel and AMD natively, **and NVIDIA via the maintained
@@ -135,8 +139,9 @@ for these reasons:
 
 - **Need.** Without it, a HEIC does not decode on a machine without a GPU, nor
   where the GPU does not take the stream. Many GPUs do not take 4:2:2, which the
-  `.HIF` files of Sony cameras use. For video, the hardware path decodes HEVC
-  keyframes only.
+  `.HIF` files of Sony cameras use. For video, the hardware path decoded HEVC
+  keyframes only at the time. It decodes complete streams now, but no device has
+  run that.
 - **License and patents.** rawshift neither links nor distributes FFmpeg or any
   HEVC or H.264 decoder. Whoever installs FFmpeg chooses the build and its terms.
 - **Portability.** Nothing is needed at build time. A machine without FFmpeg gets
@@ -360,7 +365,7 @@ setting "Custom" without a number on those PowerShots, and are reported as absen
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
 | Video containers | MP4, MOV, MKV, and WebM files that the tests build in memory. Further MP4 and MOV tests, fragmented files among them, generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
 | Video decode through FFmpeg 7, 8, and 9 | Every sample and display time, compared with its command line. HEVC and H.264 at 8 and 10 bits, 4:2:0 and 4:2:2: intra only, and closed and open groups of pictures with B-frames, and interlaced H.264. AV1 and VP9 likewise, with one structure. Seeking to every frame, also with the default settings of x264 and x265, past scene cuts, gradual refreshes, and AV1 intra-only and switch frames, a stream that changes its colour, edit lists, files cut and joined at H.264 recovery points, changing sizes, and damaged packets, at 8-bit 4:2:0. ProRes in all six profiles, progressive and in both field orders, with and without alpha, at odd sizes, with cut and changed frames, and slices without their alpha. Encoded by libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's `prores_ks` and `prores_aw`. No camera file, and no ProRes file from an Apple encoder |
-| Video decode on a GPU | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU. **H.264 was not run on a device**: its headers were compared with those that FFmpeg reads, and its parameter buffers with those that FFmpeg gives a stand-in driver, on streams from libx264 |
+| Video decode on a GPU | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU. **Inter frames of HEVC, and H.264 as a whole, were not run on a device.** The parameter buffers, reference lists, and output order were compared with those of FFmpeg, which gave the same streams to a stand-in driver that decodes nothing: the public conformance streams of both codecs that are within scope, and streams from libx264 and libx265. HEIC stills go through the same code. Since then, `collocated_from_l0_flag`, `collocated_ref_idx`, and `num_ref_idx_l0/l1_active_minus1` of their I slices, which nothing decodes with, are those that FFmpeg gives. **That was not run on a device either** |
 | VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits, error kinds, and session handling changed since were **not run on a device** |
 | MediaCodec | Not implemented yet ([#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |
 | C2PA | Placeholder stores. No store from a real signer |

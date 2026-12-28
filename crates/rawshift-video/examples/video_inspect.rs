@@ -95,7 +95,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok((count, first, last)) => {
             println!("frames from {seconds} s: {count}, pts {first:?} to {last:?}");
         }
-        // Hardware decodes keyframes only.
+        // The hardware does not take every stream.
         Err(e) if e.is_capability_gap() => println!("frames: unavailable — {e}"),
         Err(e) => return Err(e.into()),
     }
