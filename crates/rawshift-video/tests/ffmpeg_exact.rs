@@ -491,6 +491,223 @@ fn seeking_passes_over_pictures_that_only_look_like_a_start() {
     }
 }
 
+/// Encodes 100 frames of a zoom, which has long groups of B pictures, or of it between two
+/// cuts to other scenes.
+fn encode_motion(name: &str, cuts: bool, args: &[&str]) -> PathBuf {
+    let path = file(name);
+    let source = if cuts {
+        "testsrc2=size=128x64:rate=25:duration=1.24[a];\
+            mandelbrot=size=128x64:rate=25,trim=duration=1.76[b];\
+            rgbtestsrc=size=128x64:rate=25:duration=1,rotate=n/40[c];\
+            [a]format=yuv420p,setsar=1[d];[b]format=yuv420p,setsar=1[e];\
+            [c]format=yuv420p,setsar=1[f];[d][e][f]concat=n=3[out0]"
+    } else {
+        "mandelbrot=size=128x64:rate=25"
+    };
+    let input = ["-f", "lavfi", "-i", source, "-frames:v", "100"];
+    let format = ["-pix_fmt", "yuv420p"];
+    ffmpeg(&[&input[..], &format, args, &[text(&path)]].concat());
+    path
+}
+
+/// The default presets of x264 and x265, with the keyframe interval of a Blu-ray or a
+/// broadcast.
+const X264_DEFAULT: [&str; 2] = ["-c:v", "libx264"];
+const X265_DEFAULT: [&str; 2] = ["-c:v", "libx265"];
+const DEFAULT_OPEN: &str = "open-gop=1:keyint=25";
+
+/// The settings that a file from another program is likely to have: B pictures that are
+/// referred to, weighted prediction, and several reference pictures, which are defaults, and
+/// others on top.
+#[test]
+fn seeking_works_with_default_encoder_settings() {
+    if !available() {
+        return;
+    }
+    let x264 = [
+        ("open", "open-gop=1:keyint=25"),
+        ("closed", "keyint=25"),
+        ("no_pyramid", "open-gop=1:keyint=25:b-pyramid=none"),
+        ("strict", "open-gop=1:keyint=25:b-pyramid=strict"),
+        (
+            "bluray",
+            "open-gop=1:keyint=25:bluray-compat=1:slices=4:level=41:vbv-maxrate=2000:vbv-bufsize=2000",
+        ),
+        ("references", "open-gop=1:keyint=25:ref=16:bframes=8"),
+        ("short", "open-gop=1:keyint=6:min-keyint=1:ref=8"),
+        ("cavlc", "open-gop=1:keyint=25:cabac=0:slices=3"),
+        ("interlaced", "open-gop=1:keyint=25:tff=1"),
+        ("forward", "open-gop=1:keyint=25:bframes=0"),
+        // The default interval, longer than the file.
+        ("long", "open-gop=1"),
+    ];
+    let x265 = [
+        ("open", "log-level=error:keyint=25"),
+        ("closed", "log-level=error:keyint=25:open-gop=0"),
+        (
+            "references",
+            "log-level=error:keyint=25:ref=6:bframes=8:weightb=1",
+        ),
+    ];
+    let encoders = [
+        (&X264_DEFAULT, "-x264-params", &x264[..]),
+        (&X265_DEFAULT, "-x265-params", &x265[..]),
+    ];
+    for (encoder, option, settings) in encoders {
+        for (kind, params) in settings {
+            for (source, cuts) in [("zoom", false), ("cuts", true)] {
+                for extension in ["mp4", "mkv"] {
+                    let name = format!("default_{}_{kind}_{source}.{extension}", encoder[1]);
+                    let args = [&encoder[..], &[option, params]].concat();
+                    let path = encode_motion(&name, cuts, &args);
+                    let landings = seek_to_every_frame(&path);
+                    let gaps = landings.windows(2).map(|pair| pair[1] - pair[0]);
+                    let expected = if params.contains("keyint") { 4 } else { 1 };
+                    assert!(landings.len() >= expected, "{path:?}: {landings:?}");
+                    // Not all intra pictures of a cut are a point to start on.
+                    assert!(gaps.max().unwrap_or(0) <= 50, "{path:?}: {landings:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Like [`assert_exact`], for a file whose times go back where two parts meet.
+fn assert_same_as_command_line(path: &Path) -> Vec<VideoFrame> {
+    let frames = decode(path);
+    let (samples, expected_times) = reference(path);
+    let shown: Vec<_> = frames.iter().filter(|f| f.pts() >= Some(0)).collect();
+    let decoded: Vec<u8> = shown.iter().flat_map(|frame| raw(frame)).collect();
+    assert_eq!(shown.len(), expected_times.len(), "{path:?}");
+    assert!(decoded == samples, "{path:?}: samples differ");
+    frames
+}
+
+/// Whether an H.264 packet, whose units have a length of four bytes, is an IDR picture.
+fn has_idr_slice(mut data: &[u8]) -> bool {
+    while let Some((length, rest)) = data.split_first_chunk() {
+        let (unit, rest) = rest.split_at(u32::from_be_bytes(*length) as usize);
+        if unit[0] & 0x1f == 5 {
+            return true;
+        }
+        data = rest;
+    }
+    false
+}
+
+/// A file cut by copying the packets from a recovery point on, and such files joined again.
+/// Where a part starts, the stream names pictures that are not in the file, or belong to
+/// the part before.
+#[test]
+fn files_cut_and_joined_at_a_recovery_point_decode() {
+    if !available() {
+        return;
+    }
+    for (kind, params) in [
+        ("open", DEFAULT_OPEN),
+        ("bluray", "open-gop=1:keyint=25:bluray-compat=1"),
+        ("interlaced", "open-gop=1:keyint=25:tff=1"),
+    ] {
+        let args = [&X264_DEFAULT[..], &["-x264-params", params]].concat();
+        let name = |part: &str, extension: &str| format!("cut_{kind}_{part}.{extension}");
+        let mut parts = Vec::new();
+        // The packets of each part, for how many there are and which are shown first.
+        let mut stored = Vec::new();
+        let mut expected = Vec::new();
+        for extension in ["mkv", "mp4"] {
+            let whole = encode_motion(&name("whole", extension), false, &args);
+            expected = decode(&whole).iter().map(raw).collect();
+            parts = vec![whole.clone()];
+            let (mut opened, track) = open(&whole);
+            stored = vec![packets(&mut opened, track)];
+            // From frame 50 and 75 on.
+            for (index, from) in [(50, "2"), (75, "3")] {
+                let cut = file(&name(from, extension));
+                ffmpeg(&["-ss", from, "-i", text(&whole), "-c", "copy", text(&cut)]);
+                let (mut opened, track) = open(&cut);
+                let of_cut = packets(&mut opened, track);
+                let first = &of_cut[0];
+                assert!(first.is_keyframe && !has_idr_slice(&first.data));
+
+                let frames = assert_same_as_command_line(&cut);
+                let decoded: Vec<_> = frames.iter().map(raw).collect();
+                assert!(decoded.ends_with(&expected[index..]), "{cut:?}");
+                parts.push(cut);
+                stored.push(of_cut);
+            }
+        }
+        // Of the MP4 parts, because `ffmpeg` cannot join all of those in MKV.
+        for order in [[0, 1], [0, 2], [1, 2], [2, 1], [2, 0]] {
+            let listed = file(&name("list", "txt"));
+            let lines = order.map(|part| format!("file '{}'\n", text(&parts[part])));
+            std::fs::write(&listed, lines.concat()).unwrap();
+            for extension in ["mp4", "mkv"] {
+                let joined = file(&name("joined", extension));
+                let input = ["-f", "concat", "-safe", "0", "-i", text(&listed)];
+                ffmpeg(&[&input[..], &["-c", "copy", text(&joined)]].concat());
+                let frames = assert_same_as_command_line(&joined);
+                // The pictures shown before the recovery point, and stored after it, refer to
+                // the part that was cut off. Where the other part has pictures with the same
+                // numbers, they come out wrong, on the command line too.
+                let (mut opened, track) = open(&joined);
+                let all = packets(&mut opened, track);
+                let [first, second] = order.map(|part| &stored[part]);
+                assert_eq!(all.len(), first.len() + second.len(), "{joined:?}");
+                let leading = |frame: &VideoFrame| {
+                    let mut pairs = all[first.len()..].iter().zip(second);
+                    pairs.any(|(now, then)| now.pts == frame.pts() && then.pts < second[0].pts)
+                };
+                let known = |frame: &VideoFrame| expected.contains(&raw(frame));
+                let right = frames.iter().all(|frame| known(frame) || leading(frame));
+                assert!(right, "{joined:?} of {order:?}");
+            }
+        }
+    }
+}
+
+/// What a recovery point excuses is only the names of pictures from before it. Damage after
+/// it is still an error, in a new decoder and in one that is reset.
+#[test]
+fn damage_after_a_recovery_point_is_an_error() {
+    if !available() {
+        return;
+    }
+    let args = [&X264_DEFAULT[..], &["-x264-params", DEFAULT_OPEN]].concat();
+    let path = encode_motion("damaged_open.mkv", false, &args);
+    let (mut file, track) = open(&path);
+    let whole = packets(&mut file, track);
+    let start = |packet: &Packet| packet.is_keyframe;
+    let from = 1 + whole[1..].iter().position(start).unwrap();
+    let to = from + 1 + whole[from + 1..].iter().position(start).unwrap();
+    let mut decoder = file.decoder(track).unwrap();
+    let lost = |part: &[Packet], decoder: &mut dyn VideoDecoder| {
+        let mut noticed = 0;
+        for at in 1..part.len() {
+            let mut packets = part.to_vec();
+            // Cut short, each one fails.
+            let length = packets[at].data.len();
+            packets[at].data.truncate(length / 2);
+            decoder.reset();
+            let result = decode_packets(decoder, &packets);
+            // Unless it is shown before the first, and so not at all.
+            let shown = packets[at].pts > packets[0].pts;
+            assert_eq!(result.is_err(), shown, "packet {at} of {}", part.len());
+            // Left out, some do.
+            packets.remove(at);
+            decoder.reset();
+            noticed += usize::from(decode_packets(decoder, &packets).is_err());
+        }
+        noticed
+    };
+    let after = lost(&whole[from..to], decoder.as_mut());
+    let first = lost(&whole[..from], decoder.as_mut());
+    assert!(after >= 4 && first >= 1, "{after} and {first} noticed");
+    // And the whole stream is still exact in the same decoder.
+    decoder.reset();
+    let frames = decode_packets(decoder.as_mut(), &whole).unwrap();
+    assert_exact(&path, &frames);
+}
+
 /// Packets that decoding cannot start on do not look like the end of the stream.
 #[test]
 fn a_stream_without_a_start_is_an_error() {

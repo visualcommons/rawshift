@@ -436,3 +436,281 @@ impl<'a> Bits<'a> {
         Some(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes the bits of a NAL unit.
+    #[derive(Default)]
+    struct Writer {
+        bits: Vec<bool>,
+    }
+
+    impl Writer {
+        fn put(mut self, count: u32, value: u32) -> Self {
+            self.bits
+                .extend((0..count).rev().map(|at| value >> at & 1 == 1));
+            self
+        }
+
+        /// Exp-Golomb codes.
+        fn codes(mut self, values: &[u32]) -> Self {
+            for &value in values {
+                let length = (value + 1).ilog2();
+                self = self.put(length, 0).put(length + 1, value + 1);
+            }
+            self
+        }
+
+        /// The unit behind `header`, with a stop bit and emulation prevention.
+        fn unit(self, header: u8) -> Vec<u8> {
+            let mut out = vec![header];
+            let mut zeros = 0;
+            for byte in self.put(1, 1).bits.chunks(8) {
+                let bits = byte.iter().zip((0..8).rev());
+                let byte = bits.fold(0, |byte, (&bit, at)| byte | u8::from(bit) << at);
+                if zeros == 2 && byte <= 3 {
+                    out.push(3);
+                    zeros = 0;
+                }
+                zeros = if byte == 0 { zeros + 1 } else { 0 };
+                out.push(byte);
+            }
+            out
+        }
+    }
+
+    /// Main profile, a `frame_num` of 4 bits, an order count of 6 bits, 4 references.
+    fn sequence(frames_only: bool) -> Vec<u8> {
+        Writer::default()
+            .put(24, 77 << 16 | 30)
+            .codes(&[0, 0, 0, 2, 4])
+            .put(1, 0)
+            .codes(&[7, 3])
+            .put(1, frames_only.into())
+            .unit(0x67)
+    }
+
+    /// Number `id`, with two references for P pictures and one for B pictures.
+    fn picture(id: u32, weighted: bool) -> Vec<u8> {
+        Writer::default()
+            .codes(&[id, 0])
+            .put(2, 0b10)
+            .codes(&[0, 1, 0])
+            .put(1, weighted.into())
+            .put(2, u32::from(weighted))
+            .codes(&[0, 0, 0])
+            .put(3, 0b100)
+            .unit(0x68)
+    }
+
+    /// The parameter sets, in an `avcC` record.
+    fn config(frames_only: bool) -> CodecConfig {
+        let mut record = vec![1, 77, 0, 30, 0xff, 0xe1];
+        let mut push = |unit: Vec<u8>| {
+            record.extend((unit.len() as u16).to_be_bytes());
+            record.extend(unit);
+        };
+        push(sequence(frames_only));
+        let pictures = [picture(0, false), picture(1, true)];
+        let mut tail = vec![2];
+        for unit in pictures {
+            tail.extend((unit.len() as u16).to_be_bytes());
+            tail.extend(unit);
+        }
+        record.extend(tail);
+        CodecConfig::new(record)
+    }
+
+    fn packet(units: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for unit in units {
+            out.extend((unit.len() as u32).to_be_bytes());
+            out.extend(unit);
+        }
+        out
+    }
+
+    const P: u32 = 5;
+    const B: u32 = 6;
+    const I: u32 = 7;
+
+    /// A reference picture that applies `operations` to the ones before it.
+    fn slice(kind: u32, frame_num: u32, operations: &[u32]) -> Vec<u8> {
+        let writer = Writer::default().codes(&[0, kind, 0]);
+        let mut writer = writer.put(4, frame_num).put(6, 0);
+        if kind != I {
+            // One list, no number of its own, and in the usual order.
+            writer = writer.put(2, 0);
+        }
+        writer = writer.put(1, u32::from(!operations.is_empty()));
+        if !operations.is_empty() {
+            writer = writer.codes(operations).codes(&[0]);
+        }
+        // Some data of the slice.
+        writer.put(24, 0xabcdef).unit(0x61)
+    }
+
+    /// Forgets the picture that is `back` reference pictures before.
+    fn forget(back: u32) -> [u32; 2] {
+        [1, back - 1]
+    }
+
+    #[test]
+    fn only_a_name_from_before_the_recovery_point_counts() {
+        let mut stream = References::new(&config(true));
+        let mut names = |unit: Vec<u8>, starts| stream.names_earlier(&packet(&[unit]), starts);
+        // From the start of the stream there is nothing before it.
+        assert!(!names(vec![0x65, 0x88], true));
+        assert!(!names(slice(P, 1, &forget(3)), false));
+        // The recovery point is picture 14, and the numbers start again after 15.
+        assert!(!names(slice(I, 14, &[]), true));
+        assert!(names(slice(P, 15, &forget(2)), false));
+        assert!(!names(slice(P, 15, &forget(1)), false));
+        assert!(!names(slice(P, 0, &[]), false));
+        assert!(!names(slice(P, 1, &forget(3)), false));
+        assert!(names(slice(P, 1, &forget(4)), false));
+        // To a long-term picture, with others that are not from before it.
+        assert!(names(slice(P, 1, &[1, 0, 2, 0, 3, 7, 0, 4, 1]), false));
+        assert!(!names(slice(P, 1, &[1, 0, 2, 0, 3, 1, 0, 4, 1]), false));
+        // The next one can also name earlier pictures itself.
+        assert!(names(slice(I, 2, &forget(1)), true));
+        assert!(names(slice(P, 3, &forget(2)), false));
+        // A reset leaves the point behind, and so does an IDR picture.
+        stream.reset();
+        let mut names = |unit: Vec<u8>, starts| stream.names_earlier(&packet(&[unit]), starts);
+        assert!(!names(slice(P, 3, &forget(2)), false));
+        assert!(!names(slice(I, 4, &[]), true));
+        assert!(!names(vec![0x65, 0x88], true));
+        assert!(!names(slice(P, 1, &forget(2)), false));
+        // So does a picture that forgets all others.
+        assert!(!names(slice(I, 4, &[]), true));
+        assert!(!names(slice(P, 5, &[5]), false));
+        assert!(!names(slice(P, 1, &forget(9)), false));
+    }
+
+    #[test]
+    fn a_header_that_cannot_be_read_may_name_any_picture() {
+        let unknown = Writer::default().codes(&[0, P, 9]).unit(0x61);
+        let cut = slice(P, 15, &forget(1))[..3].to_vec();
+        for unit in [unknown, cut, vec![0x61]] {
+            let mut stream = References::new(&config(true));
+            assert!(!stream.names_earlier(&packet(&[unit.clone()]), false));
+            assert!(!stream.names_earlier(&packet(&[slice(I, 14, &[])]), true));
+            assert!(stream.names_earlier(&packet(&[unit]), false));
+        }
+        // A damaged record is no reason to fail, and the packets can bring the same.
+        for record in [vec![], vec![1; 6], vec![0xff; 40]] {
+            let mut stream = References::new(&CodecConfig::new(record));
+            let units = [sequence(true), picture(0, false), slice(I, 14, &[])];
+            stream.names_earlier(&packet(&units), true);
+        }
+    }
+
+    #[test]
+    fn the_fields_of_a_frame_count_as_one_picture() {
+        let field = |bottom: u32, back: u32| {
+            Writer::default()
+                .codes(&[0, P, 0])
+                .put(4, 3)
+                .put(2, 2 | bottom)
+                .put(6, 0)
+                .put(3, 1)
+                .codes(&[1, back - 1, 0])
+                .unit(0x61)
+        };
+        // Both fields of the recovery point, and its number in frames.
+        for (back, earlier) in [(1, false), (2, false), (3, false), (4, true), (5, true)] {
+            let mut stream = References::new(&config(false));
+            let start = Writer::default()
+                .codes(&[0, I, 0])
+                .put(4, 2)
+                .put(9, 0)
+                .unit(0x61);
+            assert!(!stream.names_earlier(&packet(&[start]), true));
+            // One frame later. Its first field is `2 * 3 + 1`.
+            let units = packet(&[field(0, back)]);
+            assert_eq!(stream.names_earlier(&units, false), earlier, "{back}");
+            let units = packet(&[field(0, 1), field(1, back)]);
+            assert_eq!(stream.names_earlier(&units, false), earlier, "{back}");
+        }
+    }
+
+    #[test]
+    fn every_part_of_a_header_is_passed_over() {
+        let mut stream = References::new(&config(true));
+        stream.names_earlier(&packet(&[slice(I, 14, &[])]), true);
+        // Lists of its own length and order, and weights for luma and chroma.
+        let unit = Writer::default()
+            .codes(&[0, B, 1])
+            .put(4, 15)
+            .put(6, 0)
+            .put(2, 0b11)
+            .codes(&[1, 0])
+            .put(1, 1)
+            .codes(&[0, 5, 1, 9, 2, 1, 3])
+            .put(1, 0)
+            .codes(&[5, 5])
+            // The first list has two entries.
+            .put(1, 1)
+            .codes(&[40, 3])
+            .put(1, 1)
+            .codes(&[1, 2, 3, 4])
+            .put(2, 0)
+            // And the second has one.
+            .put(2, 0b01)
+            .codes(&[0, 0, 0, 0])
+            .put(1, 1)
+            .codes(&[1, 1, 0])
+            .unit(0x41);
+        let slice = stream.slice(&unit).expect("a whole header");
+        let expected = Slice {
+            frame_num: 15,
+            frame_num_limit: 16,
+            forgotten: vec![2],
+            all: false,
+        };
+        assert_eq!(slice, expected);
+        assert!(stream.names_earlier(&packet(&[unit]), false));
+    }
+
+    #[test]
+    fn a_high_profile_states_its_chroma_and_scaling_lists() {
+        // 4:4:4 in separate planes, with a list that ends early, one of 64, and an order
+        // count of the second type.
+        let mut writer = Writer::default().put(24, 244 << 16).codes(&[2, 3]);
+        writer = writer.put(1, 1).codes(&[0, 0]).put(2, 0b01).put(1, 1);
+        writer = writer.codes(&[16]).put(5, 0).put(1, 1).codes(&[1; 64]);
+        writer = writer
+            .put(5, 0)
+            .codes(&[5, 1])
+            .put(1, 0)
+            .codes(&[1, 2, 2, 7, 8]);
+        let unit = writer
+            .codes(&[4])
+            .put(1, 0)
+            .codes(&[7, 3])
+            .put(1, 1)
+            .unit(0x67);
+        let (id, sequence) = Sequence::read(&mut Bits::new(&unit)).expect("a whole set");
+        assert_eq!(
+            (id, sequence.frame_num_bits, sequence.order_type),
+            (2, 9, 1)
+        );
+        assert!(sequence.separate_planes && !sequence.has_chroma);
+        assert!(sequence.order_deltas && sequence.frames_only);
+    }
+
+    #[test]
+    fn bytes_against_emulation_are_no_part_of_the_numbers() {
+        let unit = Writer::default().put(32, 1).put(32, 0x0102_0000).unit(0);
+        assert!(unit.windows(3).any(|bytes| bytes == [0, 0, 3]));
+        let mut bits = Bits::new(&unit);
+        assert_eq!((bits.take(32), bits.take(32)), (Some(1), Some(0x0102_0000)));
+        // A code of 32 zeros does not fit, and neither does one that is cut off.
+        assert_eq!(Bits::new(&[0; 9]).unsigned(), None);
+        assert_eq!(Bits::new(&[0, 0x01]).unsigned(), None);
+        assert_eq!(Bits::new(&[]).flag(), None);
+    }
+}
