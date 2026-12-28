@@ -622,6 +622,11 @@ mod tests {
         assert!(error.is_capability_gap(), "{error}");
         let error = video.thumbnail().expect_err("no decoder");
         assert!(error.is_capability_gap(), "{error}");
+        #[cfg(all(feature = "libav", feature = "hevc-decode"))]
+        assert!(
+            matches!(&error, VideoError::HwDecoderUnavailable { reason, .. } if !reason.is_empty()),
+            "{error}"
+        );
     }
 
     #[test]

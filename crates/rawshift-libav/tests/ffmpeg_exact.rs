@@ -333,6 +333,32 @@ fn limits_hold_before_a_picture_is_decoded() {
     }
 }
 
+/// After a refusal nothing else gets in, until a reset makes room for a size that fits.
+#[test]
+fn a_refused_size_stays_refused() {
+    if !available() {
+        return;
+    }
+    let small = encode("yuv420p", "128x64", "1", "keyint=1");
+    let large = encode("yuv420p", "512x512", "1", "keyint=1");
+    let mut decoder =
+        Decoder::open(Codec::Hevc, &[], DecodeLimits::new().with_max_width(128)).unwrap();
+    for _ in 0..3 {
+        for _ in 0..2 {
+            let error = decoder.send_packet(&large, None).unwrap_err();
+            assert!(matches!(error, LibavError::LimitExceeded { .. }), "{error}");
+        }
+        let error = decoder.send_packet(&small, None).unwrap_err();
+        assert!(matches!(error, LibavError::LimitExceeded { .. }), "{error}");
+        decoder.reset();
+        decoder.send_packet(&small, None).unwrap();
+        decoder.flush().unwrap();
+        let frame = decoder.receive_frame().unwrap().expect("a picture");
+        assert_eq!((frame.width(), frame.height()), (128, 64));
+        decoder.reset();
+    }
+}
+
 /// No input may crash the process or return a picture past the limits.
 #[test]
 fn malformed_streams_are_refused_or_decoded_within_the_limits() {

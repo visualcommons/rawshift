@@ -62,8 +62,9 @@ pub trait VideoDecoder: Send {
     /// # Errors
     ///
     /// [`VideoError::Decode`] when the picture turns out to be damaged, or
-    /// reading it back fails. As in [`send_packet`](Self::send_packet), the
-    /// decoder stays usable.
+    /// reading it back fails. A backend that decodes ahead can also report here
+    /// what [`send_packet`](Self::send_packet) would have. As there, the decoder
+    /// stays usable, and frames can follow the error.
     fn receive_frame(&mut self) -> VideoResult<Option<VideoFrame>>;
 
     /// Signal end of stream: every buffered picture becomes available to

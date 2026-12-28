@@ -145,6 +145,15 @@ pub enum LibavError {
         /// What failed.
         message: String,
     },
+    /// A picture came out that FFmpeg reports as damaged. This one is lost, and pictures
+    /// that refer to it may be wrong.
+    #[error("FFmpeg {codec} decode failed: the picture is damaged")]
+    Damaged {
+        /// The codec being decoded.
+        codec: Codec,
+        /// The timestamp of the packet the picture was coded in.
+        pts: Option<i64>,
+    },
 }
 
 /// A decoded picture: planar samples at their coded depth and chroma format, with

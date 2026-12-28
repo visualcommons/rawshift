@@ -48,6 +48,9 @@ pub struct Decoder {
     api: &'static Api,
     codec: Codec,
     limits: DecodeLimits,
+    extradata: Vec<u8>,
+    /// Why the stream was refused, until the next reset.
+    refused: Option<LibavError>,
     /// Never null. Shared with `context`, which passes it to [`choose_format`].
     guard: *mut Guard,
     /// Never null, and used by this value alone, as `packet` and `frame` are.
@@ -99,11 +102,13 @@ impl Decoder {
         }));
         // Built first, so that every early return below frees what was allocated.
         // SAFETY: `av_codec` is a decoder of this library, and the other two take nothing.
-        let this = unsafe {
+        let mut this = unsafe {
             Self {
                 api,
                 codec,
                 limits,
+                extradata: extradata.to_vec(),
+                refused: None,
                 guard,
                 context: (api.avcodec_alloc_context3)(av_codec),
                 packet: (api.av_packet_alloc)(),
@@ -165,10 +170,15 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// [`LibavError::Decode`] when the packet is malformed or past the limits, or when
+    /// [`LibavError::Decode`] when the packet is malformed, or when
     /// finished frames were not taken first, and [`LibavError::Unavailable`] when it uses
-    /// something FFmpeg does not implement.
+    /// something FFmpeg does not implement. [`LibavError::LimitExceeded`] when it states a
+    /// size past the limits. After that, and after a format this crate does not return, every
+    /// packet fails in the same way until a [`reset`](Self::reset).
     pub fn send_packet(&mut self, data: &[u8], pts: Option<i64>) -> Result<(), LibavError> {
+        if let Some(refused) = &self.refused {
+            return Err(refused.clone());
+        }
         if data.is_empty() {
             // FFmpeg would read an empty packet as the end of the stream.
             return Err(self.failed("the packet is empty"));
@@ -210,9 +220,10 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// [`LibavError::Decode`] when a picture is malformed, [`LibavError::LimitExceeded`]
-    /// when it is past the limits, and [`LibavError::Unavailable`] when it uses something
-    /// FFmpeg does not implement or is in a format this crate does not return.
+    /// [`LibavError::Decode`] when a picture is malformed, [`LibavError::Damaged`] when
+    /// FFmpeg only reports so once it outputs the picture, [`LibavError::LimitExceeded`] when
+    /// it is past the limits, and [`LibavError::Unavailable`] when it uses something FFmpeg
+    /// does not implement or is in a format this crate does not return.
     pub fn receive_frame(&mut self) -> Result<Option<Frame>, LibavError> {
         self.receive(1, |plane, row, bit_depth| {
             if bit_depth == 8 {
@@ -257,6 +268,14 @@ impl Decoder {
     /// Drops every pending frame and reference picture, as before a seek. The next packet
     /// has to start a new sequence.
     pub fn reset(&mut self) {
+        // FFmpeg has taken over the refused size, and can use it later without asking again.
+        // Where a new decoder cannot be opened, this one goes on refusing.
+        if self.refused.is_some() {
+            if let Ok(new) = Self::open(self.codec, &self.extradata, self.limits) {
+                *self = new;
+            }
+            return;
+        }
         // SAFETY: `context` is open.
         unsafe { (self.api.avcodec_flush_buffers)(self.context) }
     }
@@ -278,7 +297,10 @@ impl Decoder {
             (field(layout.frame_flags), field(layout.frame_errors))
         };
         if flags & sys::FRAME_CORRUPT != 0 || errors != 0 {
-            return Err(self.failed("the picture is damaged"));
+            return Err(LibavError::Damaged {
+                codec: self.codec,
+                pts: (frame.pts != sys::NO_PTS).then_some(frame.pts),
+            });
         }
         let (Ok(width @ 1..), Ok(height @ 1..)) =
             (u32::try_from(frame.width), u32::try_from(frame.height))
@@ -338,7 +360,7 @@ impl Decoder {
         })
     }
 
-    fn set_option(&self, name: &CStr, value: i64) -> Result<(), LibavError> {
+    fn set_option(&mut self, name: &CStr, value: i64) -> Result<(), LibavError> {
         let object = self.context.cast::<c_void>();
         // SAFETY: a codec context starts with its `AVClass`, which is what makes it an
         // object with options, and `name` is NUL-terminated.
@@ -346,7 +368,7 @@ impl Decoder {
         self.check(set, "an option was refused")
     }
 
-    fn set_flags(&self, name: &CStr, value: &CStr) -> Result<(), LibavError> {
+    fn set_flags(&mut self, name: &CStr, value: &CStr) -> Result<(), LibavError> {
         let object = self.context.cast::<c_void>();
         // SAFETY: as in `set_option`, and `value` is NUL-terminated too.
         let set = unsafe { (self.api.av_opt_set)(object, name.as_ptr(), value.as_ptr(), 0) };
@@ -376,15 +398,16 @@ impl Decoder {
             .ok_or_else(|| self.failed("the input is over 2 GB"))
     }
 
-    fn check(&self, code: c_int, context: &str) -> Result<(), LibavError> {
+    fn check(&mut self, code: c_int, context: &str) -> Result<(), LibavError> {
         // SAFETY: the guard is live, and only `choose_format` also uses it, inside a call to
         // FFmpeg, none of which is running.
         let refusal = unsafe { (*self.guard).refusal.take() };
+        if let Some(refusal) = refusal {
+            self.refused = Some(refusal.clone());
+            return Err(refusal);
+        }
         if code >= 0 {
             return Ok(());
-        }
-        if let Some(refusal) = refusal {
-            return Err(refusal);
         }
         let message = format!("{context}: {}", self.api.error_text(code));
         Err(match code {

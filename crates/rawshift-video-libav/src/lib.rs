@@ -146,6 +146,8 @@ impl VideoDecoderFactory for LibavDecoderFactory {
             ready: VecDeque::new(),
             phase: Phase::Opened,
             start: None,
+            last: None,
+            starts: VecDeque::new(),
             output: 0,
         }))
     }
@@ -156,6 +158,7 @@ fn video_error(codec: VideoCodecId, error: LibavError) -> VideoError {
         LibavError::Unavailable { reason, .. } => VideoError::hw_unavailable(codec, reason),
         LibavError::LimitExceeded { reason, .. } => VideoError::LimitExceeded { codec, reason },
         LibavError::Decode { message, .. } => VideoError::decode(codec, message),
+        LibavError::Damaged { .. } => VideoError::decode(codec, "the picture is damaged"),
         other => VideoError::decode(codec, other),
     }
 }
@@ -174,14 +177,26 @@ enum Phase {
     Ended,
 }
 
+/// Why no frame came out.
+struct Failure {
+    error: VideoError,
+    /// The display time of a picture that FFmpeg decoded, and reports as damaged only now.
+    damaged: Option<i64>,
+}
+
 struct LibavDecoder {
     track: VideoTrack,
     inner: Decoder,
     /// Frames taken from FFmpeg before the caller asked for them.
     ready: VecDeque<VideoFrame>,
     phase: Phase,
-    /// The display time of the packet that decoding started on after an interruption.
+    /// After an interruption, the display time of the random access point that decoding
+    /// goes on from. Frames shown before it are dropped.
     start: Option<i64>,
+    /// The display time of the last packet.
+    last: Option<i64>,
+    /// The display times of the last random access points.
+    starts: VecDeque<i64>,
     /// How many frames came out so far.
     output: i32,
 }
@@ -208,10 +223,7 @@ impl VideoDecoder for LibavDecoder {
         if let Some(frame) = self.ready.pop_front() {
             return Ok(Some(frame));
         }
-        self.receive().inspect_err(|_| {
-            // The frames after it can refer to it.
-            self.interrupt();
-        })
+        self.receive().map_err(|failure| self.recover(failure))
     }
 
     fn flush(&mut self) -> VideoResult<()> {
@@ -236,34 +248,54 @@ impl LibavDecoder {
         self.inner.reset();
         self.phase = Phase::Interrupted;
         self.start = None;
+        self.starts.clear();
+    }
+
+    /// Goes on after a failure, from a point that does not depend on what failed.
+    fn recover(&mut self, failure: Failure) -> VideoError {
+        match failure.damaged {
+            // The packet it came from may be some way back, and one to go on from already
+            // sent.
+            Some(pts) => match self.starts.iter().find(|&&start| start > pts) {
+                Some(&start) => self.start = Some(start),
+                None => self.interrupt(),
+            },
+            // It is the last packet's.
+            None => {
+                self.keep_frames_before(self.last);
+                self.interrupt();
+            }
+        }
+        failure.error
     }
 
     /// Moves the frames that wait in FFmpeg to `ready`.
     fn take_ready(&mut self) -> VideoResult<()> {
-        let ended = self.phase == Phase::Ended;
-        loop {
+        let mut result = Ok(());
+        while matches!(self.phase, Phase::Decoding | Phase::Ended) {
             match self.receive() {
                 Ok(Some(frame)) => self.ready.push_back(frame),
-                Ok(None) if ended => {
-                    self.interrupt();
-                    return Ok(());
-                }
-                Ok(None) => return Ok(()),
-                Err(error) => {
-                    self.interrupt();
-                    return Err(error);
+                Ok(None) => break,
+                Err(failure) => {
+                    let error = self.recover(failure);
+                    result = result.and(Err(error));
                 }
             }
         }
+        if self.phase == Phase::Ended {
+            self.interrupt();
+        }
+        result
     }
 
     fn submit(&mut self, packet: &Packet) -> VideoResult<()> {
+        // Where the coded picture cannot say, the demuxer has already read it, or trusts
+        // the container.
+        let (codec, config) = (self.track.codec, &self.track.codec_config);
+        let starts = is_random_access_point(codec, config, &packet.data);
+        let starts = starts.unwrap_or(packet.is_keyframe);
         if matches!(self.phase, Phase::Opened | Phase::Interrupted) {
-            // Where the coded picture cannot say, the demuxer has already read it, or
-            // trusts the container.
-            let (codec, config) = (self.track.codec, &self.track.codec_config);
-            let starts = is_random_access_point(codec, config, &packet.data);
-            if !starts.unwrap_or(packet.is_keyframe) {
+            if !starts {
                 return Ok(());
             }
             if self.phase == Phase::Interrupted {
@@ -271,14 +303,24 @@ impl LibavDecoder {
             }
             self.phase = Phase::Decoding;
         }
+        if starts {
+            // FFmpeg holds at most 16 pictures back.
+            if self.starts.len() == 32 {
+                self.starts.pop_front();
+            }
+            self.starts.extend(packet.pts);
+        }
+        self.last = packet.pts;
         match self.inner.send_packet(&packet.data, packet.pts) {
             Ok(()) => Ok(()),
             // It may refer to a picture before the start, and is not shown either way.
             Err(LibavError::Decode { .. }) if self.is_before_start(packet.pts) => Ok(()),
             Err(error) => {
-                self.keep_frames_before(packet.pts);
-                self.interrupt();
-                Err(video_error(self.track.codec, error))
+                let error = video_error(codec, error);
+                Err(self.recover(Failure {
+                    error,
+                    damaged: None,
+                }))
             }
         }
     }
@@ -289,15 +331,13 @@ impl LibavDecoder {
         if damaged.is_none() || self.inner.flush().is_err() {
             return;
         }
-        // The damaged one can itself come out as an error, with others behind it. FFmpeg
-        // holds at most 16 back.
-        let mut errors = 0;
-        while errors < 16 {
+        loop {
             match self.receive() {
                 Ok(Some(frame)) if frame.pts() == damaged => {}
                 Ok(Some(frame)) => self.ready.push_back(frame),
-                Ok(None) => break,
-                Err(_) => errors += 1,
+                // It can itself come out as an error, with others behind it.
+                Err(failure) if failure.damaged == damaged => {}
+                Ok(None) | Err(_) => break,
             }
         }
     }
@@ -308,13 +348,26 @@ impl LibavDecoder {
     }
 
     /// The next frame out of FFmpeg.
-    fn receive(&mut self) -> VideoResult<Option<VideoFrame>> {
+    fn receive(&mut self) -> Result<Option<VideoFrame>, Failure> {
         loop {
-            let received = self.inner.receive_bytes();
-            match received.map_err(|error| video_error(self.track.codec, error))? {
-                None => return Ok(None),
-                Some(frame) if self.is_before_start(frame.pts()) => {}
-                Some(frame) => return self.lift(frame).map(Some),
+            match self.inner.receive_bytes() {
+                Ok(None) => return Ok(None),
+                Ok(Some(frame)) if self.is_before_start(frame.pts()) => {}
+                Ok(Some(frame)) => {
+                    return self.lift(frame).map(Some).map_err(|error| Failure {
+                        error,
+                        damaged: None,
+                    });
+                }
+                Err(LibavError::Damaged { pts, .. }) if self.is_before_start(pts) => {}
+                Err(error) => {
+                    let damaged = match error {
+                        LibavError::Damaged { pts, .. } => pts,
+                        _ => None,
+                    };
+                    let error = video_error(self.track.codec, error);
+                    return Err(Failure { error, damaged });
+                }
             }
         }
     }
@@ -481,6 +534,11 @@ mod tests {
             message: "cut short".to_owned(),
         });
         assert!(matches!(damaged, VideoError::Decode { message, .. } if message == "cut short"));
+        let late = lift(LibavError::Damaged {
+            codec,
+            pts: Some(1),
+        });
+        assert!(matches!(late, VideoError::Decode { .. }));
     }
 
     #[test]
