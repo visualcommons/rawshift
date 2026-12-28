@@ -183,8 +183,10 @@ impl HwVideoDecoder for VaapiVideoDecoder {
             }
             return Err(HwDecodeError::Unavailable {
                 codec,
-                reason: "this build decodes random access points only; inter-frame decoding \
-                         needs the decoded picture buffer that is not implemented yet"
+                reason: "VAAPI decodes random access points only, because the decoded picture \
+                         buffer for the frames between them is not implemented yet; FFmpeg \
+                         decodes every frame, where it is installed and rawshift is built \
+                         with the `libav` feature"
                     .to_string(),
             });
         }
@@ -431,7 +433,7 @@ mod tests {
         send(&mut decoder, &[SLICE_CQM]).expect("decodes");
         let error = send(&mut decoder, &[SLICE_P]).expect_err("refers to another picture");
         assert!(
-            matches!(error, HwDecodeError::Unavailable { .. }),
+            matches!(&error, HwDecodeError::Unavailable { reason, .. } if reason.contains("FFmpeg")),
             "{error}"
         );
         send(&mut decoder, &[SLICE_CQM]).expect("the session stays usable");
