@@ -729,6 +729,53 @@ fn damage_after_a_recovery_point_is_an_error() {
     assert_exact(&path, &frames);
 }
 
+/// Seeking needs the headers of slices, and so what the parameter sets say about them. Here
+/// that changes in the middle of the file, which starts with an unused profile that FFmpeg
+/// still decodes.
+#[test]
+fn seeking_works_where_the_parameter_sets_change() {
+    if !available() {
+        return;
+    }
+    let (mut list, mut parts) = (String::new(), Vec::new());
+    for (index, params) in [
+        "repeat-headers=1:open-gop=1:keyint=25:slices=2",
+        "repeat-headers=1:open-gop=1:keyint=24:bframes=0:ref=5:weightp=0:cabac=0",
+        "repeat-headers=1:open-gop=1:keyint=24:bff=1:ref=2:bframes=5",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let args = [&X264_DEFAULT[..], &["-x264-params", params]].concat();
+        let part = encode_motion(&format!("parameters_{index}.mp4"), index == 1, &args);
+        list += &format!("file '{}'\n", text(&part));
+        parts.push(part);
+    }
+    let listed = file("parameters.txt");
+    std::fs::write(&listed, list).unwrap();
+    for extension in ["mp4", "mkv"] {
+        let joined = file(&format!("parameters.{extension}"));
+        let input = ["-f", "concat", "-safe", "0", "-i", text(&listed)];
+        ffmpeg(&[&input[..], &["-c", "copy", text(&joined)]].concat());
+        let landings = seek_to_every_frame(&joined);
+        assert!(landings.len() >= 12, "{joined:?}: {landings:?}");
+    }
+
+    // The first High 4:4:4 profile, which was withdrawn, has the same parameter set as High.
+    let mut data = std::fs::read(&parts[0]).unwrap();
+    let mut changed = 0;
+    for at in 0..data.len() - 3 {
+        if data[at..].starts_with(&[0x67, 100, 0]) {
+            data[at + 1] = 144;
+            changed += 1;
+        }
+    }
+    assert!(changed > 0);
+    let old = file("parameters_old_profile.mp4");
+    std::fs::write(&old, data).unwrap();
+    assert!(seek_to_every_frame(&old).len() >= 4);
+}
+
 /// An H.264 packet, whose units have a length of four bytes, with only the first `keep` bytes
 /// of its first slice. `None` where that is all of it.
 fn cut_first_slice(data: &[u8], keep: usize) -> Option<Vec<u8>> {

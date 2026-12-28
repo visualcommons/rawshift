@@ -282,9 +282,10 @@ impl Sequence {
         bits.take(16)?;
         let id = bits.unsigned().filter(|&id| id < 32)?;
         let (mut chroma, mut separate_planes) = (1, false);
+        // 144 is a High 4:4:4 profile that was withdrawn, and that FFmpeg decodes.
         if matches!(
             profile,
-            44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 244
+            44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 144 | 244
         ) {
             chroma = bits.unsigned()?;
             separate_planes = chroma == 3 && bits.flag()?;
