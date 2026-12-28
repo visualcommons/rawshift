@@ -53,7 +53,7 @@ The tag depends on the body. This is how `ciff.cpp` in [LibRaw] reads it:
 | Bodies | Tag | Content |
 | --- | --- | --- |
 | EOS D60, 10D, 300D | `0x10a9` | The size, then sets of RGGB, then the black levels |
-| EOS D30 | `0x0032`, 768 bytes | Sets of RGGB, as levels of neutral light instead of factors. The one of the picture is at index 36 |
+| EOS D30 | `0x0032`, 768 bytes | Sets of RGGB, as levels of neutral light instead of factors. LibRaw takes the one at index 36 for the picture, unless its white balance was automatic |
 | PowerShot Pro90 IS, G1 | `0x102c` | As-shot values, for complementary colours. The first value is above 512 |
 | PowerShot G2, S30, S40 | `0x102c`, and `0x0032` for the presets | As-shot values, GRBG; the presets are not encrypted |
 | PowerShot G3, G5, S45, S50 | `0x0032`, 2048 bytes | Table of presets, GRBG, not encrypted |

@@ -67,6 +67,7 @@ HEIC, GIF, TIFF, SVG, PPM) plus a growing set of RAW formats, prioritised as:
 - Standard TIFF
 - Canon CR3 (RAW and C-RAW; not RAW burst)
 - Canon CR2
+- Canon CRW (not the PowerShot Pro90 IS or G1)
 
 The full per-format support table, with backend libraries and maturity status, is in
 the
