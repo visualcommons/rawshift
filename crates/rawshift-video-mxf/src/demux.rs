@@ -640,7 +640,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             // The frame itself tells what it is, whatever the index says.
             packet.is_keyframe = stream.is_start(&packet.data);
             if !index.states_order() {
-                let (shown, is_start) = self.place(at, slot, clip)?;
+                let (shown, is_start) = self.place(at, slot, unit, clip)?;
                 packet.pts = shown;
                 packet.is_keyframe = is_start;
             }
@@ -652,12 +652,13 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
         Ok(packet)
     }
 
-    /// When the next frame of an H.264 or HEVC track is shown, by the bitstream, and whether
-    /// decoding can start on it.
+    /// When the next frame of an H.264 or HEVC track, which is number `unit`, is shown, by the
+    /// bitstream, and whether decoding can start on it.
     fn place(
         &mut self,
         at: usize,
         slot: usize,
+        unit: u64,
         clip: Option<Clip>,
     ) -> VideoResult<(Option<i64>, bool)> {
         let Some((stream, ahead)) = &mut self.coded[slot] else {
@@ -670,7 +671,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
         })?;
         // The label of an AVC-Intra track tells that nothing is moved, also where its
         // parameter sets are missing.
-        let stored = self.essence[slot].is_intra.then_some(self.units[slot]);
+        let stored = self.essence[slot].is_intra.then_some(unit);
         let shown = place.shown.or(stored);
         let shown = shown.map(|at| i64::try_from(at).unwrap_or(i64::MAX));
         Ok((shown, place.is_start))
@@ -719,7 +720,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
                 continue;
             }
             self.restart(at, slot, unit);
-            let (by_stream, is_start) = self.place(at, slot, clip)?;
+            let (by_stream, is_start) = self.place(at, slot, unit, clip)?;
             let index = &self.containers[at].index;
             let shown = if index.states_order() {
                 index.display_time(unit)
@@ -808,7 +809,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
         let stored = i64::try_from(unit).unwrap_or(i64::MAX);
         let index = &self.containers[at].index;
         if self.coded[slot].is_some() && !index.states_order() {
-            let (shown, _) = self.place(at, slot, clip)?;
+            let (shown, _) = self.place(at, slot, unit, clip)?;
             return Ok(shown.unwrap_or(stored));
         }
         if self.essence[slot].track.as_video().is_none() || self.essence[slot].is_intra {
