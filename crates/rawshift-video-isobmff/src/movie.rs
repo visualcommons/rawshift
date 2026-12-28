@@ -17,7 +17,7 @@ use rawshift_video_core::{
     VideoResult, VideoTrack,
 };
 
-use crate::allow::{first_entry, listed_atoms};
+use crate::allow::{first_entry, keep_listed_atoms};
 use crate::index::{SampleIndex, child, children, index_fragment, presentation_shift};
 use crate::quicktime::creation_date;
 
@@ -91,15 +91,17 @@ impl Movie {
                     let mut body = Vec::new();
                     let size = next - reader.stream_position()?;
                     reader.by_ref().take(size).read_to_end(&mut body)?;
-                    let read = read_listed_atoms(&body)
-                        .map_err(|e| VideoError::container(CONTAINER_NAME, e))?;
+                    // What the box layer does not get to see has to be read before it is gone.
                     recorded = creation_date(&body);
+                    let entries: Vec<_> = children(&body, Trak::KIND).map(first_entry).collect();
+                    let read = read_listed_atoms(body)
+                        .map_err(|e| VideoError::container(CONTAINER_NAME, e))?;
                     // Both hold every `trak`, in the same order.
                     tracks = read
                         .trak
                         .iter()
-                        .zip(children(&body, Trak::KIND))
-                        .map(|(trak, body)| map_track(trak, body))
+                        .zip(entries)
+                        .map(|(trak, entry)| map_track(trak, entry))
                         .collect();
                     moov = Some(read);
                 }
@@ -169,14 +171,15 @@ impl Movie {
     }
 }
 
-/// Decode what rawshift uses of `body`, the body of a `moov`. The copy it takes is gone before
-/// the sample indices are built, which need more memory.
-fn read_listed_atoms(body: &[u8]) -> mp4_atom::Result<Moov> {
+/// Decode what rawshift uses of `body`, the body of a `moov`. It is gone before the sample
+/// indices are built, which need more memory.
+fn read_listed_atoms(mut body: Vec<u8>) -> mp4_atom::Result<Moov> {
+    keep_listed_atoms(&mut body)?;
     let header = Header {
         kind: Moov::KIND,
         size: None,
     };
-    Moov::decode_atom(&header, &mut listed_atoms(body)?.as_slice())
+    Moov::decode_atom(&header, &mut body.as_slice())
 }
 
 /// The header of the next top-level atom, and where the atom ends, which may be
@@ -285,9 +288,9 @@ fn container_of(ftyp: Option<&Ftyp>) -> ContainerId {
     }
 }
 
-/// `body` is the body of the atom that `trak` was decoded from. What the box layer did not get
-/// to see comes from there.
-fn map_track(trak: &Trak, body: &[u8]) -> Track {
+/// `entry` is the [`first_entry`] of the atom that `trak` was decoded from. The box layer does
+/// not get to see all of them.
+fn map_track(trak: &Trak, entry: Option<(FourCC, Vec<u8>)>) -> Track {
     let id = TrackId::new(trak.tkhd.track_id);
     let mdhd = &trak.mdia.mdhd;
     // The media timescale is the unit of this track's timestamps.
@@ -296,7 +299,7 @@ fn map_track(trak: &Trak, body: &[u8]) -> Track {
     let language = (!mdhd.language.is_empty()).then(|| mdhd.language.clone());
 
     let stbl = &trak.mdia.minf.stbl;
-    let entry = first_entry(body);
+    let entry = entry.as_ref().map(|(kind, body)| (*kind, &body[..]));
     let kind = entry.map(|(kind, _)| kind);
     let codec = stbl.stsd.codecs.first();
     let video = codec

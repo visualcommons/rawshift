@@ -33,8 +33,8 @@
 //!
 //! `mp4-atom` decodes every atom it knows, at any depth, and some of them let a
 //! small file fill the memory or the stack, which aborts the process. So it is
-//! given a copy of the `moov` that holds only the atoms rawshift uses, each where
-//! the format has it, and with no more entries than it has bytes for.
+//! given only the atoms of the `moov` that rawshift uses, each where the format
+//! has it, and with no more entries than it has bytes for.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

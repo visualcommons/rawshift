@@ -71,8 +71,8 @@ file cut short yields the samples that are complete.
 ## Damaged files
 
 `mp4-atom` decodes every atom it knows, at any depth. With some of them, a file of a few hundred
-bytes can fill the memory or the stack, which aborts the process. So `mp4-atom` gets a copy of the
-`moov` with only the atoms listed in `src/allow.rs`: those rawshift uses, and `dref`, which
+bytes can fill the memory or the stack, which aborts the process. So `mp4-atom` gets only the
+atoms of the `moov` that are listed in `src/allow.rs`: those rawshift uses, and `dref`, which
 `mp4-atom` requires. Each has to be where the format has it, and a table has to be as long as the
 number of its entries demands.
 

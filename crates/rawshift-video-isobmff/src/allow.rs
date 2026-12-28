@@ -1,10 +1,12 @@
-//! What the box layer gets to see of a `moov`: a copy with only the atoms that rawshift uses.
+//! What the box layer gets to see of a `moov`: only the atoms that rawshift uses.
 //!
 //! `mp4-atom` decodes every atom it knows, wherever it is, before it drops those that do not
 //! belong there. Some grow in memory without using up bytes of the file, and others recurse as
 //! deep as the file nests them. A failed allocation or a full stack aborts the process, which no
 //! caller can catch. So this is a list of what may pass, and not of what may not: the box layer
 //! can learn new atoms.
+
+use std::ops::Range;
 
 use mp4_atom::{Atom, DecodeMaybe, Error, FourCC, Header, Mdia, Minf, Moov, Result, Stbl, Stsd};
 
@@ -36,7 +38,7 @@ enum Rule {
 
 use Rule::{Edits, FirstEntry, Holds, Sizes, Table, Visual, Whole};
 
-/// The children of the `moov`. The list has an end, so the depth of the copy has one too.
+/// The children of the `moov`. The list has an end, so the depth of what passes has one too.
 ///
 /// rawshift does not use `dref`, but the box layer requires it. No audio sample entry is here:
 /// rawshift uses only its type, which [`first_entry`] reads, and the descriptors in an `esds`
@@ -87,125 +89,168 @@ const STBL: Listed = &[
     (b"co64", Table(8)),
 ];
 
-/// Copy what may pass of `moov`, the body of the atom.
+/// Cut `moov`, the body of the atom, down to what may pass.
+///
+/// This is done in place, because a second buffer costs more time than the walk does. What has
+/// to be read of the other atoms has to be read before.
 ///
 /// # Errors
 ///
 /// For an atom that does not fit into the one around it, and for a table that is too short for
 /// its entries. The errors are those that the box layer has for them. What is inside an atom
-/// that does not pass is not looked at.
-pub fn listed_atoms(moov: &[u8]) -> Result<Vec<u8>> {
-    // The copy is never longer.
-    let mut out = Vec::with_capacity(moov.len());
-    copy_atoms(moov, Moov::KIND, MOOV, &mut out)?;
-    Ok(out)
+/// that does not pass is not looked at. `moov` is of no use after an error.
+pub fn keep_listed_atoms(moov: &mut Vec<u8>) -> Result<()> {
+    let atoms = 0..moov.len();
+    let mut kept = Kept {
+        bytes: moov,
+        end: 0,
+    };
+    kept.atoms(atoms, Moov::KIND, MOOV)?;
+    let end = kept.end;
+    moov.truncate(end);
+    Ok(())
 }
 
 /// The type and the body of the first sample entry of `trak`, the body of the atom.
-pub fn first_entry(trak: &[u8]) -> Option<(FourCC, &[u8])> {
+pub fn first_entry(trak: &[u8]) -> Option<(FourCC, Vec<u8>)> {
     let mut body = trak;
     for kind in [Mdia::KIND, Minf::KIND, Stbl::KIND, Stsd::KIND] {
         body = children(body, kind).next()?;
     }
-    entry_of(body).ok()?
+    let (kind, entry) = entry_of(body, 0..body.len()).ok()??;
+    Some((kind, body[entry].to_vec()))
 }
 
-/// The type and the body of the first entry of `stsd`, the body of the atom, or `None` when it
-/// says that it has none.
-fn entry_of(stsd: &[u8]) -> Result<Option<(FourCC, &[u8])>> {
+/// The type and the body of the first entry of `stsd`, the body of the atom in `bytes`, or
+/// `None` when it says that it has none.
+fn entry_of(bytes: &[u8], stsd: Range<usize>) -> Result<Option<(FourCC, Range<usize>)>> {
     // A version and flags, and the number of entries.
-    let (&[_, _, _, _, count @ ..], mut entries) = stsd
+    let (&[_, _, _, _, count @ ..], _) = bytes[stsd.clone()]
         .split_first_chunk::<8>()
         .ok_or(Error::OverDecode(Stsd::KIND))?;
     if count == [0; 4] {
         return Ok(None);
     }
-    next_atom(&mut entries)?
+    next_atom(bytes, &mut (stsd.start + 8..stsd.end))?
         .map(Some)
         .ok_or(Error::OverDecode(Stsd::KIND))
 }
 
-/// Take the type and the body of the atom at the front of `atoms`, or `None` if there is no
-/// whole one.
-fn next_atom<'a>(atoms: &mut &'a [u8]) -> Result<Option<(FourCC, &'a [u8])>> {
-    let mut rest = *atoms;
+/// Take the type and the body of the atom at the front of `atoms`, a part of `bytes`, or `None`
+/// if there is no whole one.
+fn next_atom(bytes: &[u8], atoms: &mut Range<usize>) -> Result<Option<(FourCC, Range<usize>)>> {
+    let mut rest = &bytes[atoms.clone()];
     let Some(header) = Header::decode_maybe(&mut rest)? else {
         return Ok(None);
     };
-    let Some((body, rest)) = rest.split_at_checked(header.size.unwrap_or(rest.len())) else {
+    let size = header.size.unwrap_or(rest.len());
+    if size > rest.len() {
         return Ok(None);
-    };
-    *atoms = rest;
-    Ok(Some((header.kind, body)))
+    }
+    let start = atoms.end - rest.len();
+    atoms.start = start + size;
+    Ok(Some((header.kind, start..atoms.start)))
 }
 
-/// Copy those of `atoms`, the children of `parent`, that are `listed`.
-fn copy_atoms(mut atoms: &[u8], parent: FourCC, listed: Listed, out: &mut Vec<u8>) -> Result<()> {
-    while let Some((kind, body)) = next_atom(&mut atoms)? {
-        if let Some((_, rule)) = listed.iter().find(|(name, _)| *name == kind.as_ref()) {
-            copy_atom(kind, body, rule, out)?;
-        }
-    }
-    // Fewer bytes than a header are padding, which QuickTime writes.
-    if atoms.len() >= 8 {
-        return Err(Error::UnderDecode(parent));
-    }
-    Ok(())
+/// The atoms that pass, moved to the front of the bytes they are in.
+///
+/// What is written for an atom is never longer than what was read of it by then, so `end` does
+/// not get past the bytes that are still to be read.
+struct Kept<'a> {
+    bytes: &'a mut [u8],
+    /// Where the atoms that pass end.
+    end: usize,
 }
 
-fn copy_atom(kind: FourCC, body: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Result<()> {
-    let start = out.len();
-    out.extend([0; 4]);
-    out.extend(kind.as_ref());
-
-    let entry_bytes = match rule {
-        Table(bytes) => Some((4, *bytes)),
-        Edits if body.first() == Some(&1) => Some((4, 20)),
-        Edits => Some((4, 12)),
-        Sizes if body.get(4..8) == Some(&[0; 4]) => Some((8, 4)),
-        _ => None,
-    };
-    if let Some((count_at, entry_bytes)) = entry_bytes {
-        let (_, table) = body
-            .split_at_checked(count_at)
-            .ok_or(Error::OverDecode(kind))?;
-        let (count, entries) = table.split_first_chunk().ok_or(Error::OverDecode(kind))?;
-        if u64::from(u32::from_be_bytes(*count)) * entry_bytes > entries.len() as u64 {
-            return Err(Error::OverDecode(kind));
-        }
+impl Kept<'_> {
+    fn write(&mut self, new: &[u8]) {
+        self.bytes[self.end..][..new.len()].copy_from_slice(new);
+        self.end += new.len();
     }
 
-    match rule {
-        Whole | Table(_) | Edits | Sizes => out.extend(body),
-        Holds(listed) => copy_atoms(body, kind, listed, out)?,
-        FirstEntry(listed) => {
-            let entry = entry_of(body)?.and_then(|(kind, entry)| {
-                let (_, rule) = listed.iter().find(|(name, _)| *name == kind.as_ref())?;
-                Some((kind, entry, rule))
-            });
-            out.extend([0; 4]);
-            out.extend(u32::from(entry.is_some()).to_be_bytes());
-            if let Some((kind, entry, rule)) = entry {
-                copy_atom(kind, entry, rule, out)?;
+    fn keep(&mut self, part: Range<usize>) {
+        let len = part.len();
+        self.bytes.copy_within(part, self.end);
+        self.end += len;
+    }
+
+    /// Keep those of `atoms`, the children of `parent`, that are `listed`.
+    fn atoms(&mut self, mut atoms: Range<usize>, parent: FourCC, listed: Listed) -> Result<()> {
+        while let Some((kind, body)) = next_atom(self.bytes, &mut atoms)? {
+            if let Some((_, rule)) = listed.iter().find(|(name, _)| *name == kind.as_ref()) {
+                self.atom(kind, body, rule)?;
             }
         }
-        Visual(listed) => {
-            let (fields, atoms) = body
-                .split_at_checked(VISUAL_BYTES)
-                .ok_or(Error::OverDecode(kind))?;
-            out.extend(fields);
-            copy_atoms(atoms, kind, listed, out)?;
+        // Fewer bytes than a header are padding, which QuickTime writes.
+        if atoms.len() >= 8 {
+            return Err(Error::UnderDecode(parent));
         }
+        Ok(())
     }
 
-    let size = u32::try_from(out.len() - start).map_err(|_| Error::TooLarge(kind))?;
-    out[start..start + 4].copy_from_slice(&size.to_be_bytes());
-    Ok(())
+    fn atom(&mut self, kind: FourCC, body: Range<usize>, rule: &Rule) -> Result<()> {
+        let start = self.end;
+        self.write(&[0; 4]);
+        self.write(kind.as_ref());
+
+        let bytes = &self.bytes[body.clone()];
+        let entry_bytes = match rule {
+            Table(size) => Some((4, *size)),
+            Edits if bytes.first() == Some(&1) => Some((4, 20)),
+            Edits => Some((4, 12)),
+            Sizes if bytes.get(4..8) == Some(&[0; 4]) => Some((8, 4)),
+            _ => None,
+        };
+        if let Some((count_at, entry_bytes)) = entry_bytes {
+            let (_, table) = bytes
+                .split_at_checked(count_at)
+                .ok_or(Error::OverDecode(kind))?;
+            let (count, entries) = table.split_first_chunk().ok_or(Error::OverDecode(kind))?;
+            if u64::from(u32::from_be_bytes(*count)) * entry_bytes > entries.len() as u64 {
+                return Err(Error::OverDecode(kind));
+            }
+        }
+
+        match rule {
+            Whole | Table(_) | Edits | Sizes => self.keep(body),
+            Holds(listed) => self.atoms(body, kind, listed)?,
+            FirstEntry(listed) => {
+                let entry = entry_of(self.bytes, body)?.and_then(|(kind, entry)| {
+                    let (_, rule) = listed.iter().find(|(name, _)| *name == kind.as_ref())?;
+                    Some((kind, entry, rule))
+                });
+                self.write(&[0; 4]);
+                self.write(&u32::from(entry.is_some()).to_be_bytes());
+                if let Some((kind, entry, rule)) = entry {
+                    self.atom(kind, entry, rule)?;
+                }
+            }
+            Visual(listed) => {
+                if body.len() < VISUAL_BYTES {
+                    return Err(Error::OverDecode(kind));
+                }
+                let atoms = body.start + VISUAL_BYTES..body.end;
+                self.keep(body.start..atoms.start);
+                self.atoms(atoms, kind, listed)?;
+            }
+        }
+
+        let size = u32::try_from(self.end - start).map_err(|_| Error::TooLarge(kind))?;
+        self.bytes[start..start + 4].copy_from_slice(&size.to_be_bytes());
+        Ok(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What is left of `moov`.
+    fn listed_atoms(moov: &[u8]) -> Result<Vec<u8>> {
+        let mut moov = moov.to_vec();
+        keep_listed_atoms(&mut moov)?;
+        Ok(moov)
+    }
 
     fn atom(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
         let body = parts.concat();
@@ -345,7 +390,7 @@ mod tests {
         let first = |stsd: &[u8]| {
             let movie = moov(stsd);
             let trak = children(&movie, FourCC::new(b"trak")).next().unwrap();
-            first_entry(trak).map(|(kind, body)| (<[u8; 4]>::from(kind), body.to_vec()))
+            first_entry(trak).map(|(kind, body)| (<[u8; 4]>::from(kind), body))
         };
 
         let entries = stsd(2, &[&video, &sound]);
