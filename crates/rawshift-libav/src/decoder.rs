@@ -36,7 +36,7 @@ fn find_api(codec: Codec) -> Result<&'static Api, LibavError> {
 /// Decoding is strict: a stream FFmpeg finds an error in fails, where the `ffmpeg`
 /// command line would conceal it. In H.264 it may report a missing slice only when the
 /// picture is output, after pictures that refer to it, and it does not always notice when a
-/// slice is cut short. In HEVC it does not notice a missing slice at all, and its samples
+/// slice is cut short or its data was changed. In HEVC it does not notice a missing slice at all, and its samples
 /// are then zero, or those of an earlier picture of the stream. Nor does it always notice
 /// when a slice is cut short: unless the slice has entry points for its rows of blocks, the
 /// samples after the cut are arbitrary.
@@ -251,8 +251,8 @@ impl Decoder {
     /// another stream was joined on there. FFmpeg refuses such a packet, and with it the frame
     /// that was due. It has no setting for this one check. So with `true`, FFmpeg fails on
     /// nothing that it can conceal, and only marks the picture. Then
-    /// [`receive_frame`](Self::receive_frame) reports damaged slices, but not a reference
-    /// picture that is missing, and not always a slice whose header is damaged. After such a
+    /// [`receive_frame`](Self::receive_frame) reports the damage that FFmpeg finds in a slice, but
+    /// not a reference picture that is missing, and not always a slice whose header is damaged. After such a
     /// header, in any kind of picture, the frame can be missing or wrong without an error, and
     /// so can later ones.
     ///
