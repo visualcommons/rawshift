@@ -503,10 +503,15 @@ mod tests {
     fn support_tracks_what_the_machine_can_actually_do() {
         // supports() must answer about this machine, since the registry reads
         // `false` as "try the next backend".
-        let hevc = HwDecoderFactory::new(VideoCodecId::Hevc);
-        let claimed = hevc.supports(&track(VideoCodecId::Hevc, vec![0u8; 32]));
-        let available = hw::available_video_codecs().contains(&hw::HwCodec::Hevc);
-        assert_eq!(claimed, available);
+        for (codec, hw_codec) in [
+            (VideoCodecId::Hevc, hw::HwCodec::Hevc),
+            (VideoCodecId::H264, hw::HwCodec::H264),
+        ] {
+            let factory = HwDecoderFactory::new(codec);
+            let claimed = factory.supports(&track(codec, vec![0u8; 32]));
+            let available = hw::available_video_codecs().contains(&hw_codec);
+            assert_eq!(claimed, available, "{codec}");
+        }
     }
 
     #[test]

@@ -1355,6 +1355,48 @@ mod tests {
     }
 
     #[test]
+    fn h264_takes_a_profile_that_the_driver_has() {
+        use crate::bitstream::h264::tests::{SPS_GOP, SPS_TEN};
+        let caps = |[h264_constrained_baseline, h264_main, h264_high]: [bool; 3]| Caps {
+            h264_constrained_baseline,
+            h264_main,
+            h264_high,
+            ..Default::default()
+        };
+        let high = h264::parse_sps(SPS_GOP).expect("reads");
+        let (cb, main) = (
+            sys::VA_PROFILE_H264_CONSTRAINED_BASELINE,
+            sys::VA_PROFILE_H264_MAIN,
+        );
+        for (profile_idc, driver, expected) in [
+            (66, [true; 3], Some(cb)),
+            // Higher profiles decode it too, and lower ones do not.
+            (66, [false, true, true], Some(main)),
+            (77, [true; 3], Some(main)),
+            (77, [true, false, true], Some(sys::VA_PROFILE_H264_HIGH)),
+            (77, [true, false, false], None),
+            (100, [true; 3], Some(sys::VA_PROFILE_H264_HIGH)),
+            (100, [true, true, false], None),
+        ] {
+            let sps = h264::Sps {
+                profile_idc,
+                ..high.clone()
+            };
+            let profile = caps(driver).h264_profile(&sps);
+            assert!(
+                matches!(profile, Ok(_) | Err(HwDecodeError::Unavailable { .. })),
+                "{profile:?}"
+            );
+            assert_eq!(profile.ok(), expected, "{profile_idc} on {driver:?}");
+        }
+        let ten_bits = h264::parse_sps(SPS_TEN).expect("reads");
+        assert!(matches!(
+            caps([true; 3]).h264_profile(&ten_bits),
+            Err(HwDecodeError::Unavailable { .. })
+        ));
+    }
+
+    #[test]
     fn as_bytes_matches_struct_size() {
         let attrib = sys::VAConfigAttrib { type_: 0, value: 7 };
         let bytes = as_bytes(&attrib);

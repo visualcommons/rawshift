@@ -374,4 +374,109 @@ mod tests {
         assert_eq!(signal(), None, "nothing states it");
         assert_eq!(signal().map(|s| s.full_range), Some(true));
     }
+
+    // ── H.264 ───────────────────────────────────────────────────────────────
+
+    use h264::tests::{PPS_GOP, PPS_PLAIN, SLICE_CQM, SLICE_P, SPS_CQM, SPS_GOP, SPS_TEN, SPS_VUI};
+
+    /// Stands in for the driver: a small frame with what the picture's SPS states.
+    struct StubH264;
+
+    impl H264PictureDecoder for StubH264 {
+        fn decode_picture(
+            &mut self,
+            picture: &h264::Picture<'_>,
+            _: &DecodeLimits,
+        ) -> Result<DecodedFrame, HwDecodeError> {
+            let frame = StubStill.decode_still(&StillDecodeRequest {
+                config: CodecConfig::Hvcc(&[]),
+                payload: &[],
+                width: 0,
+                height: 0,
+                bit_depth: 0,
+                chroma: gamut_color::ChromaSubsampling::Cs420,
+                limits: DecodeLimits::new(),
+            })?;
+            Ok(frame.with_signal(picture.sps.video_signal))
+        }
+    }
+
+    fn h264_decoder(sets: &[&[u8]]) -> VaapiVideoDecoder {
+        let mut configured = h264::ParameterSets::default();
+        for set in sets {
+            configured.store(set).expect("a parameter set");
+        }
+        VaapiVideoDecoder::new(
+            4,
+            Stream::H264 {
+                sets: configured.clone(),
+                configured,
+                decoder: Box::new(StubH264),
+            },
+        )
+    }
+
+    fn frames(decoder: &mut VaapiVideoDecoder) -> Vec<Option<crate::VideoSignal>> {
+        std::iter::from_fn(|| decoder.receive_frame().expect("receives"))
+            .map(|frame| frame.signal())
+            .collect()
+    }
+
+    #[test]
+    fn h264_starts_at_a_random_access_point_and_refuses_inter_frames() {
+        let mut decoder = h264_decoder(&[SPS_CQM, PPS_PLAIN]);
+        assert_eq!(decoder.codec(), HwCodec::H264);
+        send(&mut decoder, &[SLICE_P]).expect("dropped");
+        assert_eq!(frames(&mut decoder), []);
+        send(&mut decoder, &[SLICE_CQM]).expect("decodes");
+        let error = send(&mut decoder, &[SLICE_P]).expect_err("refers to another picture");
+        assert!(
+            matches!(error, HwDecodeError::Unavailable { .. }),
+            "{error}"
+        );
+        send(&mut decoder, &[SLICE_CQM]).expect("the session stays usable");
+        assert_eq!(frames(&mut decoder), [None, None]);
+
+        // An IDR slice of a stream that is not decoded, and one that is cut short.
+        let mut ten_bits = h264_decoder(&[SPS_TEN, PPS_PLAIN]);
+        let error = send(&mut ten_bits, &[SLICE_CQM]).expect_err("10 bits");
+        assert!(matches!(error, HwDecodeError::Unavailable { .. }));
+        let error = send(&mut decoder, &[&SLICE_CQM[..2]]).expect_err("cut short");
+        assert!(matches!(error, HwDecodeError::Decode { .. }), "{error}");
+    }
+
+    #[test]
+    fn h264_parameter_sets_in_packets_last_until_a_reset() {
+        let mut decoder = h264_decoder(&[SPS_CQM, PPS_PLAIN]);
+        // In a packet of their own, and then in one that is dropped.
+        send(&mut decoder, &[SPS_VUI]).expect("no picture");
+        send(&mut decoder, &[SLICE_CQM]).expect("decodes");
+        let stated = frames(&mut decoder);
+        assert_eq!(stated.len(), 1);
+        assert_eq!(stated[0].map(|signal| signal.full_range), Some(true));
+
+        decoder.reset();
+        send(&mut decoder, &[SLICE_CQM]).expect("decodes");
+        assert_eq!(frames(&mut decoder), [None], "the record's own SPS again");
+        decoder.reset();
+        send(&mut decoder, &[SPS_VUI, SLICE_P]).expect("dropped");
+        send(&mut decoder, &[SLICE_CQM]).expect("decodes");
+        assert_eq!(frames(&mut decoder), stated);
+
+        // A record without any, as `avc3` allows.
+        let mut decoder = h264_decoder(&[]);
+        let error = send(&mut decoder, &[SLICE_CQM]).expect_err("no parameter sets");
+        assert!(matches!(error, HwDecodeError::Decode { .. }), "{error}");
+        send(&mut decoder, &[SPS_GOP, PPS_GOP]).expect("no picture");
+        send(&mut decoder, &[SPS_CQM, PPS_PLAIN, SLICE_CQM]).expect("decodes");
+        assert_eq!(frames(&mut decoder), [None]);
+    }
+
+    #[test]
+    fn opening_needs_one_sequence_that_can_be_decoded() {
+        let of = |results: &[Result<(), u8>]| require_one(results.iter().copied());
+        assert_eq!(of(&[]), Ok(()), "the parameter sets are in the packets");
+        assert_eq!(of(&[Err(1), Ok(())]), Ok(()));
+        assert_eq!(of(&[Err(1), Err(2)]), Err(1));
+    }
 }
