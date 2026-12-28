@@ -262,6 +262,9 @@ pub struct VideoTrack {
     ///   is that rate. In a file with a variable rate it is the one the writer chose. An AVI
     ///   or MXF track that states none has 25, which its timestamps count by as well.
     ///
+    /// A track that stores each field of an interlaced picture as a frame of its own, as HEVC
+    /// does, counts those: 25 interlaced pictures per second are 50/1 here.
+    ///
     /// `None` when the file does not tell, as in many Matroska and WebM files with a variable
     /// rate. Finding it out would mean reading every frame.
     pub frame_rate: Option<URational>,
