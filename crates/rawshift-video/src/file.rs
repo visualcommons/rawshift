@@ -460,16 +460,15 @@ mod tests {
     #[test]
     fn decode_availability_is_answerable_for_every_codec() {
         // Must never panic, whatever this machine has, and must be false for
-        // codecs rawshift has no decoder for at all.
+        // codecs this build has no decoder for.
         for codec in [VideoCodecId::H264, VideoCodecId::Hevc] {
             assert!(!crate::hw_decode_available(codec) || crate::decode_available(codec));
         }
-        assert!(!crate::decode_available(VideoCodecId::ProRes));
-        assert!(!crate::hw_decode_available(VideoCodecId::Av1));
-        if cfg!(not(feature = "libav")) {
-            assert!(!crate::decode_available(VideoCodecId::Vp9));
+        for codec in [VideoCodecId::Av1, VideoCodecId::Vp9, VideoCodecId::ProRes] {
+            assert!(!crate::hw_decode_available(codec));
+            // Only FFmpeg decodes these.
+            assert!(cfg!(feature = "libav") || !crate::decode_available(codec));
         }
-        assert!(!crate::hw_decode_available(VideoCodecId::Vp9));
     }
 
     #[test]
