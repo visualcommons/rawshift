@@ -99,11 +99,9 @@ What is slower, and why:
 
 - **LZW TIFF, 8-bit Deflate TIFF, and uncompressed TIFF**
   ([#132](https://github.com/visualcommons/rawshift/issues/132)). The time is spent in
-  gamut-tiff. At `5dd94e0` its LZW decoder allocated memory for every code. That is
-  fixed, so the LZW row no longer describes it: see [TIFF decoding](#tiff-decoding).
-  The other two are still slower
-  ([#168](https://github.com/visualcommons/rawshift/issues/168)). For 8-bit files, most
-  of the added time is widening the samples to 16 bits.
+  gamut-tiff. At `5dd94e0` its LZW decoder allocated memory for every code, its strips
+  were copied more than once, and it widened 8-bit samples to 16 bits slowly. All three
+  are fixed, so these rows no longer describe it: see [TIFF decoding](#tiff-decoding).
 - **WebP encoding** ([#131](https://github.com/visualcommons/rawshift/issues/131)).
   gamut-webp 1.0 searches harder by default, and at `5dd94e0` rawshift used that
   default. Its lossless default has since moved to effort 0, and gamut-webp has changed,
@@ -252,16 +250,70 @@ about 0.06 megapixels slower than before.
 
 ### TIFF decoding
 
-gamut-tiff no longer allocates memory for every LZW code
-([gamut#1389](https://github.com/visualcommons/gamut/issues/1389)). LZW files now decode
-as fast as they did with the `tiff` crate, within the noise. 8-bit Deflate and
-uncompressed files are still slower
-([#168](https://github.com/visualcommons/rawshift/issues/168)).
+8-bit Deflate files decode as fast as they did with the `tiff` crate, and 16-bit
+uncompressed ones faster. gamut-tiff now decodes strips straight into the page and widens
+8-bit samples to 16 bits in one step
+([gamut#1401](https://github.com/visualcommons/gamut/issues/1401)). It had already stopped
+allocating memory for every LZW code
+([gamut#1389](https://github.com/visualcommons/gamut/issues/1389)). 8-bit uncompressed
+files are the one kind measured here that still takes longer: 0.03 to 0.05 ms more per
+megapixel.
 
-Measured on 2026-12-26 on the same machine, in the `bench` profile. **Before** is
-`cf33081` (`tiff` 0.11.3), **upgrade** is `5dd94e0` (gamut-tiff 2.0.0), and **now** is
+Measured on 2026-12-28 on the same machine, in the `bench` profile. **Before** is
+`cf33081` (`tiff` 0.11.3), **old pin** is `09f85d1` (gamut `e470288`), and **new pin** is
+that commit with gamut `da2b7b92`. A temporary program, not in the repository, called
+`decode_standard_image` on a synthetic 1024×1024 RGB gradient with texture and noise. All
+three read the same files, written once by gamut-tiff in strips of at most 8 KiB, and
+decoded them to the same pixels. Each file and commit had a process of its own in each of
+five rounds, for 0.6 s after a warm-up, and the order of the commits changed between
+rounds. Nothing else ran, and the host took under 2% of the busy CPU time.
+
+The allocator is glibc 2.44's malloc, with its default settings. Medians in milliseconds,
+each with its range over the rounds. The ratios are taken within each round.
+
+One core:
+
+| File | Before | Old pin | New pin | Old pin over before | New pin over before |
+|---|---:|---:|---:|---:|---:|
+| 8-bit, Deflate | 12.3 (12.1–13.2) | 19.3 (18.9–20.3) | 12.5 (12.3–13.1) | 1.55 (1.53–1.61) | **1.01** (1.00–1.02) |
+| 16-bit, uncompressed | 0.220 (0.216–0.224) | 4.83 (4.72–5.28) | 0.137 (0.133–0.142) | 21.9 (21.7–23.6) | **0.63** (0.61–0.64) |
+| 8-bit, uncompressed | 0.211 (0.209–0.218) | 6.77 (6.67–7.10) | 0.241 (0.234–0.250) | 32.2 (31.9–32.6) | 1.14 (1.12–1.17) |
+| 16-bit, Deflate | 21.5 (20.7–22.7) | 26.4 (25.4–28.1) | 21.3 (20.7–22.2) | 1.23 (1.22–1.24) | 1.00 (0.98–1.00) |
+| 16-bit, LZW | 39.0 (37.8–40.4) | 32.6 (31.6–36.4) | 28.7 (28.5–29.4) | 0.83 (0.81–0.93) | 0.74 (0.71–0.77) |
+
+12 threads:
+
+| File | Before | Old pin | New pin | Old pin over before | New pin over before |
+|---|---:|---:|---:|---:|---:|
+| 8-bit, Deflate | 12.5 (12.1–12.9) | 19.1 (18.8–19.5) | 12.6 (12.2–12.9) | 1.54 (1.50–1.57) | **1.00** (0.99–1.02) |
+| 16-bit, uncompressed | 0.219 (0.217–0.221) | 4.82 (4.69–4.94) | 0.137 (0.136–0.139) | 22.2 (21.6–22.4) | **0.63** (0.62–0.63) |
+| 8-bit, uncompressed | 0.212 (0.210–0.213) | 6.77 (6.69–6.89) | 0.238 (0.228–0.243) | 31.9 (31.7–32.5) | 1.11 (1.08–1.16) |
+| 16-bit, Deflate | 21.7 (20.8–22.2) | 26.0 (25.4–27.5) | 21.1 (20.6–22.1) | 1.23 (1.17–1.27) | 0.99 (0.95–1.02) |
+| 16-bit, LZW | 39.1 (37.5–40.0) | 33.2 (31.6–34.5) | 30.5 (28.6–31.3) | 0.86 (0.84–0.88) | 0.77 (0.76–0.80) |
+
+The new pin no longer depends much on the allocator's settings. The same five rounds ran
+again with `MALLOC_MMAP_THRESHOLD_=1073741824` and
+`MALLOC_TRIM_THRESHOLD_=2147483648`, which keep glibc from returning the image buffers to
+the system after each decode. In these rows they changed only the old pin's 16-bit
+uncompressed time much. With them, the new pin took 0.98 to 0.99 of the time before for
+16-bit Deflate, and 0.76 to 0.77 for LZW.
+
+| File | Threads | Before | Old pin | New pin | Old pin over before | New pin over before |
+|---|---:|---:|---:|---:|---:|---:|
+| 8-bit, Deflate | 1 | 12.2 (12.1–13.2) | 18.9 (18.7–19.8) | 12.4 (12.2–13.7) | 1.54 (1.51–1.55) | 1.01 (1.01–1.04) |
+| 8-bit, Deflate | 12 | 13.2 (12.0–13.3) | 20.1 (18.8–20.3) | 13.2 (12.3–13.4) | 1.53 (1.51–1.56) | 1.00 (0.99–1.02) |
+| 16-bit, uncompressed | 1 | 0.216 (0.209–0.223) | 0.529 (0.522–0.543) | 0.137 (0.133–0.139) | 2.44 (2.42–2.53) | 0.64 (0.61–0.65) |
+| 16-bit, uncompressed | 12 | 0.228 (0.206–0.229) | 0.543 (0.510–0.555) | 0.141 (0.130–0.144) | 2.44 (2.37–2.48) | 0.63 (0.62–0.63) |
+| 8-bit, uncompressed | 1 | 0.211 (0.209–0.212) | 6.71 (6.69–6.86) | 0.253 (0.247–0.262) | 31.9 (31.7–32.4) | 1.20 (1.18–1.23) |
+| 8-bit, uncompressed | 12 | 0.213 (0.203–0.218) | 7.08 (6.77–7.09) | 0.260 (0.240–0.269) | 33.0 (32.5–33.4) | 1.21 (1.19–1.27) |
+
+#### With the old pin, on a busy host
+
+The first measurement of the old pin, kept for its column at the upgrade. Measured on
+2026-12-26 on the same machine, in the `bench` profile. **Before** is
+`cf33081` (`tiff` 0.11.3), **upgrade** is `5dd94e0` (gamut-tiff 2.0.0), and **old pin** is
 `108c78a` (gamut-tiff from gamut `e470288`). A temporary benchmark, not in the
-repository, decoded a new synthetic 1024×1024 RGB gradient with texture and noise. All
+repository, decoded another synthetic 1024×1024 RGB gradient with texture and noise. All
 three commits read the same files, written by `5dd94e0`, and decoded them to the same
 pixels. Five rounds ran on one core and four with 12 threads, and the order of the
 commits changed between rounds.
@@ -272,7 +324,7 @@ above, and the ranges are wide. Read only the ratios, and only the large ones.
 
 One core, medians in milliseconds:
 
-| File | Before | Upgrade | Now | Upgrade over before | Now over before |
+| File | Before | Upgrade | Old pin | Upgrade over before | Old pin over before |
 |---|---:|---:|---:|---:|---:|
 | 16-bit, LZW | 70.6 | 539 | 52.3 | 7.64 (5.55–9.72) | **0.92** (0.73–1.63) |
 | 8-bit, Deflate | 17.6 | 29.9 | 28.9 | 1.50 (0.97–2.72) | 1.67 (1.54–2.92) |
@@ -281,18 +333,16 @@ One core, medians in milliseconds:
 
 12 threads:
 
-| File | Before | Upgrade | Now | Upgrade over before | Now over before |
+| File | Before | Upgrade | Old pin | Upgrade over before | Old pin over before |
 |---|---:|---:|---:|---:|---:|
 | 16-bit, LZW | 62.4 | 603 | 62.7 | 9.38 (7.84–10.59) | **0.95** (0.87–2.04) |
 | 8-bit, Deflate | 21.9 | 25.9 | 49.1 | 1.30 (1.06–2.44) | 2.39 (1.18–3.29) |
 | 16-bit, uncompressed | 0.470 | 1.45 | 1.17 | 2.73 (1.95–3.42) | 2.88 (1.22–7.09) |
 | 16-bit, Deflate | 47.8 | 40.5 | 41.1 | 0.86 (0.66–1.11) | 0.84 (0.73–1.06) |
 
-Every run set `MALLOC_MMAP_THRESHOLD_=1073741824` and
-`MALLOC_TRIM_THRESHOLD_=2147483648`, which keep glibc from returning the image buffers
-to the system after each decode. The uncompressed row depends on it. With glibc's
-defaults, one run took 0.53 ms before, 9.6 ms at the upgrade, and 9.7 ms now, because
-gamut-tiff's extra buffers were faulted in again every time.
+Every run set the two `MALLOC_` variables above. The uncompressed row depends on them.
+With glibc's defaults, one run took 0.53 ms before, 9.6 ms at the upgrade, and 9.7 ms with
+the old pin, because gamut-tiff's extra buffers were faulted in again every time.
 
 ### Demosaicing: the border colour fixes
 
