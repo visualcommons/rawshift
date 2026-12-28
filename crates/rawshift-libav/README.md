@@ -36,6 +36,8 @@ feature. Applications normally do not depend on this crate directly.
   line does. In HEVC, FFmpeg does not notice a missing slice, whose area stays blank, and
   may not notice a slice that is cut short, whose area after the cut has arbitrary
   samples. In VP9 it notices little of the damage.
+- After an H.264 recovery point, a caller that has read the slice headers can let packets
+  through that name pictures from before it (`Decoder::allow_unknown_pictures`).
 - Each decoder runs on the calling thread and changes no state of the process, the log
   level of FFmpeg included.
 

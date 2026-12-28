@@ -34,6 +34,11 @@ A seek lands on a sync sample at or before the request. Muxers also mark picture
 decoding cannot start on, such as the start of a gradual refresh, so for H.264 and HEVC the
 coded picture has to confirm the mark. Other codecs take the word of the file.
 
+One seek reads at most 4096 of those samples, and 256 MiB or the length of the file, whichever
+is less, for all tracks together. Samples can overlap, so a crafted file could otherwise make it
+read any amount. Past the bound, the seek lands on the first sample of the track. Decoding from
+there is exact as well, and only takes longer.
+
 Samples are read on demand, so opening a file costs only its headers however
 large the media is.
 

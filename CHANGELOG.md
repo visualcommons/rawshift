@@ -109,11 +109,17 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
 - **Limits** — `VideoFile::with_decode_limits` holds pictures to `DecodeLimits`, also
   where a stream changes its size. One past them fails with
   `VideoError::LimitExceeded`.
-- **Seeking in H.264** — a recovery point that promises exact pictures from there on now
-  counts as a keyframe, not only an IDR picture, so that streams with open groups of
-  pictures can be entered at each. Other intra pictures and the start of a gradual refresh
-  do not count, also where an MP4 marks them as sync samples: a seek goes back to the last
+- **Seeking in H.264 and HEVC** — in H.264, a recovery point that promises exact pictures
+  from there on now counts as a keyframe, not only an IDR picture, so that streams with
+  open groups of pictures can be entered at each. Other intra pictures and the start of a
+  gradual refresh do not count. In HEVC, the reserved NAL unit types 22 and 23 and the
+  pictures of layers other than the base layer no longer count. A seek in an MP4 passes over
+  sync samples of both codecs that the bitstream does not confirm, and goes back to the last
   keyframe before them.
+- **Bounded seeks** — a seek in an MP4 reads at most 4096 of those sync samples, and 256 MiB
+  or the length of the file, whichever is less. Past that it lands on the first sample. One in
+  Matroska reads at most about 12 times the length of the file. `VideoFile::thumbnail` fails
+  after as many bytes of packets without a keyframe as the file is long.
 - **No silent end** — packets that decoding cannot start on make `VideoDecoder::flush` and
   `VideoFile::thumbnail` fail, instead of looking like the end of the file.
 - **Tracks of other codecs** — every
