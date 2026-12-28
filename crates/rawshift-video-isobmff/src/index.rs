@@ -24,6 +24,7 @@ use std::iter::{from_fn, repeat, repeat_n};
 use mp4_atom::{
     Atom, DecodeMaybe, Edts, FourCC, Header, Stbl, StszSamples, Stts, Tfdt, Tfhd, Traf, Trex, Trun,
 };
+use rawshift_core::metadata::URational;
 
 /// The most audio frames in one group: 85 ms at 48 kHz.
 const GROUP_FRAMES: usize = 4096;
@@ -64,6 +65,26 @@ pub struct SampleIndex {
     shift: i64,
     /// The timescale of an audio track, whose short samples form groups.
     audio_timescale: Option<u32>,
+    pace: Pace,
+}
+
+/// What the average frame rate is computed from, summed up while the samples are read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Pace {
+    /// How many samples last any time.
+    timed: u64,
+    /// How long they last together.
+    ticks: u64,
+    /// The duration of the last sample.
+    last: u32,
+}
+
+impl Pace {
+    fn add(&mut self, duration: u32) {
+        self.timed += u64::from(duration != 0);
+        self.ticks = self.ticks.saturating_add(duration.into());
+        self.last = duration;
+    }
 }
 
 impl SampleIndex {
@@ -102,6 +123,7 @@ impl SampleIndex {
             end: 0i64.saturating_sub(shift),
             shift,
             audio_timescale,
+            pace: Pace::default(),
         };
         let chunk_offsets: Vec<u64> = match (&stbl.stco, &stbl.co64) {
             // co64 wins when both are present: a file large enough to need
@@ -175,6 +197,7 @@ impl SampleIndex {
                         StszSamples::Different { sizes } => sizes[number],
                     };
                     let (delta, same_delta) = durations.current();
+                    index.pace.add(delta);
                     // Samples that `stts` does not cover have no duration to
                     // judge by, so they are what the ones before them were.
                     if delta != 0 {
@@ -331,6 +354,7 @@ impl SampleIndex {
             }
 
             offset = next;
+            self.pace.add(duration);
             self.end = self.end.saturating_add(i64::from(duration));
         }
         Some(offset)
@@ -340,6 +364,30 @@ impl SampleIndex {
     #[must_use]
     pub fn duration(&self) -> u64 {
         self.samples.iter().map(|s| s.duration).sum()
+    }
+
+    /// The average number of samples per second of a video track, whose timestamps
+    /// count `time_base`. `None` when no sample lasts any time.
+    ///
+    /// The last sample does not count, unless it is the only one. No frame follows it, so
+    /// writers give it whatever duration makes the track end where they want. Nor does a
+    /// sample that lasts no time, such as one that `stts` leaves out. So a constant rate
+    /// comes out exactly.
+    #[must_use]
+    pub fn frame_rate(&self, time_base: URational) -> Option<URational> {
+        let Pace {
+            mut timed,
+            mut ticks,
+            last,
+        } = self.pace;
+        if timed > 1 && last != 0 {
+            timed -= 1;
+            ticks -= u64::from(last);
+        }
+        reduced(
+            u128::from(timed) * u128::from(time_base.denominator),
+            u128::from(ticks) * u128::from(time_base.numerator),
+        )
     }
 
     /// The samples, in decode order.
@@ -368,6 +416,21 @@ impl SampleIndex {
             .filter(move |(_, s)| s.is_sync && s.pts <= timestamp)
             .map(|(i, _)| i)
     }
+}
+
+/// A fraction in lowest terms, rounded where those do not fit. `None` when either part is
+/// or rounds to zero.
+fn reduced(numerator: u128, denominator: u128) -> Option<URational> {
+    let (mut a, mut b) = (numerator, denominator);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    let (mut numerator, mut denominator) = (numerator.checked_div(a)?, denominator.checked_div(a)?);
+    let excess = (u128::BITS - (numerator | denominator).leading_zeros()).saturating_sub(u32::BITS);
+    numerator >>= excess;
+    denominator >>= excess;
+    (numerator != 0 && denominator != 0)
+        .then(|| URational::new(numerator as u32, denominator as u32))
 }
 
 /// The `trun` flags that say which values the run states.
@@ -719,6 +782,92 @@ mod tests {
         assert_eq!(dts, vec![0, 100, 200, 300, 350]);
         let durations: Vec<_> = index.samples().iter().map(|s| s.duration).collect();
         assert_eq!(durations, vec![100, 100, 100, 50, 50]);
+    }
+
+    /// The rate of a track of `count` samples whose `stts` holds `runs`.
+    fn rate(timescale: u32, count: u32, runs: Vec<SttsEntry>) -> Option<(u32, u32)> {
+        let table = stbl(
+            StszSamples::Identical { count, size: 1 },
+            vec![StscEntry {
+                first_chunk: 1,
+                samples_per_chunk: count,
+                sample_description_index: 1,
+            }],
+            vec![0],
+            runs,
+            None,
+            None,
+        );
+        build(&table, None, TEST_FILE_LEN)
+            .frame_rate(URational::new(1, timescale))
+            .map(|rate| (rate.numerator, rate.denominator))
+    }
+
+    #[test]
+    fn a_constant_frame_rate_is_exact_whatever_the_last_sample_lasts() {
+        for (timescale, delta, expected) in [
+            (12_800, 512, (25, 1)),
+            (24_000, 1_001, (24_000, 1_001)),
+            (90_000, 3_003, (30_000, 1_001)),
+            (60_000, 1_001, (60_000, 1_001)),
+        ] {
+            for runs in [
+                vec![run(10, delta)],
+                vec![run(9, delta), run(1, 1)],
+                vec![run(9, delta), run(1, delta * 50)],
+                vec![run(9, delta), run(1, 0)],
+                // Damaged: the last samples have no duration.
+                vec![run(7, delta)],
+                vec![run(3, delta), run(2, 0), run(5, delta)],
+            ] {
+                assert_eq!(rate(timescale, 10, runs), Some(expected));
+            }
+            assert_eq!(rate(timescale, 1, vec![run(1, delta)]), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_variable_frame_rate_is_the_average_without_the_last_sample() {
+        // Six frames in 0.3 s, and one that is held for five seconds.
+        let runs = || vec![run(2, 100), run(4, 25), run(1, 5_000)];
+        assert_eq!(rate(1_000, 7, runs()), Some((20, 1)));
+        // The held one counts once another frame follows it.
+        let mut held = runs();
+        held.push(run(1, 25));
+        assert_eq!(rate(1_000, 8, held), Some((70, 53)));
+        // 30000/1001 in milliseconds.
+        let rounded = vec![run(18, 33), run(11, 34), run(1, 33)];
+        assert_eq!(rate(1_000, 30, rounded), Some((3_625, 121)));
+    }
+
+    #[test]
+    fn a_frame_rate_never_divides_by_zero_or_overflows() {
+        assert_eq!(rate(600, 0, vec![]), None);
+        assert_eq!(rate(600, 5, vec![]), None);
+        assert_eq!(rate(600, 5, vec![run(5, 0)]), None);
+        assert_eq!(rate(1, 1, vec![run(1, u32::MAX)]), Some((1, u32::MAX)));
+        assert_eq!(rate(u32::MAX, 3, vec![run(3, 1)]), Some((u32::MAX, 1)));
+
+        // 10^6 frames of which one is longer: too large for the parts, but near 30000/1001.
+        let runs = vec![run(1, 1_002), run(999_999, 1_001)];
+        let (numerator, denominator) = rate(30_000, 1_000_000, runs).expect("a rate");
+        let found = f64::from(numerator) / f64::from(denominator);
+        let expected = 999_999.0 * 30_000.0 / (999_999.0 * 1_001.0 + 1.0);
+        assert!((found - expected).abs() < 1e-6, "{found} is not {expected}");
+
+        let largest = SampleIndex {
+            pace: Pace {
+                timed: u64::MAX,
+                ticks: u64::MAX,
+                last: u32::MAX,
+            },
+            ..Default::default()
+        };
+        let rate = largest.frame_rate(URational::new(1, u32::MAX));
+        assert_eq!(
+            rate.map(|r| (r.numerator, r.denominator)),
+            Some((u32::MAX, 1))
+        );
     }
 
     #[test]

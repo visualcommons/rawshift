@@ -1070,6 +1070,62 @@ fn fragment_times_come_from_the_fragment_or_continue_the_last_one() {
 }
 
 #[test]
+fn a_track_reports_its_average_frame_rate() {
+    let rate = |bytes| {
+        let demuxer = open(bytes);
+        let video = demuxer.tracks()[0].as_video().expect("a video track");
+        video.frame_rate.map(|r| (r.numerator, r.denominator))
+    };
+
+    // Three frames in the sample tables. The edit list delays them and changes no rate.
+    let track = |timescale| {
+        let mut track = TestTrack::new(av1(), b"vide", timescale);
+        track.delta = 1_001;
+        track.offsets = vec![0, 4, 8];
+        track.edits = vec![
+            ElstEntry {
+                segment_duration: 500,
+                media_time: None,
+                media_rate: 1.into(),
+            },
+            ElstEntry {
+                segment_duration: 1_000,
+                media_time: Some(1_001),
+                media_rate: 1.into(),
+            },
+        ];
+        track
+    };
+    assert_eq!(rate(file(&[track(30_000)])), Some((30_000, 1_001)));
+    // The timestamps of such a track count seconds, and so does its rate.
+    assert_eq!(rate(file(&[track(0)])), Some((1, 1_001)));
+    assert_eq!(rate(file(&[empty_track(av1(), b"vide", 600)])), None);
+
+    // Fragments carry on from the tables. The gap before the second one is no frame, and
+    // the last frame is held for longer.
+    let mut bytes = movie(&[track(30_000)], mvex(vec![trex(1, 1_001, 1)]));
+    let two = |time| move |media| vec![traf(1, Some(time), vec![run(Some(media), 2)])];
+    push_fragment(&mut bytes, two(3_003), &[1, 2]);
+    push_fragment(
+        &mut bytes,
+        |media| {
+            let mut traf = two(900_000)(media);
+            traf[0].trun[0].entries[0].duration = Some(1_001);
+            traf[0].trun[0].entries[1].duration = Some(90_000);
+            traf
+        },
+        &[3, 4],
+    );
+    assert_eq!(rate(bytes.clone()), Some((30_000, 1_001)));
+
+    // Now that frame is not the last, so the rate varies: 8 frames over 97 007 ticks.
+    push_fragment(&mut bytes, two(990_000), &[5, 6]);
+    let ticks = 7 * 1_001 + 90_000;
+    assert_eq!(ticks, 97_007);
+    assert_eq!(rate(bytes), Some((8 * 30_000, ticks)));
+}
+
+#[test]
 fn a_fragmented_file_cut_short_keeps_what_is_complete() {
     let mut whole = movie(
         &[empty_track(av1(), b"vide", 600)],

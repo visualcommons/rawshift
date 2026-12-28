@@ -40,6 +40,14 @@ value. Only the metadata of the movie counts, not that of a track. Damage inside
 of the movie or a track does not keep a file from opening, if the size of that atom itself is
 right.
 
+The frame rate is the average over the track, from the durations of its samples in `stts` and in
+the fragments. The last sample does not count, because no frame follows it and writers give it
+other durations. Samples that last no time do not count either. So 30000/1001 comes out as that,
+and a variable rate as its average. Edit lists and gaps between fragments do not change it. A
+timescale that cannot express the rate, such as 1000 for 30000/1001, gives an average close to it.
+`ffprobe` counts the last sample in its `avg_frame_rate`, so it differs where that one has another
+duration.
+
 A seek lands on a sync sample at or before the request. Muxers also mark pictures that
 decoding cannot start on, such as the start of a gradual refresh, so for H.264 and HEVC the
 coded picture has to confirm the mark. Every ProRes frame counts as one, whatever the file

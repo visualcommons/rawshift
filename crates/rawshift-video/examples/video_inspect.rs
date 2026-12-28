@@ -39,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for track in video.tracks() {
         match track {
             Track::Video(v) => println!(
-                "  #{} video  {}{} {} rotation {} {:?} frames, config {} bytes",
+                "  #{} video  {}{} {} rotation {} {:?} frames, {} fps, config {} bytes",
                 v.id,
                 v.codec,
                 v.fourcc.map_or(String::new(), |f| format!(" ({f})")),
@@ -50,6 +50,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )),
                 v.rotation,
                 v.frame_count,
+                v.frame_rate.map_or("unknown".to_owned(), |r| format!(
+                    "{}/{}",
+                    r.numerator, r.denominator
+                )),
                 v.codec_config.as_bytes().len(),
             ),
             Track::Audio(a) => println!(
