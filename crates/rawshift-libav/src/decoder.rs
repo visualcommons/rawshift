@@ -3,8 +3,8 @@
 use std::ffi::{CStr, c_int, c_void};
 use std::ptr;
 
-use crate::layout::{Layout, check_size, coded_limits};
-use crate::sys::{self, AVCodecContext, AVFrame, AVPacket, Api, StreamParams};
+use crate::layout::{Layout, check_size, coded_limits, pixel_cap};
+use crate::sys::{self, AVCodecContext, AVFrame, AVPacket, Api, GetFormat, StreamParams};
 use crate::{Cicp, Codec, DecodeLimits, Frame, LibavError, LibavVersion};
 
 /// The FFmpeg that would decode `codec`, or why none does.
@@ -31,10 +31,15 @@ fn find_api(codec: Codec) -> Result<&'static Api, LibavError> {
 /// one, [`flush`](Self::flush) and take the rest.
 ///
 /// Decoding is strict: a stream FFmpeg finds an error in fails, where the `ffmpeg`
-/// command line would conceal it. FFmpeg does not notice when a whole slice is missing,
-/// though, and its samples are then zero, or those of an earlier picture of the stream.
-/// Nor does it always notice when a slice is cut short: unless the slice has entry points
-/// for its rows of blocks, the samples after the cut are arbitrary.
+/// command line would conceal it. In H.264 it may report a missing slice only when the
+/// picture is output, after pictures that refer to it. In HEVC it does not notice a missing
+/// slice at all, and its samples are then zero, or those of an earlier picture of the
+/// stream. Nor does it always notice when a slice is cut short: unless the slice has entry
+/// points for its rows of blocks, the samples after the cut are arbitrary.
+///
+/// After an error the pictures that refer to the damaged one can still come out, and look
+/// intact. A caller that cannot accept that calls [`reset`](Self::reset) and goes on from
+/// the next keyframe.
 ///
 /// It uses the calling thread only. It keeps FFmpeg from
 /// printing, except for one message about a picture of an impossible size, which FFmpeg
@@ -43,6 +48,8 @@ pub struct Decoder {
     api: &'static Api,
     codec: Codec,
     limits: DecodeLimits,
+    /// Never null. Shared with `context`, which passes it to [`choose_format`].
+    guard: *mut Guard,
     /// Never null, and used by this value alone, as `packet` and `frame` are.
     context: *mut AVCodecContext,
     packet: *mut AVPacket,
@@ -56,26 +63,40 @@ unsafe impl Send for Decoder {}
 impl Decoder {
     /// Opens a decoder for a stream.
     ///
-    /// `extradata` is the configuration the container stores apart from the pictures. For
-    /// HEVC that is the parameter sets, either as an `hvcC` record, in which case packets
-    /// are length-prefixed NAL units, or with start codes, in which case packets have them
-    /// too.
+    /// `extradata` is the configuration the container stores apart from the pictures:
     ///
-    /// It has to state the picture size, which is held to `limits` before FFmpeg allocates
-    /// memory for a picture. A later packet can still bring parameter sets with another
-    /// size. FFmpeg holds that one to the number of pixels in `limits` as well, but only
-    /// after cropping, so take parameter sets out of the packets of an untrusted file. When
-    /// adding start codes to its NAL units, refuse one that already contains one, because
-    /// FFmpeg would find another unit in it.
+    /// - HEVC and H.264: the parameter sets, either as an `hvcC` or `avcC` record, in which
+    ///   case packets are length-prefixed NAL units, or with start codes, in which case
+    ///   packets have them too.
+    /// - AV1: an `av1C` record.
+    /// - VP9: nothing.
+    ///
+    /// It may be empty where the packets bring the same.
+    ///
+    /// The size of a picture is held to `limits` before FFmpeg allocates memory for one,
+    /// whether `extradata` states it or a packet does, at the start or later. The bytes of
+    /// a picture count as two for each sample, at every depth. Two things are not covered:
+    ///
+    /// - FFmpeg keeps several pictures at a time, up to 16 for HEVC and H.264, and tables
+    ///   beside them. For HEVC it allocates the tables of a new size, about a quarter of a
+    ///   byte for each pixel, before that size is checked.
+    /// - The sides of an AV1 picture that `extradata` does not state are checked after it is
+    ///   decoded. The number of its pixels is held to what `limits` admit before that.
     ///
     /// # Errors
     ///
     /// [`LibavError::Unavailable`] as for [`probe`], or for a stream in a format this crate
     /// does not return. [`LibavError::LimitExceeded`] when `extradata` states a size past
-    /// `limits`, and [`LibavError::Decode`] when it is malformed or states none.
+    /// `limits`, and [`LibavError::Decode`] when it is malformed.
     pub fn open(codec: Codec, extradata: &[u8], limits: DecodeLimits) -> Result<Self, LibavError> {
         let api = find_api(codec)?;
         let av_codec = api.find_decoder(codec);
+        let guard = Box::into_raw(Box::new(Guard {
+            api,
+            codec,
+            limits,
+            refusal: None,
+        }));
         // Built first, so that every early return below frees what was allocated.
         // SAFETY: `av_codec` is a decoder of this library, and the other two take nothing.
         let this = unsafe {
@@ -83,6 +104,7 @@ impl Decoder {
                 api,
                 codec,
                 limits,
+                guard,
                 context: (api.avcodec_alloc_context3)(av_codec),
                 packet: (api.av_packet_alloc)(),
                 frame: (api.av_frame_alloc)(),
@@ -96,8 +118,10 @@ impl Decoder {
         // `threads` is 1, because a caller decodes several pictures at once if it wants to.
         // `unaligned` makes cropping at the left edge exact.
         this.set_option(c"threads", 1)?;
-        let max_pixels = coded_limits(limits).max_pixels().min(i32::MAX as u64);
-        this.set_option(c"max_pixels", max_pixels as i64)?;
+        if codec == Codec::Av1 {
+            // libdav1d allocates without asking `choose_format`, but keeps to this.
+            this.set_option(c"max_pixels", pixel_cap(limits))?;
+        }
         this.set_flags(c"flags", c"+unaligned")?;
         this.set_flags(c"err_detect", c"+explode")?;
 
@@ -110,15 +134,30 @@ impl Decoder {
         // It takes ownership of `extradata`, which was allocated by `av_mallocz` with
         // padding after `extradata_size` bytes, and frees it in `avcodec_free_context`.
         // The log level offset keeps this context silent without changing the log level of
-        // the process.
+        // the process. `opaque` is the caller's to use, and `get_format` is a field of the
+        // type written, at the place the headers of the loaded version give it. The guard it
+        // reads through `opaque` lives until after the context is freed.
         let opened = unsafe {
+            (*this.context).opaque = guard.cast();
+            this.context
+                .byte_add(sys::GET_FORMAT)
+                .cast::<GetFormat>()
+                .write(choose_format);
             (*this.context).extradata = extradata_copy;
             (*this.context).extradata_size = extradata.len() as c_int;
             (*this.context).log_level_offset = sys::LOG_NOTHING;
             (api.avcodec_open2)(this.context, av_codec, ptr::null_mut())
         };
+        if codec == Codec::Av1 && opened == sys::INVALID {
+            // The only use the libdav1d wrapper has for this code when it opens.
+            return Err(this.too_large("the picture is too large".to_string()));
+        }
         this.check(opened, "the stream configuration was refused")?;
-        this.check_configured_size()?;
+        // SAFETY: `context` is live.
+        let params = unsafe { stream_params(api, this.context) };
+        if params.coded_width != 0 || params.coded_height != 0 {
+            check_stream(api, codec, limits, &params, params.pix_fmt)?;
+        }
         Ok(this)
     }
 
@@ -175,13 +214,41 @@ impl Decoder {
     /// when it is past the limits, and [`LibavError::Unavailable`] when it uses something
     /// FFmpeg does not implement or is in a format this crate does not return.
     pub fn receive_frame(&mut self) -> Result<Option<Frame>, LibavError> {
+        self.receive(1, |plane, row, bit_depth| {
+            if bit_depth == 8 {
+                plane.extend(row.iter().map(|&sample| u16::from(sample)));
+            } else {
+                let samples = row.as_chunks::<2>().0;
+                plane.extend(samples.iter().map(|&sample| u16::from_le_bytes(sample)));
+            }
+        })
+    }
+
+    /// Like [`receive_frame`](Self::receive_frame), with the samples as bytes: one for each
+    /// at 8 bits, and two, the low one first, above that. FFmpeg stores them so, and this
+    /// copies them without converting.
+    ///
+    /// # Errors
+    ///
+    /// As [`receive_frame`](Self::receive_frame).
+    pub fn receive_bytes(&mut self) -> Result<Option<Frame<u8>>, LibavError> {
+        self.receive(2, |plane, row, _| plane.extend_from_slice(row))
+    }
+
+    /// `append` adds one row of a plane, given as FFmpeg stores it, in at most `wide` items
+    /// for each sample.
+    fn receive<S>(
+        &mut self,
+        wide: usize,
+        append: impl Fn(&mut Vec<S>, &[u8], u8),
+    ) -> Result<Option<Frame<S>>, LibavError> {
         // SAFETY: `context` is open and `frame` is live. FFmpeg clears `frame` first.
         let received = unsafe { (self.api.avcodec_receive_frame)(self.context, self.frame) };
         if received == sys::AGAIN || received == sys::EOF {
             return Ok(None);
         }
         self.check(received, "the picture was refused")?;
-        let frame = self.copy_frame();
+        let frame = self.copy_frame(wide, append);
         // SAFETY: `frame` is live, and nothing keeps a pointer into its planes.
         unsafe { (self.api.av_frame_unref)(self.frame) };
         frame.map(Some)
@@ -195,20 +262,35 @@ impl Decoder {
     }
 
     /// Copies the received picture out of FFmpeg's buffers.
-    fn copy_frame(&self) -> Result<Frame, LibavError> {
+    fn copy_frame<S>(
+        &self,
+        wide: usize,
+        append: impl Fn(&mut Vec<S>, &[u8], u8),
+    ) -> Result<Frame<S>, LibavError> {
         // SAFETY: `frame` holds a picture `avcodec_receive_frame` just filled in, and this
         // borrow ends before anything writes to it again.
         let frame = unsafe { &*self.frame };
+        // SAFETY: as above, and both are plain integers at the places that the headers of the
+        // loaded version, which was checked, give them.
+        let (flags, errors) = unsafe {
+            let field = |offset| self.frame.byte_add(offset).cast::<c_int>().read();
+            let layout = self.api.layout;
+            (field(layout.frame_flags), field(layout.frame_errors))
+        };
+        if flags & sys::FRAME_CORRUPT != 0 || errors != 0 {
+            return Err(self.failed("the picture is damaged"));
+        }
         let (Ok(width @ 1..), Ok(height @ 1..)) =
             (u32::try_from(frame.width), u32::try_from(frame.height))
         else {
             return Err(self.failed("the decoded picture has no size"));
         };
-        let layout = self.layout(frame.format)?;
+        let layout = layout_of(self.api, self.codec, frame.format)?;
         check_size(self.limits, width, height, Some(layout)).map_err(|r| self.too_large(r))?;
 
         let sample_bytes = if layout.bit_depth > 8 { 2 } else { 1 };
-        let mut planes: [Vec<u16>; 3] = Default::default();
+        let items = if layout.bit_depth > 8 { wide } else { 1 };
+        let mut planes = [const { Vec::new() }; 3];
         for (index, (columns, rows)) in layout.plane_sizes(width, height).into_iter().enumerate() {
             if rows == 0 {
                 continue;
@@ -221,25 +303,23 @@ impl Decoder {
                 .ok_or_else(|| self.failed("the decoded picture has an invalid plane"))?;
             let plane = &mut planes[index];
             plane
-                .try_reserve_exact(columns * rows)
+                .try_reserve_exact(columns * rows * items)
                 .map_err(|_| self.failed("out of memory"))?;
             for row in 0..rows {
                 // SAFETY: FFmpeg describes a plane of a planar format by a pointer to its
                 // first row and the distance between rows. `layout` is that format's, so
                 // the plane has at least `rows` rows of `row_bytes` bytes, unchanged while
-                // `self` is borrowed. All are initialised, even where the decoder wrote
-                // nothing: FFmpeg fills the buffers of its picture pool when it makes them.
+                // `self` is borrowed. All are initialised. For its own decoders FFmpeg fills
+                // the buffers of its picture pool when it makes them, so that holds even
+                // where one wrote nothing. libdav1d outputs a picture only once it has
+                // written every sample of it.
                 let row = unsafe { std::slice::from_raw_parts(data.add(row * stride), row_bytes) };
-                if sample_bytes == 1 {
-                    plane.extend(row.iter().map(|&sample| u16::from(sample)));
-                } else {
-                    let samples = row.as_chunks::<2>().0;
-                    plane.extend(samples.iter().map(|&sample| u16::from_le_bytes(sample)));
-                }
+                append(plane, row, layout.bit_depth);
             }
         }
 
-        let params = self.stream_params();
+        // SAFETY: `context` is live.
+        let params = unsafe { stream_params(self.api, self.context) };
         // FFmpeg numbers these as ITU-T H.273 does.
         let code_point = |value| u16::try_from(value).unwrap_or(2);
         Ok(Frame {
@@ -255,47 +335,6 @@ impl Decoder {
             },
             pts: (frame.pts != sys::NO_PTS).then_some(frame.pts),
             planes,
-        })
-    }
-
-    /// Holds the size the configuration states to the limits. FFmpeg has read the
-    /// parameter sets by now and has allocated nothing for a picture.
-    fn check_configured_size(&self) -> Result<(), LibavError> {
-        let params = self.stream_params();
-        let (Ok(coded_width @ 1..), Ok(coded_height @ 1..)) = (
-            u32::try_from(params.coded_width),
-            u32::try_from(params.coded_height),
-        ) else {
-            return Err(self.failed("the stream configuration states no picture size"));
-        };
-        let layout = self.layout(params.pix_fmt)?;
-        let output = |cropped, coded| u32::try_from(cropped).unwrap_or(coded);
-        check_size(
-            self.limits,
-            output(params.width, coded_width),
-            output(params.height, coded_height),
-            Some(layout),
-        )
-        .and_then(|()| check_size(coded_limits(self.limits), coded_width, coded_height, None))
-        .map_err(|reason| self.too_large(reason))
-    }
-
-    fn stream_params(&self) -> StreamParams {
-        // SAFETY: `context` is live, and `stream_params` is where the headers of the loaded
-        // version, which was checked, place these fields. All of them are plain integers.
-        unsafe {
-            self.context
-                .byte_add(self.api.stream_params)
-                .cast::<StreamParams>()
-                .read()
-        }
-    }
-
-    fn layout(&self, format: c_int) -> Result<Layout, LibavError> {
-        let name = self.api.pixel_format_name(format).unwrap_or("unknown");
-        Layout::from_name(name).ok_or_else(|| LibavError::Unavailable {
-            codec: self.codec,
-            reason: format!("pictures in the {name} format are not supported"),
         })
     }
 
@@ -338,8 +377,14 @@ impl Decoder {
     }
 
     fn check(&self, code: c_int, context: &str) -> Result<(), LibavError> {
+        // SAFETY: the guard is live, and only `choose_format` also uses it, inside a call to
+        // FFmpeg, none of which is running.
+        let refusal = unsafe { (*self.guard).refusal.take() };
         if code >= 0 {
             return Ok(());
+        }
+        if let Some(refusal) = refusal {
+            return Err(refusal);
         }
         let message = format!("{context}: {}", self.api.error_text(code));
         Err(match code {
@@ -347,6 +392,9 @@ impl Decoder {
                 codec: self.codec,
                 reason: message,
             },
+            sys::OUT_OF_RANGE if self.codec == Codec::Av1 => {
+                self.too_large("the picture is too large".to_string())
+            }
             _ => self.failed(message),
         })
     }
@@ -379,11 +427,102 @@ impl std::fmt::Debug for Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         // SAFETY: each object was allocated by the matching function and is freed once.
-        // All three accept a pointer to null, which is what a failed allocation left.
+        // All three accept a pointer to null, which is what a failed allocation left. The
+        // guard came out of a box, and nothing refers to it once the context is gone.
         unsafe {
             (self.api.avcodec_free_context)(&mut self.context);
             (self.api.av_packet_free)(&mut self.packet);
             (self.api.av_frame_free)(&mut self.frame);
+            drop(Box::from_raw(self.guard));
         }
     }
+}
+
+/// What [`choose_format`] needs to know, and what it found.
+struct Guard {
+    api: &'static Api,
+    codec: Codec,
+    limits: DecodeLimits,
+    /// Why it last refused a stream.
+    refusal: Option<LibavError>,
+}
+
+/// FFmpeg's decoders, libdav1d apart, call this whenever a stream states a new size or
+/// format, before they allocate a picture. It takes the software format and refuses what
+/// the limits do not admit.
+unsafe extern "C" fn choose_format(context: *mut AVCodecContext, formats: *const c_int) -> c_int {
+    // SAFETY: `open` put a guard there that outlives the context. FFmpeg calls this on the
+    // thread that called it, inside a function of `Decoder`, which has no reference to the
+    // guard at that time.
+    let guard = unsafe { &mut *(*context).opaque.cast::<Guard>() };
+    let mut format = sys::NO_FORMAT;
+    let mut next = formats;
+    // SAFETY: FFmpeg ends the list with `NO_FORMAT`, and this stops there. The software
+    // format is the last before it.
+    unsafe {
+        while *next != sys::NO_FORMAT {
+            format = *next;
+            next = next.add(1);
+        }
+    }
+    // SAFETY: `context` is live.
+    let params = unsafe { stream_params(guard.api, context) };
+    match check_stream(guard.api, guard.codec, guard.limits, &params, format) {
+        Ok(()) => format,
+        Err(refusal) => {
+            guard.refusal = Some(refusal);
+            sys::NO_FORMAT
+        }
+    }
+}
+
+/// Holds the size a stream states, coded and cropped, to the limits.
+fn check_stream(
+    api: &Api,
+    codec: Codec,
+    limits: DecodeLimits,
+    params: &StreamParams,
+    format: c_int,
+) -> Result<(), LibavError> {
+    let (Ok(coded_width @ 1..), Ok(coded_height @ 1..)) = (
+        u32::try_from(params.coded_width),
+        u32::try_from(params.coded_height),
+    ) else {
+        return Err(LibavError::Decode {
+            codec,
+            message: "the stream states an invalid picture size".to_string(),
+        });
+    };
+    let layout = layout_of(api, codec, format)?;
+    let output = |cropped, coded| u32::try_from(cropped).unwrap_or(coded);
+    check_size(
+        limits,
+        output(params.width, coded_width),
+        output(params.height, coded_height),
+        Some(layout),
+    )
+    .and_then(|()| check_size(coded_limits(limits), coded_width, coded_height, None))
+    .map_err(|reason| LibavError::LimitExceeded { codec, reason })
+}
+
+/// # Safety
+///
+/// `context` is live.
+unsafe fn stream_params(api: &Api, context: *const AVCodecContext) -> StreamParams {
+    // SAFETY: `stream_params` is where the headers of the loaded version, which was checked,
+    // place these fields. All of them are plain integers.
+    unsafe {
+        context
+            .byte_add(api.layout.stream_params)
+            .cast::<StreamParams>()
+            .read()
+    }
+}
+
+fn layout_of(api: &Api, codec: Codec, format: c_int) -> Result<Layout, LibavError> {
+    let name = api.pixel_format_name(format).unwrap_or("unknown");
+    Layout::from_name(name).ok_or_else(|| LibavError::Unavailable {
+        codec,
+        reason: format!("pictures in the {name} format are not supported"),
+    })
 }

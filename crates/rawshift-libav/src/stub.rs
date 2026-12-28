@@ -61,6 +61,15 @@ impl Decoder {
         match self.0 {}
     }
 
+    /// Takes the next picture in output order, as bytes.
+    ///
+    /// # Errors
+    ///
+    /// Never called on this target.
+    pub fn receive_bytes(&mut self) -> Result<Option<Frame<u8>>, LibavError> {
+        match self.0 {}
+    }
+
     /// Drops all pending pictures and references.
     pub fn reset(&mut self) {
         match self.0 {}

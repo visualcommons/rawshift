@@ -71,6 +71,12 @@ use thiserror::Error;
 pub enum Codec {
     /// HEVC / H.265.
     Hevc,
+    /// H.264 / AVC.
+    H264,
+    /// AV1. FFmpeg decodes it in software through libdav1d, which its build may lack.
+    Av1,
+    /// VP9.
+    Vp9,
 }
 
 impl Codec {
@@ -79,6 +85,9 @@ impl Codec {
     pub fn name(self) -> &'static str {
         match self {
             Codec::Hevc => "HEVC",
+            Codec::H264 => "H.264",
+            Codec::Av1 => "AV1",
+            Codec::Vp9 => "VP9",
         }
     }
 }
@@ -140,18 +149,21 @@ pub enum LibavError {
 
 /// A decoded picture: planar samples at their coded depth and chroma format, with
 /// the cropping the stream asks for applied.
+///
+/// `S` is what the planes are made of: whole samples from
+/// [`Decoder::receive_frame`], and bytes from [`Decoder::receive_bytes`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Frame {
+pub struct Frame<S = u16> {
     width: u32,
     height: u32,
     bit_depth: u8,
     chroma: ChromaSubsampling,
     colour: Cicp,
     pts: Option<i64>,
-    planes: [Vec<u16>; 3],
+    planes: [Vec<S>; 3],
 }
 
-impl Frame {
+impl<S> Frame<S> {
     /// The luma width in pixels.
     #[must_use]
     pub fn width(&self) -> u32 {
@@ -164,7 +176,7 @@ impl Frame {
         self.height
     }
 
-    /// The bits per sample. A sample sits in the low bits of its `u16`.
+    /// The bits per sample. A sample sits in the low bits of its 16-bit word.
     #[must_use]
     pub fn bit_depth(&self) -> u8 {
         self.bit_depth
@@ -193,13 +205,13 @@ impl Frame {
     /// monochrome picture. For an RGB stream, whose matrix is 0, the planes are G,
     /// B, and R.
     #[must_use]
-    pub fn planes(&self) -> &[Vec<u16>; 3] {
+    pub fn planes(&self) -> &[Vec<S>; 3] {
         &self.planes
     }
 
     /// Takes the planes out of the frame.
     #[must_use]
-    pub fn into_planes(self) -> [Vec<u16>; 3] {
+    pub fn into_planes(self) -> [Vec<S>; 3] {
         self.planes
     }
 }
@@ -223,19 +235,17 @@ mod tests {
     /// Whatever is installed, the probe and `open` agree, and a failure says why.
     #[test]
     fn probe_agrees_with_open() {
-        let opened = Decoder::open(Codec::Hevc, &[], DecodeLimits::new());
-        match probe(Codec::Hevc) {
-            Ok(version) => {
-                // It has a decoder, which wants parameter sets.
-                let refused = matches!(opened, Err(LibavError::Decode { .. }));
-                assert!(refused, "{version}: {opened:?}");
+        for wanted in [Codec::Hevc, Codec::H264, Codec::Av1, Codec::Vp9] {
+            let opened = Decoder::open(wanted, &[], DecodeLimits::new());
+            match probe(wanted) {
+                Ok(version) => assert!(opened.is_ok(), "{version}: {opened:?}"),
+                Err(LibavError::Unavailable { codec, reason }) => {
+                    assert_eq!(codec, wanted);
+                    assert!(!reason.is_empty());
+                    assert!(matches!(opened, Err(LibavError::Unavailable { .. })));
+                }
+                Err(other) => panic!("a probe can only be unavailable, got: {other}"),
             }
-            Err(LibavError::Unavailable { codec, reason }) => {
-                assert_eq!(codec, Codec::Hevc);
-                assert!(!reason.is_empty());
-                assert!(matches!(opened, Err(LibavError::Unavailable { .. })));
-            }
-            Err(other) => panic!("a probe can only be unavailable, got: {other}"),
         }
     }
 }
