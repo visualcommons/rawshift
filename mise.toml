@@ -122,7 +122,7 @@ run = [
 ]
 
 # RAWSHIFT_REQUIRE_LIBAV makes a test fail, not skip, without a supported FFmpeg that
-# decodes HEVC, H.264, VP9, and AV1 (libdav1d), and an `ffmpeg` program with libx265,
+# decodes HEVC, H.264, VP9, AV1 (libdav1d), and ProRes, and an `ffmpeg` program with libx265,
 # libx264, libvpx, libaom, and SVT-AV1. Set it to a major version of libavcodec, as CI does, to
 # require that one.
 [tasks."test:libav"]
@@ -131,7 +131,7 @@ env = { RAWSHIFT_REQUIRE_LIBAV = "{{ get_env(name='RAWSHIFT_REQUIRE_LIBAV', defa
 run = [
   "cargo test -p rawshift-libav",
   "cargo test -p rawshift-image --no-default-features --features heic,libav --test heic_libav_decode --test heic_aux",
-  "cargo test -p rawshift-video-libav --features h264,hevc,av1,vp9",
+  "cargo test -p rawshift-video-libav --features h264,hevc,av1,vp9,prores",
   "cargo test -p rawshift-video --features full --test ffmpeg_exact",
 ]
 
@@ -188,7 +188,7 @@ cargo build -p rawshift-video --no-default-features --features mp4,mkv,avi,mxf
 # facade's tests also cover the error on a machine without FFmpeg.
 cargo test -p rawshift-video --features video,libav
 cargo test -p rawshift-video-hwdec --features h264,hevc
-cargo test -p rawshift-video-libav --features h264,hevc,av1,vp9
+cargo test -p rawshift-video-libav --features h264,hevc,av1,vp9,prores
 
 tree=$(cargo tree -p rawshift-video --features full --prefix none --no-dedupe)
 echo "$tree"

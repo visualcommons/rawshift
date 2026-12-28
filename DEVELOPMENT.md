@@ -40,7 +40,8 @@ Each gate is defined once, as a task in [`mise.toml`](mise.toml). The git hooks
   removed.
 - `mise run test:libav` compares HEIC and video decode through the system's FFmpeg with the
   output of the `ffmpeg` command line. It needs FFmpeg 7, 8, or 9 with decoders for HEVC,
-  H.264, VP9, and AV1 (libdav1d) and the encoders libx265, libx264, libvpx, libaom, and SVT-AV1,
+  H.264, VP9, AV1 (libdav1d), and ProRes and the encoders libx265, libx264, libvpx, libaom,
+  SVT-AV1, `prores_ks`, and `prores_aw`,
   and fails without them, where `mise run test` skips the same tests. CI runs it
   on each of the three versions. When a new FFmpeg major version comes out, add its layout
   to `crates/rawshift-libav/src/sys.rs` and a row to that job.

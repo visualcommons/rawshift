@@ -11,14 +11,28 @@ Applications normally use it through `rawshift-video` with its `libav` feature.
 
 | Codec | Needs |
 | --- | --- |
-| HEVC, H.264, VP9 | an FFmpeg built with its own decoder for the codec |
+| HEVC, H.264, VP9, ProRes | an FFmpeg built with its own decoder for the codec |
 | AV1 | an FFmpeg built with libdav1d |
 
 - 8 and 10 bits, 4:2:0 and 4:2:2, in planar frames. Any other format fails with
   `VideoError::HwDecoderUnavailable`.
+- ProRes 422 at 10 bits, and 4444 at 12, progressive and interlaced. A frame with alpha has
+  it as a fourth plane.
 - Every frame, in display order, with the display time of its packet.
 - HEVC and H.264 tracks need a configuration record (`hvcC`, `avcC`), which AVI and MXF
   files do not have.
+
+## ProRes
+
+- The container's code gives the bit depth: 12 for `ap4h` and `ap4x`, and 10 for any other, as
+  on the `ffmpeg` command line. The chroma format and alpha are in the header of each frame.
+- What the frame header states about the colour wins over the container. Both 0 and 2 mean
+  "not stated" there, and then the container answers. FFmpeg 7 and 8 do the same, except
+  that they report a matrix of 0 as RGB, which ProRes never is. FFmpeg 9 leaves the container
+  out. The range is always limited, as FFmpeg reports it.
+- Alpha is not affected by that range: 0 is transparent, and the largest value opaque. The
+  colours are as they were coded, and nothing says whether they are multiplied with it.
+- ProRes RAW is another codec, and is not decoded.
 
 ## Seeking
 
@@ -43,6 +57,8 @@ none, because its start was cut off, does not decode.
 If no frame comes out of the packets since the decoder was opened, reset, or last flushed,
 and no error either, `flush` fails, so that this does not look like the end of the stream.
 A `DecoderRegistry` adds that check to every decoder it opens.
+
+Every ProRes frame is a random access point.
 
 ## Damaged streams
 

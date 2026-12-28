@@ -103,6 +103,13 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   64-bit linux-gnu system: 8 and 10 bits, 4:2:0 and 4:2:2, every frame in display
   order. FFmpeg goes before the hardware. A damaged packet fails, and decoding goes on
   from the next random access point, where the `ffmpeg` command line conceals the damage.
+- **ProRes through FFmpeg** — with `libav`, all six profiles from 422 Proxy to 4444 XQ decode
+  from MOV, AVI, and MXF, progressive and interlaced, behind the new `prores` feature,
+  which `video` includes. 422 comes out at 10 bits and 4444 at 12. `FramePixelFormat` has
+  new layouts for that, those with alpha as a fourth plane. Every frame counts as a
+  keyframe. The size and the colour of a ProRes track in MOV now come from its sample
+  entry, and in MXF such a track has the four-character code of its profile. ProRes RAW is
+  listed and refused.
 - **Decode through hardware** — HEVC random access points through `rawshift-hwdec`,
   which covers keyframe extraction, thumbnails, scrubbing, and All-Intra HEVC
   recordings. H.264's seam is final and its backend path is a follow-up.

@@ -66,9 +66,10 @@
 //!   `libav`).
 //! - **Containers** — `mp4` (MP4/M4V/QuickTime), `mkv` (Matroska/WebM), `avi`,
 //!   `mxf`.
-//! - **Codecs** — `h264`, `hevc`, `av1`, `vp9`.
+//! - **Codecs** — `h264`, `hevc`, `av1`, `vp9`, `prores`.
 //! - **Backends** — `libav` (the FFmpeg installed on a Linux system; the only one
-//!   that decodes complete streams, and the only one for `av1` and `vp9`), `hw`
+//!   that decodes complete streams, and the only one for `av1`, `vp9`, and
+//!   `prores`), `hw`
 //!   (portable), `hw-vaapi` / `hw-videotoolbox` / `hw-mediacodec` (pinned; these
 //!   fail to compile off-target by design).
 //! - **Device aliases** — `xavc-hs`, `xavc-s`.

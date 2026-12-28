@@ -57,13 +57,15 @@ as `VideoCodecId::Other`. See the READMEs of
 | H.264 / AVC | ✅ every frame | seam ready, no backend path yet | the VAAPI picture-parameter path is a follow-up |
 | AV1 | ✅ every frame, where FFmpeg has libdav1d | no | AV1 stills decode through `rawshift-image` |
 | VP9 | ✅ every frame | no | |
-| ProRes | no | no | MP4, MOV, AVI, and MXF list the track; Matroska lists it as a data track |
+| ProRes 422 and 4444 | ✅ every frame, with alpha | no | in MOV, AVI, and MXF; Matroska lists it as a data track |
+| ProRes RAW | no | no | another codec, listed like any other below |
 | Any other | no | no | MP4, MOV, and AVI list the track as `VideoCodecId::Other`, with its code in `VideoTrack::fourcc`; MXF does so without a code; Matroska does so without a code for a codec its backend names, such as VP8, and lists the rest as data tracks |
 
 **Through FFmpeg**, streams of 8 and 10 bits, 4:2:0 and 4:2:2, decode completely, in
-display order. HEVC and H.264 need a configuration record, so those in AVI and MXF files
+display order. So does ProRes at 10 and 12 bits, 4:2:2 and 4:4:4. HEVC and H.264 need a configuration record, so those in AVI and MXF files
 do not decode yet. The tests compare every sample with the `ffmpeg` command line, on files
-from libx264, libx265, libaom, SVT-AV1, and libvpx, and not on camera files. FFmpeg goes before the
+from libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's own ProRes encoders, and not on
+camera files. FFmpeg goes before the
 hardware. [`rawshift-video-libav`](../rawshift-video-libav/README.md) describes seeking
 and damaged streams.
 
@@ -84,9 +86,9 @@ budget, also where a stream changes its size.
 
 - **Bundles** — `video` (every container and codec), `full` (adds `hw` and `libav`).
 - **Containers** — `mp4`, `mkv`, `avi`, `mxf`.
-- **Codecs** — `h264`, `hevc`, `av1`, `vp9`. The last two decode only with `libav`.
-- **Decode** — `h264-decode`, `hevc-decode`, `av1-decode`, `vp9-decode`. rawshift encodes
-  nothing.
+- **Codecs** — `h264`, `hevc`, `av1`, `vp9`, `prores`. The last three decode only with `libav`.
+- **Decode** — `h264-decode`, `hevc-decode`, `av1-decode`, `vp9-decode`,
+  `prores-decode`. rawshift encodes nothing.
 - **Backends** — `libav` (the FFmpeg installed on a 64-bit linux-gnu system; a stub
   elsewhere), `hw` (portable), `hw-vaapi` / `hw-videotoolbox` /
   `hw-mediacodec` (pinned; these fail to compile off-target by design).

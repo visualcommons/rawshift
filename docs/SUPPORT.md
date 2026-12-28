@@ -109,9 +109,11 @@ translation layer over NVDEC**.
   not a clean-slate reimplementation. The pure-Rust `rusty_h264` and `rust_h265`
   crates were evaluated in August 2026 and rejected on this ground and on
   maturity (both are months old and pre-1.0).
-- **ProRes: undecided.** Unlike H.264/HEVC the bitstream is publicly specified
-  (SMPTE RDD 36) and intra-only, so a clean-slate safe-Rust decoder is
-  technically open. Not scoped for v1.
+- **ProRes: none of our own.** The bitstream is publicly specified (SMPTE RDD 36)
+  and intra-only, so a safe-Rust decoder is possible, but it would be one more codec
+  to maintain. rawshift uses the decoder of an
+  [FFmpeg installed on the system](#ffmpeg-installed-on-the-system) instead. This was
+  decided in [#73](https://github.com/visualcommons/rawshift/issues/73).
 - **AV1: on every target.** gamut's pure-Rust AV1 still decoder decodes each
   AVIF item that no hardware decoder takes: 8, 10 and 12 bits, 4:2:0 and
   4:4:4, with no system AV1 library. A hardware decoder, where compiled in and
@@ -143,10 +145,20 @@ What it covers:
 | --- | --- |
 | Targets | 64-bit linux-gnu. On others the feature compiles and reports that no decoder is available |
 | FFmpeg versions | 7, 8, and 9 (`libavcodec` 61, 62, and 63). The layout of FFmpeg's structures changes between major versions, so any other is refused. With several installed, the newest that has the codec is used |
-| Codecs | HEVC, for HEIC. HEVC, H.264, AV1, and VP9, for video. AV1 needs an FFmpeg built with libdav1d |
+| Codecs | HEVC, for HEIC. HEVC, H.264, AV1, VP9, and ProRes, for video. AV1 needs an FFmpeg built with libdav1d |
 | HEIC | 8 to 16 bits, monochrome, 4:2:0, 4:2:2, and 4:4:4, as far as the installed FFmpeg decodes them. An image with two different sequence parameter sets is refused |
-| Video | 8 and 10 bits, 4:2:0 and 4:2:2. HEVC and H.264 need a configuration record, which MP4, MOV, and Matroska files have, and AVI and MXF files do not |
+| Video | ProRes: see below. Other codecs: 8 and 10 bits, 4:2:0 and 4:2:2. HEVC and H.264 need a configuration record, which MP4, MOV, and Matroska files have, and AVI and MXF files do not |
 
+- **ProRes.** The six profiles, from 422 Proxy to 4444 XQ, progressive and interlaced,
+  in MOV, AVI, and MXF. 422 comes out at 10 bits and 4444 at 12, with its alpha where it
+  has any, as from the `ffmpeg` command line. The `FramePixelFormat` layouts with alpha
+  have four planes. An interlaced frame comes out whole, with the lines of both fields.
+  The colour is the one that the frame header states, because the samples were coded with
+  it, and that of the container where the header states none. The range is always limited.
+  Every frame stands on its own, so a seek lands on the frame asked for, and a damaged
+  frame costs only itself. ProRes RAW (`aprn` and `aprh`) is a different codec: the track
+  is listed as `VideoCodecId::Other`, and opening a decoder for it fails with
+  `VideoError::UnsupportedCodec`.
 - **Order for video.** FFmpeg goes first for every stream, because it decodes every
   frame, and because rawshift's tests never ran a hardware path on a device. The
   hardware is offered a track only where FFmpeg cannot open it.
@@ -167,7 +179,8 @@ What it covers:
   picture, also where a video changes its size. There are two exceptions. For HEVC,
   FFmpeg allocates tables of about a quarter of a byte per pixel first. For AV1, only
   the number of pixels is checked before, and the width and height after decoding,
-  where the configuration record does not state them. A decoder can hold about 16
+  where the configuration record does not state them. For ProRes, rawshift reads the size
+  from each frame header itself. A decoder can hold about 16
   pictures at once, and the limits are for one. All that does not rule out a memory
   error inside FFmpeg, whose decoders are written in C and assembly, so keep it up to
   date.
@@ -200,9 +213,8 @@ because the `moov` that describes its tracks is in another file.
 MP4 and QuickTime files list a video track even where rawshift has no decoder for
 its codec. `VideoTrack::fourcc` holds the four-character code of its sample entry,
 such as `mp4v` or `s263`, and opening a decoder for the track fails with
-`VideoError::UnsupportedCodec`, which names that code. The size of a track whose
-sample entry is not read is the one its track header states, which is the size it
-is shown at.
+`VideoError::UnsupportedCodec`, which names that code. The size of such a track is the
+one its track header states, which is the size it is shown at.
 
 Matroska and WebM files do so only for a codec that `symphonia-format-mkv` names,
 such as VP8, and without a four-character code. A video track of any other codec,
@@ -216,7 +228,8 @@ such as MPEG-4, therefore has a decode time and no presentation time.
 
 MXF files with one element per frame, such as the OP1a files of cameras, and with one
 element per track, such as the OP-Atom files of Avid systems, read on every target. A
-video track has no four-character code there. Not read are encrypted essence, edits in
+video track has no four-character code there, except for ProRes, whose label names the
+profile. Not read are encrypted essence, edits in
 the material package, files with bytes before their first partition, and files that
 store several tracks of one essence container in one piece each.
 
@@ -343,7 +356,7 @@ setting "Custom" without a number on those PowerShots, and are reported as absen
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. Pixels through FFmpeg 7, 8, and 9, equal to what its command line decodes: single images and grids, 8 and 10 bits, 4:2:0 and 4:2:2, with and without scaling lists, all encoded by libx265. No camera file. **Pixel decode on a GPU was not run** |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
 | Video containers | MP4, MOV, MKV, and WebM files that the tests build in memory. Further MP4 and MOV tests, fragmented files among them, generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
-| Video decode through FFmpeg 7, 8, and 9 | Every sample and display time, compared with its command line. HEVC and H.264 at 8 and 10 bits, 4:2:0 and 4:2:2: intra only, and closed and open groups of pictures with B-frames, and interlaced H.264. AV1 and VP9 likewise, with one structure. Seeking to every frame, also with the default settings of x264 and x265, past scene cuts, gradual refreshes, and AV1 intra-only and switch frames, a stream that changes its colour, edit lists, files cut and joined at H.264 recovery points, changing sizes, and damaged packets, at 8-bit 4:2:0. Encoded by libx264, libx265, libaom, SVT-AV1, and libvpx. No camera file |
+| Video decode through FFmpeg 7, 8, and 9 | Every sample and display time, compared with its command line. HEVC and H.264 at 8 and 10 bits, 4:2:0 and 4:2:2: intra only, and closed and open groups of pictures with B-frames, and interlaced H.264. AV1 and VP9 likewise, with one structure. Seeking to every frame, also with the default settings of x264 and x265, past scene cuts, gradual refreshes, and AV1 intra-only and switch frames, a stream that changes its colour, edit lists, files cut and joined at H.264 recovery points, changing sizes, and damaged packets, at 8-bit 4:2:0. ProRes in all six profiles, progressive and in both field orders, with and without alpha, at odd sizes, with cut and changed frames. Encoded by libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's `prores_ks` and `prores_aw`. No camera file |
 | Video decode on a GPU | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU |
 | VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits, error kinds, and session handling changed since were **not run on a device** |
 | MediaCodec | Not implemented yet ([#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |
