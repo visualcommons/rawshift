@@ -87,6 +87,8 @@ mod tests {
     use super::*;
     use rawshift_core::CodecId;
     use rawshift_video_core::{TrackId, VideoDecoderFactory};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     const CODEC: VideoCodecId = VideoCodecId::H264;
 
@@ -147,9 +149,13 @@ mod tests {
         for backend in backends {
             registry.push(Box::new(backend));
         }
+        open_from(&registry)
+    }
+
+    fn open_from(registry: &DecoderRegistry) -> VideoResult<Box<dyn VideoDecoder>> {
         let time_base = rawshift_core::metadata::URational::new(1, 1000);
         let track = VideoTrack::new(TrackId::new(1), CODEC, None, time_base);
-        open(&registry, &track, DecodeLimits::new())
+        open(registry, &track, DecodeLimits::new())
     }
 
     const FFMPEG: Backend = Backend {
@@ -202,5 +208,77 @@ mod tests {
         // The registry lists the reasons itself, once.
         let error = open_with(vec![FFMPEG]).err().expect("no decoder");
         assert_eq!(error.to_string().matches("no FFmpeg here").count(), 1);
+    }
+
+    /// Counts how often it is reset.
+    struct CountsResets(Arc<AtomicUsize>);
+
+    impl VideoDecoder for CountsResets {
+        fn codec(&self) -> VideoCodecId {
+            CODEC
+        }
+        fn send_packet(&mut self, _: &Packet) -> VideoResult<()> {
+            Ok(())
+        }
+        fn receive_frame(&mut self) -> VideoResult<Option<VideoFrame>> {
+            Ok(None)
+        }
+        fn flush(&mut self) -> VideoResult<()> {
+            Ok(())
+        }
+        fn reset(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_reset_reaches_the_decoder_that_was_opened() {
+        let resets = Arc::new(AtomicUsize::new(0));
+        let mut decoder = SecondChoice {
+            inner: Box::new(CountsResets(Arc::clone(&resets))),
+            passed_over: "no FFmpeg here".to_owned(),
+        };
+        decoder.reset();
+        assert_eq!(resets.load(Ordering::Relaxed), 1);
+    }
+
+    /// A backend for a codec that the track does not have.
+    struct OtherCodec(Backend);
+
+    impl VideoDecoderFactory for OtherCodec {
+        fn id(&self) -> CodecId {
+            CodecId::new("hevc/stub")
+        }
+        fn codec(&self) -> VideoCodecId {
+            VideoCodecId::Hevc
+        }
+        fn supports(&self, track: &VideoTrack) -> bool {
+            self.0.supports(track)
+        }
+        fn unsupported_reason(&self, track: &VideoTrack) -> Option<String> {
+            self.0.unsupported_reason(track)
+        }
+        fn open(
+            &self,
+            track: &VideoTrack,
+            limits: DecodeLimits,
+        ) -> VideoResult<Box<dyn VideoDecoder>> {
+            self.0.open(track, limits)
+        }
+    }
+
+    #[test]
+    fn a_refusal_leaves_out_the_decoders_of_other_codecs() {
+        let mut registry = DecoderRegistry::new();
+        registry.push(Box::new(OtherCodec(Backend {
+            missing: Some("no HEVC here"),
+            opens: false,
+        })));
+        registry.push(Box::new(FFMPEG));
+        registry.push(Box::new(HARDWARE));
+        let mut decoder = open_from(&registry).unwrap_or_else(|e| panic!("{e}"));
+        let message = decoder.send_packet(&packet(&[1])).unwrap_err().to_string();
+        assert!(message.contains("no FFmpeg here"), "{message}");
+        assert!(!message.contains("no HEVC here"), "{message}");
     }
 }
