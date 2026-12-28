@@ -8,6 +8,11 @@
 //! nothing tells the caller. Without the block, it reads the cluster from its
 //! start, and the times are right.
 //!
+//! The walk goes where the backend goes: over the children of the segment until the
+//! first cluster or the first element that does not belong there, and then to where the
+//! seek heads point from that place on. Past that place the bytes can be those of packets,
+//! so nothing there is taken for an element unless a seek leads to it.
+//!
 //! The same walk collects the `DefaultDuration` of the tracks, which the backend
 //! reads but does not tell. Damage within the tracks loses their durations at most: the
 //! search for the cues goes on after them.
@@ -38,6 +43,19 @@ const CHAPTERS: u32 = 0x1043_a770;
 const ATTACHMENTS: u32 = 0x1941_a469;
 const TAGS: u32 = 0x1254_c367;
 
+/// What belongs directly in the segment. An element of open size ends where one of these
+/// starts.
+const SEGMENT_CHILDREN: [u32; 8] = [
+    SEEK_HEAD,
+    INFO,
+    TRACKS,
+    CLUSTER,
+    CUES,
+    CHAPTERS,
+    ATTACHMENTS,
+    TAGS,
+];
+
 /// What the walk over a file finds.
 #[derive(Debug, Default)]
 pub struct Found {
@@ -51,9 +69,8 @@ pub struct Found {
 
 /// Find what [`Found`] lists in `source`.
 ///
-/// This looks where the backend does: before the first cluster, and where a
-/// `SeekHead` there points. A malformed file ends the search early, and is left
-/// for the backend to judge.
+/// This looks where the backend does; see the [module](self). A malformed file ends the
+/// search early, and is left for the backend to judge.
 ///
 /// # Errors
 ///
@@ -121,18 +138,7 @@ impl<R: Read + Seek> Walk<R> {
             return Ok(());
         }
         let segment = self.position;
-        let mut open_tracks = self.elements(u64::MAX)?;
-
-        // Whatever comes of tracks of open size, a seek to any place after their start is
-        // still followed.
-        let stopped = self.position;
-        while open_tracks && self.tracks(u64::MAX)? {
-            open_tracks = match self.elements(u64::MAX) {
-                Err(e) if past_the_end(&e) => false,
-                other => other?,
-            };
-        }
-        self.position = stopped;
+        self.segment()?;
 
         let mut seeks = std::mem::take(&mut self.seeks);
         seeks.sort_unstable();
@@ -143,7 +149,7 @@ impl<R: Read + Seek> Walk<R> {
             else {
                 break;
             };
-            // What comes before has been read.
+            // The backend follows no seek to before the place where it stopped.
             if start < self.position {
                 continue;
             }
@@ -155,9 +161,7 @@ impl<R: Read + Seek> Walk<R> {
             let body = self.position;
             let end = size.map_or(u64::MAX, |size| body.saturating_add(size));
             match id {
-                CUES => {
-                    self.elements(end)?;
-                }
+                CUES => self.children(end)?,
                 TRACKS => {
                     self.tracks(end)?;
                     // A wrong size does not keep the walk from cues within it.
@@ -169,12 +173,72 @@ impl<R: Read + Seek> Walk<R> {
         Ok(())
     }
 
-    /// Read elements up to `end`, the next cluster, or the body of tracks of open size,
-    /// whatever their depth. Tell whether it is such tracks that ended it.
-    fn elements(&mut self, end: u64) -> Result<bool> {
+    /// Read the children of the segment, and stop where the backend does: at the first
+    /// cluster, at an element that does not belong here, or at what is not an element.
+    fn segment(&mut self) -> Result<()> {
+        while let Some(Header { id, start, size }) = self.header()? {
+            let body = self.position;
+            match (id, size) {
+                (CLUSTER, _) => break,
+                (TRACKS, Some(size)) => {
+                    let end = body.saturating_add(size);
+                    self.tracks(end)?;
+                    // Whatever the children say.
+                    self.go_to(end)?;
+                }
+                (TRACKS, None) => {
+                    if !self.tracks(u64::MAX)? {
+                        // A seek to any place after their start is still followed.
+                        self.position = body;
+                        break;
+                    }
+                }
+                (SEEK_HEAD | CUES, Some(size)) => self.children(body.saturating_add(size))?,
+                (id, None) if SEGMENT_CHILDREN.contains(&id) => self.children(u64::MAX)?,
+                (CUE_RELATIVE_POSITION, Some(size)) if self.child_follows(size)? => {
+                    self.found.relative_positions.push(start);
+                }
+                _ if NOT_IN_SEGMENT.binary_search(&id).is_ok() => {
+                    self.go_to(start)?;
+                    break;
+                }
+                (_, Some(size)) => self.skip(size)?,
+                // Of an unknown element, the backend goes on right after the header.
+                (_, None) => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Move over `size` bytes if a child of the segment or a `VOID` comes after them, and tell
+    /// whether one does.
+    ///
+    /// After a `CueRelativePosition` it does when that is a damaged `VOID`, or the last one of
+    /// cues whose size is too small, so the backend can go on if it sees a `VOID` there. When
+    /// it does not, this can be the data of a packet, which has to stay as it is.
+    ///
+    /// A `CRC-32` does not count: it comes first in its parent, so never after either of them.
+    fn child_follows(&mut self, size: u64) -> Result<bool> {
+        let body = self.position;
+        let header = self.skip(size).and_then(|()| self.header());
+        let follows = match header {
+            Err(e) if past_the_end(&e) => false,
+            header => {
+                header?.is_some_and(|h| h.id == u32::from(VOID) || SEGMENT_CHILDREN.contains(&h.id))
+            }
+        };
+        self.position = if follows { body + size } else { body };
+        self.reader.seek(SeekFrom::Start(self.position))?;
+        Ok(follows)
+    }
+
+    /// Read the body of a child of the segment, whatever the depth of the elements in it. It
+    /// ends at `end`, or where the next child of the segment starts when that is
+    /// [`u64::MAX`], for an open size.
+    fn children(&mut self, end: u64) -> Result<()> {
         // Where the current parents end, from the outermost in. Levels that are not in use,
         // and parents of open size, take the end of the one around them.
-        let mut ends = [end; 4];
+        let mut ends = [end; 3];
         while let Some(&parent_end) = ends.iter().rfind(|&&end| self.position < end) {
             // The backend ignores what is too short for an element.
             if parent_end - self.position < 2 {
@@ -182,6 +246,9 @@ impl<R: Read + Seek> Walk<R> {
                 continue;
             }
             let Some(header) = self.header()? else { break };
+            if parent_end == u64::MAX && SEGMENT_CHILDREN.contains(&header.id) {
+                return self.go_to(header.start);
+            }
             let body_end = header
                 .size
                 .map_or(parent_end, |size| self.position.saturating_add(size));
@@ -191,20 +258,12 @@ impl<R: Read + Seek> Walk<R> {
                 self.found.relative_positions.push(header.start);
             }
             match (header.id, header.size) {
-                (CLUSTER, _) => break,
                 // The backend ignores a child that is longer than its parent, and what
                 // follows it there.
                 _ if self.position.max(body_end) > parent_end => self.go_to(parent_end)?,
-                (TRACKS, None) => return Ok(true),
-                (TRACKS, Some(_)) => {
-                    self.tracks(body_end)?;
-                    // Whatever the children say.
-                    self.go_to(body_end)?;
-                }
                 // The children come next.
-                (SEEK_HEAD | CUES, _) => ends[1..].fill(body_end),
-                (SEEK | CUE_POINT, _) => ends[2..].fill(body_end),
-                (CUE_TRACK_POSITIONS, _) => ends[3] = body_end,
+                (SEEK | CUE_POINT, _) => ends[1..].fill(body_end),
+                (CUE_TRACK_POSITIONS, _) => ends[2] = body_end,
                 (SEEK_POSITION, Some(size @ 0..=8)) => {
                     let value = self.uint(0, size)?;
                     self.seeks.push(value);
@@ -214,7 +273,7 @@ impl<R: Read + Seek> Walk<R> {
                 (_, None) => {}
             }
         }
-        Ok(false)
+        Ok(())
     }
 
     /// Read the body of tracks that ends at `end`, or that is open when that is
@@ -253,9 +312,7 @@ impl<R: Read + Seek> Walk<R> {
                 .size
                 .map_or(parent_end, |size| self.position.saturating_add(size));
             match (header.id, header.size) {
-                (SEEK_HEAD | INFO | TRACKS | CLUSTER | CUES | CHAPTERS | ATTACHMENTS | TAGS, _)
-                    if parent_end == u64::MAX =>
-                {
+                (id, _) if parent_end == u64::MAX && SEGMENT_CHILDREN.contains(&id) => {
                     self.go_to(header.start)?;
                     return Ok(true);
                 }
@@ -342,11 +399,45 @@ impl<R: Read + Seek> Walk<R> {
     }
 }
 
+/// The known elements that do not belong directly in the segment, in order. The backend
+/// stops at each of them there, and goes past an element that it does not know.
+///
+/// The ids are those of the Matroska element registry (RFC 9559, section 27.1), the EBML
+/// element registry (RFC 8794, section 17.1), and the elements that the Matroska
+/// specification lists beyond them, without `TagBlockAddIDValue` (0x63c7), which the backend
+/// does not know. A test compares them with the backend.
+const NOT_IN_SEGMENT: [u32; 262] = [
+    0x80, 0x83, 0x85, 0x86, 0x88, 0x89, 0x8e, 0x8f, 0x91, 0x92, 0x96, 0x97, 0x98, 0x9a, 0x9b, 0x9c,
+    0x9d, 0x9f, 0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xaa, 0xab, 0xae, 0xaf, 0xb0, 0xb2,
+    0xb3, 0xb5, 0xb6, 0xb7, 0xb9, 0xba, 0xbb, 0xc0, 0xc1, 0xc4, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb,
+    0xcc, 0xcd, 0xce, 0xcf, 0xd7, 0xdb, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9,
+    0xea, 0xeb, 0xed, 0xee, 0xf0, 0xf1, 0xf7, 0xfa, 0xfb, 0xfd, 0x41a4, 0x41e4, 0x41e7, 0x41ed,
+    0x41f0, 0x4254, 0x4255, 0x4281, 0x4282, 0x4283, 0x4284, 0x4285, 0x4286, 0x4287, 0x42f2, 0x42f3,
+    0x42f7, 0x437c, 0x437d, 0x437e, 0x4444, 0x4461, 0x447a, 0x447b, 0x4484, 0x4485, 0x4487, 0x4489,
+    0x44b4, 0x450d, 0x4520, 0x4521, 0x4588, 0x4598, 0x45a3, 0x45b9, 0x45bc, 0x45bd, 0x45db, 0x45dd,
+    0x45e4, 0x465c, 0x4660, 0x4661, 0x4662, 0x466e, 0x4675, 0x467e, 0x46ae, 0x47e1, 0x47e2, 0x47e3,
+    0x47e4, 0x47e5, 0x47e6, 0x47e7, 0x47e8, 0x4d80, 0x4dbb, 0x5031, 0x5032, 0x5033, 0x5034, 0x5035,
+    0x52f1, 0x535f, 0x536e, 0x5378, 0x537f, 0x53ab, 0x53ac, 0x53b8, 0x53b9, 0x53c0, 0x54aa, 0x54b0,
+    0x54b2, 0x54b3, 0x54ba, 0x54bb, 0x54cc, 0x54dd, 0x55aa, 0x55ab, 0x55ac, 0x55ad, 0x55ae, 0x55af,
+    0x55b0, 0x55b1, 0x55b2, 0x55b3, 0x55b4, 0x55b5, 0x55b6, 0x55b7, 0x55b8, 0x55b9, 0x55ba, 0x55bb,
+    0x55bc, 0x55bd, 0x55d0, 0x55d1, 0x55d2, 0x55d3, 0x55d4, 0x55d5, 0x55d6, 0x55d7, 0x55d8, 0x55d9,
+    0x55da, 0x55ee, 0x5654, 0x56aa, 0x56bb, 0x5741, 0x5854, 0x58d7, 0x61a7, 0x6240, 0x6264, 0x63a2,
+    0x63c0, 0x63c3, 0x63c4, 0x63c5, 0x63c6, 0x63c9, 0x63ca, 0x6624, 0x66a5, 0x66bf, 0x66fc, 0x67c8,
+    0x68ca, 0x6911, 0x6922, 0x6924, 0x6933, 0x6944, 0x6955, 0x69a5, 0x69bf, 0x69fc, 0x6d80, 0x6de7,
+    0x6df8, 0x6e67, 0x6ebc, 0x6fab, 0x7373, 0x7384, 0x73a4, 0x73c4, 0x73c5, 0x7446, 0x75a1, 0x75a2,
+    0x7670, 0x7671, 0x7672, 0x7673, 0x7674, 0x7675, 0x78b5, 0x7ba9, 0x7d7b, 0x22_b59c, 0x22_b59d,
+    0x23_314f, 0x23_4e7a, 0x23_83e3, 0x23_e383, 0x25_8688, 0x26_b240, 0x2a_d7b1, 0x2e_b524,
+    0x2f_b523, 0x3a_9697, 0x3b_4040, 0x3c_83ab, 0x3c_b923, 0x3e_83bb, 0x3e_b923, SEGMENT, EBML,
+];
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::io::Cursor;
     use std::rc::Rc;
+
+    use symphonia_core::io::MediaSourceStream;
+    use symphonia_format_mkv::MkvReader;
 
     use super::*;
     use crate::bridge::SharedSource;
@@ -394,6 +485,7 @@ mod tests {
         [id, &[0xff], body].concat()
     }
 
+    const TAGS_ID: [u8; 4] = [0x12, 0x54, 0xc3, 0x67];
     const TRACKS_ID: [u8; 4] = [0x16, 0x54, 0xae, 0x6b];
     const NUMBER: [u8; 3] = [0xd7, 0x81, 1];
     const DURATION: [u8; 5] = [0x23, 0xe3, 0x83, 0x81, 40];
@@ -544,6 +636,8 @@ mod tests {
         let child = [&entry[..], &[0x86], &DAMAGED].concat();
         let info = [&[0x15, 0x49, 0xa9, 0x66][..], &DAMAGED].concat();
         let cluster = &FILE[22..31];
+        // Between the first cluster and the cues, the walk goes by the size of an element,
+        // as the backend does, so it does not come to the seeks.
         for (what, before, tracks, cues_are_found) in [
             ("open tracks", &[][..], open(&TRACKS_ID, &child), true),
             (
@@ -562,10 +656,8 @@ mod tests {
                 "an element after open tracks",
                 &[],
                 [open(&TRACKS_ID, &entry), info].concat(),
-                true,
+                false,
             ),
-            // The walk goes by their size, as the backend does, so it does not come to the
-            // seeks.
             (
                 "the size of the tracks",
                 &[],
@@ -685,6 +777,147 @@ mod tests {
                 assert_eq!(found.unwrap().relative_positions, [at], "{child:x?}");
             }
         }
+    }
+
+    /// Files with damage before the cues, which a seek head points to.
+    #[test]
+    fn a_seek_head_leads_past_what_does_not_belong_in_the_segment() {
+        const SIZE: u32 = 16_000;
+        let tags = element(&TAGS_ID, &element(&[VOID], &[0; 10]));
+        // The cluster is long, and holds what looks like relative positions.
+        let data = [
+            &[0xe7, 0x81, 0][..],
+            &[0xf0, 0x80].repeat(SIZE as usize / 2),
+        ]
+        .concat();
+        let size = (0x1000_0000 | data.len() as u32).to_be_bytes();
+        let undamaged = [&tags[..], &FILE[22..26], &size, &data].concat();
+        let check = |at: usize, bytes: &[u8]| {
+            let mut damaged = undamaged.clone();
+            damaged[at..at + bytes.len()].copy_from_slice(bytes);
+            let to = (15 + damaged.len() as u32).to_be_bytes();
+            let seek = element(&[0x4d, 0xbb], &[&[0x53, 0xac, 0x84][..], &to].concat());
+            let head = element(&FILE[10..14], &seek);
+            assert_eq!(head.len(), 15);
+            let file = [&FILE[..10], &head, &damaged, &FILE[31..]].concat();
+            let cue = file.len() as u64 - 2;
+            let found = find(Cursor::new(file)).unwrap();
+            assert_eq!(found.relative_positions, [cue], "{bytes:x?} at {at}");
+        };
+
+        // One byte makes an id that of an element in a track entry, and another its size an
+        // open one.
+        for at in [0, tags.len()] {
+            for id in [0x86, 0x9f] {
+                check(at, &[id]);
+                check(at, &[id, 0xff]);
+            }
+        }
+        // The largest size, over the end of the tags and the id of the cluster, of which it
+        // leaves unknown elements.
+        for over_the_id in 1..=4 {
+            let at = tags.len() + over_the_id - DAMAGED.len();
+            check(at, &DAMAGED);
+        }
+        // An unknown element of open size, and then the children of the cluster.
+        check(tags.len(), &[0xff; 8]);
+        // A relative position, and then no child of the segment.
+        check(
+            tags.len(),
+            &[0xf0, 0x80, 0xff, 0x80, 0xf0, 0x80, 0xff, 0x80],
+        );
+    }
+
+    /// The backend then goes on after it.
+    #[test]
+    fn a_damaged_void_between_children_of_the_segment_is_a_void_again() {
+        let (found, at) = with_cues_after(&[0xf0, 0x82, 0xf0, 0x80]);
+        assert_eq!(found.relative_positions, [10, at]);
+    }
+
+    #[test]
+    fn an_unknown_element_does_not_hide_the_cues_after_it() {
+        for unknown in [&[0xff, 0x82, 0xf0, 0x80][..], &[0xff, 0xff], &[VOID, 0xff]] {
+            let (found, at) = with_cues_after(unknown);
+            assert_eq!(found.relative_positions, [at], "{unknown:x?}");
+        }
+    }
+
+    /// Their children do not belong directly in the segment, but do not end the walk.
+    #[test]
+    fn elements_of_open_size_end_where_the_next_child_of_the_segment_starts() {
+        let info = open(&[0x15, 0x49, 0xa9, 0x66], &[0x4d, 0x80, 0x81, b'a']);
+        let tags = open(&TAGS_ID, &open(&[0x73, 0x73], &[0x63, 0xc0, 0x80]));
+        let chapters = open(&[0x10, 0x43, 0xa7, 0x70], &[0x45, 0xb9, 0x80]);
+        let attachments = open(&[0x19, 0x41, 0xa4, 0x69], &[0x61, 0xa7, 0x80]);
+        let point = open(&[0xbb], &open(&[0xb7], &[0xf7, 0x81, 1, 0xf0, 0x80]));
+        let cues = open(&FILE[31..35], &[&point[..], &point].concat());
+        let head = open(&FILE[10..14], &FILE[15..22]);
+        for elements in [&info, &tags, &chapters, &attachments, &head] {
+            let (found, at) = with_cues_after(elements);
+            assert_eq!(found.relative_positions, [at], "{elements:x?}");
+        }
+        let all = [
+            &info[..],
+            &tags,
+            &chapters,
+            &attachments,
+            &cues,
+            &head,
+            &info,
+        ]
+        .concat();
+        let (found, at) = with_cues_after(&all);
+        assert_eq!(found.relative_positions.len(), 3);
+        assert_eq!(found.relative_positions.last(), Some(&at));
+    }
+
+    /// The backend finds the tracks of a file only if it goes past the element before them.
+    #[test]
+    fn the_backend_stops_at_the_same_elements() {
+        let info = [
+            &element(&[0x4d, 0x80], b"a")[..],
+            &element(&[0x57, 0x41], b"a"),
+        ]
+        .concat();
+        let entry = [
+            &NUMBER[..],
+            &[0x73, 0xc5, 0x81, 1, 0x83, 0x81, 1, 0x86, 0x81, b'a'],
+        ]
+        .concat();
+        let after = [
+            element(&[0x15, 0x49, 0xa9, 0x66], &info),
+            element(&TRACKS_ID, &element(&[0xae], &entry)),
+        ]
+        .concat();
+        let goes_past = |id: u32| {
+            let id = id.to_be_bytes();
+            let id = &id[id.iter().position(|&byte| byte != 0).unwrap()..];
+            let file = [
+                &element(&FILE[..4], &element(&[0x42, 0x82], b"webm"))[..],
+                &FILE[5..10],
+                &element(id, &[]),
+                &after,
+            ]
+            .concat();
+            let source = MediaSourceStream::new(Box::new(Cursor::new(file)), Default::default());
+            MkvReader::try_new(source, Default::default()).is_ok()
+        };
+
+        // Every id of one or two bytes, and of the longer ones those of the table and their
+        // neighbours.
+        let long = NOT_IN_SEGMENT.into_iter().filter(|&id| id > 0xffff);
+        let ids = (0x80..=0xff)
+            .chain(0x4000..=0x7fff)
+            .chain(long.flat_map(|id| [id - 1, id, id + 1]));
+        for id in ids {
+            let stops = NOT_IN_SEGMENT.contains(&id);
+            assert_eq!(goes_past(id), !stops, "{id:#x}");
+        }
+        for id in SEGMENT_CHILDREN {
+            assert!(!NOT_IN_SEGMENT.contains(&id), "{id:#x}");
+        }
+        assert!(NOT_IN_SEGMENT.is_sorted());
     }
 
     #[test]

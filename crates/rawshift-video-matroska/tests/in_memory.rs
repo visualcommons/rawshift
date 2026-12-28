@@ -1,6 +1,8 @@
 //! Demuxing Matroska and WebM files built in memory, element by element.
 
+use std::collections::HashMap;
 use std::io::Cursor;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -22,6 +24,13 @@ fn element(id: &[u8], body: &[u8]) -> Vec<u8> {
 fn uint(id: &[u8], value: u64) -> Vec<u8> {
     element(id, &value.to_be_bytes())
 }
+
+const SEGMENT: [u8; 4] = [0x18, 0x53, 0x80, 0x67];
+const INFO: [u8; 4] = [0x15, 0x49, 0xa9, 0x66];
+const TRACKS: [u8; 4] = [0x16, 0x54, 0xae, 0x6b];
+const TAGS: [u8; 4] = [0x12, 0x54, 0xc3, 0x67];
+const CLUSTER: [u8; 4] = [0x1f, 0x43, 0xb6, 0x75];
+const CUES: [u8; 4] = [0x1c, 0x53, 0xbb, 0x6b];
 
 const VIDEO: u8 = 1;
 const AUDIO: u8 = 2;
@@ -72,20 +81,19 @@ fn block(track: u8, relative: i16, frame: &[u8]) -> Vec<u8> {
 
 /// Where the cues are, and whether they name the first block of the cluster or
 /// only the cluster.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Cues {
     at_end: bool,
     relative: bool,
+    /// Whether a `Void` comes between cues in front and the clusters, as with FFmpeg's
+    /// `-reserve_index_space`.
+    reserved: bool,
 }
 
 /// A file of `tracks` and of clusters given as a start time and blocks, with a
 /// cue at the start of every cluster.
 fn file(doctype: &str, tracks: &[Vec<u8>], clusters: &[(u64, Vec<Vec<u8>>)]) -> Vec<u8> {
-    let cues = Cues {
-        at_end: false,
-        relative: false,
-    };
-    file_with(doctype, tracks, clusters, cues)
+    file_with(doctype, tracks, clusters, Cues::default())
 }
 
 fn file_with(
@@ -104,14 +112,26 @@ fn file_with(
         .iter()
         .map(|(time, blocks)| {
             let body = [uint(&[0xe7], *time), blocks.concat()].concat();
-            (*time, element(&[0x1f, 0x43, 0xb6, 0x75], &body))
+            (*time, element(&CLUSTER, &body))
         })
         .collect();
-    let mut segment = [
-        element(&[0x15, 0x49, 0xa9, 0x66], &info.concat()),
-        element(&[0x16, 0x54, 0xae, 0x6b], &tracks.concat()),
-    ]
-    .concat();
+    let tag = [
+        element(&[0x63, 0xc0], &[]),
+        element(
+            &[0x67, 0xc8],
+            &[
+                element(&[0x45, 0xa3], b"ENCODER"),
+                element(&[0x44, 0x87], b"rawshift"),
+            ]
+            .concat(),
+        ),
+    ];
+    let head = [
+        element(&INFO, &info.concat()),
+        element(&TRACKS, &tracks.concat()),
+        element(&TAGS, &element(&[0x73, 0x73], &tag.concat())),
+    ];
+    let mut segment = head.concat();
 
     // Every integer has a fixed width, so the cues are as long with real
     // positions as with zeros.
@@ -130,27 +150,46 @@ fn file_with(
                 )
             })
             .collect();
-        element(&[0x1c, 0x53, 0xbb, 0x6b], &points.concat())
+        element(&CUES, &points.concat())
     };
     let bytes = clusters.iter().flat_map(|(_, bytes)| bytes);
     if layout.at_end {
-        // As ffmpeg writes it: a seek head first, which points to the cues.
-        let seek_head = |position: usize| {
-            let seek = [
-                element(&[0x53, 0xab], &[0x1c, 0x53, 0xbb, 0x6b]),
-                uint(&[0x53, 0xac], position as u64),
-            ];
-            let seek = element(&[0x4d, 0xbb], &seek.concat());
-            element(&[0x11, 0x4d, 0x9b, 0x74], &seek)
+        // As ffmpeg writes it: a seek head first, which points to the rest and to the cues,
+        // and space for it to grow.
+        let seek_head = |start: usize, cues: usize| {
+            let mut to = start;
+            let mut seeks = Vec::new();
+            for (id, body) in [INFO, TRACKS, TAGS].iter().zip(&head) {
+                seeks.push((*id, to));
+                to += body.len();
+            }
+            seeks.push((CUES, cues));
+            let seeks = seeks.into_iter().map(|(id, to)| {
+                let seek = [element(&[0x53, 0xab], &id), uint(&[0x53, 0xac], to as u64)];
+                element(&[0x4d, 0xbb], &seek.concat())
+            });
+            let seeks: Vec<_> = seeks.collect();
+            [
+                element(&[0x11, 0x4d, 0x9b, 0x74], &seeks.concat()),
+                element(&[0xec], &[0; 16]),
+            ]
+            .concat()
         };
-        let first_cluster = seek_head(0).len() + segment.len();
+        let start = seek_head(0, 0).len();
+        let first_cluster = start + segment.len();
         segment.extend(bytes);
-        let head = seek_head(seek_head(0).len() + segment.len());
+        let head = seek_head(start, start + segment.len());
         segment.splice(0..0, head);
         segment.extend(cues(first_cluster as u64));
     } else {
-        let first_cluster = segment.len() + cues(0).len();
+        let void = if layout.reserved {
+            element(&[0xec], &[0; 16])
+        } else {
+            Vec::new()
+        };
+        let first_cluster = segment.len() + cues(0).len() + void.len();
         segment.extend(cues(first_cluster as u64));
+        segment.extend(void);
         segment.extend(bytes);
     }
 
@@ -159,7 +198,7 @@ fn file_with(
             &[0x1a, 0x45, 0xdf, 0xa3],
             &element(&[0x42, 0x82], doctype.as_bytes()),
         ),
-        element(&[0x18, 0x53, 0x80, 0x67], &segment),
+        element(&SEGMENT, &segment),
     ]
     .concat()
 }
@@ -444,7 +483,11 @@ fn a_seek_keeps_the_times_of_a_cluster_whose_cue_names_a_block() {
         .collect();
 
     for (at_end, relative) in [(false, false), (false, true), (true, false), (true, true)] {
-        let cues = Cues { at_end, relative };
+        let cues = Cues {
+            at_end,
+            relative,
+            ..Cues::default()
+        };
         let bytes = file_with("matroska", &tracks, &clusters, cues);
         let mut demuxer = open(bytes);
         let whole = drain(&mut demuxer);
@@ -492,6 +535,7 @@ fn a_seek_keeps_the_times_after_a_damaged_cue() {
         let cues = Cues {
             at_end,
             relative: true,
+            ..Cues::default()
         };
         let bytes = file_with("matroska", &tracks, &clusters, cues);
         let first = bytes
@@ -510,6 +554,291 @@ fn a_seek_keeps_the_times_after_a_damaged_cue() {
             }
         }
     }
+}
+
+/// The size of the cues ends them in front of their last relative position, which is then
+/// directly in the segment.
+#[test]
+fn cues_that_end_too_early_do_not_hide_the_packets() {
+    let tracks = [track(VIDEO, "V_AV1", Some((64, 48)), &[])];
+    let clusters: Vec<_> = (0..3u8)
+        .map(|n| (u64::from(n) * 1_000, vec![block(VIDEO, 0, &av1(true, n))]))
+        .collect();
+    let packets = [
+        (VIDEO, 0, 0, true),
+        (VIDEO, 1_000, 1, true),
+        (VIDEO, 2_000, 2, true),
+    ];
+    for reserved in [false, true] {
+        let cues = Cues {
+            relative: true,
+            reserved,
+            ..Cues::default()
+        };
+        let mut bytes = file_with("matroska", &tracks, &clusters, cues);
+        let at = bytes.windows(4).position(|id| id == CUES);
+        // One byte, the last one of the size.
+        let size = &mut bytes[at.expect("the cues") + 7];
+        *size = size
+            .checked_sub(uint(&[0xf0], 0).len() as u8)
+            .expect("no borrow");
+        let mut demuxer = open(bytes);
+        assert_eq!(drain(&mut demuxer), packets, "{cues:?}");
+        for (_, time, n, _) in packets {
+            assert_eq!(seek(&mut demuxer, time), (time, n, true), "{cues:?}");
+        }
+    }
+}
+
+/// Generated files for damaging, and what their packets hold.
+struct Undamaged {
+    /// The bytes of a file, and where the bodies of its clusters are.
+    files: Vec<(Vec<u8>, Vec<Range<usize>>)>,
+    /// The time of every packet by its bytes, which are unlike those of any other.
+    times: HashMap<Vec<u8>, i64>,
+}
+
+fn undamaged() -> Undamaged {
+    let mut times = HashMap::new();
+    // A keyframe every second, in clusters longer than their own start time. The frames hold
+    // much that looks like the relative position of a cue.
+    let clusters: Vec<_> = [0..1, 1..6, 6..14u8]
+        .into_iter()
+        .map(|seconds| {
+            let start = seconds.start;
+            let blocks = seconds.map(|n| {
+                let mut frame = av1(true, n).to_vec();
+                for k in 0..12 {
+                    frame.extend([0xf0, 0x80 | ((n + k) % 3)]);
+                }
+                times.insert(frame.clone(), i64::from(n) * 1_000);
+                block(VIDEO, i16::from(n - start) * 1_000, &frame)
+            });
+            (u64::from(start) * 1_000, blocks.collect())
+        })
+        .collect();
+    let tracks = [track(VIDEO, "V_AV1", Some((64, 48)), &[])];
+
+    let mut files = Vec::new();
+    for at_end in [false, true] {
+        let cues = Cues {
+            at_end,
+            relative: true,
+            ..Cues::default()
+        };
+        let known = file_with("matroska", &tracks, &clusters, cues);
+        let find = |id: [u8; 4]| {
+            let at = known.windows(4).enumerate().filter(move |(_, w)| *w == id);
+            at.map(|(at, _)| at)
+        };
+        let size = |at| u32::from_be_bytes(known[at..at + 4].try_into().unwrap()) & 0x0fff_ffff;
+        let bodies: Vec<_> = find(CLUSTER)
+            .map(|at| at + 8..at + 8 + size(at + 4) as usize)
+            .collect();
+        assert_eq!(bodies.len(), 3);
+        // The sizes that writers may leave open, and those that only damage does. The seek
+        // head holds ids too, so the last one is that of the element.
+        for open in [
+            &[][..],
+            &[SEGMENT],
+            &[SEGMENT, CLUSTER],
+            &[SEGMENT, INFO, TRACKS, TAGS, CUES],
+        ] {
+            let mut file = known.clone();
+            // The backend refuses cues of open size at the end of the file.
+            for &id in open.iter().filter(|&&id| !(at_end && id == CUES)) {
+                let at = find(id).next_back().expect("the element");
+                file[at + 4..at + 8].copy_from_slice(&[0x1f, 0xff, 0xff, 0xff]);
+            }
+            files.push((file, bodies.clone()));
+        }
+    }
+    Undamaged { files, times }
+}
+
+/// What a damaged file returns, against the undamaged one.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Outcome {
+    opens: bool,
+    /// Packets read from the start, and after seeks.
+    from_the_start: usize,
+    after_seeks: usize,
+    /// Packets that no frame of the undamaged file has the bytes of.
+    wrong_bytes: usize,
+    /// Packets with another time than the frame of the undamaged file that they are.
+    wrong_times: usize,
+}
+
+fn outcome(file: Vec<u8>, times: &HashMap<Vec<u8>, i64>) -> Outcome {
+    let mut outcome = Outcome::default();
+    let Ok(mut demuxer) = MatroskaDemuxer::open(Cursor::new(file), ContainerId::Matroska) else {
+        return outcome;
+    };
+    outcome.opens = true;
+    let mut judge = |demuxer: &mut MatroskaDemuxer| {
+        let mut count = 0;
+        while let Ok(Some(packet)) = demuxer.next_packet() {
+            count += 1;
+            match times.get(&*packet.data) {
+                None => outcome.wrong_bytes += 1,
+                Some(&time) if packet.pts != Some(time) => outcome.wrong_times += 1,
+                Some(_) => {}
+            }
+        }
+        count
+    };
+    let from_the_start = judge(&mut demuxer);
+    let mut after_seeks = 0;
+    for to in [3_500, 9_000, 13_000] {
+        let to = SeekTo::Timestamp(to);
+        if demuxer
+            .seek(TrackId::new(VIDEO.into()), to, SeekMode::Precise)
+            .is_ok()
+        {
+            after_seeks += judge(&mut demuxer);
+        }
+    }
+    outcome.from_the_start = from_the_start;
+    outcome.after_seeks = after_seeks;
+    outcome
+}
+
+/// The largest size of an element that is not an open one.
+const LARGEST_SIZE: [u8; 8] = [0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe];
+
+/// Where the ids of the tags and of the first cluster start.
+fn tags_and_cluster(file: &[u8], bodies: &[Range<usize>]) -> (usize, usize) {
+    let cluster = bodies[0].start - 8;
+    let tags = file[..cluster].windows(4).rposition(|id| id == TAGS);
+    (tags.expect("the tags"), cluster)
+}
+
+/// Damage that ends the backend's search for the cues early, and makes it go by the seek head.
+/// The first cluster is lost, so reading from the start gives no packets.
+#[test]
+fn a_seek_keeps_the_times_after_damage_in_front_of_the_clusters() {
+    let Undamaged { files, times } = undamaged();
+    let mut only_after_seeks = 0;
+    for (n, (file, bodies)) in files.iter().enumerate() {
+        let (tags, cluster) = tags_and_cluster(file, bodies);
+        let mut damages = Vec::new();
+        for at in [tags, cluster] {
+            for id in [0x86, 0x9f, 0xa0, 0xbb, 0xf0, 0xff] {
+                damages.push((at, vec![id]));
+            }
+        }
+        for over_the_id in 1..=8 {
+            let at = cluster + over_the_id - LARGEST_SIZE.len();
+            damages.push((at, LARGEST_SIZE.to_vec()));
+        }
+        for (at, bytes) in damages {
+            let mut damaged = file.clone();
+            damaged[at..at + bytes.len()].copy_from_slice(&bytes);
+            let outcome = outcome(damaged, &times);
+            let what = format!("file {n}, {bytes:x?} at {at}: {outcome:?}");
+            assert_eq!((outcome.wrong_bytes, outcome.wrong_times), (0, 0), "{what}");
+            if outcome.from_the_start == 0 && outcome.after_seeks > 0 {
+                only_after_seeks += 1;
+            }
+        }
+    }
+    eprintln!("{only_after_seeks} files with packets only after seeks");
+    assert!(only_after_seeks >= 20, "{only_after_seeks}");
+}
+
+/// Damages everything but the bodies of the clusters, and compares every packet with the
+/// undamaged file, because a damaged one can have no packets to read from its start.
+///
+/// `RAWSHIFT_DAMAGED_FILES` sets how many files to try, for a longer check.
+#[test]
+fn packets_of_randomly_damaged_files_are_those_of_the_undamaged_file() {
+    const SEED: u64 = 237;
+    const THREADS: u64 = 4;
+    let count = std::env::var("RAWSHIFT_DAMAGED_FILES")
+        .map_or(40_000, |count| count.parse().expect("a number of files"));
+    let Undamaged { files, times } = undamaged();
+    for (n, (file, _)) in files.iter().enumerate() {
+        let outcome = outcome(file.clone(), &times);
+        assert_eq!((outcome.wrong_bytes, outcome.wrong_times), (0, 0), "{n}");
+        assert_eq!(
+            (outcome.from_the_start, outcome.after_seeks),
+            (14, 11 + 5 + 1),
+            "{n}"
+        );
+    }
+
+    // The same damage for the same number, however many files there are.
+    let damaged = |n: u64| {
+        let mut state = SEED << 32 | n;
+        let mut random = |below: usize| {
+            // SplitMix64.
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            ((z ^ (z >> 31)) % below as u64) as usize
+        };
+        let (file, bodies) = &files[random(files.len())];
+        let mut file = file.clone();
+        let mut write = |random: &mut dyn FnMut(usize) -> usize, bytes: &[u8]| {
+            loop {
+                let at = random(file.len() - bytes.len());
+                let end = at + bytes.len();
+                if bodies.iter().all(|b| end <= b.start || b.end <= at) {
+                    file[at..end].copy_from_slice(bytes);
+                    break;
+                }
+            }
+        };
+        match random(4) {
+            0 => write(&mut random, &LARGEST_SIZE),
+            1 => {
+                let length = 1 + random(4);
+                write(&mut random, &[0xff; 4][..length]);
+            }
+            kind => {
+                for _ in 1..kind {
+                    let byte = random(256) as u8;
+                    write(&mut random, &[byte]);
+                }
+            }
+        }
+        file
+    };
+    let judge = |thread: u64| {
+        let judge = |n| (n, outcome(damaged(n), &times));
+        (thread..count)
+            .step_by(THREADS as usize)
+            .map(judge)
+            .collect::<Vec<_>>()
+    };
+    let outcomes: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|n| scope.spawn(move || judge(n)))
+            .collect();
+        threads
+            .into_iter()
+            .flat_map(|t| t.join().expect("no panic"))
+            .collect()
+    });
+
+    let having = |of: fn(&Outcome) -> bool| outcomes.iter().filter(|(_, o)| of(o)).count();
+    let with_packets = having(|o| o.after_seeks > 0);
+    let only_after_seeks = having(|o| o.after_seeks > 0 && o.from_the_start == 0);
+    let wrong_bytes = having(|o| o.wrong_bytes > 0);
+    let wrong_times = having(|o| o.wrong_times > 0);
+    eprintln!(
+        "seed {SEED}, {count} files: {} open, {with_packets} have packets after a seek and \
+         {only_after_seeks} only there, {wrong_bytes} have wrong bytes, {wrong_times} wrong times",
+        having(|o| o.opens),
+    );
+    let first = outcomes
+        .iter()
+        .filter(|(_, o)| o.wrong_bytes + o.wrong_times > 0)
+        .min_by_key(|(n, _)| n);
+    assert!(first.is_none(), "{first:?}");
+    assert!(with_packets as u64 >= count / 4, "{with_packets}");
+    assert!(only_after_seeks as u64 >= count / 200, "{only_after_seeks}");
 }
 
 #[test]
