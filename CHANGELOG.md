@@ -115,9 +115,9 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   files from FFmpeg's own encoders. No file from a camera or an Apple encoder was tested.
 - **Decode through hardware** — HEVC and H.264 streams through `rawshift-hwdec`, with VAAPI
   only: I, P, and B pictures, in display order. H.264 decodes at 8 bits and 4:2:0, and field
-  pictures do not. A frame whose reference is known to be missing fails. An H.264 stream
-  that lost pictures does not always show it, and then frames can come out wrong without an
-  error. No device has decoded an inter frame of either codec, or any H.264 frame, through
+  pictures do not. A frame whose reference is known to be missing fails. An H.264 or
+  HEVC stream that lost pictures does not always show it, and then frames can come out wrong,
+  or in the wrong order, without an error. No device has decoded an inter frame of either codec, or any H.264 frame, through
   it yet, so FFmpeg goes first where it is available. HEIC stills go through the same code,
   and give the driver other values than before in three fields of an I slice:
   `collocated_from_l0_flag`, `collocated_ref_idx`, and `num_ref_idx_l0/l1_active_minus1`.

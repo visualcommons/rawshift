@@ -16,16 +16,18 @@
 //! others can refer to, everything up to the next random access point is dropped, as
 //! [`HwVideoDecoder`](crate::HwVideoDecoder) says. Frames that wait for output still come out.
 //!
-//! H.264 does not always tell that a picture is missing, and then others decode with the wrong
-//! references and without an error:
+//! H.264 and HEVC do not always tell that a picture is missing. Others then decode with the
+//! wrong references, and can come out in the wrong order, without an error:
 //!
-//! - `frame_num` is a small number that starts again. After a lost IDR picture, or where two
-//!   streams were joined, the next one can be the number that was due. Its order count then
-//!   fits too, as only the low bits of that are coded.
-//! - A stream can allow gaps in `frame_num`. A lost picture is one more of them, and the lists
-//!   of B slices leave it out (§8.2.4.2.3), as they do for a frame that was never sent.
+//! - In H.264, `frame_num` is a small number that starts again. After a lost IDR picture, or
+//!   where two streams were joined, the next one can be the number that was due.
+//! - An H.264 stream can allow gaps in `frame_num`. A lost picture is one more of them, and the
+//!   lists of B slices leave it out (§8.2.4.2.3), as they do for a frame that was never sent.
+//! - HEVC codes only the low bits of the order count, as few as 4. After a lost IDR picture,
+//!   the count made from them can fit, and older pictures then pass for the references.
 //!
-//! A healthy stream can have the same headers, so neither can be refused.
+//! Order counts can then go back behind frames that were already output. A check for that
+//! would find only some of these cases, and none is made.
 //!
 //! Section numbers are those of ITU-T H.264 (V14, 08/2021) and H.265 (V9, 09/2023).
 

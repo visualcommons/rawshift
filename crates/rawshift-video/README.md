@@ -74,9 +74,9 @@ and damaged streams.
 this path yet, so a wrong picture without an error is possible there. That is why FFmpeg
 goes first. What the hardware path does not take, such as H.264 field pictures, reports
 `VideoError::HwDecoderUnavailable`. A frame whose reference is known to be missing fails, and
-decoding goes on from the next keyframe. An H.264 stream that lost pictures does not always
-show it, and [frames can then be wrong](../rawshift-hwdec/README.md#vaapi-backend-linux-gnu)
-without an error.
+decoding goes on from the next keyframe. An H.264 or HEVC stream that lost pictures does
+not always show it, and frames can then be wrong, or come out in the wrong order,
+[without an error](../rawshift-hwdec/README.md#vaapi-backend-linux-gnu).
 
 **No software decoder ships with rawshift**, deliberately. `docs/SUPPORT.md` rules out
 H.264 and HEVC: both are patent-encumbered independently of any

@@ -56,8 +56,8 @@ groups, slices of one picture with different picture parameter sets, arbitrary s
 switching slices, data partitioning, lossless, more than 8 bits, chroma formats other than
 4:2:0, and frames that list one that a gap in `frame_num` stands for are `Unavailable`. The
 last are legal if they do not predict from it, which the headers do not say. A frame whose
-reference is known to be missing fails, but H.264 does not always show that a picture was
-lost, and frames can then come out wrong without an error. The
+reference is known to be missing fails, but H.264 and HEVC do not always show that a
+picture was lost, and frames can then come out wrong, or in the wrong order, without an error. The
 [README of `rawshift-hwdec`](../crates/rawshift-hwdec/README.md#vaapi-backend-linux-gnu)
 says when. Decoding starts at an IRAP picture in HEVC. In H.264 it starts at an IDR
 picture, or at a recovery point that promises exact pictures from there on. On VideoToolbox and MediaCodec builds, `video_decoder()` returns

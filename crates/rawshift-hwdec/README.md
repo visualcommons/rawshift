@@ -106,14 +106,19 @@ need pictures from before that point are dropped. Anywhere else, a frame whose r
 known to be missing fails with `Decode`. If later frames can need the one that failed,
 packets are dropped up to the next random access point.
 
-**A lost picture is not always noticed in H.264.** Frames then decode with the wrong
-references, without an error, up to the next random access point that is intact. No check
-can tell these streams from healthy ones:
+**A lost picture is not always noticed in H.264 and HEVC.** Frames then decode with the
+wrong references, and can come out in the wrong order, without an error, up to the next
+random access point that is intact:
 
-- `frame_num` has as few as 4 bits. After a lost IDR picture, or where two streams were
-  joined, the next number can happen to be the one that was due.
-- A stream can allow gaps in `frame_num`. A lost picture is then one more gap, and the lists
-  of B slices leave it out, as H.264 says.
+- In H.264, `frame_num` has as few as 4 bits. After a lost IDR picture, or where two streams
+  were joined, the next number can happen to be the one that was due.
+- An H.264 stream can allow gaps in `frame_num`. A lost picture is then one more gap, and the
+  lists of B slices leave it out, as H.264 says.
+- HEVC codes only the low bits of the order count, as few as 4. After a lost IDR picture, the
+  count made from them can fit, and older pictures then pass for the references.
+
+Order counts can then go back behind frames that were already output. A check for that would
+find only some of these cases, and none is made.
 
 **Some legal H.264 streams are refused.** Where a stream allows gaps, a P frame may list the
 frame that stands for one, as long as it does not predict from it. The headers do not say
