@@ -309,6 +309,7 @@ mod tests {
     use crate::track::{CicpColor, CodecConfig, Rotation};
     use rawshift_core::Dimensions;
     use rawshift_core::metadata::URational;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn track(codec: VideoCodecId) -> VideoTrack {
@@ -350,7 +351,7 @@ mod tests {
         id: &'static str,
         codec: VideoCodecId,
         supports: bool,
-        opens: &'static AtomicUsize,
+        opens: Arc<AtomicUsize>,
         open_fails: bool,
     }
 
@@ -395,42 +396,41 @@ mod tests {
         }
     }
 
-    static FIRST: AtomicUsize = AtomicUsize::new(0);
-    static SECOND: AtomicUsize = AtomicUsize::new(0);
-
+    /// `opens` counts the calls to `open`. Tests run in parallel, so each one
+    /// passes counters of its own.
     fn factory(
         id: &'static str,
         codec: VideoCodecId,
         supports: bool,
-        opens: &'static AtomicUsize,
+        opens: &Arc<AtomicUsize>,
         open_fails: bool,
     ) -> Box<dyn VideoDecoderFactory> {
         Box::new(StubFactory {
             id,
             codec,
             supports,
-            opens,
+            opens: Arc::clone(opens),
             open_fails,
         })
     }
 
     #[test]
     fn push_order_is_priority_order() {
-        FIRST.store(0, Ordering::SeqCst);
-        SECOND.store(0, Ordering::SeqCst);
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
         let reg = DecoderRegistry::new()
             .with(factory(
                 "h264/first",
                 VideoCodecId::H264,
                 true,
-                &FIRST,
+                &first,
                 false,
             ))
             .with(factory(
                 "h264/second",
                 VideoCodecId::H264,
                 true,
-                &SECOND,
+                &second,
                 false,
             ));
 
@@ -438,9 +438,9 @@ mod tests {
             reg.open(&track(VideoCodecId::H264), DecodeLimits::new()),
             "a supporting backend",
         );
-        assert_eq!(FIRST.load(Ordering::SeqCst), 1, "first should have won");
+        assert_eq!(first.load(Ordering::SeqCst), 1, "first should have won");
         assert_eq!(
-            SECOND.load(Ordering::SeqCst),
+            second.load(Ordering::SeqCst),
             0,
             "second should not be tried"
         );
@@ -448,21 +448,21 @@ mod tests {
 
     #[test]
     fn an_unsupporting_backend_falls_through_to_the_next() {
-        FIRST.store(0, Ordering::SeqCst);
-        SECOND.store(0, Ordering::SeqCst);
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
         let reg = DecoderRegistry::new()
             .with(factory(
                 "h264/first",
                 VideoCodecId::H264,
                 false,
-                &FIRST,
+                &first,
                 false,
             ))
             .with(factory(
                 "h264/second",
                 VideoCodecId::H264,
                 true,
-                &SECOND,
+                &second,
                 false,
             ));
 
@@ -471,11 +471,11 @@ mod tests {
             "a supporting backend",
         );
         assert_eq!(
-            FIRST.load(Ordering::SeqCst),
+            first.load(Ordering::SeqCst),
             0,
             "unsupporting must not open"
         );
-        assert_eq!(SECOND.load(Ordering::SeqCst), 1);
+        assert_eq!(second.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -483,21 +483,21 @@ mod tests {
         // The core of the fallback contract: only supports()==false falls
         // through, so a genuine backend fault surfaces instead of being
         // disguised as "unsupported" by a later backend succeeding.
-        FIRST.store(0, Ordering::SeqCst);
-        SECOND.store(0, Ordering::SeqCst);
+        let first = Arc::new(AtomicUsize::new(0));
+        let second = Arc::new(AtomicUsize::new(0));
         let reg = DecoderRegistry::new()
             .with(factory(
                 "h264/first",
                 VideoCodecId::H264,
                 true,
-                &FIRST,
+                &first,
                 true,
             ))
             .with(factory(
                 "h264/second",
                 VideoCodecId::H264,
                 true,
-                &SECOND,
+                &second,
                 false,
             ));
 
@@ -506,7 +506,7 @@ mod tests {
             "the fault must propagate",
         );
         assert!(err.to_string().contains("backend fault"), "{err}");
-        assert_eq!(SECOND.load(Ordering::SeqCst), 0, "must not fall through");
+        assert_eq!(second.load(Ordering::SeqCst), 0, "must not fall through");
     }
 
     #[test]
@@ -515,7 +515,7 @@ mod tests {
             "h264/vaapi",
             VideoCodecId::H264,
             true,
-            &FIRST,
+            &Arc::default(),
             false,
         ));
         let err = expect_err(
@@ -536,7 +536,7 @@ mod tests {
             "hevc/vaapi",
             VideoCodecId::Hevc,
             false,
-            &FIRST,
+            &Arc::default(),
             false,
         ));
         let err = expect_err(
@@ -701,14 +701,14 @@ mod tests {
                 "hevc/vaapi",
                 VideoCodecId::Hevc,
                 true,
-                &FIRST,
+                &Arc::default(),
                 false,
             ))
             .with(factory(
                 "h264/vaapi",
                 VideoCodecId::H264,
                 true,
-                &SECOND,
+                &Arc::default(),
                 false,
             ));
         let printed = format!("{reg:?}");
