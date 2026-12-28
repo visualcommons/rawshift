@@ -10,28 +10,34 @@ pub(crate) struct Layout {
     pub bit_depth: u8,
     /// Set by the deprecated `yuvj` formats, whose name states full range.
     pub full_range: bool,
+    /// Whether a fourth plane holds alpha, at the size of the luma plane.
+    pub alpha: bool,
 }
 
 impl Layout {
     /// Reads the name `av_get_pix_fmt_name` gives, such as `yuv420p10le`. Names are
     /// used rather than the numbers of `AVPixelFormat`, because they never change.
     ///
-    /// `None` for a format this crate does not copy: packed, semi-planar, with an
-    /// alpha plane, in floating point, or big-endian.
+    /// `None` for a format this crate does not copy: packed, semi-planar, in
+    /// floating point, or big-endian. With an alpha plane, only the two families that the
+    /// ProRes decoder has are known.
     pub fn from_name(name: &str) -> Option<Self> {
-        const FAMILIES: [(&str, ChromaSubsampling, bool); 8] = [
-            ("yuvj420p", ChromaSubsampling::Cs420, true),
-            ("yuvj422p", ChromaSubsampling::Cs422, true),
-            ("yuvj444p", ChromaSubsampling::Cs444, true),
-            ("yuv420p", ChromaSubsampling::Cs420, false),
-            ("yuv422p", ChromaSubsampling::Cs422, false),
-            ("yuv444p", ChromaSubsampling::Cs444, false),
-            ("gbrp", ChromaSubsampling::Cs444, false),
-            ("gray", ChromaSubsampling::Cs400, false),
+        use ChromaSubsampling::{Cs400, Cs420, Cs422, Cs444};
+        const FAMILIES: [(&str, ChromaSubsampling); 10] = [
+            ("yuvj420p", Cs420),
+            ("yuvj422p", Cs422),
+            ("yuvj444p", Cs444),
+            ("yuv420p", Cs420),
+            ("yuv422p", Cs422),
+            ("yuv444p", Cs444),
+            ("yuva422p", Cs422),
+            ("yuva444p", Cs444),
+            ("gbrp", Cs444),
+            ("gray", Cs400),
         ];
-        let (suffix, chroma, full_range) = FAMILIES
+        let (suffix, chroma) = FAMILIES
             .into_iter()
-            .find_map(|(family, chroma, full)| Some((name.strip_prefix(family)?, chroma, full)))?;
+            .find_map(|(family, chroma)| Some((name.strip_prefix(family)?, chroma)))?;
         let bit_depth = if suffix.is_empty() {
             8
         } else {
@@ -44,13 +50,14 @@ impl Layout {
         Some(Self {
             chroma,
             bit_depth,
-            full_range,
+            full_range: name.starts_with("yuvj"),
+            alpha: name.starts_with("yuva"),
         })
     }
 
-    /// The width and height of each plane of a `width` x `height` picture. A plane
-    /// that a monochrome picture lacks is empty.
-    pub fn plane_sizes(self, width: u32, height: u32) -> [(usize, usize); 3] {
+    /// The width and height of the luma, both chroma, and the alpha plane of a `width` x
+    /// `height` picture. One that the picture lacks is empty.
+    pub fn plane_sizes(self, width: u32, height: u32) -> [(usize, usize); 4] {
         let luma = (width as usize, height as usize);
         let chroma = match self.chroma {
             ChromaSubsampling::Cs400 => (0, 0),
@@ -59,7 +66,8 @@ impl Layout {
                 (width as usize, height as usize)
             }
         };
-        [luma, chroma, chroma]
+        let alpha = if self.alpha { luma } else { (0, 0) };
+        [luma, chroma, chroma, alpha]
     }
 }
 
@@ -156,6 +164,19 @@ mod tests {
             Some((ChromaSubsampling::Cs400, 10, false))
         );
         assert_eq!(layout("gbrp"), Some((ChromaSubsampling::Cs444, 8, false)));
+        let alpha = |name| Layout::from_name(name).map(|l| (l.chroma, l.bit_depth, l.alpha));
+        assert_eq!(
+            alpha("yuva422p10le"),
+            Some((ChromaSubsampling::Cs422, 10, true))
+        );
+        assert_eq!(
+            alpha("yuva444p12le"),
+            Some((ChromaSubsampling::Cs444, 12, true))
+        );
+        assert_eq!(
+            alpha("yuv444p12le"),
+            Some((ChromaSubsampling::Cs444, 12, false))
+        );
         for refused in [
             "",
             "nv12",
@@ -179,10 +200,11 @@ mod tests {
     #[test]
     fn odd_sizes_round_chroma_up() {
         let sizes = |name| Layout::from_name(name).unwrap().plane_sizes(5, 3);
-        assert_eq!(sizes("yuv420p"), [(5, 3), (3, 2), (3, 2)]);
-        assert_eq!(sizes("yuv422p"), [(5, 3), (3, 3), (3, 3)]);
-        assert_eq!(sizes("yuv444p"), [(5, 3), (5, 3), (5, 3)]);
-        assert_eq!(sizes("gray"), [(5, 3), (0, 0), (0, 0)]);
+        assert_eq!(sizes("yuv420p"), [(5, 3), (3, 2), (3, 2), (0, 0)]);
+        assert_eq!(sizes("yuv422p"), [(5, 3), (3, 3), (3, 3), (0, 0)]);
+        assert_eq!(sizes("yuv444p"), [(5, 3), (5, 3), (5, 3), (0, 0)]);
+        assert_eq!(sizes("gray"), [(5, 3), (0, 0), (0, 0), (0, 0)]);
+        assert_eq!(sizes("yuva422p10le"), [(5, 3), (3, 3), (3, 3), (5, 3)]);
     }
 
     #[test]
@@ -197,6 +219,10 @@ mod tests {
         assert!(check_size(limits.with_max_image_bytes(48), 4, 4, layout).is_ok());
         assert!(check_size(limits.with_max_image_bytes(47), 4, 4, layout).is_err());
         assert!(check_size(limits.with_max_image_bytes(47), 4, 4, None).is_ok());
+        // 16 samples in each of the four planes.
+        let layout = Layout::from_name("yuva444p12le");
+        assert!(check_size(limits.with_max_image_bytes(128), 4, 4, layout).is_ok());
+        assert!(check_size(limits.with_max_image_bytes(127), 4, 4, layout).is_err());
     }
 
     #[test]

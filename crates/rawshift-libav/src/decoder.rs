@@ -4,6 +4,7 @@ use std::ffi::{CStr, c_int, c_void};
 use std::ptr;
 
 use crate::layout::{Layout, check_size, coded_limits, pixel_cap};
+use crate::prores;
 use crate::sys::{
     self, AVCodecContext, AVFrame, AVPacket, Api, FrameColour, GetFormat, StreamParams,
 };
@@ -77,12 +78,16 @@ impl Decoder {
     ///   packets have them too.
     /// - AV1: an `av1C` record.
     /// - VP9: nothing.
+    /// - ProRes: the four-character code of the container, such as `apch`, as Matroska
+    ///   stores it too. The samples come out at 12 bits for `ap4h` and `ap4x`, and at 10
+    ///   bits for any other code and without one, as from the `ffmpeg` command line.
     ///
     /// It may be empty where the packets bring the same.
     ///
     /// The size of a picture is held to `limits` before FFmpeg allocates memory for one,
     /// whether `extradata` states it or a packet does, at the start or later. The bytes of
-    /// a picture count as two for each sample, at every depth. Two things are not covered:
+    /// a picture count as two for each sample, at every depth, those of alpha included. Two
+    /// things are not covered:
     ///
     /// - FFmpeg keeps several pictures at a time, up to 16 for HEVC and H.264, and tables
     ///   beside them. For HEVC it allocates the tables of a new size, about a quarter of a
@@ -135,7 +140,14 @@ impl Decoder {
         this.set_flags(c"flags", c"+unaligned")?;
         this.set_flags(c"err_detect", c"+explode")?;
 
-        let extradata_copy = if extradata.is_empty() {
+        // FFmpeg takes this from a field of its own.
+        let mut codec_tag = 0;
+        if codec == Codec::ProRes && !extradata.is_empty() {
+            let code = extradata.try_into();
+            let code = code.map_err(|_| this.failed("the container code is not four bytes"))?;
+            codec_tag = u32::from_le_bytes(code);
+        }
+        let extradata_copy = if extradata.is_empty() || codec == Codec::ProRes {
             ptr::null_mut()
         } else {
             this.padded_copy(extradata)?
@@ -153,8 +165,11 @@ impl Decoder {
                 .byte_add(sys::GET_FORMAT)
                 .cast::<GetFormat>()
                 .write(choose_format);
-            (*this.context).extradata = extradata_copy;
-            (*this.context).extradata_size = extradata.len() as c_int;
+            (*this.context).codec_tag = codec_tag;
+            if !extradata_copy.is_null() {
+                (*this.context).extradata = extradata_copy;
+                (*this.context).extradata_size = extradata.len() as c_int;
+            }
             (*this.context).log_level_offset = sys::LOG_NOTHING;
             (api.avcodec_open2)(this.context, av_codec, ptr::null_mut())
         };
@@ -187,6 +202,24 @@ impl Decoder {
         if data.is_empty() {
             // FFmpeg would read an empty packet as the end of the stream.
             return Err(self.failed("the packet is empty"));
+        }
+        if self.codec == Codec::ProRes
+            && let Some(header) = prores::Header::read(data)
+        {
+            let size = check_size(
+                self.limits,
+                header.width,
+                header.height,
+                Some(header.layout),
+            );
+            if let Err(reason) = size {
+                let refused = self.too_large(reason);
+                self.refused = Some(refused.clone());
+                return Err(refused);
+            }
+            if header.lacks_field {
+                return Err(self.failed("the second field of the frame is missing"));
+            }
         }
         let size = self.checked_len(data.len())?;
         // SAFETY: `packet` is live and blank. `av_new_packet` gives it a buffer of `size`
@@ -347,7 +380,7 @@ impl Decoder {
 
         let sample_bytes = if layout.bit_depth > 8 { 2 } else { 1 };
         let items = if layout.bit_depth > 8 { wide } else { 1 };
-        let mut planes = [const { Vec::new() }; 3];
+        let mut planes = [const { Vec::new() }; 4];
         for (index, (columns, rows)) in layout.plane_sizes(width, height).into_iter().enumerate() {
             if rows == 0 {
                 continue;
@@ -375,6 +408,7 @@ impl Decoder {
             }
         }
 
+        let [luma, cb, cr, alpha] = planes;
         // Of the frame, because the context already describes the last packet. FFmpeg numbers
         // these as ITU-T H.273 does.
         let code_point = |value| u16::try_from(value).unwrap_or(2);
@@ -390,7 +424,8 @@ impl Decoder {
                 full_range: layout.full_range || colour.color_range == sys::RANGE_FULL,
             },
             pts: (frame.pts != sys::NO_PTS).then_some(frame.pts),
-            planes,
+            planes: [luma, cb, cr],
+            alpha: layout.alpha.then_some(alpha),
         })
     }
 
@@ -578,8 +613,11 @@ unsafe fn stream_params(api: &Api, context: *const AVCodecContext) -> StreamPara
 
 fn layout_of(api: &Api, codec: Codec, format: c_int) -> Result<Layout, LibavError> {
     let name = api.pixel_format_name(format).unwrap_or("unknown");
-    Layout::from_name(name).ok_or_else(|| LibavError::Unavailable {
-        codec,
-        reason: format!("pictures in the {name} format are not supported"),
-    })
+    Layout::from_name(name)
+        // Alpha of the other codecs is not tested.
+        .filter(|layout| !layout.alpha || codec == Codec::ProRes)
+        .ok_or_else(|| LibavError::Unavailable {
+            codec,
+            reason: format!("pictures in the {name} format are not supported"),
+        })
 }

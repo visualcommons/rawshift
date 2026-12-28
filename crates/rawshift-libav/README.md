@@ -17,7 +17,7 @@ feature. Applications normally do not depend on this crate directly.
 - FFmpeg 7, 8, or 9, that is `libavcodec.so.61`, `.62`, or `.63` with the matching
   `libavutil`. Its structure layouts change between major versions, so any other version
   is refused.
-- An FFmpeg built with the codec: its own decoders for HEVC, H.264, and VP9, and libdav1d
+- An FFmpeg built with the codec: its own decoders for HEVC, H.264, VP9, and ProRes, and libdav1d
   for AV1. Some distributions leave HEVC out of their default package. Fedora has it in
   the `ffmpeg` package of RPM Fusion.
 
@@ -25,17 +25,21 @@ feature. Applications normally do not depend on this crate directly.
 
 ## What it does
 
-- `Decoder` takes coded packets of HEVC, H.264, AV1, or VP9 and returns planar frames at 8
-  to 16 bits, monochrome, 4:2:0, 4:2:2, or 4:4:4, in display order.
+- `Decoder` takes coded packets of HEVC, H.264, AV1, VP9, or ProRes and returns planar frames
+  at 8 to 16 bits, monochrome, 4:2:0, 4:2:2, or 4:4:4, in display order. For ProRes with
+  alpha, `Frame::alpha` has its samples.
 - Every size a stream states is held to the caller's `DecodeLimits` before FFmpeg
   allocates a picture, also when it changes. For HEVC, FFmpeg allocates tables of about a
   quarter of a byte per pixel first. For AV1, only the number of pixels is checked
   before, and the width and height after decoding, where the stream configuration does not
-  state them. After a refusal, the decoder needs a reset.
+  state them. For ProRes, the crate reads the size from the header of each frame, because
+  FFmpeg does not ask about a new one before version 9. After a refusal, the decoder needs a reset.
 - A stream FFmpeg finds an error in fails. It is not concealed, as the `ffmpeg` command
   line does. In HEVC, FFmpeg does not notice a missing slice, whose area stays blank, and
   may not notice a slice that is cut short, whose area after the cut has arbitrary
-  samples. In VP9 it notices little of the damage.
+  samples. In VP9 it notices little of the damage. In ProRes it notices a frame that is cut
+  short, except between two fields, which this crate checks. It does not notice changed
+  samples, nor a slice that lacks its alpha, whose area then has arbitrary samples.
 - After an H.264 recovery point, a caller that has read the slice headers can let packets
   through that name pictures from before it (`Decoder::allow_unknown_pictures`).
 - Each decoder runs on the calling thread and changes no state of the process, the log
