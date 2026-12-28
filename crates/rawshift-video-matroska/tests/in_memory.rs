@@ -81,20 +81,19 @@ fn block(track: u8, relative: i16, frame: &[u8]) -> Vec<u8> {
 
 /// Where the cues are, and whether they name the first block of the cluster or
 /// only the cluster.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct Cues {
     at_end: bool,
     relative: bool,
+    /// Whether a `Void` comes between cues in front and the clusters, as with FFmpeg's
+    /// `-reserve_index_space`.
+    reserved: bool,
 }
 
 /// A file of `tracks` and of clusters given as a start time and blocks, with a
 /// cue at the start of every cluster.
 fn file(doctype: &str, tracks: &[Vec<u8>], clusters: &[(u64, Vec<Vec<u8>>)]) -> Vec<u8> {
-    let cues = Cues {
-        at_end: false,
-        relative: false,
-    };
-    file_with(doctype, tracks, clusters, cues)
+    file_with(doctype, tracks, clusters, Cues::default())
 }
 
 fn file_with(
@@ -183,8 +182,14 @@ fn file_with(
         segment.splice(0..0, head);
         segment.extend(cues(first_cluster as u64));
     } else {
-        let first_cluster = segment.len() + cues(0).len();
+        let void = if layout.reserved {
+            element(&[0xec], &[0; 16])
+        } else {
+            Vec::new()
+        };
+        let first_cluster = segment.len() + cues(0).len() + void.len();
         segment.extend(cues(first_cluster as u64));
+        segment.extend(void);
         segment.extend(bytes);
     }
 
@@ -478,7 +483,11 @@ fn a_seek_keeps_the_times_of_a_cluster_whose_cue_names_a_block() {
         .collect();
 
     for (at_end, relative) in [(false, false), (false, true), (true, false), (true, true)] {
-        let cues = Cues { at_end, relative };
+        let cues = Cues {
+            at_end,
+            relative,
+            ..Cues::default()
+        };
         let bytes = file_with("matroska", &tracks, &clusters, cues);
         let mut demuxer = open(bytes);
         let whole = drain(&mut demuxer);
@@ -526,6 +535,7 @@ fn a_seek_keeps_the_times_after_a_damaged_cue() {
         let cues = Cues {
             at_end,
             relative: true,
+            ..Cues::default()
         };
         let bytes = file_with("matroska", &tracks, &clusters, cues);
         let first = bytes
@@ -542,6 +552,40 @@ fn a_seek_keeps_the_times_after_a_damaged_cue() {
                 let landed = seek(&mut demuxer, time);
                 assert_eq!(landed, (time, n, true), "{cues:?}, size {size}");
             }
+        }
+    }
+}
+
+/// The size of the cues ends them in front of their last relative position, which is then
+/// directly in the segment.
+#[test]
+fn cues_that_end_too_early_do_not_hide_the_packets() {
+    let tracks = [track(VIDEO, "V_AV1", Some((64, 48)), &[])];
+    let clusters: Vec<_> = (0..3u8)
+        .map(|n| (u64::from(n) * 1_000, vec![block(VIDEO, 0, &av1(true, n))]))
+        .collect();
+    let packets = [
+        (VIDEO, 0, 0, true),
+        (VIDEO, 1_000, 1, true),
+        (VIDEO, 2_000, 2, true),
+    ];
+    for reserved in [false, true] {
+        let cues = Cues {
+            relative: true,
+            reserved,
+            ..Cues::default()
+        };
+        let mut bytes = file_with("matroska", &tracks, &clusters, cues);
+        let at = bytes.windows(4).position(|id| id == CUES);
+        // One byte, the last one of the size.
+        let size = &mut bytes[at.expect("the cues") + 7];
+        *size = size
+            .checked_sub(uint(&[0xf0], 0).len() as u8)
+            .expect("no borrow");
+        let mut demuxer = open(bytes);
+        assert_eq!(drain(&mut demuxer), packets, "{cues:?}");
+        for (_, time, n, _) in packets {
+            assert_eq!(seek(&mut demuxer, time), (time, n, true), "{cues:?}");
         }
     }
 }
@@ -580,6 +624,7 @@ fn undamaged() -> Undamaged {
         let cues = Cues {
             at_end,
             relative: true,
+            ..Cues::default()
         };
         let known = file_with("matroska", &tracks, &clusters, cues);
         let find = |id: [u8; 4]| {

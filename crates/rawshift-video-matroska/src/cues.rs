@@ -210,18 +210,22 @@ impl<R: Read + Seek> Walk<R> {
         Ok(())
     }
 
-    /// Move over `size` bytes if a child of the segment comes after them, and tell whether one
-    /// does.
+    /// Move over `size` bytes if a child of the segment or a `VOID` comes after them, and tell
+    /// whether one does.
     ///
-    /// After a `CueRelativePosition` it does when that is a damaged `VOID`, so the backend can
-    /// go on if it sees a `VOID` there again. When it does not, this can be the data of a
-    /// packet, which has to stay as it is.
+    /// After a `CueRelativePosition` it does when that is a damaged `VOID`, or the last one of
+    /// cues whose size is too small, so the backend can go on if it sees a `VOID` there. When
+    /// it does not, this can be the data of a packet, which has to stay as it is.
+    ///
+    /// A `CRC-32` does not count: it comes first in its parent, so never after either of them.
     fn child_follows(&mut self, size: u64) -> Result<bool> {
         let body = self.position;
         let header = self.skip(size).and_then(|()| self.header());
         let follows = match header {
             Err(e) if past_the_end(&e) => false,
-            header => header?.is_some_and(|header| SEGMENT_CHILDREN.contains(&header.id)),
+            header => {
+                header?.is_some_and(|h| h.id == u32::from(VOID) || SEGMENT_CHILDREN.contains(&h.id))
+            }
         };
         self.position = if follows { body + size } else { body };
         self.reader.seek(SeekFrom::Start(self.position))?;
