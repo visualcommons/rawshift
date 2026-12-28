@@ -23,6 +23,7 @@ use rawshift_image_core::image::{CfaPattern, Dimensions, Point, RawImage, Rect};
 use rawshift_image_core::{ParseError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
 use rawshift_image_ifd::tags;
+use rawshift_image_metadata::exif::content_identifier;
 
 /// Metadata extracted from a DNG file.
 #[derive(Debug, Clone)]
@@ -973,7 +974,8 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for DngFile<R> {
             makernote_raw: None,
             iptc_raw: None,
             c2pa: self.decoded.c2pa.clone(),
-            extra: Vec::new(),
+            content_identifier: (self.decoded.metadata.exif.as_ref()).and_then(content_identifier),
+            ..Default::default()
         }
     }
 }
@@ -1039,6 +1041,42 @@ mod tests {
             .encode(&raw, &test_profile(), &mut out)
             .unwrap();
         out
+    }
+
+    /// A ProRAW file can be the still of a Live Photo.
+    #[test]
+    fn the_live_photo_identifier_is_read_from_the_maker_note() {
+        use rawshift_image_core::ExtractMetadata;
+
+        // Made up. The note is Apple's, with this one entry.
+        let identifier = "01234567-89AB-4CDE-8F01-23456789ABCD";
+        let note = [
+            b"Apple iOS\0\0\x01MM\0\x01\0\x11\0\x02\0\0\0\x25\0\0\0\x20\0\0\0\0",
+            identifier.as_bytes(),
+            b"\0",
+        ]
+        .concat();
+        let with_note = |note: Vec<u8>| {
+            let mut exif = gamut_dng::Exif::new(gamut_ifd::ByteOrder::LittleEndian);
+            exif.set_tag(gamut_dng::ExifTag::MakerNote, Value::Undefined(note));
+            let raw = gamut_dng::RawImage::new_cfa(
+                gamut_dng::Dimensions::new(8, 6).unwrap(),
+                16,
+                (2, 2),
+                vec![0, 1, 1, 2],
+                vec![1000; 48],
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            DngEncoder::new()
+                .with_dng_metadata(gamut_dng::DngMetadata::new().with_exif(exif))
+                .encode(&raw, &test_profile(), &mut out)
+                .unwrap();
+            let dng = DngFile::parse(Cursor::new(out)).unwrap();
+            ExtractMetadata::extract_metadata(&dng).content_identifier
+        };
+        assert_eq!(with_note(note.clone()).as_deref(), Some(identifier));
+        assert_eq!(with_note(note[..40].to_vec()), None);
     }
 
     #[test]

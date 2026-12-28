@@ -4,7 +4,9 @@
 //! see the Upstream-First Policy) and converts them to [`ImageMetadata`].
 //! Locating a blob in a file belongs to each format's gamut codec.
 
-use gamut_exif::{AltitudeRef, Exif, ExifTag, Ifd, LatitudeRef, LongitudeRef, Value};
+use gamut_exif::{
+    AltitudeRef, Exif, ExifTag, Ifd, LatitudeRef, LongitudeRef, MakerNoteVendor, Value,
+};
 use rawshift_core::metadata::ImageMetadata;
 
 // ── ExifParser ────────────────────────────────────────────────────────────────
@@ -154,6 +156,7 @@ impl ExifParser {
 
         // ── Image info ────────────────────────────────────────────────────────
         md.image.orientation = exif.orientation();
+        md.content_identifier = content_identifier(exif);
 
         // ── Generic tag table ─────────────────────────────────────────────────
         // Mirror every EXIF tag into the typed `extra` table so nothing is lost,
@@ -182,6 +185,20 @@ impl ExifParser {
             }
         }
     }
+}
+
+/// The Live Photo identifier in Apple's MakerNote, for
+/// [`ImageMetadata::content_identifier`].
+///
+/// `None` if there is no such note, or it is damaged, or its value is not valid.
+pub fn content_identifier(exif: &Exif) -> Option<String> {
+    let mut note = exif.maker_note()?;
+    // Apple's notes start with a signature, which decides. Some tools drop `Make`, and the
+    // Exif model of a DNG does not have it.
+    note.vendor = MakerNoteVendor::Apple;
+    // The offsets in the note count from its own start, so its place does not matter.
+    let note = note.apple(exif.byte_order(), 0).ok()??;
+    ImageMetadata::parse_content_identifier(note.content_identifier()?)
 }
 
 /// A text value with trailing NUL padding stripped.
@@ -414,6 +431,75 @@ mod tests {
             parsed.get(MetadataNamespace::Gps, "0x0002").is_some(),
             "GPSLatitude must be mirrored into `extra`"
         );
+    }
+
+    /// Made up.
+    const IDENTIFIER: &str = "01234567-89AB-4CDE-8F01-23456789ABCD";
+
+    /// An Apple MakerNote with one entry, `tag`, whose value is outside of the entry.
+    fn apple_note(tag: u16, kind: u16, value: &[u8]) -> Vec<u8> {
+        let mut note = b"Apple iOS\0\0\x01MM\0\x01".to_vec();
+        note.extend(tag.to_be_bytes());
+        note.extend(kind.to_be_bytes());
+        note.extend((value.len() as u32).to_be_bytes());
+        // After the header, the entry count, this entry, and the pointer to the next directory.
+        note.extend(32u32.to_be_bytes());
+        note.extend(0u32.to_be_bytes());
+        note.extend(value);
+        note
+    }
+
+    /// The identifier in a TIFF stream with this `Make` and MakerNote.
+    fn identifier(make: Option<&str>, note: Vec<u8>) -> Option<String> {
+        use gamut_exif::{ByteOrder, ExifWriter};
+
+        let mut exif = Exif::new(ByteOrder::LittleEndian);
+        if let Some(make) = make {
+            exif.set_tag(ExifTag::Make, Value::Ascii(make.into()));
+        }
+        exif.set_tag(ExifTag::MakerNote, Value::Undefined(note));
+        let blob = ExifWriter::new().with_marker(false).write(&exif).unwrap();
+        let md = ExifParser::parse_exif_blob(&blob);
+        assert_eq!(md.camera.make, make.unwrap_or_default());
+        md.content_identifier
+    }
+
+    #[test]
+    fn the_live_photo_identifier_is_read_from_apples_note() {
+        let note = apple_note(0x11, 2, format!("{IDENTIFIER}\0").as_bytes());
+        for make in [Some("Apple"), None] {
+            assert_eq!(identifier(make, note.clone()).as_deref(), Some(IDENTIFIER));
+        }
+    }
+
+    #[test]
+    fn a_note_without_a_valid_identifier_is_no_value_and_no_error() {
+        let text = format!("{IDENTIFIER}\0");
+        let whole = apple_note(0x11, 2, text.as_bytes());
+        let mut damaged = vec![
+            // The identifier of one image, and not of a Live Photo.
+            apple_note(0x15, 2, text.as_bytes()),
+            // Not text, no text, not UTF-8, and too long.
+            apple_note(0x11, 7, text.as_bytes()),
+            apple_note(0x11, 2, &[0; 8]),
+            apple_note(0x11, 2, b"\xff\xfe\xfd\xfc\xfb\0"),
+            apple_note(0x11, 2, &[b'x'; 5000]),
+            // Another vendor's signature.
+            [b"Nokia iOS", &whole[9..]].concat(),
+        ];
+        // Cut short anywhere.
+        for len in 0..whole.len() {
+            damaged.push(whole[..len].to_vec());
+        }
+        // Counts and offsets past the end: of the directory, and of the value.
+        for at in [14, 20, 24] {
+            let mut note = whole.clone();
+            note[at..at + 2].fill(0xff);
+            damaged.push(note);
+        }
+        for note in damaged {
+            assert_eq!(identifier(Some("Apple"), note.clone()), None, "{note:x?}");
+        }
     }
 
     #[test]

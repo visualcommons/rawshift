@@ -19,7 +19,7 @@ use rawshift_video_core::{
 
 use crate::allow::{first_entry, keep_listed_atoms};
 use crate::index::{SampleIndex, child, children, index_fragment, presentation_shift};
-use crate::quicktime::creation_date;
+use crate::quicktime::{content_identifier, creation_date};
 
 /// The name that appears in [`VideoError::Container`] messages.
 pub const CONTAINER_NAME: &str = "MP4";
@@ -70,6 +70,7 @@ impl Movie {
         let mut moov_end = end;
         let mut tracks = Vec::new();
         let mut recorded = None;
+        let mut identifier = None;
 
         while let Some((header, next)) = next_atom(reader, end)? {
             if next > end {
@@ -93,6 +94,7 @@ impl Movie {
                     reader.by_ref().take(size).read_to_end(&mut body)?;
                     // What the box layer does not get to see has to be read before it is gone.
                     recorded = creation_date(&body);
+                    identifier = content_identifier(&body);
                     let entries: Vec<_> = children(&body, Trak::KIND).map(first_entry).collect();
                     let read = read_listed_atoms(body)
                         .map_err(|e| VideoError::container(CONTAINER_NAME, e))?;
@@ -143,6 +145,7 @@ impl Movie {
 
         let mut metadata = build_metadata(&moov, ftyp.as_ref(), container);
         metadata.common.datetime = recorded.unwrap_or_default();
+        metadata.common.content_identifier = identifier;
 
         if let Some(mvex) = &moov.mvex {
             reader.seek(SeekFrom::Start(moov_end))?;

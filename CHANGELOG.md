@@ -109,6 +109,9 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   `com.apple.quicktime.creationdate`, with its UTC offset, is read from MOV and MP4 into
   `VideoMetadata::common.datetime`. The UTC time of the movie header stays in
   `container.creation_time`.
+- **Live Photos** — the identifier that Apple writes into the video as
+  `com.apple.quicktime.content.identifier` is read from MOV and MP4 into
+  `VideoMetadata::common.content_identifier`, the field that has the one of the still.
 - **Damaged MP4 and MOV files** — a file of a few hundred bytes could make the process abort,
   through atoms that rawshift does not use: a false count in `sgpd`, `iloc`, or `trun`, or atoms
   or `esds` descriptors nested thousands deep. The box layer no longer gets to see such atoms. So
@@ -307,6 +310,13 @@ rawshift decodes. It no longer writes any format, and needs no C++ toolchain.
 
 - `ImageMetadata` gains `c2pa`, the C2PA manifest store of a PNG, WebP, TIFF, DNG,
   AVIF, or HEIC as opaque bytes. It is not validated.
+- Code that lists every field of the struct has to add it.
+
+#### Live Photos
+
+- `ImageMetadata` gains `content_identifier`, which the still and the video of a Live Photo
+  share. In a JPEG, HEIC, DNG, or any other image whose EXIF is read, it comes from Apple's
+  MakerNote. Files without a valid one have `None`.
 - Code that lists every field of the struct has to add it.
 
 #### Colour spaces

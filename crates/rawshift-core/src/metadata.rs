@@ -429,6 +429,13 @@ pub struct ImageMetadata {
     /// whether the image is authentic. A store is signed over the bytes of the
     /// file that holds it, so it is not valid in any other file.
     pub c2pa: Option<Vec<u8>>,
+    /// The identifier that the still and the video of an Apple Live Photo share.
+    ///
+    /// The two files belong together if the values are equal. A still has it in Apple's
+    /// MakerNote, and a video in its QuickTime metadata, but it is in this field for both.
+    /// Apple writes a UUID in upper case. The text here is as the file states it; see
+    /// [`parse_content_identifier`](Self::parse_content_identifier).
+    pub content_identifier: Option<String>,
     /// Typed generic tag table.
     ///
     /// Holds metadata tags as a complete typed mirror of the source — including
@@ -442,6 +449,18 @@ pub struct ImageMetadata {
 }
 
 impl ImageMetadata {
+    /// The value of [`content_identifier`](Self::content_identifier) for the `text` in a file.
+    ///
+    /// The text ends at the first NUL, which pads it in some files. `None` if it is then blank,
+    /// longer than 128 bytes, or has control characters. It does not have to be a UUID, because
+    /// Apple does not document the form, and two files with the same text still belong together.
+    pub fn parse_content_identifier(text: &str) -> Option<String> {
+        let text = text.split('\0').next()?;
+        let valid =
+            text.len() <= 128 && !text.trim().is_empty() && !text.chars().any(char::is_control);
+        valid.then(|| text.to_owned())
+    }
+
     /// Look up a generic tag in [`extra`](Self::extra).
     ///
     /// Returns the first entry matching `namespace` and `tag`.
@@ -484,6 +503,22 @@ mod tests {
         assert!(meta.camera.make.is_empty());
         assert!(meta.exif.iso.is_none());
         assert!(meta.gps.latitude.is_none());
+    }
+
+    #[test]
+    fn a_content_identifier_is_bounded_printable_text() {
+        let parse = ImageMetadata::parse_content_identifier;
+        let uuid = "01234567-89AB-4CDE-8F01-23456789ABCD";
+        assert_eq!(parse(uuid).as_deref(), Some(uuid));
+        assert_eq!(parse(&format!("{uuid}\0\0")).as_deref(), Some(uuid));
+        // Neither another form nor the case is changed.
+        assert_eq!(parse("made-up é").as_deref(), Some("made-up é"));
+
+        let longest = "x".repeat(128);
+        assert_eq!(parse(&longest), Some(longest.clone()));
+        for malformed in ["", "\0", " ", "\0hidden", "a\nb", &format!("{longest}x")] {
+            assert_eq!(parse(malformed), None, "{malformed:?}");
+        }
     }
 
     #[test]

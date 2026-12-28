@@ -5,12 +5,15 @@
 //! keeps them from the box layer.
 
 use mp4_atom::{Atom, FourCC, Ilst, Meta, Udta};
-use rawshift_core::metadata::DateTimeInfo;
+use rawshift_core::metadata::{DateTimeInfo, ImageMetadata};
 
-use crate::index::children;
+use crate::index::{all_children, children};
 
 /// The local time of recording, with its offset from UTC, as Apple devices write it.
 const CREATION_DATE: &str = "com.apple.quicktime.creationdate";
+
+/// What the video of a Live Photo has in common with its still.
+const CONTENT_IDENTIFIER: &str = "com.apple.quicktime.content.identifier";
 
 /// The type of a `data` atom that holds UTF-8 text.
 const UTF8: u32 = 1;
@@ -18,6 +21,11 @@ const UTF8: u32 = 1;
 /// The local creation time that `moov`, the body of the atom, states for the movie.
 pub fn creation_date(moov: &[u8]) -> Option<DateTimeInfo> {
     texts(moov, CREATION_DATE).find_map(parse_date)
+}
+
+/// The Live Photo identifier that `moov`, the body of the atom, states for the movie.
+pub fn content_identifier(moov: &[u8]) -> Option<String> {
+    texts(moov, CONTENT_IDENTIFIER).find_map(ImageMetadata::parse_content_identifier)
 }
 
 /// Every text that the metadata of the movie holds for `key`, in the order to prefer them.
@@ -37,11 +45,18 @@ fn texts_of<'a>(meta: &'a [u8], key: &str) -> Option<impl Iterator<Item = &'a st
     // with the size of its first child, which is not.
     let atoms = meta.strip_prefix(&[0; 4]).unwrap_or(meta);
     let table = children(atoms, FourCC::new(b"keys")).next()?;
-    let number = key_number(table, key)?;
+    let numbers = key_numbers(table, key);
     let list = children(atoms, Ilst::KIND).next()?;
-    // An item has the number of its key where other atoms have their type.
-    let texts = children(list, FourCC::from(number))
-        .flat_map(|item| children(item, FourCC::new(b"data")))
+    // An item has the number of its key where other atoms have their type. One walk finds the
+    // items of every number, because a damaged table can repeat a key thousands of times.
+    let mut items: Vec<_> = all_children(list)
+        .filter_map(|(kind, item)| Some((numbers.binary_search(&kind.into()).ok()?, item)))
+        .collect();
+    // The order of the keys goes first, and then that of the items.
+    items.sort_by_key(|(place, _)| *place);
+    let texts = items
+        .into_iter()
+        .flat_map(|(_, item)| children(item, FourCC::new(b"data")))
         .filter_map(|data| {
             let (kind, data) = data.split_first_chunk()?;
             // The locale comes before the value.
@@ -51,22 +66,28 @@ fn texts_of<'a>(meta: &'a [u8], key: &str) -> Option<impl Iterator<Item = &'a st
     Some(texts)
 }
 
-/// The one-based number of `key` in the body of a `keys` atom.
-fn key_number(table: &[u8], key: &str) -> Option<u32> {
-    let (_version, table) = table.split_first_chunk::<4>()?;
-    let (count, mut entries) = table.split_first_chunk()?;
-    // The count can be anything, but the walk ends with the bytes of the table.
-    for number in 1..=u32::from_be_bytes(*count) {
+/// The one-based numbers of the entries for `key` in the body of a `keys` atom, in order.
+///
+/// They end at the first entry that is damaged.
+fn key_numbers(table: &[u8], key: &str) -> Vec<u32> {
+    let Some((head, mut entries)) = table.split_first_chunk::<8>() else {
+        return Vec::new();
+    };
+    // The version comes before the count.
+    let [_, _, _, _, count @ ..] = *head;
+    let mut next = || {
         let size = u32::from_be_bytes(*entries.first_chunk()?);
         let (entry, rest) = entries.split_at_checked(usize::try_from(size).ok()?)?;
-        // An entry is no shorter than its size and namespace, so each step moves forward.
-        let (namespace, name) = entry.get(4..)?.split_first_chunk()?;
-        if namespace == b"mdta" && name == key.as_bytes() {
-            return Some(number);
-        }
         entries = rest;
-    }
-    None
+        // An entry is no shorter than its size and namespace, so each step moves forward.
+        entry.get(4..)?.split_first_chunk::<4>()
+    };
+    // The count can be anything, but the walk ends with the bytes of the table.
+    (1..=u32::from_be_bytes(count))
+        .map_while(|number| Some((number, next()?)))
+        .filter(|(_, (namespace, name))| *namespace == b"mdta" && *name == key.as_bytes())
+        .map(|(number, _)| number)
+        .collect()
 }
 
 /// Read `2023-07-14T21:03:11+0200`, where the seconds can have a fraction after a `.` or a `,`,
@@ -348,20 +369,23 @@ mod tests {
     #[test]
     fn a_key_is_found_by_its_place_whatever_the_table_claims() {
         let entries: [(u32, &[u8]); 3] = [(9, b"mdtaa"), (9, b"udtab"), (9, b"mdtab")];
-        assert_eq!(key_number(&table(3, &entries), "b"), Some(3));
-        assert_eq!(key_number(&table(3, &entries), "c"), None);
+        assert_eq!(key_numbers(&table(3, &entries), "b"), [3]);
+        assert_eq!(key_numbers(&table(3, &entries), "c"), []);
         // The count ends the table early, and a false one does not extend it.
-        assert_eq!(key_number(&table(2, &entries), "b"), None);
-        assert_eq!(key_number(&table(0, &entries), "a"), None);
-        assert_eq!(key_number(&table(u32::MAX, &entries), "b"), Some(3));
-        assert_eq!(key_number(&table(u32::MAX, &entries), "c"), None);
-        // A size that cannot be right ends it, also one that does not move forward.
+        assert_eq!(key_numbers(&table(2, &entries), "b"), []);
+        assert_eq!(key_numbers(&table(0, &entries), "a"), []);
+        assert_eq!(key_numbers(&table(u32::MAX, &entries), "b"), [3]);
+        assert_eq!(key_numbers(&table(u32::MAX, &entries), "c"), []);
+        // A size that cannot be right ends it, also one that does not move forward. What comes
+        // before it counts.
         for size in [0, 4, 7, 10, u32::MAX] {
-            let entries: [(u32, &[u8]); 2] = [(size, b"mdta"), (9, b"mdtab")];
-            assert_eq!(key_number(&table(u32::MAX, &entries), "b"), None, "{size}");
+            let entries: [(u32, &[u8]); 4] =
+                [(9, b"mdtab"), (9, b"mdtab"), (size, b"mdta"), (9, b"mdtab")];
+            let table = table(u32::MAX, &entries);
+            assert_eq!(key_numbers(&table, "b"), [1, 2], "{size}");
         }
         for short in 0..8 {
-            assert_eq!(key_number(&vec![0xff; short], "b"), None);
+            assert_eq!(key_numbers(&vec![0xff; short], "b"), []);
         }
     }
 }

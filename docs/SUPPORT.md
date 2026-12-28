@@ -219,8 +219,9 @@ initialization segment into one file. A media segment on its own does not open,
 because the `moov` that describes its tracks is in another file.
 
 MP4 and QuickTime files that hold Apple's `com.apple.quicktime.creationdate` give the local
-time of recording and its UTC offset in `VideoMetadata::common.datetime`. It was tested on
-files built in memory and written by `ffmpeg`, and not on a file from an Apple device.
+time of recording and its UTC offset in `VideoMetadata::common.datetime`. The tests use
+files built in memory and written by `ffmpeg`. One MOV file from an iPhone 15 Plus was checked
+by hand, the one under [Live Photos](#live-photos).
 
 MP4 and QuickTime files list a video track even where rawshift has no decoder for
 its codec. `VideoTrack::fourcc` holds the four-character code of its sample entry,
@@ -391,3 +392,27 @@ The store is `ImageMetadata::c2pa`, from `read_standard_image_metadata`,
 `RawFile::metadata`, `AvifFile::metadata`, or `HeicFile::metadata`. A file with several
 stores gives the first. A reserved range that nobody filled reads as zero bytes, except
 in AVIF and HEIC, where it reads as no store.
+
+## Live Photos
+
+The still and the video of an Apple Live Photo have the same
+`ImageMetadata::content_identifier`. For a video it is in `VideoMetadata::common`.
+
+| File | Where the identifier is |
+| --- | --- |
+| JPEG, HEIC, DNG, PNG, WebP, TIFF, AVIF | Apple's MakerNote in the EXIF data, tag `0x0011` |
+| MOV, MP4 | The metadata of the movie, key `com.apple.quicktime.content.identifier` |
+| JPEG XL, MKV, WebM, and the other RAW formats | Not read |
+
+Apple documents neither the MakerNote nor the form of the value. The tag is known from
+ExifTool, by Phil Harvey, which calls it `ContentIdentifier` in its
+[table of Apple's tags](https://github.com/exiftool/exiftool/blob/2200871d9cef988051d2a99d67df3bda6cbb30a8/lib/Image/ExifTool/Apple.pm#L112).
+A note is taken for Apple's by its signature, also in a file without `Make`. Apple writes a
+UUID, but any text of up to 128 bytes without control characters counts, unchanged. Anything
+else is no value.
+
+Two Live Photos were checked by hand: a HEIC with a MOV, and a JPEG with a MOV. The two files
+of each gave the same identifier, which is also the one that ExifTool prints. They are personal
+photos, so they are neither linked here nor test fixtures. The tests build their files, with a
+made-up identifier. **No DNG of a Live Photo was found**, so that one was tested only on such a
+file.
