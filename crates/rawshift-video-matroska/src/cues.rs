@@ -502,9 +502,11 @@ mod tests {
     fn damaged_tracks_of_known_size_do_not_hide_the_cues() {
         let entry = element(&[0xae], &[&NUMBER[..], &DURATION].concat());
         let stated = HashMap::from([(1, 40)]);
+        let both = HashMap::from([(1, 40), (2, 50)]);
         let within = |child: &[u8]| {
             let body = [&NUMBER[..], &DURATION, child].concat();
-            [element(&[0xae], &body), element(&[0xae], &[0xd7, 0x81, 2])].concat()
+            let second = [0xd7, 0x81, 2, 0x23, 0xe3, 0x83, 0x81, 50];
+            [element(&[0xae], &body), element(&[0xae], &second)].concat()
         };
         for (what, body, durations) in [
             (
@@ -521,16 +523,16 @@ mod tests {
             (
                 "an open child of an entry",
                 within(&[0xe0, 0xff, 0xb0, 0x81, 9]),
-                &stated,
+                &both,
             ),
-            ("a child past its entry", within(&[0x86, 0xc0]), &stated),
+            ("a child past its entry", within(&[0x86, 0xc0]), &both),
             (
                 "a child past the file",
                 within(&[0x86, 0x10, 0xff, 0xff, 0xff]),
-                &stated,
+                &both,
             ),
-            ("no element in an entry", within(&[0, 0, 0]), &stated),
-            ("half an element in an entry", within(&[0x53]), &stated),
+            ("no element in an entry", within(&[0, 0, 0]), &both),
+            ("half an element in an entry", within(&[0x53]), &both),
             (
                 "a number past its entry",
                 vec![0xae, 0x82, 0xd7, 0x84],
