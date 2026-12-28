@@ -13,7 +13,7 @@
 //! search for the cues goes on after them.
 
 use std::collections::HashMap;
-use std::io::{BufReader, ErrorKind, Read, Result, Seek, SeekFrom};
+use std::io::{BufReader, Error, ErrorKind, Read, Result, Seek, SeekFrom};
 
 /// The id of an element that readers skip. It is as long as that of
 /// `CueRelativePosition`, so it can take its place.
@@ -57,7 +57,7 @@ pub struct Found {
 ///
 /// # Errors
 ///
-/// Any failure of the reader other than the end of the file.
+/// Any failure of the reader, except that the file ends or that it refuses an offset.
 pub fn find<R: Read + Seek>(source: R) -> Result<Found> {
     let mut walk = Walk {
         reader: BufReader::new(source),
@@ -67,7 +67,7 @@ pub fn find<R: Read + Seek>(source: R) -> Result<Found> {
         found: Found::default(),
     };
     match walk.file() {
-        Err(e) if e.kind() != ErrorKind::UnexpectedEof => return Err(e),
+        Err(e) if !past_the_end(&e) => return Err(e),
         _ => {}
     }
     // Cues after tracks of open size can be read twice.
@@ -75,6 +75,18 @@ pub fn find<R: Read + Seek>(source: R) -> Result<Found> {
     found.relative_positions.sort_unstable();
     found.relative_positions.dedup();
     Ok(found)
+}
+
+/// Whether `error` means that a damaged size or position led past the end of the file.
+///
+/// Most readers let a seek go there and then read nothing. A file system refuses an offset
+/// larger than any file it can hold, which is 2^44 on ext4, with `InvalidInput`. That comes
+/// from the seek, or from the next read when the reader puts the seek off until then.
+fn past_the_end(error: &Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::UnexpectedEof | ErrorKind::InvalidInput
+    )
 }
 
 /// An element, up to where its body starts.
@@ -116,7 +128,7 @@ impl<R: Read + Seek> Walk<R> {
         let stopped = self.position;
         while open_tracks && self.tracks(u64::MAX)? {
             open_tracks = match self.elements(u64::MAX) {
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
+                Err(e) if past_the_end(&e) => false,
                 other => other?,
             };
         }
@@ -160,30 +172,46 @@ impl<R: Read + Seek> Walk<R> {
     /// Read elements up to `end`, the next cluster, or the body of tracks of open size,
     /// whatever their depth. Tell whether it is such tracks that ended it.
     fn elements(&mut self, end: u64) -> Result<bool> {
-        while self.position < end {
+        // Where the current parents end, from the outermost in. Levels that are not in use,
+        // and parents of open size, take the end of the one around them.
+        let mut ends = [end; 4];
+        while let Some(&parent_end) = ends.iter().rfind(|&&end| self.position < end) {
+            // The backend ignores what is too short for an element.
+            if parent_end - self.position < 2 {
+                self.go_to(parent_end)?;
+                continue;
+            }
             let Some(header) = self.header()? else { break };
+            let body_end = header
+                .size
+                .map_or(parent_end, |size| self.position.saturating_add(size));
+            // Also when it is too long: where it does not belong, the backend refuses the file
+            // because of it, but accepts a `VOID`.
+            if header.id == CUE_RELATIVE_POSITION && header.size.is_some() {
+                self.found.relative_positions.push(header.start);
+            }
             match (header.id, header.size) {
                 (CLUSTER, _) => break,
+                // The backend ignores a child that is longer than its parent, and what
+                // follows it there.
+                _ if self.position.max(body_end) > parent_end => self.go_to(parent_end)?,
                 (TRACKS, None) => return Ok(true),
-                (TRACKS, Some(size)) => {
-                    let end = self.position + size;
-                    self.tracks(end)?;
+                (TRACKS, Some(_)) => {
+                    self.tracks(body_end)?;
                     // Whatever the children say.
-                    self.go_to(end)?;
+                    self.go_to(body_end)?;
                 }
                 // The children come next.
-                (SEEK_HEAD | SEEK | CUES | CUE_POINT | CUE_TRACK_POSITIONS, _) => {}
+                (SEEK_HEAD | CUES, _) => ends[1..].fill(body_end),
+                (SEEK | CUE_POINT, _) => ends[2..].fill(body_end),
+                (CUE_TRACK_POSITIONS, _) => ends[3] = body_end,
                 (SEEK_POSITION, Some(size @ 0..=8)) => {
                     let value = self.uint(0, size)?;
                     self.seeks.push(value);
                 }
-                (id, Some(size)) => {
-                    if id == CUE_RELATIVE_POSITION {
-                        self.found.relative_positions.push(header.start);
-                    }
-                    self.skip(size)?;
-                }
-                (_, None) => break,
+                (_, Some(size)) => self.skip(size)?,
+                // The backend goes on right after the header.
+                (_, None) => {}
             }
         }
         Ok(false)
@@ -198,7 +226,7 @@ impl<R: Read + Seek> Walk<R> {
             return Ok(false);
         }
         let ended = match self.track_entries(end) {
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) if past_the_end(&e) => Ok(false),
             other => other,
         };
         self.tracks_read = self.position;
@@ -321,6 +349,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::bridge::SharedSource;
 
     /// A segment of open size with a seek head that points to cues past a
     /// cluster. The relative position is at offset 40.
@@ -486,6 +515,178 @@ mod tests {
         }
     }
 
+    /// Refuses offsets that no file on some file systems can reach.
+    #[derive(Clone)]
+    struct Limited(Cursor<Vec<u8>>);
+    impl Read for Limited {
+        fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+            self.0.read(out)
+        }
+    }
+    impl Seek for Limited {
+        fn seek(&mut self, to: SeekFrom) -> Result<u64> {
+            let before = self.0.position();
+            let position = self.0.seek(to)?;
+            if position > 1 << 44 {
+                self.0.set_position(before);
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            Ok(position)
+        }
+    }
+
+    /// The largest size that is not an open one.
+    const DAMAGED: [u8; 8] = [0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe];
+
+    #[test]
+    fn a_refused_seek_ends_the_search_as_the_end_of_the_file_does() {
+        let entry = element(&[0xae], &[&NUMBER[..], &DURATION].concat());
+        let child = [&entry[..], &[0x86], &DAMAGED].concat();
+        let info = [&[0x15, 0x49, 0xa9, 0x66][..], &DAMAGED].concat();
+        let cluster = &FILE[22..31];
+        for (what, before, tracks, cues_are_found) in [
+            ("open tracks", &[][..], open(&TRACKS_ID, &child), true),
+            (
+                "open tracks after a seek",
+                cluster,
+                open(&TRACKS_ID, &child),
+                true,
+            ),
+            (
+                "tracks of known size after a seek",
+                cluster,
+                element(&TRACKS_ID, &child),
+                true,
+            ),
+            (
+                "an element after open tracks",
+                &[],
+                [open(&TRACKS_ID, &entry), info].concat(),
+                true,
+            ),
+            // The walk goes by their size, as the backend does, so it does not come to the
+            // seeks.
+            (
+                "the size of the tracks",
+                &[],
+                [&TRACKS_ID[..], &DAMAGED, &entry].concat(),
+                false,
+            ),
+        ] {
+            let seek = |to: usize| element(&[0x4d, 0xbb], &[0x53, 0xac, 0x81, to as u8]);
+            let to_tracks = 19 + before.len();
+            let seeks = [seek(to_tracks), seek(to_tracks + tracks.len())].concat();
+            let head = element(&FILE[10..14], &seeks);
+            assert_eq!(head.len(), 19);
+            let file = [&FILE[..10], &head, before, &tracks, &FILE[31..]].concat();
+            let at = file.len() - 2;
+            let positions = if cues_are_found {
+                vec![at as u64]
+            } else {
+                vec![]
+            };
+            let durations = HashMap::from([(1, 40)]);
+            let reader = Limited(Cursor::new(file));
+
+            let found = find(reader.clone()).expect(what);
+            assert_eq!(found.relative_positions, positions, "{what}");
+            assert_eq!(found.default_durations, durations, "{what}");
+
+            // This one refuses at the read after the seek.
+            let (mut view, found) = SharedSource::new(reader).expect(what);
+            assert_eq!(found, durations, "{what}, shared");
+            let mut shown = Vec::new();
+            view.read_to_end(&mut shown).expect(what);
+            assert_eq!(shown[at] == VOID, cues_are_found, "{what}, shared");
+        }
+    }
+
+    #[test]
+    fn a_damaged_child_hides_no_later_cue() {
+        const HIDDEN: [u8; 2] = [CUE_RELATIVE_POSITION as u8, 0x80];
+        let point = |body: &[u8]| element(&[0xbb], body);
+        let positions = |body: &[u8]| element(&[0xb7], body);
+        // One past the end of its parent, one past that of every parent, one past the end of
+        // the file, and one that readers refuse.
+        let sizes: [&[u8]; 4] = [&[0x81], &[0xa0], &[0x1f, 0xff, 0xff, 0xfe], &DAMAGED];
+        let long = sizes.map(|size| [&[VOID], size].concat());
+        let long_id = |id: u8| sizes.map(|size| [&[id], size].concat());
+
+        let mut firsts = vec![
+            ("an open child", point(&positions(&[VOID, 0xff]))),
+            (
+                "a byte left over",
+                point(&[&positions(&HIDDEN)[..], &[0x53]].concat()),
+            ),
+            (
+                "a zero left over",
+                point(&[&positions(&HIDDEN)[..], &[0]].concat()),
+            ),
+            ("an id without a size", point(&positions(&[0x53, 0x78]))),
+            (
+                "an id before what seems an open size",
+                point(
+                    &[
+                        &positions(&[0x53, 0x78])[..],
+                        &[0xff, 0x80],
+                        &positions(&HIDDEN),
+                    ]
+                    .concat(),
+                ),
+            ),
+        ];
+        for child in &long {
+            firsts.push(("a child of the positions", point(&positions(child))));
+            let after = [&positions(&HIDDEN)[..], child].concat();
+            firsts.push(("a child of the point", point(&after)));
+        }
+        for child in long_id(CUE_RELATIVE_POSITION as u8) {
+            firsts.push(("the relative position", point(&positions(&child))));
+        }
+        for child in long_id(0xb7) {
+            firsts.push(("the positions", point(&child)));
+        }
+        for (what, first) in firsts {
+            let last = point(&positions(&HIDDEN));
+            let cues = element(&FILE[31..35], &[&first[..], &last].concat());
+            let file = [&FILE[..10], &cues].concat();
+            let at = file.len() as u64 - 2;
+            for found in [
+                find(Cursor::new(file.clone())),
+                find(Limited(Cursor::new(file.clone()))),
+            ] {
+                let found = found.expect(what).relative_positions;
+                assert_eq!(found.last(), Some(&at), "{what}: {first:x?}");
+                if [
+                    "the relative position",
+                    "an id before what seems an open size",
+                ]
+                .contains(&what)
+                {
+                    assert_eq!(found.len(), 2, "{first:x?}");
+                }
+            }
+        }
+
+        // The seek to the cues comes after the damage.
+        let mut seeks = vec![vec![VOID, 0xff], vec![0x53]];
+        seeks.extend(long);
+        for child in seeks {
+            let first = element(&[0x4d, 0xbb], &child);
+            let to = 5 + first.len() + 7 + 9;
+            let second = element(&[0x4d, 0xbb], &[0x53, 0xac, 0x81, to as u8]);
+            let head = element(&FILE[10..14], &[first, second].concat());
+            let file = [&FILE[..10], &head, &FILE[22..]].concat();
+            let at = file.len() as u64 - 2;
+            for found in [
+                find(Cursor::new(file.clone())),
+                find(Limited(Cursor::new(file.clone()))),
+            ] {
+                assert_eq!(found.unwrap().relative_positions, [at], "{child:x?}");
+            }
+        }
+    }
+
     #[test]
     fn a_repeated_default_duration_replaces_the_one_before() {
         // Repeated in an entry, and in another entry of the same number.
@@ -588,5 +789,51 @@ mod tests {
         }
         let error = find(Broken).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_reader_failure_is_reported_wherever_it_happens() {
+        /// Fails the first time that it is read at a position.
+        struct FailsOnce(Cursor<Vec<u8>>, u64, Rc<Cell<bool>>);
+        impl Read for FailsOnce {
+            fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+                let mut length = out.len();
+                if !self.2.get() && self.0.position() <= self.1 {
+                    let before = (self.1 - self.0.position()) as usize;
+                    if before == 0 {
+                        self.2.set(true);
+                        return Err(ErrorKind::PermissionDenied.into());
+                    }
+                    length = length.min(before);
+                }
+                self.0.read(&mut out[..length])
+            }
+        }
+        impl Seek for FailsOnce {
+            fn seek(&mut self, to: SeekFrom) -> Result<u64> {
+                self.0.seek(to)
+            }
+        }
+
+        let entry = element(&[0xae], &[&NUMBER[..], &DURATION].concat());
+        let info = element(&[0x15, 0x49, 0xa9, 0x66], &[]);
+        for (what, tracks) in [
+            ("tracks of known size", element(&TRACKS_ID, &entry)),
+            ("open tracks", open(&TRACKS_ID, &entry)),
+        ] {
+            let file = [&FILE[..10], &tracks, &info, &FILE[31..]].concat();
+            // Every byte of it is read.
+            for at in 0..file.len() {
+                let failed = Rc::new(Cell::new(false));
+                let source = FailsOnce(Cursor::new(file.clone()), at as u64, Rc::clone(&failed));
+                let result = find(source).map_err(|error| error.kind());
+                assert!(failed.get(), "{what}, at {at}");
+                assert_eq!(
+                    result.err(),
+                    Some(ErrorKind::PermissionDenied),
+                    "{what}, at {at}"
+                );
+            }
+        }
     }
 }

@@ -474,6 +474,44 @@ fn a_seek_keeps_the_times_of_a_cluster_whose_cue_names_a_block() {
     }
 }
 
+/// The backend skips a child that is longer than its parent, and goes by the later cues.
+#[test]
+fn a_seek_keeps_the_times_after_a_damaged_cue() {
+    let tracks = [track(VIDEO, "V_AV1", Some((64, 48)), &[])];
+    // A keyframe every second, in clusters longer than their own start time.
+    let clusters: Vec<_> = [0..1, 1..6, 6..14u8]
+        .into_iter()
+        .map(|seconds| {
+            let start = seconds.start;
+            let blocks = seconds.map(|n| block(VIDEO, i16::from(n - start) * 1_000, &av1(true, n)));
+            (u64::from(start) * 1_000, blocks.collect())
+        })
+        .collect();
+    let relative_position = uint(&[0xf0], uint(&[0xe7], 0).len() as u64);
+    for at_end in [false, true] {
+        let cues = Cues {
+            at_end,
+            relative: true,
+        };
+        let bytes = file_with("matroska", &tracks, &clusters, cues);
+        let first = bytes
+            .windows(relative_position.len())
+            .position(|window| window == relative_position)
+            .expect("a relative position");
+        // One byte too long, past the cues, and past the file.
+        for size in [9u32, 200, 0x0fff_fffe] {
+            let mut bytes = bytes.clone();
+            bytes[first + 1..first + 5].copy_from_slice(&(size | 0x1000_0000).to_be_bytes());
+            let mut demuxer = open(bytes);
+            for n in 0..14u8 {
+                let time = i64::from(n) * 1_000;
+                let landed = seek(&mut demuxer, time);
+                assert_eq!(landed, (time, n, true), "{cues:?}, size {size}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_seek_on_a_track_without_packets_moves_nothing() {
     let tracks = [
