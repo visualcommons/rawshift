@@ -729,6 +729,61 @@ fn damage_after_a_recovery_point_is_an_error() {
     assert_exact(&path, &frames);
 }
 
+/// An H.264 packet, whose units have a length of four bytes, with only the first `keep` bytes
+/// of its first slice. `None` where that is all of it.
+fn cut_first_slice(data: &[u8], keep: usize) -> Option<Vec<u8>> {
+    let mut at = 0;
+    loop {
+        let (length, unit) = data[at..].split_first_chunk()?;
+        let length = u32::from_be_bytes(*length) as usize;
+        if matches!(unit[0] & 0x1f, 1 | 5) {
+            let (unit, rest) = unit.split_at(length);
+            let unit = unit.get(..keep).filter(|_| keep < length)?;
+            let length = (keep as u32).to_be_bytes();
+            return Some([&data[..at], &length, unit, rest].concat());
+        }
+        at += 4 + length;
+    }
+}
+
+/// The other slices of the picture do not hide a first one that breaks off in its header, also
+/// in a packet that would be allowed to name pictures from before the recovery point.
+#[test]
+fn a_slice_header_that_is_cut_off_is_an_error() {
+    if !available() {
+        return;
+    }
+    let settings = "preset=slower:open-gop=1:keyint=24:bff=1:slices=3";
+    let (preset, params) = settings.split_once(':').unwrap();
+    let preset = preset.split_once('=').unwrap().1;
+    let args = ["-c:v", "libx264", "-preset", preset, "-x264-params", params];
+    for (source, cuts) in [("zoom", false), ("cuts", true)] {
+        for extension in ["mp4", "mkv"] {
+            let path = encode_motion(&format!("cut_header_{source}.{extension}"), cuts, &args);
+            // Whole, it matches the command line, from every frame on.
+            assert!(seek_to_every_frame(&path).len() >= 4, "{path:?}");
+            let copy = file(&format!("cut_header_{source}_copy.{extension}"));
+            ffmpeg(&["-ss", "2", "-i", text(&path), "-c", "copy", text(&copy)]);
+            assert_same_as_command_line(&copy);
+
+            let (mut file, track) = open(&path);
+            let whole = packets(&mut file, track);
+            let mut decoder = file.decoder(track).unwrap();
+            let mut silent = Vec::new();
+            for at in 0..whole.len() {
+                let mut packets = whole.clone();
+                packets[at].data = cut_first_slice(&whole[at].data, 3).expect("a longer slice");
+                decoder.reset();
+                if decode_packets(decoder.as_mut(), &packets).is_ok() {
+                    silent.push(at);
+                }
+            }
+            let count = whole.len();
+            assert!(silent.is_empty(), "{path:?}: {silent:?} of {count} packets");
+        }
+    }
+}
+
 /// Packets that decoding cannot start on do not look like the end of the stream.
 #[test]
 fn a_stream_without_a_start_is_an_error() {
