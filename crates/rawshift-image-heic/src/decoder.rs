@@ -2003,8 +2003,8 @@ mod tests {
             let rgb = decode_item(&file.image, 1, decoder, DecodeLimits::new())
                 .expect("decode through the adapter");
 
-            // No `colr` in the synthetic container → gamut-heic's documented
-            // BT.601 limited-range default.
+            // The `nclx` box of the primary item states matrix 6 (BT.601) and
+            // limited range, so it decides the conversion.
             let (r, g, b) = bt601_ycbcr_to_rgb(y, cb, cr, ColorRange::Limited);
             let expected = [r, g, b].map(|sample| u16::from(sample) * 257);
             assert_eq!((rgb.width(), rgb.height()), (2, 2));
