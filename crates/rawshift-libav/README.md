@@ -41,7 +41,10 @@ feature. Applications normally do not depend on this crate directly.
   short. It does not notice one that is cut between its two fields, nor a slice that lacks
   its alpha, so this crate checks for both and refuses the frame. Changed samples can pass.
 - After an H.264 recovery point, a caller that has read the slice headers can let packets
-  through that name pictures from before it (`Decoder::allow_unknown_pictures`).
+  through that name pictures from before it (`Decoder::allow_unknown_pictures`). FFmpeg then
+  does not report every damaged slice header, so the caller has to refuse those itself.
+- In H.264, with and without that, FFmpeg may not notice a slice that is cut short, or one
+  whose data was changed. The frame is then wrong, without an error.
 - Each decoder runs on the calling thread and changes no state of the process, the log
   level of FFmpeg included.
 

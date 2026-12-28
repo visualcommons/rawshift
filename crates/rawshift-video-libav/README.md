@@ -75,18 +75,22 @@ before it. After a seek or a cut there, the decoder never had them, and FFmpeg t
 damage. The slice headers count the pictures, so rawshift can tell such a name, which goes back
 further than the recovery point, from the name of a picture that is missing after it. Only
 for a packet with a name of the first kind, FFmpeg conceals what it can instead of failing.
-Damaged slices in it are still reported with the picture. What can go unnoticed in such a
-packet, usually one for each group of pictures:
+The damage it finds in a slice is still reported with the picture. In such a packet, usually
+one for each group of pictures, more can go unnoticed than in others:
 
 - a reference picture that is missing. Also one lost before the recovery point, if this
   packet would have been the first to name it
-- the damaged header of a slice, in a picture that is coded as two fields
+- the header of a slice that was changed and can still be read, or, in a picture that is
+  coded as two fields, is cut off in its last bits. Where rawshift cannot read a header, FFmpeg
+  is as strict as with any other packet
 
 Where files are joined at a recovery point, the pictures stored after it and shown before it
 refer to the part that was cut off. They can come out wrong or not at all, as with the `ffmpeg`
 command line.
 
-FFmpeg does not notice all damage. `rawshift-libav` lists what it misses.
+FFmpeg does not notice all damage. In any H.264 packet, a slice that is cut short, or whose
+data was changed, can give a wrong frame without an error. `rawshift-libav` lists what FFmpeg
+misses in each codec.
 
 ## Testing
 

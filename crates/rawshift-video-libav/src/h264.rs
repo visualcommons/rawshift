@@ -120,8 +120,8 @@ impl References {
     /// Whether a packet names a picture from before the last recovery point. `starts` is
     /// whether the packet itself is a point that decoding can start on.
     ///
-    /// Also `true` after a recovery point where a slice header cannot be read, because then
-    /// this cannot tell.
+    /// Not where a slice header cannot be read, whatever the other slices name: a decoder that
+    /// stays strict reports that damage.
     pub fn names_earlier(&mut self, packet: &[u8], starts: bool) -> bool {
         let Some(length_size) = self.length_size else {
             return false;
@@ -143,7 +143,7 @@ impl References {
                         earlier |= self.follow(&slice, starts);
                         starts = false;
                     }
-                    None => return true,
+                    None => return false,
                 },
                 _ => {}
             }
@@ -282,9 +282,10 @@ impl Sequence {
         bits.take(16)?;
         let id = bits.unsigned().filter(|&id| id < 32)?;
         let (mut chroma, mut separate_planes) = (1, false);
+        // 144 is a High 4:4:4 profile that was withdrawn, and that FFmpeg decodes.
         if matches!(
             profile,
-            44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 244
+            44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 144 | 244
         ) {
             chroma = bits.unsigned()?;
             separate_planes = chroma == 3 && bits.flag()?;
@@ -592,7 +593,7 @@ mod tests {
     }
 
     #[test]
-    fn a_header_that_cannot_be_read_may_name_any_picture() {
+    fn a_header_that_cannot_be_read_names_no_picture() {
         let unknown = Writer::default().codes(&[0, P, 9]).unit(0x61);
         let cut = slice(P, 15, &forget(1))[..3].to_vec();
         for unit in [unknown, cut, vec![0x61]] {
@@ -600,7 +601,21 @@ mod tests {
             let unit = packet(&[unit]);
             assert!(!stream.names_earlier(&unit, false));
             assert!(!stream.names_earlier(&packet(&[slice(I, 14, &[])]), true));
-            assert!(stream.names_earlier(&unit, false));
+            assert!(!stream.names_earlier(&unit, false));
+        }
+        // Nor do the slices around it.
+        let (names, cut) = (
+            slice(P, 15, &forget(2)),
+            slice(P, 15, &forget(2))[..3].to_vec(),
+        );
+        for (units, earlier) in [
+            (vec![names.clone(), names.clone()], true),
+            (vec![names.clone(), cut.clone()], false),
+            (vec![cut, names], false),
+        ] {
+            let mut stream = References::new(&config(true));
+            assert!(!stream.names_earlier(&packet(&[slice(I, 14, &[])]), true));
+            assert_eq!(stream.names_earlier(&packet(&units), false), earlier);
         }
         // A damaged record is no reason to fail, and the packets can bring the same.
         for record in [vec![], vec![1; 6], vec![0xff; 40]] {
