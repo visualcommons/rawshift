@@ -36,6 +36,13 @@ frames take their range and matrix from the bitstream where it states them.
 Keyframes of other video codecs, such as VP8. A seek on such a track lands on the
 last packet at or before the request, which need not be a keyframe.
 
+## Known limits
+
+In a damaged file, one byte of a packet can change from 0xf0 to 0xec without an error. rawshift
+hides the positions of blocks in the cues from the backend, which misreads them, and damage in
+front of the clusters can make packet data look like such a position. This is very rare. A
+simpler rule that rules it out would stop damaged files that play now from playing.
+
 ## License
 
 Licensed under [MPL-2.0](../../LICENSE).
