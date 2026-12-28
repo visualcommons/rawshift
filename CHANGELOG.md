@@ -66,8 +66,8 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
   containers, metadata, and the code around the decoders are tested. MediaCodec has no
   implementation yet.
 - HEIC and video decode through FFmpeg on camera files, and on `aarch64`. It is tested on
-  `x86_64`, on images made with libx265 and videos made with libx264, libx265, libaom, and
-  libvpx.
+  `x86_64`, on images made with libx265 and videos made with libx264, libx265, libaom,
+  SVT-AV1, and libvpx.
 - The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
   on an M3 Pro; the size limits, error kinds, and session handling changed since were not
   run on a Mac.
@@ -109,8 +109,13 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
 - **Limits** — `VideoFile::with_decode_limits` holds pictures to `DecodeLimits`, also
   where a stream changes its size. One past them fails with
   `VideoError::LimitExceeded`.
-- **Seeking in H.264** — intra pictures and recovery points now count as keyframes, not
-  only IDR pictures, so that streams with open groups of pictures can be entered at each.
+- **Seeking in H.264** — a recovery point that promises exact pictures from there on now
+  counts as a keyframe, not only an IDR picture, so that streams with open groups of
+  pictures can be entered at each. Other intra pictures and the start of a gradual refresh
+  do not count, also where an MP4 marks them as sync samples: a seek goes back to the last
+  keyframe before them.
+- **No silent end** — packets that decoding cannot start on make `VideoDecoder::flush` and
+  `VideoFile::thumbnail` fail, instead of looking like the end of the file.
 - **Tracks of other codecs** — every
   other video track in MP4 and QuickTime is listed too, as `VideoCodecId::Other`
   where rawshift has no name for its codec. `VideoTrack::fourcc` holds the

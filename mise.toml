@@ -123,7 +123,7 @@ run = [
 
 # RAWSHIFT_REQUIRE_LIBAV makes a test fail, not skip, without a supported FFmpeg that
 # decodes HEVC, H.264, VP9, and AV1 (libdav1d), and an `ffmpeg` program with libx265,
-# libx264, libvpx, and libaom. Set it to a major version of libavcodec, as CI does, to
+# libx264, libvpx, libaom, and SVT-AV1. Set it to a major version of libavcodec, as CI does, to
 # require that one.
 [tasks."test:libav"]
 description = "Test HEIC and video decode through this system's FFmpeg against its command line"

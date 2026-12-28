@@ -27,6 +27,23 @@ point, and the frames that are shown before that point, because some of them ref
 pictures that were never decoded. To reach a time between two keyframes, seek to it, and
 drop frames until the one shown at that time.
 
+A random access point is a picture from which on every frame is exact: an IDR picture or a
+recovery point with a count of 0 and an exact match in H.264, an IRAP picture in HEVC, and
+a keyframe that is shown in AV1 and VP9. These are none, and a seek goes back past them:
+
+- an intra picture without a recovery point, as x264 inserts at a scene cut close to the
+  last keyframe
+- the start of a gradual refresh, in H.264 and HEVC
+- a keyframe of AV1 that is shown later, an intra-only frame, and a switch frame
+
+A stream that refreshes gradually often has one random access point, at its start. Every
+seek then decodes from there, and after damage nothing more comes out. A stream that has
+none, because its start was cut off, does not decode.
+
+If no frame comes out of the packets since the decoder was opened, reset, or last flushed,
+and no error either, `flush` fails, so that this does not look like the end of the stream.
+A `DecoderRegistry` adds that check to every decoder it opens.
+
 ## Damaged streams
 
 A packet that FFmpeg finds an error in fails with `VideoError::Decode`. The `ffmpeg`

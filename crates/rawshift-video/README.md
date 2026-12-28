@@ -63,7 +63,7 @@ as `VideoCodecId::Other`. See the READMEs of
 **Through FFmpeg**, streams of 8 and 10 bits, 4:2:0 and 4:2:2, decode completely, in
 display order. HEVC and H.264 need a configuration record, so those in AVI and MXF files
 do not decode yet. The tests compare every sample with the `ffmpeg` command line, on files
-from libx264, libx265, libaom, and libvpx, and not on camera files. FFmpeg goes before the
+from libx264, libx265, libaom, SVT-AV1, and libvpx, and not on camera files. FFmpeg goes before the
 hardware. [`rawshift-video-libav`](../rawshift-video-libav/README.md) describes seeking
 and damaged streams.
 
