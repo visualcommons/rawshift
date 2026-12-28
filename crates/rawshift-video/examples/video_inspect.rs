@@ -65,6 +65,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             other => println!("  #{} {:?}", other.id(), other.kind()),
         }
+        if let Some(codec_id) = track.codec_id() {
+            println!("     codec id {codec_id:?}");
+        }
     }
 
     println!("\ndecoders compiled in");

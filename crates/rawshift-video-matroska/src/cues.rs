@@ -13,8 +13,8 @@
 //! seek heads point from that place on. Past that place the bytes can be those of packets,
 //! so nothing there is taken for an element unless a seek leads to it.
 //!
-//! The same walk collects the `DefaultDuration` of the tracks, which the backend
-//! reads but does not tell. Damage within the tracks loses their durations at most: the
+//! The same walk collects the `DefaultDuration` and the `CodecID` of the tracks, which the
+//! backend reads but does not tell. Damage within the tracks loses these at most: the
 //! search for the cues goes on after them.
 
 use std::collections::HashMap;
@@ -34,6 +34,7 @@ const TRACKS: u32 = 0x1654_ae6b;
 const TRACK_ENTRY: u32 = 0xae;
 const TRACK_NUMBER: u32 = 0xd7;
 const DEFAULT_DURATION: u32 = 0x23_e383;
+const CODEC_ID: u32 = 0x86;
 const CUES: u32 = 0x1c53_bb6b;
 const CUE_POINT: u32 = 0xbb;
 const CUE_TRACK_POSITIONS: u32 = 0xb7;
@@ -56,6 +57,10 @@ const SEGMENT_CHILDREN: [u32; 8] = [
     TAGS,
 ];
 
+/// How many bytes a `CodecID` can have, with its padding. The longest one that the Matroska
+/// specification lists has fewer than 32.
+const CODEC_ID_BYTES: usize = 128;
+
 /// What the walk over a file finds.
 #[derive(Debug, Default)]
 pub struct Found {
@@ -65,6 +70,9 @@ pub struct Found {
     /// tracks that state one. The backend goes by the last element of a kind, so the last
     /// one of a number counts.
     pub default_durations: HashMap<u64, u64>,
+    /// The `CodecID` by the number of the track, for the tracks where it is text. The last
+    /// one of a number counts, so there is none when that one is not text.
+    pub codec_ids: HashMap<u64, String>,
 }
 
 /// Find what [`Found`] lists in `source`.
@@ -81,6 +89,7 @@ pub fn find<R: Read + Seek>(source: R) -> Result<Found> {
         position: 0,
         seeks: Vec::new(),
         tracks_read: 0,
+        track: TrackEntry::default(),
         found: Found::default(),
     };
     match walk.file() {
@@ -121,7 +130,19 @@ struct Walk<R> {
     seeks: Vec<u64>,
     /// Where the last read of tracks stopped.
     tracks_read: u64,
+    /// What the current track entry states so far.
+    track: TrackEntry,
     found: Found,
+}
+
+/// The elements of a track entry that the walk reads, each the last one of its kind.
+#[derive(Default)]
+struct TrackEntry {
+    /// 0 until it is read, as is the duration.
+    number: u64,
+    default_duration: u64,
+    /// `None` until it is read, and `Some(None)` when it is not text.
+    codec_id: Option<Option<String>>,
 }
 
 impl<R: Read + Seek> Walk<R> {
@@ -303,17 +324,18 @@ impl<R: Read + Seek> Walk<R> {
             Err(e) if past_the_end(&e) => Ok(false),
             other => other,
         };
+        // The last entry ends here, however the tracks do.
+        self.note_track();
         self.tracks_read = self.position;
         ended
     }
 
     fn track_entries(&mut self, end: u64) -> Result<bool> {
-        // The number and `DefaultDuration` of the current track, or 0 until they are read.
-        let mut track = (0, 0);
         // Where the closest parent of known size ends.
         let mut parent_end = end;
         while self.position < end {
             if self.position >= parent_end {
+                self.note_track();
                 parent_end = end;
             }
             let Some(header) = self.header()? else {
@@ -335,26 +357,58 @@ impl<R: Read + Seek> Walk<R> {
                 // follows it there.
                 _ if body_end > parent_end => self.go_to(parent_end)?,
                 (TRACK_ENTRY, _) => {
-                    track = (0, 0);
+                    self.note_track();
                     parent_end = body_end;
                 }
-                (id @ (TRACK_NUMBER | DEFAULT_DURATION), Some(size @ 0..=8)) => {
-                    let value = self.uint(0, size)?;
-                    if id == TRACK_NUMBER {
-                        track.0 = value;
-                    } else {
-                        track.1 = value;
-                    }
-                    if track.0 != 0 && track.1 != 0 {
-                        self.found.default_durations.insert(track.0, track.1);
-                    }
+                (TRACK_NUMBER, Some(size @ 0..=8)) => self.track.number = self.uint(0, size)?,
+                (DEFAULT_DURATION, Some(size @ 0..=8)) => {
+                    self.track.default_duration = self.uint(0, size)?;
                 }
+                (CODEC_ID, Some(size)) => self.track.codec_id = Some(self.text(size)?),
                 (_, Some(size)) => self.skip(size)?,
                 // The children come next.
                 (_, None) => {}
             }
         }
         Ok(false)
+    }
+
+    /// Note what the current track entry stated, now that it has ended. The backend uses the
+    /// last element of each kind, so an earlier number in the entry gets nothing.
+    fn note_track(&mut self) {
+        let track = std::mem::take(&mut self.track);
+        if track.number == 0 {
+            return;
+        }
+        if track.default_duration != 0 {
+            let durations = &mut self.found.default_durations;
+            durations.insert(track.number, track.default_duration);
+        }
+        match track.codec_id {
+            Some(Some(text)) => {
+                self.found.codec_ids.insert(track.number, text);
+            }
+            Some(None) => {
+                self.found.codec_ids.remove(&track.number);
+            }
+            None => {}
+        }
+    }
+
+    /// Read a string of `size` bytes, up to the first zero, as the backend does. `None` when
+    /// it is empty, not UTF-8, or in more than [`CODEC_ID_BYTES`], which are not read.
+    fn text(&mut self, size: u64) -> Result<Option<String>> {
+        if size > CODEC_ID_BYTES as u64 {
+            self.skip(size)?;
+            return Ok(None);
+        }
+        let mut bytes = [0; CODEC_ID_BYTES];
+        for byte in &mut bytes[..size as usize] {
+            *byte = self.byte()?;
+        }
+        let text = bytes.split(|&byte| byte == 0).next().unwrap_or_default();
+        let text = std::str::from_utf8(text).ok();
+        Ok(text.filter(|text| !text.is_empty()).map(str::to_owned))
     }
 
     /// The next element, or `None` when what follows is not one.
@@ -703,7 +757,7 @@ mod tests {
 
             // This one refuses at the read after the seek.
             let (mut view, found) = SharedSource::new(reader).expect(what);
-            assert_eq!(found, durations, "{what}, shared");
+            assert_eq!(found.default_durations, durations, "{what}, shared");
             let mut shown = Vec::new();
             view.read_to_end(&mut shown).expect(what);
             assert_eq!(shown[at] == VOID, cues_are_found, "{what}, shared");
@@ -998,23 +1052,194 @@ mod tests {
         );
     }
 
+    /// The codec ids that a walk finds in tracks that hold `entries`.
+    fn codec_ids(entries: &[Vec<u8>]) -> HashMap<u64, String> {
+        let (found, at) = with_cues_after(&element(&TRACKS_ID, &entries.concat()));
+        assert_eq!(found.relative_positions, [at], "{entries:x?}");
+        found.codec_ids
+    }
+
+    fn track_entry(children: &[&[u8]]) -> Vec<u8> {
+        element(&[0xae], &children.concat())
+    }
+
+    #[test]
+    fn a_codec_id_is_text_up_to_its_padding() {
+        for (bytes, expected) in [
+            (&b"V_VP9"[..], Some("V_VP9")),
+            (b" V_x / y ", Some(" V_x / y ")),
+            ("V_\u{e9}".as_bytes(), Some("V_\u{e9}")),
+            (b"V_VP9\0", Some("V_VP9")),
+            (b"V_VP9\0\0\0", Some("V_VP9")),
+            (b"V_VP9\0V_AV1\xff", Some("V_VP9")),
+            (b"", None),
+            (b"\0\0", None),
+            (b"\0V_VP9", None),
+            (b"V_\xff", None),
+        ] {
+            let id = element(&[CODEC_ID as u8], bytes);
+            let expected = expected.map(|text| (1, text.to_owned()));
+            let expected: HashMap<_, _> = expected.into_iter().collect();
+            for children in [[&NUMBER[..], &id], [&id, &NUMBER[..]]] {
+                assert_eq!(codec_ids(&[track_entry(&children)]), expected, "{bytes:x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_last_codec_id_of_a_track_counts() {
+        let id = |text: &[u8]| element(&[CODEC_ID as u8], text);
+        let (vp9, av1, bad) = (id(b"V_VP9"), id(b"V_AV1"), id(b"\xff"));
+        let second = [0xd7, 0x81, 2];
+        let entry = track_entry;
+        for (entries, expected) in [
+            (vec![entry(&[&NUMBER, &vp9, &av1])], vec![(1, "V_AV1")]),
+            (vec![entry(&[&NUMBER, &vp9, &bad])], vec![]),
+            (vec![entry(&[&NUMBER, &bad, &av1])], vec![(1, "V_AV1")]),
+            // In another entry of the same number.
+            (
+                vec![entry(&[&NUMBER, &vp9]), entry(&[&av1, &NUMBER])],
+                vec![(1, "V_AV1")],
+            ),
+            (
+                vec![entry(&[&NUMBER, &vp9]), entry(&[&bad, &NUMBER])],
+                vec![],
+            ),
+            // None is taken over from the entry before.
+            (
+                vec![entry(&[&NUMBER, &vp9]), entry(&[&second])],
+                vec![(1, "V_VP9")],
+            ),
+            (vec![entry(&[&vp9]), entry(&[&second])], vec![]),
+            // Longer than its entry.
+            (
+                vec![
+                    entry(&[&NUMBER, &[CODEC_ID as u8, 0x90], b"V_VP9"]),
+                    entry(&[&second, &av1]),
+                ],
+                vec![(2, "V_AV1")],
+            ),
+        ] {
+            let expected = expected.into_iter().map(|(n, id)| (n, id.to_owned()));
+            assert_eq!(codec_ids(&entries), expected.collect(), "{entries:x?}");
+        }
+    }
+
+    #[test]
+    fn only_the_last_number_of_an_entry_counts() {
+        let id = |text: &[u8]| element(&[CODEC_ID as u8], text);
+        let (opus, prores, bad) = (id(b"A_OPUS"), id(b"V_PRORES"), id(b"\xff"));
+        let second = [0xd7, 0x81, 2];
+        let duration = [0x23, 0xe3, 0x83, 0x81, 50];
+        let first = track_entry(&[&NUMBER, &DURATION, &opus]);
+        let both = [(1, "A_OPUS"), (2, "V_PRORES")];
+        for (children, ids) in [
+            ([&NUMBER[..], &duration, &prores, &second], &both[..]),
+            ([&duration, &prores, &NUMBER, &second], &both),
+            ([&NUMBER, &duration, &bad, &second], &both[..1]),
+        ] {
+            let damaged = children.concat();
+            let known = element(&[0xae], &damaged);
+            let next = track_entry(&[&[0xd7, 0x81, 3]]);
+            for tracks in [
+                element(&TRACKS_ID, &[&first[..], &known].concat()),
+                element(&TRACKS_ID, &[&first[..], &known, &next].concat()),
+                open(&TRACKS_ID, &[&first[..], &known].concat()),
+                open(
+                    &TRACKS_ID,
+                    &[&first[..], &open(&[0xae], &damaged), &next].concat(),
+                ),
+            ] {
+                let (found, at) = with_cues_after(&tracks);
+                assert_eq!(found.relative_positions, [at], "{tracks:x?}");
+                let ids = ids.iter().map(|&(n, id)| (n, id.to_owned()));
+                assert_eq!(found.codec_ids, ids.collect(), "{tracks:x?}");
+                let durations = HashMap::from([(1, 40), (2, 50)]);
+                assert_eq!(found.default_durations, durations, "{tracks:x?}");
+            }
+        }
+    }
+
+    /// Counts the bytes read from it.
+    struct Counting(Cursor<Vec<u8>>, Rc<Cell<usize>>);
+    impl Read for Counting {
+        fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+            let count = self.0.read(out)?;
+            self.1.set(self.1.get() + count);
+            Ok(count)
+        }
+    }
+    impl Seek for Counting {
+        fn seek(&mut self, to: SeekFrom) -> Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    #[test]
+    fn a_codec_id_costs_no_more_reading() {
+        // What a walk finds, and how much it reads, with an element of `size` bytes in the
+        // track.
+        let walk = |id: u8, size: usize| {
+            let head = (0x1000_0000 | size as u32).to_be_bytes();
+            let child = [&[id][..], &head, &vec![b'V'; size]].concat();
+            let body = [&NUMBER[..], &child].concat();
+            let sized = |id: &[u8], body: &[u8]| {
+                [id, &(0x1000_0000 | body.len() as u32).to_be_bytes(), body].concat()
+            };
+            let tracks = sized(&TRACKS_ID, &sized(&[0xae], &body));
+            let file = [&FILE[..10], &tracks, &FILE[31..]].concat();
+            let read = Rc::new(Cell::new(0));
+            let found = find(Counting(Cursor::new(file), Rc::clone(&read))).unwrap();
+            assert_eq!(found.relative_positions.len(), 1);
+            (found.codec_ids.get(&1).map(|id| id.len()), read.get())
+        };
+        for (size, found) in [
+            (1, Some(1)),
+            (CODEC_ID_BYTES, Some(CODEC_ID_BYTES)),
+            (CODEC_ID_BYTES + 1, None),
+            (1 << 20, None),
+        ] {
+            let (nothing, skipped) = walk(VOID, size);
+            assert_eq!(nothing, None);
+            assert_eq!(walk(CODEC_ID as u8, size), (found, skipped), "{size}");
+        }
+    }
+
+    /// A text across the end of the read buffer moves where the next one starts.
+    #[test]
+    fn a_codec_id_across_the_end_of_the_buffer_costs_at_most_one_more() {
+        const BUFFER: usize = 8 * 1024;
+        let sized = |id: &[u8], body: &[u8]| {
+            [id, &(0x1000_0000 | body.len() as u32).to_be_bytes(), body].concat()
+        };
+        let read = |id: u8, before: usize, after: usize| {
+            let void = sized(&[VOID], &vec![0; before]);
+            let body = [&NUMBER[..], &void, &element(&[id], b"V_MPEG4/ISO/AVC")].concat();
+            let tracks = sized(&TRACKS_ID, &sized(&[0xae], &body));
+            let voids = [VOID, 0x80].repeat(after);
+            // The end of the file cuts no read of the cues short.
+            let rest = sized(&[VOID], &[0; 2 * BUFFER]);
+            let file = [&FILE[..10], &tracks, &voids, &FILE[31..], &rest].concat();
+            let read = Rc::new(Cell::new(0));
+            let found = find(Counting(Cursor::new(file), Rc::clone(&read))).unwrap();
+            assert_eq!(found.relative_positions.len(), 1);
+            assert_eq!(found.codec_ids.len(), usize::from(id != VOID));
+            read.get()
+        };
+        let mut most = 0;
+        for before in BUFFER - 70..BUFFER {
+            for after in BUFFER / 2 - 20..BUFFER / 2 + 5 {
+                let more =
+                    read(CODEC_ID as u8, before, after).saturating_sub(read(VOID, before, after));
+                most = most.max(more);
+            }
+        }
+        assert_eq!(most, BUFFER);
+    }
+
     /// However many seeks lead to tracks that hold the same elements.
     #[test]
     fn tracks_are_read_once() {
-        struct Counting(Cursor<Vec<u8>>, Rc<Cell<usize>>);
-        impl Read for Counting {
-            fn read(&mut self, out: &mut [u8]) -> Result<usize> {
-                let count = self.0.read(out)?;
-                self.1.set(self.1.get() + count);
-                Ok(count)
-            }
-        }
-        impl Seek for Counting {
-            fn seek(&mut self, to: SeekFrom) -> Result<u64> {
-                self.0.seek(to)
-            }
-        }
-
         const COUNT: u32 = 100;
         const VOIDS: u32 = 500_000;
         let size = |n: u32| (n | 0x1000_0000).to_be_bytes();

@@ -317,6 +317,7 @@ mod tests {
             id: crate::id::TrackId::new(1),
             codec,
             fourcc: None,
+            codec_id: None,
             dimensions: Dimensions::new(1920, 1080).ok(),
             color: CicpColor::UNSPECIFIED,
             bit_depth: None,

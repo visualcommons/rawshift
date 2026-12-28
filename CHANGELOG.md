@@ -164,6 +164,9 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   where rawshift has no name for its codec. `VideoTrack::fourcc` holds the
   file's four-character code, and decoding returns a matchable
   `UnsupportedCodec` that names it.
+- **The `CodecID` of Matroska and WebM tracks** — `codec_id` of `VideoTrack`, `AudioTrack`, and
+  `OtherTrack`, and `Track::codec_id()`, give the text of the file unchanged, such as `V_VP9`,
+  also for codecs that rawshift has no name for.
 - **Everything but decode works with no decoder**, on every target
   in `docs/SUPPORT.md` including `wasm32` and `musl`. A missing backend
   surfaces as `VideoError::HwDecoderUnavailable`. `decode_available()` reports

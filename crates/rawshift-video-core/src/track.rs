@@ -232,10 +232,16 @@ pub struct VideoTrack {
     ///
     /// For MP4 and QuickTime this is the type of the sample entry, such as
     /// `hvc1` or `mp4v`, and it is what identifies a
-    /// [`VideoCodecId::Other`] track. `None` for Matroska and WebM, which
-    /// identify codecs in another way, and for MXF, except that the label of a
+    /// [`VideoCodecId::Other`] track. `None` for Matroska and WebM, which name
+    /// codecs in [`codec_id`](Self::codec_id), and for MXF, except that the label of a
     /// ProRes track names its profile, which becomes the code of that profile.
     pub fourcc: Option<FourCc>,
+    /// The `CodecID` of a Matroska or WebM track, as the file has it, such as `V_VP9`.
+    ///
+    /// Also there for a codec that rawshift has no name for. Some values only say where the
+    /// name is, such as `V_MS/VFW/FOURCC`. `None` for the other containers, and where a
+    /// damaged file has no readable text there.
+    pub codec_id: Option<String>,
     /// Coded picture size, before [`rotation`](Self::rotation) is applied.
     ///
     /// `None` when the container states no size, or a zero one.
@@ -302,6 +308,7 @@ impl VideoTrack {
             id,
             codec,
             fourcc: None,
+            codec_id: None,
             dimensions,
             color: CicpColor::UNSPECIFIED,
             bit_depth: None,
@@ -443,6 +450,9 @@ pub struct AudioTrack {
     pub id: TrackId,
     /// The codec the samples are coded with.
     pub codec: AudioCodecId,
+    /// The `CodecID` of a Matroska or WebM track, such as `A_OPUS`. See
+    /// [`VideoTrack::codec_id`].
+    pub codec_id: Option<String>,
     /// Sampling rate in Hz, when stated.
     pub sample_rate: Option<u32>,
     /// Channel count, when stated.
@@ -465,6 +475,7 @@ impl AudioTrack {
         Self {
             id,
             codec,
+            codec_id: None,
             sample_rate: None,
             channels: None,
             time_base,
@@ -493,6 +504,9 @@ pub struct OtherTrack {
     pub id: TrackId,
     /// What the track carries.
     pub kind: TrackKind,
+    /// The `CodecID` of a Matroska or WebM track, such as `S_TEXT/UTF8`. See
+    /// [`VideoTrack::codec_id`].
+    pub codec_id: Option<String>,
     /// The unit of this track's timestamps, in seconds.
     pub time_base: URational,
     /// Track duration, when the container states one.
@@ -509,6 +523,7 @@ impl OtherTrack {
         Self {
             id,
             kind,
+            codec_id: None,
             time_base,
             duration: None,
             language: None,
@@ -556,6 +571,17 @@ impl Track {
             Self::Video(_) => TrackKind::Video,
             Self::Audio(_) => TrackKind::Audio,
             Self::Other(t) => t.kind,
+        }
+    }
+
+    /// The `CodecID` of a Matroska or WebM track, whatever its kind. See
+    /// [`VideoTrack::codec_id`].
+    #[must_use]
+    pub fn codec_id(&self) -> Option<&str> {
+        match self {
+            Self::Video(t) => t.codec_id.as_deref(),
+            Self::Audio(t) => t.codec_id.as_deref(),
+            Self::Other(t) => t.codec_id.as_deref(),
         }
     }
 

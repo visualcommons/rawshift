@@ -59,7 +59,7 @@ as `VideoCodecId::Other`. See the READMEs of
 | VP9 | ✅ every frame | no | |
 | ProRes 422 and 4444 | ✅ every frame, with alpha | no | in MOV, AVI, and MXF; Matroska lists it as a data track |
 | ProRes RAW | no | no | another codec, listed like any other below |
-| Any other | no | no | MP4, MOV, and AVI list the track as `VideoCodecId::Other`, with its code in `VideoTrack::fourcc`; MXF does so without a code; Matroska does so without a code for a codec its backend names, such as VP8, and lists the rest as data tracks |
+| Any other | no | no | MP4, MOV, and AVI list the track as `VideoCodecId::Other`, with its code in `VideoTrack::fourcc`; MXF does so without a code; Matroska does so for a codec its backend names, such as VP8, and lists the rest as data tracks, both with the file's `CodecID` in `codec_id` |
 
 **Through FFmpeg**, streams of 8 and 10 bits, 4:2:0 and 4:2:2, decode completely, in
 display order. So does ProRes at 10 and 12 bits, 4:2:2 and 4:4:4. HEVC and H.264 need a configuration record, so those in AVI and MXF files
