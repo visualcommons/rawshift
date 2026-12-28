@@ -50,7 +50,10 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::sync::OnceLock;
 
-use crate::bitstream::{av1, bits, check_limits, decode_err, h264, header_err, hevc, unavailable};
+use crate::bitstream::dpb::{H264Plan, HevcPlan};
+use crate::bitstream::{
+    av1, bits, check_limits, check_surfaces, decode_err, h264, header_err, hevc, unavailable,
+};
 use crate::{
     CodecConfig, ColorRange, DecodeLimits, DecodedFrame, HwBackend, HwCodec, HwDecodeError,
     HwStillDecoder, PixelFormat, Plane, StillDecodeRequest,
@@ -404,13 +407,23 @@ impl HwStillDecoder for VaapiStillDecoder {
     }
 }
 
-impl video::H264PictureDecoder for VaapiStillDecoder {
-    fn decode_picture(
+impl video::PictureDecoder for VaapiStillDecoder {
+    fn decode_hevc(
         &mut self,
-        picture: &h264::Picture<'_>,
+        picture: &hevc::Picture<'_>,
+        plan: &HevcPlan,
         limits: &DecodeLimits,
     ) -> Result<DecodedFrame, HwDecodeError> {
-        self.decode_h264(picture, limits)
+        self.decode_hevc_picture(picture, plan, limits, false)
+    }
+
+    fn decode_h264(
+        &mut self,
+        picture: &h264::Picture<'_>,
+        plan: &H264Plan,
+        limits: &DecodeLimits,
+    ) -> Result<DecodedFrame, HwDecodeError> {
+        self.decode_h264_picture(picture, plan, limits)
     }
 }
 
@@ -608,20 +621,11 @@ impl VaapiStillDecoder {
     ) -> Result<(), String> {
         let rt = self.display.rt;
         let dpy = self.display.dpy;
-        let destroy_buffers = |buffers: &mut Vec<sys::VABufferID>| {
-            for &buf in buffers.iter() {
-                // SAFETY: each id was created on `dpy` by create_buffer and
-                // is destroyed exactly once here.
-                unsafe { (rt.vaDestroyBuffer)(dpy, buf) };
-            }
-            buffers.clear();
-        };
-
         // SAFETY: valid display/context; `surface` is one of the context's
         // render targets.
         let status = unsafe { (rt.vaBeginPicture)(dpy, context, surface) };
         if status != sys::VA_STATUS_SUCCESS {
-            destroy_buffers(buffers);
+            self.destroy_buffers(buffers);
             return Err(format!("vaBeginPicture: {}", rt.error_str(status)));
         }
         // SAFETY: `buffers` holds ids created on this context; the slice
@@ -630,13 +634,13 @@ impl VaapiStillDecoder {
             (rt.vaRenderPicture)(dpy, context, buffers.as_mut_ptr(), buffers.len() as c_int)
         };
         if status != sys::VA_STATUS_SUCCESS {
-            destroy_buffers(buffers);
+            self.destroy_buffers(buffers);
             return Err(format!("vaRenderPicture: {}", rt.error_str(status)));
         }
         // SAFETY: begin/render succeeded on this context; vaEndPicture
         // consumes the queued picture.
         let status = unsafe { (rt.vaEndPicture)(dpy, context) };
-        destroy_buffers(buffers);
+        self.destroy_buffers(buffers);
         if status != sys::VA_STATUS_SUCCESS {
             return Err(format!("vaEndPicture: {}", rt.error_str(status)));
         }
@@ -646,6 +650,34 @@ impl VaapiStillDecoder {
             return Err(format!("vaSyncSurface: {}", rt.error_str(status)));
         }
         Ok(())
+    }
+
+    /// Decode into `surface` what `contents`, buffers by their type, describe.
+    fn render(
+        &self,
+        context: sys::VAContextID,
+        surface: sys::VASurfaceID,
+        contents: &[(sys::VABufferType, &[u8])],
+    ) -> Result<(), String> {
+        let mut buffers = Vec::with_capacity(contents.len());
+        for &(type_, bytes) in contents {
+            match self.create_buffer(context, type_, bytes) {
+                Ok(id) => buffers.push(id),
+                Err(message) => {
+                    self.destroy_buffers(&mut buffers);
+                    return Err(message);
+                }
+            }
+        }
+        self.submit(context, surface, &mut buffers)
+    }
+
+    fn destroy_buffers(&self, buffers: &mut Vec<sys::VABufferID>) {
+        for buffer in buffers.drain(..) {
+            // SAFETY: each id was created on this display by create_buffer, and is
+            // destroyed exactly once, as it leaves the list here.
+            unsafe { (self.display.rt.vaDestroyBuffer)(self.display.dpy, buffer) };
+        }
     }
 
     // ── surface readback ────────────────────────────────────────────────────
@@ -854,97 +886,96 @@ impl VaapiStillDecoder {
 
         // Parameter sets may sit in the hvcC arrays, the payload, or both;
         // later ones win (in-band overrides, as in a conforming stream).
-        let mut sps: Option<hevc::Sps> = None;
-        let mut pps: Option<hevc::Pps> = None;
-        let mut slices: Vec<&[u8]> = Vec::new();
-        for nal in hvcc.nal_units.iter().map(Vec::as_slice).chain(payload_nals) {
-            match hevc::nal_type(nal).map_err(err)? {
-                hevc::NAL_SPS => sps = Some(hevc::parse_sps(nal).map_err(err)?),
-                hevc::NAL_PPS => pps = Some(hevc::parse_pps(nal).map_err(err)?),
-                t if hevc::is_irap(t) => slices.push(nal),
-                t if t < 32 => {
-                    return Err(unavailable(
-                        codec,
-                        "HEVC non-IRAP coded slice is outside the still-picture scope",
-                    ));
-                }
-                _ => {} // VPS, SEI, …: not needed for decode
-            }
+        let mut sets = hevc::ParameterSets::default();
+        for nal in hvcc
+            .nal_units
+            .iter()
+            .map(Vec::as_slice)
+            .chain(payload_nals.iter().copied())
+        {
+            sets.store(nal).map_err(err)?;
         }
-        let sps = sps.ok_or_else(|| decode_err(codec, "stream carries no SPS"))?;
-        let pps = pps.ok_or_else(|| decode_err(codec, "stream carries no PPS"))?;
-        if slices.is_empty() {
-            return Err(decode_err(codec, "stream carries no coded slice"));
+        let picture = sets.picture(&payload_nals).map_err(err)?;
+        if !hevc::is_irap(picture.nal_type) {
+            return Err(unavailable(
+                codec,
+                "HEVC non-IRAP coded slice is outside the still-picture scope",
+            ));
         }
+        let plan = HevcPlan::still(picture.slices.len());
+        self.decode_hevc_picture(&picture, &plan, &request.limits, true)
+    }
 
-        let (profile, rt_format, fourcc) = hevc_surface(&sps, &pps).map_err(err)?;
+    fn decode_hevc_picture(
+        &mut self,
+        picture: &hevc::Picture<'_>,
+        plan: &HevcPlan,
+        limits: &DecodeLimits,
+        is_still: bool,
+    ) -> Result<DecodedFrame, HwDecodeError> {
+        let codec = HwCodec::Hevc;
+        let err = |e| header_err(codec, e);
+        let (sps, pps) = (&picture.sps, &picture.pps);
+
+        let (profile, rt_format, fourcc) = hevc_surface(sps, pps).map_err(err)?;
         probe().require_hevc(profile)?;
         // A profile of the range extensions takes larger parameter buffers.
         let extended = profile == sys::VA_PROFILE_HEVC_MAIN422_10;
 
-        // Parse every slice header up front (fail before touching the GPU).
-        let mut headers = Vec::with_capacity(slices.len());
-        for nal in &slices {
-            headers.push(hevc::parse_slice_header(nal, &sps, &pps).map_err(err)?);
-        }
-        let st_rps_bits = headers
-            .iter()
-            .find(|h| !h.dependent_slice_segment)
-            .map_or(0, |h| h.st_rps_bits);
-        let nut = hevc::nal_type(slices[0]).map_err(err)?;
+        // Filled before the driver is asked for anything, as this can fail.
+        let last = picture.slices.len() - 1;
+        let slice_params = (picture.slices.iter().zip(&plan.lists).enumerate())
+            .map(|(i, (slice, lists))| hevc::build_slice_param(slice, lists, i == last))
+            .collect::<bits::PResult<Vec<_>>>()
+            .map_err(err)?;
 
+        let (width, height) = (
+            sps.pic_width_in_luma_samples,
+            sps.pic_height_in_luma_samples,
+        );
+        check_limits(codec, limits, width, height)?;
+        let num_surfaces = check_surfaces(codec, limits, width, height, plan.surfaces)?;
         let key = SessionKey {
             profile,
-            width: sps.pic_width_in_luma_samples,
-            height: sps.pic_height_in_luma_samples,
+            width,
+            height,
             rt_format,
             fourcc,
-            num_surfaces: 1,
+            num_surfaces,
         };
-        check_limits(codec, &request.limits, key.width, key.height)?;
-        let (context, surface) = {
-            // A driver that opens no session for this geometry has not taken
-            // the stream.
-            let session = self.session(key).map_err(|m| unavailable(codec, m))?;
-            (session.context, session.surfaces[0])
-        };
-
+        // A driver that opens no session for this geometry has not taken
+        // the stream.
+        let session = self.session(key).map_err(|m| unavailable(codec, m))?;
+        let context = session.context;
         let pic_param =
-            hevc::build_pic_param(&sps, &pps, nut, st_rps_bits, surface).map_err(err)?;
-        let mut buffers = Vec::with_capacity(2 + slices.len() * 2);
-        let mut push = |this: &Self, type_, bytes: &[u8]| -> Result<(), HwDecodeError> {
-            match this.create_buffer(context, type_, bytes) {
-                Ok(id) => {
-                    buffers.push(id);
-                    Ok(())
-                }
-                Err(m) => Err(decode_err(codec, m)),
-            }
-        };
-        let pic_param_type = sys::VA_PICTURE_PARAMETER_BUFFER_TYPE;
-        if extended {
-            let pic_param = hevc::extend_pic_param(pic_param, &sps, &pps);
-            push(self, pic_param_type, as_bytes(&pic_param))?;
-        } else {
-            push(self, pic_param_type, as_bytes(&pic_param))?;
-        }
-        if let Some(iq_matrix) = hevc::build_iq_matrix(&sps, &pps) {
-            push(self, sys::VA_IQ_MATRIX_BUFFER_TYPE, as_bytes(&iq_matrix))?;
-        }
-        let last = slices.len() - 1;
-        for (i, (nal, header)) in slices.iter().zip(&headers).enumerate() {
-            let slice_param = hevc::build_slice_param(header, &pps, nal.len() as u32, i == last);
-            let slice_param_type = sys::VA_SLICE_PARAMETER_BUFFER_TYPE;
-            if extended {
-                let slice_param = hevc::extend_slice_param(slice_param, header);
-                push(self, slice_param_type, as_bytes(&slice_param))?;
-            } else {
-                push(self, slice_param_type, as_bytes(&slice_param))?;
-            }
-            push(self, sys::VA_SLICE_DATA_BUFFER_TYPE, nal)?;
-        }
+            hevc::build_pic_param(picture, plan, &session.surfaces, is_still).map_err(err)?;
+        let surface = pic_param.CurrPic.picture_id;
+        let iq_matrix = hevc::build_iq_matrix(sps, pps);
 
-        self.submit(context, surface, &mut buffers)
+        let extended_pic_param;
+        let extended_slice_params: Vec<_>;
+        let mut contents = Vec::with_capacity(2 + 2 * picture.slices.len());
+        let pic_param_type = sys::VA_PICTURE_PARAMETER_BUFFER_TYPE;
+        let slice_param_bytes: Vec<&[u8]> = if extended {
+            extended_pic_param = hevc::extend_pic_param(pic_param, sps, pps);
+            contents.push((pic_param_type, as_bytes(&extended_pic_param)));
+            let slices = slice_params.iter().zip(&picture.slices);
+            extended_slice_params = slices
+                .map(|(param, slice)| hevc::extend_slice_param(*param, &slice.header))
+                .collect();
+            extended_slice_params.iter().map(as_bytes).collect()
+        } else {
+            contents.push((pic_param_type, as_bytes(&pic_param)));
+            slice_params.iter().map(as_bytes).collect()
+        };
+        if let Some(iq_matrix) = &iq_matrix {
+            contents.push((sys::VA_IQ_MATRIX_BUFFER_TYPE, as_bytes(iq_matrix)));
+        }
+        for (slice, param) in picture.slices.iter().zip(slice_param_bytes) {
+            contents.push((sys::VA_SLICE_PARAMETER_BUFFER_TYPE, param));
+            contents.push((sys::VA_SLICE_DATA_BUFFER_TYPE, slice.nal));
+        }
+        self.render(context, surface, &contents)
             .map_err(|m| decode_err(codec, m))?;
 
         let (out_w, out_h) = sps.cropped_size();
@@ -958,10 +989,7 @@ impl VaapiStillDecoder {
         };
         let frame = self.read_surface(
             surface,
-            (
-                sps.pic_width_in_luma_samples,
-                sps.pic_height_in_luma_samples,
-            ),
+            (width, height),
             (sps.crop_left, sps.crop_top, out_w, out_h),
             fourcc,
             sps.bit_depth_luma.max(sps.bit_depth_chroma),
@@ -972,9 +1000,10 @@ impl VaapiStillDecoder {
 
     // ── H.264 ───────────────────────────────────────────────────────────────
 
-    fn decode_h264(
+    fn decode_h264_picture(
         &mut self,
         picture: &h264::Picture<'_>,
+        plan: &H264Plan,
         limits: &DecodeLimits,
     ) -> Result<DecodedFrame, HwDecodeError> {
         let codec = HwCodec::H264;
@@ -982,28 +1011,24 @@ impl VaapiStillDecoder {
         let sps = &picture.sps;
 
         let (width, height) = sps.coded_size();
+        check_limits(codec, limits, width, height)?;
         let key = SessionKey {
             profile: probe().h264_profile(sps)?,
             width,
             height,
             rt_format: sys::VA_RT_FORMAT_YUV420,
             fourcc: sys::VA_FOURCC_NV12,
-            num_surfaces: 1,
+            num_surfaces: check_surfaces(codec, limits, width, height, plan.surfaces)?,
         };
-        check_limits(codec, limits, width, height)?;
-        // Filled before the driver is asked for anything, as this can fail.
-        let slice_params = picture
-            .slices
-            .iter()
-            .map(h264::build_slice_param)
+        let session = self.session(key).map_err(|m| unavailable(codec, m))?;
+        let (context, surfaces) = (session.context, &session.surfaces);
+        let pic_param = h264::build_pic_param(picture, plan, surfaces).map_err(err)?;
+        let surface = pic_param.CurrPic.picture_id;
+        let iq_matrix = h264::build_iq_matrix(&picture.pps);
+        let slice_params = (picture.slices.iter().zip(&plan.lists))
+            .map(|(slice, lists)| h264::build_slice_param(slice, plan, lists, surfaces))
             .collect::<bits::PResult<Vec<_>>>()
             .map_err(err)?;
-        let (context, surface) = {
-            let session = self.session(key).map_err(|m| unavailable(codec, m))?;
-            (session.context, session.surfaces[0])
-        };
-        let pic_param = h264::build_pic_param(picture, surface).map_err(err)?;
-        let iq_matrix = h264::build_iq_matrix(&picture.pps);
 
         let mut contents = vec![
             (sys::VA_PICTURE_PARAMETER_BUFFER_TYPE, as_bytes(&pic_param)),
@@ -1013,14 +1038,7 @@ impl VaapiStillDecoder {
             contents.push((sys::VA_SLICE_PARAMETER_BUFFER_TYPE, as_bytes(param)));
             contents.push((sys::VA_SLICE_DATA_BUFFER_TYPE, slice.nal));
         }
-        let mut buffers = Vec::with_capacity(contents.len());
-        for (type_, bytes) in contents {
-            let id = self
-                .create_buffer(context, type_, bytes)
-                .map_err(|m| decode_err(codec, m))?;
-            buffers.push(id);
-        }
-        self.submit(context, surface, &mut buffers)
+        self.render(context, surface, &contents)
             .map_err(|m| decode_err(codec, m))?;
 
         let (out_width, out_height) = sps.cropped_size();
