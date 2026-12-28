@@ -192,10 +192,26 @@ fn times(frames: &[VideoFrame]) -> Vec<i64> {
 fn assert_exact(path: &Path, frames: &[VideoFrame]) {
     let shown = frames.iter().position(|frame| frame.pts() >= Some(0));
     let frames = &frames[shown.expect("a frame that is shown")..];
-    let (samples, expected_times) = reference(path);
-    assert_eq!(times(frames), expected_times, "{path:?}");
+    let (samples, mut expected_times) = reference(path);
     let decoded: Vec<u8> = frames.iter().flat_map(raw).collect();
     assert!(decoded == samples, "{path:?}: samples differ");
+    // An AVI file, and an MXF file by `ffmpeg`, do not say when a frame is shown. For H.264 and
+    // HEVC, the command line then guesses from the times of the packets. That is late by the
+    // number of frames that the decoder holds back, or gives some frames the same time. These
+    // files have a frame in every tick, so there is only one right answer.
+    let codec = open(path).0.primary_video_track().unwrap().codec;
+    let extension = path.extension().unwrap();
+    if codec != VideoCodecId::ProRes && (extension == "avi" || extension == "mxf") {
+        let right: Vec<_> = (0..expected_times.len() as i64).collect();
+        if expected_times.is_sorted_by(|a, b| a < b) {
+            let late = expected_times[0];
+            assert!((0..=4).contains(&late), "{path:?}: {expected_times:?}");
+            expected_times.iter_mut().for_each(|time| *time -= late);
+            assert_eq!(expected_times, right, "{path:?}");
+        }
+        expected_times = right;
+    }
+    assert_eq!(times(frames), expected_times, "{path:?}");
     assert!(times(frames).is_sorted_by(|a, b| a < b), "{path:?}");
     let order: Vec<i32> = frames.iter().map(VideoFrame::poc).collect();
     assert!(order.is_sorted_by(|a, b| a < b), "{path:?}");
@@ -286,6 +302,226 @@ fn h264_matches_the_command_line() {
     compare_all("h264", "mp4", &kinds);
     compare_all("h264", "mov", &kinds[2..3]);
     compare_all("h264", "mkv", &kinds[2..]);
+}
+
+const X264_FORWARD: &str = "keyint=8:min-keyint=8:scenecut=0:bframes=0";
+/// Two leading pictures after each IDR picture, which only refer to it.
+const HEVC_LEADING: &str =
+    "log-level=error:keyint=8:min-keyint=8:scenecut=0:open-gop=0:radl=2:bframes=3:b-adapt=0";
+/// `ffmpeg` writes HEVC into AVI without a code, unless it is told one.
+const HEVC_IN_AVI: [&str; 2] = ["-tag:v", "HEVC"];
+
+/// AVI and MXF store start codes, no configuration record, and not when a frame is shown.
+#[test]
+fn h264_in_avi_and_mxf_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    let kinds = [
+        ("intra", x26x(&X264, H264_INTRA)),
+        ("forward", x26x(&X264, X264_FORWARD)),
+        (
+            "interlaced",
+            x26x(&X264, "keyint=8:bframes=3:open-gop=1:interlaced=1"),
+        ),
+        ("closed", x26x(&X264, H264_CLOSED)),
+        ("open", x26x(&X264, H264_OPEN)),
+        // One slice for each thread, and units that only separate the frames.
+        (
+            "sliced",
+            x26x(&X264, "keyint=8:slices=3:aud=1:repeat-headers=1"),
+        ),
+    ];
+    let kinds = kinds.each_ref().map(|(name, args)| (*name, &args[..]));
+    for extension in ["avi", "mxf"] {
+        compare_all("h264", extension, &kinds);
+    }
+}
+
+#[test]
+fn hevc_in_avi_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    let kinds = [
+        ("intra", HEVC_INTRA),
+        ("closed", HEVC_CLOSED),
+        ("open", HEVC_OPEN),
+        ("leading", HEVC_LEADING),
+    ]
+    .map(|(name, params)| (name, [&x26x(&X265, params)[..], &HEVC_IN_AVI].concat()));
+    let kinds = kinds.each_ref().map(|(name, args)| (*name, &args[..]));
+    compare_all("hevc", "avi", &kinds);
+}
+
+/// The intra profile of broadcast cameras, at the size it has, with two fields and with one
+/// frame.
+#[test]
+fn avc_intra_in_mxf_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    for (kind, params) in [
+        ("progressive", "avcintra-class=100"),
+        ("interlaced", "avcintra-class=100:interlaced=1:tff=1"),
+    ] {
+        let args = [&["-pix_fmt", "yuv422p10le"], &x26x(&X264, params)[..]].concat();
+        let path = encode(&format!("avc_intra_{kind}.mxf"), "1920x1080", 4, &args);
+        let frames = decode(&path);
+        assert_eq!(frames.len(), 4, "{kind}");
+        assert_eq!(frames[0].format(), FramePixelFormat::I210, "{kind}");
+        assert_exact(&path, &frames);
+    }
+}
+
+/// `ffmpeg` cannot write HEVC into MXF. So this takes the header of an H.264 file, gives it the
+/// labels of HEVC, and puts the frames of a Matroska file behind it, with start codes.
+fn hevc_in_mxf(name: &str, params: &str) -> (PathBuf, PathBuf) {
+    let coded = format!("{params}:repeat-headers=1");
+    let format = ["-pix_fmt", "yuv420p"];
+    let args = [&format, &x26x(&X265, &coded)[..]].concat();
+    let source = encode(&format!("{name}.mkv"), "128x64", 30, &args);
+    let args = [&format, &x26x(&X264, X264_FORWARD)[..]].concat();
+    let frame = encode(&format!("{name}_h264.mxf"), "128x64", 30, &args);
+    let path = patched(&frame, &format!("{name}.mxf"), |bytes| {
+        let all = |bytes: &[u8], what: &[u8]| -> Vec<usize> {
+            let places = 0..bytes.len() - what.len();
+            places.filter(|&at| bytes[at..].starts_with(what)).collect()
+        };
+        // Everything before the first frame, which starts with a system item.
+        let system = [6, 0xe, 0x2b, 0x34, 2, 5, 1, 1, 0xd, 1, 3, 1, 4, 1, 1, 0];
+        let first = all(bytes, &system)[0];
+        bytes.truncate(first);
+        // The label of the container ends in its kind, and that of the coding in the profile.
+        let kinds = all(bytes, &[0xd, 1, 3, 1, 2, 0x10, 0x60, 1]);
+        let codings = all(bytes, &[4, 1, 2, 2, 1, 0x31]);
+        assert!(!kinds.is_empty() && !codings.is_empty());
+        kinds.iter().for_each(|at| bytes[at + 5] = 0x20);
+        codings.iter().for_each(|at| bytes[at + 5] = 0x41);
+        // No partition says where the end of the file is, which has moved.
+        for at in all(bytes, &[6, 0xe, 0x2b, 0x34, 2, 5, 1, 1, 0xd, 1, 2, 1, 1]) {
+            if matches!(bytes[at + 13], 2 | 3) {
+                assert_eq!(bytes[at + 16], 0x83);
+                bytes[at + 20 + 24..][..8].fill(0);
+            }
+        }
+        let (mut opened, track) = open(&source);
+        for packet in packets(&mut opened, track) {
+            let mut data = with_start_codes(&packet.data);
+            bytes.extend([6, 0xe, 0x2b, 0x34, 1, 2, 1, 1, 0xd, 1, 3, 1, 0x15, 1, 5, 0]);
+            bytes.push(0x84);
+            bytes.extend((data.len() as u32).to_be_bytes());
+            bytes.append(&mut data);
+        }
+    });
+    (path, source)
+}
+
+/// The units of a packet, which have a length of four bytes, as a broadcast has them: the first
+/// start code is a byte longer than the rest.
+fn with_start_codes(mut data: &[u8]) -> Vec<u8> {
+    let mut out = vec![0];
+    while let Some((length, rest)) = data.split_first_chunk() {
+        let (unit, rest) = rest.split_at(u32::from_be_bytes(*length) as usize);
+        out.extend([0, 0, 1]);
+        out.extend(unit);
+        data = rest;
+    }
+    out
+}
+
+#[test]
+fn hevc_in_mxf_matches_the_same_stream_in_matroska() {
+    if !available() {
+        return;
+    }
+    for (kind, params) in [("closed", HEVC_CLOSED), ("open", HEVC_OPEN)] {
+        let (path, source) = hevc_in_mxf(&format!("hevc_in_mxf_{kind}"), params);
+        let expected = decode(&source);
+        assert_exact(&source, &expected);
+        let frames = decode(&path);
+        assert!(times(&frames).into_iter().eq(0..30), "{kind}");
+        assert!(frames.iter().map(raw).eq(expected.iter().map(raw)));
+        // Without an index, a seek goes to the first frame.
+        let (mut file, track) = open(&path);
+        let at = SeekTo::Timestamp(20);
+        assert_eq!(file.seek(track, at, SeekMode::Precise).unwrap(), 0);
+        assert!(raw(&file.thumbnail().unwrap().unwrap()) == raw(&expected[0]));
+    }
+}
+
+/// A seek has to pass over the intra pictures that the index marks and that are no start, and
+/// over an open group's leading pictures.
+#[test]
+fn seeking_works_in_avi_and_mxf() {
+    if !available() {
+        return;
+    }
+    for (kind, args) in [
+        ("h264_forward", x26x(&X264, X264_FORWARD)),
+        ("h264_closed", x26x(&X264, H264_CLOSED)),
+        ("h264_open", x26x(&X264, H264_OPEN)),
+        (
+            "h264_interlaced",
+            x26x(&X264, &format!("{H264_OPEN}:interlaced=1")),
+        ),
+        ("hevc_closed", x26x(&X265, HEVC_CLOSED)),
+        ("hevc_open", x26x(&X265, HEVC_OPEN)),
+        ("hevc_leading", x26x(&X265, HEVC_LEADING)),
+    ] {
+        let is_hevc = kind.starts_with("hevc");
+        for extension in if is_hevc {
+            &["avi"][..]
+        } else {
+            &["avi", "mxf"]
+        } {
+            let tag = if is_hevc { &HEVC_IN_AVI[..] } else { &[] };
+            let args = [&["-pix_fmt", "yuv420p"], &args[..], tag].concat();
+            let path = encode(&format!("seek_{kind}.{extension}"), "128x64", 30, &args);
+            assert_eq!(seek_to_every_frame(&path), [0, 8, 16, 24], "{path:?}");
+        }
+    }
+    for extension in ["avi", "mxf"] {
+        for (kind, args, starts) in [
+            ("scenes", X264.to_vec(), &[0][..]),
+            (
+                "refresh",
+                x26x(&X264, "intra-refresh=1:keyint=20"),
+                &[0, 12],
+            ),
+        ] {
+            let path = encode_scenes(&format!("decoy_{kind}.{extension}"), &args);
+            assert_eq!(seek_to_every_frame(&path), starts, "{path:?}");
+        }
+    }
+}
+
+/// Parameter sets that change in the middle stay in the packets, where the decoder finds them.
+#[test]
+fn parameter_sets_can_change_in_avi() {
+    if !available() {
+        return;
+    }
+    let mut stream = Vec::new();
+    for (index, params) in [
+        "open-gop=1:keyint=8:bframes=3",
+        "open-gop=1:keyint=8:bframes=0:ref=5:weightp=0:cabac=0",
+        "open-gop=1:keyint=8:bff=1:ref=2:bframes=5",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let args = [&["-pix_fmt", "yuv420p"], &x26x(&X264, params)[..]].concat();
+        let part = encode(&format!("changing_{index}.h264"), "128x64", 20, &args);
+        stream.extend(std::fs::read(part).unwrap());
+    }
+    let joined = file("changing.h264");
+    std::fs::write(&joined, stream).unwrap();
+    let path = file("changing.avi");
+    ffmpeg(&["-r", "25", "-i", text(&joined), "-c", "copy", text(&path)]);
+    let frames = decode(&path);
+    assert_eq!(frames.len(), 60);
+    assert!(seek_to_every_frame(&path).len() >= 6);
 }
 
 #[rustfmt::skip]
