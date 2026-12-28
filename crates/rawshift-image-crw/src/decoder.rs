@@ -1,8 +1,8 @@
 //! Canon CRW (CIFF) format decoder.
 //!
 //! CRW is Canon's older RAW format (before CR2), using the CIFF (Camera Image
-//! File Format) container. This module provides detection and metadata
-//! extraction. The sensor data is located but not decoded.
+//! File Format) container. This module reads the container and the metadata, and
+//! decodes the sensor data through [`compressed`].
 //!
 //! ## CIFF Structure
 //!
@@ -22,10 +22,17 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::marker::PhantomData;
 
+use gamut_core::DecodeLimits;
+
 use rawshift_image_core::image::{
     CfaPattern, Dimensions, Point, RawImage, Rect, white_level_from_bit_depth,
 };
 use rawshift_image_core::{FormatError, RawError, RawResult};
+use rawshift_image_ifd as ifd;
+use rawshift_image_ifd::canon::image_area;
+
+use crate::compressed;
+use crate::levels::{Properties, Words};
 
 // ── CIFF signature ────────────────────────────────────────────────────────────
 
@@ -39,8 +46,20 @@ const CIFF_HEADER_SIZE: usize = 26;
 
 /// Make and model, two consecutive NUL-terminated strings.
 const TAG_MAKE_MODEL: u16 = 0x080A;
+/// White balance presets, whose layout depends on the body.
+const TAG_COLOR_INFO_1: u16 = 0x0032;
+/// ShotInfo, a u16 array of camera settings.
+const TAG_SHOT_INFO: u16 = 0x102A;
+/// The white balance of the picture on early PowerShots.
+const TAG_COLOR_INFO_2: u16 = 0x102C;
+/// WhiteSample, a u16 array on a sample of a white area, with the bit depth.
+const TAG_WHITE_SAMPLE: u16 = 0x1030;
 /// SensorInfo, a u16 array of the sensor size and the borders of the image area.
 const TAG_SENSOR_INFO: u16 = 0x1031;
+/// White balance presets and black levels.
+const TAG_COLOR_BALANCE: u16 = 0x10A9;
+/// DecoderTable, a u32 array on the compression of the sensor data.
+const TAG_DECODER_TABLE: u16 = 0x1835;
 /// Sensor data.
 const TAG_RAW_DATA: u16 = 0x2005;
 
@@ -49,7 +68,7 @@ const ENTRY_SIZE: usize = 10;
 /// Deepest nesting of blocks followed.
 const MAX_DEPTH: usize = 8;
 
-fn crw_error(message: impl Into<String>) -> RawError {
+pub(crate) fn crw_error(message: impl Into<String>) -> RawError {
     RawError::Format(FormatError::Crw(message.into()))
 }
 
@@ -57,9 +76,20 @@ fn crw_error(message: impl Into<String>) -> RawError {
 #[derive(Default)]
 struct CiffValues<'a> {
     make_model: Option<&'a [u8]>,
-    sensor_info: Option<&'a [u8]>,
+    sensor_info: Option<Words<'a>>,
+    properties: Properties<'a>,
+    compression: Option<Compression>,
     /// Offset and size of the sensor data in the file.
     raw_data: Option<(usize, usize)>,
+}
+
+/// How the sensor data is compressed, from DecoderTable.
+#[derive(Debug, Clone, Copy)]
+struct Compression {
+    /// The number of the Huffman tables.
+    table: u32,
+    /// Bytes in front of the compressed stream. The low bits come before them.
+    offset: usize,
 }
 
 /// Walks the blocks of a CIFF file.
@@ -120,6 +150,10 @@ impl<'a> CiffReader<'a> {
                 continue;
             };
             let value = &self.data[offset..value_end];
+            let words = Words {
+                bytes: value,
+                little_endian: self.little_endian,
+            };
             match tag & 0x3FFF {
                 // Data types 0x2800 and 0x3000 are nested blocks.
                 nested if matches!(nested & 0x3800, 0x2800 | 0x3000) => {
@@ -129,37 +163,37 @@ impl<'a> CiffReader<'a> {
                     }
                 }
                 TAG_MAKE_MODEL => self.values.make_model = Some(value),
-                TAG_SENSOR_INFO => self.values.sensor_info = Some(value),
+                TAG_SENSOR_INFO => self.values.sensor_info = Some(words),
+                TAG_SHOT_INFO => self.values.properties.shot_info = Some(words),
+                TAG_COLOR_INFO_1 => self.values.properties.color_info_1 = Some(words),
+                TAG_COLOR_INFO_2 => self.values.properties.color_info_2 = Some(words),
+                TAG_COLOR_BALANCE => self.values.properties.color_balance = Some(words),
+                TAG_WHITE_SAMPLE => self.values.properties.white_sample = Some(words),
+                // Four values, and the second is not known.
+                TAG_DECODER_TABLE if size >= 16 => {
+                    self.values.compression = Some(Compression {
+                        table: self.u32(offset)?.try_into().ok()?,
+                        offset: self.u32(offset + 8)?,
+                    });
+                }
                 TAG_RAW_DATA => self.values.raw_data = Some((offset, size)),
                 _ => {}
             }
         }
         Some(())
     }
+}
 
-    /// The sensor size and the image area from SensorInfo.
-    fn sensor_area(&self, info: &[u8]) -> Option<(Dimensions, Rect)> {
-        let value = |index: usize| {
-            let bytes = *info.get(index * 2..)?.first_chunk()?;
-            Some(u32::from(if self.little_endian {
-                u16::from_le_bytes(bytes)
-            } else {
-                u16::from_be_bytes(bytes)
-            }))
-        };
-        let size = Dimensions::new(value(1)?, value(2)?).ok()?;
-        // The borders name the first and last column and row of the image.
-        let area = || {
-            let (left, top, right, bottom) = (value(5)?, value(6)?, value(7)?, value(8)?);
-            if right >= size.width() || bottom >= size.height() {
-                return None;
-            }
-            let width = right.checked_sub(left)? + 1;
-            let height = bottom.checked_sub(top)? + 1;
-            Rect::from_coords(left, top, width, height)
-        };
-        Some((size, area().unwrap_or(Rect::new(Point::ORIGIN, size))))
+/// The sensor size and the image area from SensorInfo.
+fn sensor_area(info: Words) -> Option<(Dimensions, Rect)> {
+    let size = Dimensions::new(info.get(1)?.into(), info.get(2)?.into()).ok()?;
+    let mut borders = [0; 9];
+    for (index, value) in borders.iter_mut().enumerate() {
+        *value = info.get(index)?.into();
     }
+    let area = image_area(&borders)
+        .filter(|area| area.right() <= size.width() && area.bottom() <= size.height());
+    Some((size, area.unwrap_or(Rect::new(Point::ORIGIN, size))))
 }
 
 /// Splits the make and model strings of tag `0x080a`.
@@ -182,16 +216,23 @@ pub struct CrwMetadata {
     pub model: String,
     /// Full sensor dimensions.
     pub sensor_size: Dimensions,
-    /// Active / crop area.
+    /// The picture without the masked borders of the sensor, or the full sensor if the
+    /// file states no area that fits it.
     pub active_area: Rect,
-    /// Bits per sample. Assumed to be 12, which the file does not state.
+    /// Bits per sample: 10 if the file states it, and 12 in all others.
     pub bit_depth: u8,
-    /// CFA Bayer pattern (Canon cameras are typically RGGB).
+    /// CFA Bayer pattern. It is RGGB in every file, which does not state it. The PowerShot
+    /// Pro90 IS and G1 have complementary colours, which this cannot tell, and their sensor
+    /// data does not decode.
     pub cfa_pattern: CfaPattern,
-    /// Black-level values per CFA channel.
+    /// Black level for each position of a 2x2 block, or 0 if the file states none, as those
+    /// of PowerShots do not.
     pub black_levels: [u16; 4],
-    /// White / saturation level.
+    /// The highest value of `bit_depth`. The file states no white level.
     pub white_level: u16,
+    /// The camera's response to neutral light, with green at 1, or `None` if the file does
+    /// not state it. The EOS D30 and PowerShots do not for an automatic white balance.
+    pub as_shot_neutral: Option<[f64; 3]>,
     /// Byte offset of the raw pixel data within the file.
     pub raw_data_offset: u64,
     /// Byte length of the raw pixel data.
@@ -202,8 +243,14 @@ pub struct CrwMetadata {
 
 /// Parsed Canon CRW file.
 pub struct CrwFile<R> {
+    /// The whole file.
+    data: Vec<u8>,
     /// Extracted metadata (populated by [`CrwFile::parse`]).
     metadata: Option<CrwMetadata>,
+    compression: Option<Compression>,
+    /// Whether the sensor has filters in complementary colours.
+    complementary_filters: bool,
+    limits: DecodeLimits,
     /// The reader type this file was parsed from.
     _reader: PhantomData<R>,
 }
@@ -224,14 +271,18 @@ impl<R: Read + Seek> CrwFile<R> {
     ///
     /// # Errors
     /// [`RawError::Format`] when the header or the root block is malformed, or
-    /// the file states no sensor size.
+    /// the file states no sensor size. A raw dump of CHDK, which may have the same
+    /// extension, has no header and is refused like that.
     pub fn parse(mut reader: R) -> RawResult<Self> {
         reader.seek(SeekFrom::Start(0))?;
         let mut data = Vec::new();
         reader.read_to_end(&mut data)?;
 
         if data.len() < CIFF_HEADER_SIZE || !is_crw(&data) {
-            return Err(crw_error("not a CRW file (CIFF signature mismatch)"));
+            return Err(crw_error(
+                "no CIFF signature, so not a file that Canon firmware wrote. Raw dumps of CHDK \
+                 share the extension .CRW, and are not supported",
+            ));
         }
         let mut ciff = CiffReader {
             data: &data,
@@ -247,7 +298,7 @@ impl<R: Read + Seek> CrwFile<R> {
         let (sensor_size, active_area) = ciff
             .values
             .sensor_info
-            .and_then(|info| ciff.sensor_area(info))
+            .and_then(sensor_area)
             .ok_or_else(|| crw_error("no valid sensor size (SensorInfo)"))?;
         let (make, model) = ciff
             .values
@@ -256,8 +307,8 @@ impl<R: Read + Seek> CrwFile<R> {
             .unwrap_or_default();
         let (raw_data_offset, raw_data_size) = ciff.values.raw_data.unwrap_or_default();
 
-        // The file does not state the depth; most bodies store 12 bits.
-        let bit_depth: u8 = 12;
+        let properties = ciff.values.properties;
+        let bit_depth = properties.bit_depth();
         let metadata = CrwMetadata {
             make,
             model,
@@ -265,14 +316,21 @@ impl<R: Read + Seek> CrwFile<R> {
             active_area,
             bit_depth,
             cfa_pattern: CfaPattern::Rggb,
-            black_levels: [0u16; 4],
+            black_levels: properties.black_levels().unwrap_or_default(),
             white_level: white_level_from_bit_depth(bit_depth),
+            as_shot_neutral: properties.as_shot_neutral(),
             raw_data_offset: raw_data_offset as u64,
             raw_data_size: raw_data_size as u64,
         };
 
+        let compression = ciff.values.compression;
+        let complementary_filters = properties.has_complementary_filters();
         Ok(CrwFile {
+            data,
             metadata: Some(metadata),
+            compression,
+            complementary_filters,
+            limits: DecodeLimits::new(),
             _reader: PhantomData,
         })
     }
@@ -282,6 +340,17 @@ impl<R: Read + Seek> CrwFile<R> {
         self.metadata.as_ref()
     }
 
+    /// Holds a later [`decode_raw`](Self::decode_raw) to `limits`.
+    ///
+    /// The byte budget covers all that `decode_raw` holds at once: the samples and the
+    /// tables for decoding. It does not cover the file, which is already read.
+    /// The default is 32768 pixels per side and 2^28 pixels, with no byte budget.
+    #[must_use]
+    pub fn with_limits(mut self, limits: DecodeLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// Extract the embedded JPEG thumbnail.
     ///
     /// CRW thumbnail extraction from CIFF heap is not yet implemented.
@@ -289,15 +358,72 @@ impl<R: Read + Seek> CrwFile<R> {
         Ok(None)
     }
 
-    /// Decode the raw image data.
+    /// Decode the raw image data into a [`RawImage`], masked borders included.
     ///
-    /// The sensor data needs a Canon-specific decompressor, which is not
-    /// implemented. This method returns [`RawError::Unsupported`] until it is.
+    /// # Errors
+    /// [`RawError::Unsupported`] for the complementary colours of the PowerShot Pro90 IS and
+    /// G1, [`RawError::LimitExceeded`] for an image past the [limits](Self::with_limits), and
+    /// [`RawError::Format`] for data that is cut short or malformed.
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
-        Err(RawError::Unsupported(
-            "CRW pixel decode is not yet implemented".to_string(),
-        ))
+        let metadata = self
+            .metadata
+            .as_ref()
+            .ok_or_else(|| crw_error("metadata not extracted"))?;
+        if self.complementary_filters {
+            return Err(RawError::Unsupported(
+                "CRW with cyan, yellow, magenta, and green filters".to_string(),
+            ));
+        }
+        let compression = self
+            .compression
+            .ok_or_else(|| crw_error("the file does not state how its data is compressed"))?;
+        let size = metadata.sensor_size;
+        check_budget(size, self.limits)?;
+
+        let data = ifd::read_range(
+            &self.data,
+            metadata.raw_data_offset,
+            metadata.raw_data_size as usize,
+        )?;
+        // Two bits of each pixel.
+        let low_size = match metadata.bit_depth {
+            12 => size.width() as usize * size.height() as usize / 4,
+            _ => 0,
+        };
+        let (low_bits, stream) = data
+            .split_at_checked(low_size)
+            .and_then(|(low_bits, rest)| Some((low_bits, rest.get(compression.offset..)?)))
+            .ok_or_else(|| crw_error("the sensor data is too short for the sensor"))?;
+        let low_bits = (low_size > 0).then_some(low_bits);
+        let samples = compressed::decode(size, compression.table, stream, low_bits)?;
+
+        Ok(RawImage::builder(
+            size,
+            metadata.active_area,
+            metadata.bit_depth,
+            metadata.cfa_pattern,
+        )
+        .black_levels(metadata.black_levels)
+        .white_level(metadata.white_level)
+        .data(samples)
+        .build())
     }
+}
+
+/// Holds everything that a decode of a sensor of `size` takes at once to `limits`: the
+/// samples and the tables.
+fn check_budget(size: Dimensions, limits: DecodeLimits) -> RawResult<()> {
+    let (width, height) = (size.width(), size.height());
+    ifd::check_budget("CRW decode", width, height, limits)?;
+    // The sides come from 16-bit values.
+    let bytes = u64::from(width) * u64::from(height) * 2 + compressed::MEMORY as u64;
+    if limits.admits_bytes(bytes) {
+        return Ok(());
+    }
+    Err(RawError::LimitExceeded {
+        context: "CRW decode",
+        reason: format!("{width}x{height} takes {bytes} bytes, past the budget"),
+    })
 }
 
 // ── Detection ─────────────────────────────────────────────────────────────────
@@ -331,7 +457,10 @@ impl<R: Read + Seek> rawshift_image_core::ExtractMetadata for CrwFile<R> {
             exif: ExifInfo::default(),
             datetime: DateTimeInfo::default(),
             gps: GpsInfo::default(),
-            dng_color: DngColorInfo::default(),
+            dng_color: DngColorInfo {
+                as_shot_neutral: m.and_then(|x| x.as_shot_neutral),
+                ..DngColorInfo::default()
+            },
             dng_calibration: DngCalibrationInfo::default(),
             dng_profile: DngProfileInfo::default(),
             sony_lens_correction: SonyLensCorrection::default(),
@@ -514,6 +643,7 @@ mod tests {
             cfa_pattern: CfaPattern::Rggb,
             black_levels: [0; 4],
             white_level: 4095,
+            as_shot_neutral: None,
             raw_data_offset: 0,
             raw_data_size: 0,
         };
@@ -622,12 +752,134 @@ mod tests {
         assert!(parse(data).is_err());
     }
 
-    // ── decode_raw stub ───────────────────────────────────────────────────
+    // ── decode_raw ────────────────────────────────────────────────────────
+
+    /// A CRW of `width` x `height` samples of `bits` and their upper 10 bits, with all low
+    /// bits set.
+    fn make_picture(
+        little_endian: bool,
+        width: u16,
+        height: u16,
+        bits: u16,
+    ) -> (Vec<u8>, Vec<u16>) {
+        let block = |values: &[_]| block(little_endian, values);
+        let words = |values: &[u16]| -> Vec<u8> {
+            let bytes = values.iter().map(|&value| u16_bytes(little_endian, value));
+            bytes.flatten().collect()
+        };
+        let long = |values: [usize; 4]| -> Vec<u8> {
+            let bytes = values.iter().map(|&value| u32_bytes(little_endian, value));
+            bytes.flatten().collect()
+        };
+        let pixels = usize::from(width) * usize::from(height);
+        let values = compressed::tests::picture(pixels);
+        let mut raw = vec![0xFF; if bits == 12 { pixels / 4 } else { 0 }];
+        raw.extend([0; 514]);
+        raw.extend(compressed::tests::encode(1, width.into(), &values));
+
+        let info = sensor_info_in(
+            little_endian,
+            [34, width, height, 1, 1, 8, 2, width - 1, height - 1],
+        );
+        let properties = block(&[
+            (TAG_SENSOR_INFO, info),
+            (TAG_WHITE_SAMPLE, words(&[118, 8, 8, 0, 0, bits])),
+            (TAG_DECODER_TABLE, long([1, 0, 514, raw.len()])),
+        ]);
+        let mut data = make_crw_magic(little_endian);
+        data.extend(block(&[(TAG_RAW_DATA, raw), (0x300B, properties)]));
+        (data, values)
+    }
 
     #[test]
-    fn test_decode_raw_is_unsupported() {
-        let info = sensor_info([18, 100, 50, 0, 0, 0, 0, 99, 49]);
+    fn test_decode_raw() {
+        for little_endian in [true, false] {
+            for bits in [10, 12] {
+                let (data, values) = make_picture(little_endian, 88, 32, bits);
+                let image = parse(data).unwrap().decode_raw().unwrap();
+                assert_eq!((image.width(), image.height()), (88, 32));
+                assert_eq!(
+                    image.active_area(),
+                    Rect::from_coords(8, 2, 80, 30).unwrap()
+                );
+                assert_eq!(u16::from(image.bit_depth()), bits);
+                assert_eq!(image.white_level(), (1 << bits) - 1);
+                assert_eq!(image.black_levels(), &[0; 4]);
+                let expected: Vec<u16> = match bits {
+                    10 => values,
+                    _ => values.iter().map(|value| value << 2 | 3).collect(),
+                };
+                assert!(image.data == expected, "{bits} bits");
+            }
+        }
+    }
+
+    #[test]
+    fn test_decode_raw_without_a_decoder_table_is_an_error() {
+        let info = sensor_info([18, 128, 64, 0, 0, 0, 0, 127, 63]);
         let result = parse(make_crw(info)).unwrap().decode_raw();
-        assert!(matches!(result, Err(RawError::Unsupported(_))));
+        assert!(matches!(result, Err(RawError::Format(FormatError::Crw(_)))));
+    }
+
+    #[test]
+    fn test_decode_raw_refuses_complementary_filters() {
+        let (mut data, _) = make_picture(true, 64, 64, 10);
+        // Turns WhiteSample into the ColorInfo2 of a PowerShot G1.
+        let at = data
+            .windows(2)
+            .rposition(|tag| tag == TAG_WHITE_SAMPLE.to_le_bytes())
+            .unwrap();
+        data[at..at + 2].copy_from_slice(&TAG_COLOR_INFO_2.to_le_bytes());
+        let at = data
+            .windows(4)
+            .rposition(|sample| sample == [118, 0, 8, 0])
+            .unwrap();
+        data[at..at + 2].copy_from_slice(&1028u16.to_le_bytes());
+        let error = parse(data).unwrap().decode_raw().unwrap_err();
+        assert!(error.is_unsupported(), "{error}");
+    }
+
+    #[test]
+    fn test_decode_raw_holds_to_the_limits() {
+        let (data, _) = make_picture(true, 128, 64, 12);
+        let decode = |limits| {
+            parse(data.clone())
+                .unwrap()
+                .with_limits(limits)
+                .decode_raw()
+        };
+        let bytes = 128 * 64 * 2 + compressed::MEMORY;
+        assert!(decode(DecodeLimits::new().with_max_image_bytes(bytes)).is_ok());
+        for limits in [
+            DecodeLimits::new().with_max_image_bytes(bytes - 1),
+            DecodeLimits::new().with_max_pixels(128 * 64 - 1),
+        ] {
+            assert!(matches!(
+                decode(limits),
+                Err(RawError::LimitExceeded { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn test_decode_raw_of_a_damaged_file_never_panics() {
+        let (data, _) = make_picture(true, 64, 16, 12);
+        for at in 0..data.len() {
+            for bit in 0..8 {
+                let mut data = data.clone();
+                data[at] ^= 1 << bit;
+                if let Ok(mut file) = parse(data) {
+                    let _ = file.decode_raw();
+                }
+            }
+        }
+    }
+
+    /// A raw dump of CHDK is packed samples from the first byte on.
+    #[test]
+    fn test_parse_names_chdk() {
+        let dump = [0x01, 0x08, 0x84, 0xF0, 0x07, 0x20].repeat(100);
+        let error = parse(dump).unwrap_err();
+        assert!(error.to_string().contains("CHDK"), "{error}");
     }
 }
