@@ -790,4 +790,50 @@ mod tests {
         let error = find(Broken).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
     }
+
+    #[test]
+    fn a_reader_failure_is_reported_wherever_it_happens() {
+        /// Fails the first time that it is read at a position.
+        struct FailsOnce(Cursor<Vec<u8>>, u64, Rc<Cell<bool>>);
+        impl Read for FailsOnce {
+            fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+                let mut length = out.len();
+                if !self.2.get() && self.0.position() <= self.1 {
+                    let before = (self.1 - self.0.position()) as usize;
+                    if before == 0 {
+                        self.2.set(true);
+                        return Err(ErrorKind::PermissionDenied.into());
+                    }
+                    length = length.min(before);
+                }
+                self.0.read(&mut out[..length])
+            }
+        }
+        impl Seek for FailsOnce {
+            fn seek(&mut self, to: SeekFrom) -> Result<u64> {
+                self.0.seek(to)
+            }
+        }
+
+        let entry = element(&[0xae], &[&NUMBER[..], &DURATION].concat());
+        let info = element(&[0x15, 0x49, 0xa9, 0x66], &[]);
+        for (what, tracks) in [
+            ("tracks of known size", element(&TRACKS_ID, &entry)),
+            ("open tracks", open(&TRACKS_ID, &entry)),
+        ] {
+            let file = [&FILE[..10], &tracks, &info, &FILE[31..]].concat();
+            // Every byte of it is read.
+            for at in 0..file.len() {
+                let failed = Rc::new(Cell::new(false));
+                let source = FailsOnce(Cursor::new(file.clone()), at as u64, Rc::clone(&failed));
+                let result = find(source).map_err(|error| error.kind());
+                assert!(failed.get(), "{what}, at {at}");
+                assert_eq!(
+                    result.err(),
+                    Some(ErrorKind::PermissionDenied),
+                    "{what}, at {at}"
+                );
+            }
+        }
+    }
 }
