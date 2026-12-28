@@ -2799,4 +2799,689 @@ mod tests {
         assert_eq!(nal_type(&[0x42, 0x01]).unwrap(), 33);
         assert!(nal_type(&[0x80, 0x00]).is_err(), "forbidden bit");
     }
+
+    /// The types whose loss does not reach other pictures, those that order counts do not
+    /// build on, and those that are no slices.
+    #[test]
+    fn nal_types_tell_what_others_need() {
+        let picture = |nal_type, temporal_id| Picture {
+            sps: Sps::default(),
+            pps: Pps::default(),
+            slices: Vec::new(),
+            nal_type,
+            temporal_id,
+        };
+        for nal_type in 0..64 {
+            let nal: &[u8] = &[nal_type << 1, 1];
+            let is_known = matches!(nal_type, 0..=9 | 16..=21);
+            let is_needed = is_known && !matches!(nal_type, 0 | 2 | 4 | 6 | 8 | 9);
+            assert_eq!(has_slice(&[nal]), is_known, "{nal_type}");
+            assert_eq!(can_be_needed(&[nal]), is_needed, "{nal_type}");
+            assert_eq!(
+                is_random_access_point(&[nal]),
+                nal_type / 16 == 1 && is_known
+            );
+            let is_anchor = is_needed && nal_type != 7;
+            if is_known {
+                assert_eq!(picture(nal_type, 0).is_order_anchor(), is_anchor);
+                assert!(!picture(nal_type, 1).is_order_anchor());
+                assert_eq!(
+                    picture(nal_type, 0).is_leading(),
+                    (6..=9).contains(&nal_type)
+                );
+            }
+            // Another layer.
+            let other: &[u8] = &[nal_type << 1, 1 << 3 | 1];
+            assert!(!has_slice(&[other]) && !is_random_access_point(&[other]));
+            assert!(!can_be_needed(&[other]));
+        }
+    }
+
+    #[test]
+    fn a_sequence_ends_before_or_after_the_picture() {
+        let (slice, end, stream_end): (&[u8], &[u8], &[u8]) = (&[2, 1], &[72, 1], &[74, 1]);
+        for (nals, expected) in [
+            (&[slice][..], (false, false)),
+            (&[end, slice], (true, false)),
+            (&[slice, slice, end], (false, true)),
+            (&[slice, stream_end], (false, true)),
+            // In a packet of its own.
+            (&[end], (false, true)),
+            // Of another layer.
+            (&[slice, &[72, 9]], (false, false)),
+        ] {
+            assert_eq!(sequence_ends(nals), expected, "{nals:?}");
+        }
+    }
+
+    /// The deltas of a set, and whether each picture is used.
+    fn pairs(set: &ShortTermSet) -> [Vec<(i32, bool)>; 2] {
+        [&set.before, &set.after].map(|half| half.iter().map(|r| (r.delta, r.is_used)).collect())
+    }
+
+    /// Pictures 1 and 3 before the current one, and 2 after it. The second is for later.
+    fn plain_set() -> String {
+        let before = [&ue(0), "1", &ue(1), "0"].concat();
+        [&ue(2), &ue(1), &before, &ue(1), "1"].concat()
+    }
+
+    #[test]
+    fn reference_picture_sets_are_predicted_from_earlier_ones() {
+        let read = |bits: &str, earlier: &[ShortTermSet], is_in_slice| {
+            let bytes = pack(bits);
+            parse_st_ref_pic_set(&mut BitReader::new(&bytes), earlier, is_in_slice)
+        };
+        let first = read(&plain_set(), &[], false).expect("a set");
+        assert_eq!(
+            pairs(&first),
+            [vec![(-1, true), (-3, false)], vec![(2, true)]]
+        );
+
+        // Two back. The picture after the current one becomes the current one, and so leaves.
+        let moved = ["1", "1", &ue(1), "1", "01", "1", "01"].concat();
+        let second = read(&moved, std::slice::from_ref(&first), false).expect("a set");
+        let expected = [vec![(-2, false), (-3, true), (-5, false)], vec![]];
+        assert_eq!(pairs(&second), expected);
+        // Two ahead, without the second one.
+        let moved = ["1", "0", &ue(1), "1", "00", "1", "1"].concat();
+        let ahead = read(&moved, std::slice::from_ref(&first), false).expect("a set");
+        assert_eq!(
+            pairs(&ahead),
+            [vec![], vec![(1, true), (2, true), (4, true)]]
+        );
+
+        // A slice can name any of them. The SPS always takes the last one.
+        let sets = [first, second];
+        let slice = |back, shift: &str| ["1", &ue(back), shift, "1", "1", "1", "1"].concat();
+        let set = read(&slice(1, "11"), &sets, true).expect("a set");
+        let expected = [vec![(-1, true), (-2, true), (-4, true)], vec![(1, true)]];
+        assert_eq!(pairs(&set), expected);
+        let set = read(&slice(0, "11"), &sets, true).expect("a set");
+        let expected = [vec![(-1, true), (-3, true), (-4, true), (-6, true)], vec![]];
+        assert_eq!(pairs(&set), expected);
+        assert!(read(&slice(2, "11"), &sets, true).is_err(), "no such set");
+        let not_predicted = ["0", &plain_set()].concat();
+        assert_eq!(read(&not_predicted, &sets, false).expect("a set"), sets[0]);
+
+        // 16 pictures are the most that a buffer keeps, however the set is coded.
+        let near = [&ue(0), "1"].concat();
+        let full = |before, after| {
+            let pictures = near.repeat((before + after) as usize);
+            read(&[&ue(before), &ue(after), &*pictures].concat(), &[], false)
+        };
+        let set = full(16, 0).expect("a set");
+        assert!(full(8, 8).is_ok());
+        assert!(full(17, 0).is_err() && full(9, 8).is_err());
+        let one_more = ["1", "1", &ue(0), &"1".repeat(17)].concat();
+        assert!(read(&one_more, &[set], false).is_err());
+    }
+
+    /// What the slices below use: every optional field that this parser reads.
+    fn full_sets() -> (Sps, Pps) {
+        let mut sps = parse_sps(SPS_BIG).expect("reads");
+        let set = pack(&plain_set());
+        sps.short_term_sets = vec![
+            ShortTermSet::default(),
+            parse_st_ref_pic_set(&mut BitReader::new(&set), &[], false).expect("a set"),
+        ];
+        sps.log2_max_pic_order_cnt_lsb = 4;
+        sps.long_term_ref_pics_present = true;
+        sps.long_term_pictures = vec![(3, true), (9, false)];
+        sps.sps_temporal_mvp_enabled = true;
+        sps.sample_adaptive_offset_enabled = true;
+        let pps = Pps {
+            dependent_slice_segments_enabled: true,
+            output_flag_present: true,
+            cabac_init_present: true,
+            num_ref_idx_l0_default_active_minus1: 1,
+            pps_slice_chroma_qp_offsets_present: true,
+            weighted_bipred: true,
+            deblocking_filter_override_enabled: true,
+            pps_beta_offset_div2: -2,
+            pps_tc_offset_div2: 4,
+            pps_loop_filter_across_slices_enabled: true,
+            lists_modification_present: true,
+            ..Pps::default()
+        };
+        (sps, pps)
+    }
+
+    /// A slice segment of `nal_type`, with a stop bit and a byte of data after `bits`.
+    fn segment(nal_type: u8, bits: &str) -> Vec<u8> {
+        let mut nal = vec![nal_type << 1, 1];
+        let mut zeros = 0;
+        for byte in pack(&[bits, "1"].concat()).into_iter().chain([0xff]) {
+            if zeros >= 2 && byte <= 3 {
+                nal.push(3);
+                zeros = 0;
+            }
+            zeros = if byte == 0 { zeros + 1 } else { 0 };
+            nal.push(byte);
+        }
+        nal
+    }
+
+    /// From `slice_type` to the reference pictures: the second set, one long-term picture of
+    /// the SPS, and two others.
+    fn b_slice_references() -> String {
+        [
+            &ue(SLICE_B),
+            "0",    // pic_output_flag
+            "0110", // order count
+            "1",
+            "1", // the set of the SPS
+            &ue(1),
+            &ue(2),
+            "0",
+            "1",
+            &ue(1),
+            "0101",
+            "1",
+            "1",
+            &ue(2),
+            "0111",
+            "0",
+            "1",
+            &ue(1),
+        ]
+        .concat()
+    }
+
+    fn b_slice() -> String {
+        let luma = |weight, offset| se(weight) + &se(offset);
+        let chroma =
+            |[cb, cb_offset, cr, cr_offset]: [i32; 4]| luma(cb, cb_offset) + &luma(cr, cr_offset);
+        [
+            "1",
+            &ue(0),
+            &b_slice_references(),
+            "1",  // temporal vectors
+            "10", // sample adaptive offset
+            "1",
+            &ue(2),
+            &ue(1),    // three and two pictures
+            "1110001", // the list 3, 0, 1
+            "0",
+            "1", // mvd_l1_zero_flag
+            "1", // cabac_init_flag
+            "0",
+            &ue(1), // the second picture of list 1
+            &ue(5),
+            &se(-1), // weights in 32 and in 16
+            "101",
+            "010",
+            &luma(-7, 20),
+            &chroma([3, 30, 0, -5]),
+            &luma(1, -2),
+            "00",
+            "01",
+            &chroma([-16, 10, 0, -512]),
+            &ue(2),
+            &se(-4),
+            &se(2),
+            &se(-3),
+            "1",
+            "0",
+            &se(3),
+            &se(-2),
+            "0",
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn a_b_slice_is_read_whole() {
+        let (sps, pps) = full_sets();
+        let nal = segment(1, &b_slice());
+        let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+        assert_eq!(nal[header.slice_data_byte_offset as usize..], [0xff]);
+        assert!(header.first_slice_in_pic && !header.no_output_of_prior_pics);
+        assert_eq!((header.slice_type, header.is_output), (SLICE_B, false));
+        assert_eq!((header.order_count_lsb, header.st_rps_bits), (6, 0));
+        assert_eq!(header.short_term, sps.short_term_sets[1]);
+        let long_term = |order_count_lsb, cycle, is_used| LongTermReference {
+            order_count_lsb,
+            msb_cycle: Some(cycle),
+            is_used,
+        };
+        // The cycles add up, and start again after those of the SPS.
+        let expected = [
+            long_term(3, 1, true),
+            long_term(5, 2, true),
+            long_term(7, 3, false),
+        ];
+        assert_eq!(header.long_term, expected);
+        assert_eq!(header.ref_counts, [3, 2]);
+        assert_eq!(header.list_entries, [Some(vec![3, 0, 1]), None]);
+        assert!(header.mvd_l1_zero && header.cabac_init);
+        assert!(header.slice_temporal_mvp_enabled && !header.collocated_from_l0);
+        assert_eq!(header.collocated_ref_idx, 1);
+        assert!(header.slice_sao_luma && !header.slice_sao_chroma);
+        assert_eq!(header.five_minus_max_num_merge_cand, 2);
+        let deltas = [header.slice_qp_delta, header.slice_cb_qp_offset];
+        assert_eq!(deltas, [-4, 2]);
+        assert_eq!(header.slice_cr_qp_offset, -3);
+        let deblocking = [header.slice_beta_offset_div2, header.slice_tc_offset_div2];
+        assert_eq!(deblocking, [3, -2]);
+        assert!(!header.slice_loop_filter_across_slices_enabled);
+
+        let weights = header.weights.as_ref().expect("weights");
+        assert_eq!(weights.luma_log2_denominator, 5);
+        assert_eq!(weights.delta_chroma_log2_denominator, -1);
+        let luma = |delta_luma, luma_offset| Weights {
+            delta_luma,
+            luma_offset,
+            ..Weights::default()
+        };
+        // 128 + 30 - (128 * 19 >> 4), and 128 - 5 - 128.
+        let first = Weights {
+            delta_chroma: [3, 0],
+            chroma_offset: [6, -5],
+            ..Weights::default()
+        };
+        // Clipped to 8 bits at both ends.
+        let second = Weights {
+            delta_chroma: [-16, 0],
+            chroma_offset: [127, -128],
+            ..Weights::default()
+        };
+        assert_eq!(weights.lists[0], [luma(-7, 20), first, luma(1, -2)]);
+        assert_eq!(weights.lists[1], [Weights::default(), second]);
+
+        // A dependent segment has all of it, and only its own place.
+        let place = format!("0{}1{:014b}", ue(0), 130);
+        let nal = segment(1, &place);
+        let dependent = parse_slice_header(&nal, &sps, &pps, Some(&header)).expect("reads");
+        assert_eq!(nal[dependent.slice_data_byte_offset as usize..], [0xff]);
+        assert!(dependent.dependent_slice_segment && !dependent.first_slice_in_pic);
+        assert_eq!(dependent.slice_segment_address, 130);
+        assert_eq!(dependent.weights, header.weights);
+        assert_eq!(dependent.slice_qp_delta, header.slice_qp_delta);
+        assert!(dependent.is_of_same_picture(&header));
+        assert!(parse_slice_header(&nal, &sps, &pps, None).is_err());
+    }
+
+    #[test]
+    fn a_slice_without_its_own_values_has_those_of_the_parameter_sets() {
+        let (mut sps, mut pps) = full_sets();
+        sps.long_term_ref_pics_present = false;
+        pps.weighted_pred = true;
+        pps.weighted_bipred = false;
+        pps.lists_modification_present = false;
+        // A P slice with a set of its own, and default counts.
+        let explicit = ["0", "0", &plain_set()].concat();
+        let start = ["1", &ue(0), &ue(SLICE_P), "1", "0110", &explicit].concat();
+        let end = ["0", "11", "0", "0", &ue(0), &se(0), "00", "00", &ue(0)].concat();
+        let qp = [&se(0), &se(0), &se(0), "0", "1"].concat();
+        let bits = [&*start, &end, &qp].concat();
+        let nal = segment(0, &bits);
+        let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+        assert_eq!(nal[header.slice_data_byte_offset as usize..], [0xff]);
+        assert_eq!(header.short_term, sps.short_term_sets[1]);
+        assert_eq!(header.st_rps_bits as usize, explicit.len() - 1);
+        assert_eq!(header.ref_counts, [2, 0]);
+        assert_eq!(header.list_entries, [None, None]);
+        assert!(header.collocated_from_l0 && !header.mvd_l1_zero);
+        let deblocking = [header.slice_beta_offset_div2, header.slice_tc_offset_div2];
+        assert_eq!(deblocking, [-2, 4], "those of the PPS");
+        assert!(header.slice_loop_filter_across_slices_enabled);
+        let weights = header.weights.expect("weights");
+        assert_eq!(weights.lists, [vec![Weights::default(); 2], vec![]]);
+        // No weights in a B slice then.
+        let bits = [
+            &["1", &ue(0), &ue(SLICE_B), "1", "0110", &explicit].concat(),
+            "0",
+            "11",
+        ];
+        let end = ["0", "0", "0", &ue(0), &qp].concat();
+        let nal = segment(0, &[&*bits.concat(), &end].concat());
+        let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+        assert_eq!((header.weights, header.ref_counts), (None, [2, 1]));
+    }
+
+    /// Each row changes one part of the slices above.
+    #[test]
+    fn broken_slice_headers_are_malformed() {
+        let (sps, pps) = full_sets();
+        let read = |nal_type, bits: &str| {
+            let nal = segment(nal_type, &[bits, &"1".repeat(400)].concat());
+            match parse_slice_header(&nal, &sps, &pps, None) {
+                Err(ParseError(message)) => message,
+                other => panic!("{other:?}"),
+            }
+        };
+        let start = ["1", &ue(0), &b_slice_references(), "1", "10"].concat();
+        let after = |bits: &[&str]| [&*start, &bits.concat()].concat();
+        let lists = after(&["1", &ue(2), &ue(1), "00", "1", "1", "0", &ue(0)]);
+        let weights = |bits: &[&str]| [&*lists, &bits.concat()].concat();
+        let set = |bits: &[&str]| {
+            let bits = bits.concat();
+            ["1", &ue(0), &ue(SLICE_B), "1", "0110", &bits].concat()
+        };
+        for (nal_type, bits, expected) in [
+            // A random access point that refers to others.
+            (
+                21,
+                ["1", "0", &ue(0), &ue(SLICE_P)].concat(),
+                "random access",
+            ),
+            (1, ["1", &ue(0), &ue(3)].concat(), "slice_type"),
+            (1, ["1", &ue(1)].concat(), "unknown PPS"),
+            (
+                1,
+                format!("0{}0{:014b}", ue(0), 8320),
+                "outside the picture",
+            ),
+            (1, set(&["1", "1", &ue(3)]), "num_long_term_sps"),
+            (1, set(&["1", "1", &ue(0), &ue(33)]), "num_long_term_pics"),
+            // Neither set names a picture that can be used.
+            (
+                1,
+                set(&["1", "0", &ue(0), &ue(0), "0", "00", "0"]),
+                "names none",
+            ),
+            (1, after(&["1", &ue(15)]), "reference count"),
+            // List 1 has two pictures.
+            (
+                1,
+                after(&["1", &ue(2), &ue(1), "00", "1", "1", "0", &ue(2)]),
+                "collocated",
+            ),
+            (1, weights(&[&ue(8)]), "denominator"),
+            (1, weights(&[&ue(5), &se(3)]), "denominator"),
+            (1, weights(&[&ue(5), &se(-6)]), "denominator"),
+            (
+                1,
+                weights(&[&ue(5), &se(0), "100000", &se(128)]),
+                "weight or",
+            ),
+            (
+                1,
+                weights(&[&ue(5), &se(0), "100000", &se(0), &se(-129)]),
+                "weight or",
+            ),
+            (
+                1,
+                weights(&[&ue(5), &se(0), "000100", &se(-129)]),
+                "weight or",
+            ),
+            (
+                1,
+                weights(&[&ue(5), &se(0), "000100", &se(0), &se(512)]),
+                "weight or",
+            ),
+            (1, weights(&[&ue(5), &se(0), "0000000000", &ue(5)]), "merge"),
+        ] {
+            let message = read(nal_type, &bits);
+            assert!(message.contains(expected), "{message}, not {expected}");
+        }
+
+        // Numbers past the ends of tables whose sizes are no powers of two.
+        let mut sps = sps;
+        sps.short_term_sets.push(ShortTermSet::default());
+        sps.long_term_pictures.push((1, true));
+        for (bits, expected) in [
+            (set(&["1", "11"]), "missing reference picture set"),
+            (set(&["1", "01", &ue(1), &ue(0), "11"]), "missing long-term"),
+            // Three candidates.
+            (
+                set(&[
+                    "1",
+                    "01",
+                    &ue(1),
+                    &ue(0),
+                    "00",
+                    "0",
+                    "0",
+                    "00",
+                    "0",
+                    "1",
+                    "11",
+                ]),
+                "list entry",
+            ),
+        ] {
+            let nal = segment(1, &[&*bits, &"1".repeat(400)].concat());
+            let error = parse_slice_header(&nal, &sps, &pps, None).expect_err("broken");
+            assert!(
+                matches!(error, ParseError(message) if message.contains(expected)),
+                "{error:?}, not {expected}"
+            );
+        }
+    }
+
+    // 2048x1040 with coding tree blocks of 16x16: 8320 of them. By x265, with one picture.
+    const SPS_BIG: &[u8] = &[
+        0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x78, 0xa0, 0x01, 0x00, 0x20, 0x04, 0x11, 0x65, 0x95, 0x9a, 0xaf, 0x2b, 0xc0,
+        0x5a, 0x02, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x32, 0x10,
+    ];
+    const PPS_BIG: &[u8] = &[0x44, 0x01, 0xc1, 0x73, 0xd1, 0x89];
+
+    /// A P slice of the picture above, whose order count is `lsb`.
+    fn big_slice(sets: &(Sps, Pps), address: u32, lsb: u32) -> String {
+        let (sps, pps) = sets;
+        assert!(!pps.output_flag_present && !pps.lists_modification_present);
+        assert!(!sps.long_term_ref_pics_present && !pps.cabac_init_present);
+        let one = |is_there: bool, bits: &'static str| if is_there { bits } else { "" };
+        let place = match address {
+            0 => "1".to_owned() + &ue(0),
+            _ => format!("0{}{address:014b}", ue(0)),
+        };
+        let bits = sps.log2_max_pic_order_cnt_lsb as usize;
+        // One picture before this one.
+        let set = [
+            "0",
+            one(!sps.short_term_sets.is_empty(), "0"),
+            &ue(1),
+            &ue(0),
+            &ue(0),
+            "1",
+        ];
+        let weights = match pps.weighted_pred {
+            true => [&*ue(0), &se(0), "00"].concat(),
+            false => String::new(),
+        };
+        [
+            &place,
+            &ue(SLICE_P),
+            &format!("{lsb:0bits$b}"),
+            &set.concat(),
+            one(sps.sps_temporal_mvp_enabled, "0"),
+            one(sps.sample_adaptive_offset_enabled, "11"),
+            "1",
+            &ue(0), // one picture in the list
+            &weights,
+            &ue(0),
+            &se(0),
+            one(pps.pps_slice_chroma_qp_offsets_present, "11"),
+            one(pps.deblocking_filter_override_enabled, "0"),
+            one(pps.pps_loop_filter_across_slices_enabled, "1"),
+            one(pps.entropy_coding_sync_enabled, "1"),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn slices_that_do_not_make_one_hevc_picture_are_refused() {
+        let mut sets = ParameterSets::default();
+        for nal in [SPS_BIG, PPS_BIG] {
+            sets.store(nal).expect("a parameter set");
+        }
+        let active = sets.active(0).expect("both");
+        let slice = |address, lsb| segment(1, &big_slice(&active, address, lsb));
+        let read = |slices: &[Vec<u8>]| {
+            let nals: Vec<_> = slices.iter().map(Vec::as_slice).collect();
+            sets.picture(&nals).map(|picture| picture.slices.len())
+        };
+        assert_eq!(read(&[slice(0, 5), slice(128, 5), slice(300, 5)]), Ok(3));
+        // Slices of other layers are left out.
+        let mut other = slice(128, 5);
+        other[1] |= 8;
+        assert_eq!(read(&[slice(0, 5), other]), Ok(1));
+
+        let mut other_type = slice(128, 5);
+        other_type[0] = 0;
+        for slices in [
+            vec![slice(128, 5)],
+            vec![slice(0, 5), slice(0, 5)],
+            vec![slice(0, 5), slice(300, 5), slice(128, 5)],
+            vec![slice(0, 5), slice(128, 5), slice(128, 5)],
+            vec![slice(0, 5), slice(128, 6)],
+            vec![slice(0, 5), other_type],
+        ] {
+            let error = read(&slices);
+            assert!(
+                matches!(error, Err(ParseError(m)) if m.contains("another one")),
+                "{error:?}"
+            );
+        }
+        assert!(read(&[]).is_err());
+
+        // A header each, but no more than the buffers for them may take.
+        let mut slices: Vec<_> = (0..8192).map(|address| slice(address, 5)).collect();
+        assert_eq!(read(&slices), Ok(8192));
+        slices.push(slice(8192, 5));
+        assert!(matches!(read(&slices), Err(OutOfScope(_))));
+    }
+
+    #[cfg(hwdec_backend = "vaapi")]
+    #[test]
+    fn slice_buffers_hold_lists_and_weights() {
+        let (sps, pps) = full_sets();
+        let nal = segment(1, &b_slice());
+        let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+        let mut slice = Slice { nal: &nal, header };
+        let lists = [vec![3, 0, 1], vec![2, 4]];
+        let buffer = build_slice_param(&slice, &lists, false).expect("fills");
+        assert_eq!(buffer.RefPicList[0][..4], [3, 0, 1, 0xff]);
+        assert_eq!(buffer.RefPicList[1][..3], [2, 4, 0xff]);
+        // Bits 0 to 13 of `LongSliceFlags`: B slice, luma offset, vector difference, table,
+        // and temporal vectors, which come from list 1. The type of a B slice is 0.
+        assert_eq!(buffer.LongSliceFlags, 0b00_0111_0100_0000);
+        assert_eq!(buffer.collocated_ref_idx, 1);
+        assert_eq!(buffer.num_ref_idx_l0_active_minus1, 2);
+        assert_eq!(buffer.num_ref_idx_l1_active_minus1, 1);
+        assert_eq!(buffer.five_minus_max_num_merge_cand, 2);
+        assert_eq!((buffer.slice_qp_delta, buffer.slice_cb_qp_offset), (-4, 2));
+        assert_eq!(buffer.slice_cr_qp_offset, -3);
+        assert_eq!(
+            (buffer.slice_beta_offset_div2, buffer.slice_tc_offset_div2),
+            (3, -2)
+        );
+        assert_eq!(buffer.luma_log2_weight_denom, 5);
+        assert_eq!(buffer.delta_chroma_log2_weight_denom, -1);
+        assert_eq!(buffer.delta_luma_weight_l0[..4], [-7, 0, 1, 0]);
+        assert_eq!(buffer.luma_offset_l0[..4], [20, 0, -2, 0]);
+        assert_eq!(buffer.delta_chroma_weight_l0[..3], [[0, 0], [3, 0], [0, 0]]);
+        assert_eq!(buffer.ChromaOffsetL0[..3], [[0, 0], [6, -5], [0, 0]]);
+        assert_eq!(buffer.delta_luma_weight_l1, [0; 15]);
+        assert_eq!(buffer.luma_offset_l1, [0; 15]);
+        assert_eq!(
+            buffer.delta_chroma_weight_l1[..3],
+            [[0, 0], [-16, 0], [0, 0]]
+        );
+        assert_eq!(buffer.ChromaOffsetL1[..3], [[0, 0], [127, -128], [0, 0]]);
+
+        // The wider offsets take the place of those.
+        let wide = extend_slice_param(buffer, &slice.header);
+        assert_eq!(wide.base.luma_offset_l0, [0; 15]);
+        assert_eq!(wide.base.ChromaOffsetL0, [[0; 2]; 15]);
+        assert_eq!(wide.base.ChromaOffsetL1, [[0; 2]; 15]);
+        assert_eq!(wide.base.delta_luma_weight_l0[0], -7);
+        assert_eq!(wide.rext.luma_offset_l0[..3], [20, 0, -2]);
+        assert_eq!(wide.rext.luma_offset_l1, [0; 15]);
+        assert_eq!(wide.rext.ChromaOffsetL0[1], [6, -5]);
+        assert_eq!(wide.rext.ChromaOffsetL1[1], [127, -128]);
+
+        // The other bits, and no temporal vectors.
+        let header = &mut slice.header;
+        header.slice_type = SLICE_P;
+        header.dependent_slice_segment = true;
+        header.slice_sao_chroma = true;
+        header.slice_deblocking_filter_disabled = true;
+        header.collocated_from_l0 = true;
+        header.slice_loop_filter_across_slices_enabled = true;
+        header.slice_temporal_mvp_enabled = false;
+        (header.mvd_l1_zero, header.cabac_init) = (false, false);
+        let buffer = build_slice_param(&slice, &lists, true).expect("fills");
+        assert_eq!(buffer.LongSliceFlags, 0b11_1000_1100_0111);
+        assert_eq!(buffer.collocated_ref_idx, 0xff);
+    }
+
+    #[cfg(hwdec_backend = "vaapi")]
+    #[test]
+    fn picture_buffers_hold_the_references_with_their_roles() {
+        use crate::bitstream::dpb::HevcReference;
+
+        let (mut sps, mut pps) = full_sets();
+        sps.sps_max_dec_pic_buffering_minus1 = 5;
+        pps.tiles_enabled = true;
+        // 128 blocks in columns of 5, 100, and the rest, and 65 rows in halves.
+        pps.num_tile_columns_minus1 = 2;
+        pps.column_widths_minus1 = vec![4, 99];
+        pps.num_tile_rows_minus1 = 1;
+        pps.row_heights_minus1 = vec![31];
+        let nal = segment(1, &b_slice());
+        let mut header =
+            parse_slice_header(&segment(1, &b_slice()), &sps, &full_sets().1, None).expect("reads");
+        header.st_rps_bits = 17;
+        let picture = Picture {
+            sps,
+            pps,
+            slices: vec![Slice { nal: &nal, header }],
+            nal_type: 1,
+            temporal_id: 0,
+        };
+        let reference = |surface, order_count, is_long_term, role| HevcReference {
+            surface,
+            order_count,
+            is_long_term,
+            role,
+        };
+        let plan = HevcPlan {
+            surfaces: 6,
+            surface: 2,
+            order_count: 38,
+            references: vec![
+                reference(4, 37, false, Role::Before),
+                reference(0, 40, false, Role::After),
+                reference(1, 3, true, Role::LongTerm),
+                reference(3, 35, false, Role::Later),
+                reference(5, 7, true, Role::Later),
+            ],
+            lists: Vec::new(),
+        };
+        let surfaces = [10, 11, 12, 13, 14, 15];
+        let buffer = build_pic_param(&picture, &plan, &surfaces, false).expect("fills");
+        let entry = |p: &sys::VAPictureHEVC| (p.picture_id, p.pic_order_cnt, p.flags);
+        assert_eq!(entry(&buffer.CurrPic), (12, 38, 0));
+        // `VA_PICTURE_HEVC_*`: long-term is 8, and the sets are 0x10, 0x20, and 0x40.
+        let expected = [
+            (14, 37, 0x10),
+            (10, 40, 0x20),
+            (11, 3, 0x48),
+            (13, 35, 0),
+            (15, 7, 8),
+            (sys::VA_INVALID_SURFACE, 0, 1),
+        ];
+        assert_eq!(buffer.ReferenceFrames.each_ref().map(entry)[..6], expected);
+        assert_eq!(buffer.sps_max_dec_pic_buffering_minus1, 5);
+        assert_eq!(buffer.num_short_term_ref_pic_sets, 2);
+        assert_eq!(buffer.num_long_term_ref_pic_sps, 2);
+        assert_eq!(buffer.num_ref_idx_l0_default_active_minus1, 1);
+        assert_eq!(buffer.st_rps_bits, 17);
+        assert_eq!(buffer.column_width_minus1[..4], [4, 99, 22, 0]);
+        assert_eq!(buffer.row_height_minus1[..3], [31, 32, 0]);
+        // Not a random access point, and it can be reordered.
+        assert_eq!(buffer.slice_parsing_fields >> 11, 0);
+        assert_eq!(buffer.pic_fields >> 19, 0);
+        // A surface that is not there, and tiles that do not fit.
+        assert!(build_pic_param(&picture, &plan, &surfaces[..5], false).is_err());
+        let mut picture = picture;
+        for widths in [vec![4, 122], vec![127, 0], vec![u32::MAX, 0]] {
+            picture.pps.column_widths_minus1 = widths;
+            assert!(build_pic_param(&picture, &plan, &surfaces, false).is_err());
+        }
+    }
 }

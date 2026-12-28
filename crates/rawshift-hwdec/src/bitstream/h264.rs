@@ -2126,6 +2126,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_picture_has_no_more_slices_than_the_buffers_for_them_may_take() {
+        // 128x65 macroblocks, by x264.
+        let sps: &[u8] = &[
+            0x67, 0x4d, 0x40, 0x2a, 0xec, 0xa0, 0x10, 0x00, 0x41, 0xd8, 0x08, 0x80, 0x00, 0x00,
+            0x03, 0x00, 0x80, 0x00, 0x00, 0x19, 0x07, 0x8c, 0x18, 0xcb,
+        ];
+        let sets = sets(&[sps, &plain_pps(0)]);
+        let read = parse_sps(sps).expect("reads");
+        let OrderCountCoding::Lsb { bits } = read.order_count else {
+            panic!("{:?}", read.order_count);
+        };
+        let zeros = "0".repeat((read.frame_num_bits + bits) as usize);
+        let slice = |first_mb| {
+            let start = ue(first_mb) + &ue(7) + &ue(0);
+            nal(0x01, &(start + &zeros + &slice_end("")))
+        };
+        let slices: Vec<_> = (0..8193).map(slice).collect();
+        let mut nals: Vec<_> = slices.iter().map(Vec::as_slice).collect();
+        let error = sets.picture(&nals);
+        assert!(
+            matches!(error, Err(OutOfScope(m)) if m.contains("8192")),
+            "{error:?}"
+        );
+        nals.pop();
+        assert_eq!(sets.picture(&nals).expect("a picture").slices.len(), 8192);
+    }
+
+    #[test]
     fn slices_that_do_not_make_one_picture_are_refused() {
         let sets = sets(&[&plain_sps(31, &by_lsb()), &plain_pps(0), &plain_pps(1)]);
         let first = plain_slice(0, 0, 19);

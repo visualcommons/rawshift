@@ -80,7 +80,7 @@ pub(crate) fn check_surfaces(
     height: u32,
     count: usize,
 ) -> Result<u32, HwDecodeError> {
-    let pixels = u64::from(width) * u64::from(height) * count as u64;
+    let pixels = (u64::from(width) * u64::from(height)).saturating_mul(count as u64);
     match u32::try_from(count) {
         // One picture alone was checked by itself.
         Ok(1) => Ok(1),
@@ -110,5 +110,27 @@ mod tests {
                 "got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn sequences_that_keep_too_much_are_refused_before_allocation() {
+        let check = |limits: &DecodeLimits, width, height, count| {
+            check_surfaces(HwCodec::Hevc, limits, width, height, count)
+        };
+        let limits = DecodeLimits::new().with_max_pixels(4 * 64 * 32);
+        assert_eq!(check(&limits, 64, 32, 4).expect("fits"), 4);
+        assert_eq!(check(&limits, 128, 128, 1).expect("one picture"), 1);
+        for (width, height, count) in [(64, 32, 5), (64, 33, 4), (u32::MAX, u32::MAX, 17)] {
+            let error = check(&limits, width, height, count).expect_err("too many");
+            assert!(
+                matches!(error, HwDecodeError::LimitExceeded { .. }),
+                "{error}"
+            );
+        }
+        // What the highest levels allow: 8K with 6 pictures beside the current one, and with
+        // as many as an SPS can state.
+        let limits = DecodeLimits::default();
+        assert_eq!(check(&limits, 8192, 4320, 7).expect("fits"), 7);
+        assert_eq!(check(&limits, 4096, 2304, 17).expect("fits"), 17);
     }
 }
