@@ -340,6 +340,62 @@ fn seeking_moves_every_track_to_the_same_moment() {
 }
 
 #[test]
+fn a_seek_passes_over_sync_samples_that_decoding_cannot_start_on() {
+    let avc1 = Avc1 {
+        visual: visual(),
+        avcc: Avcc {
+            configuration_version: 1,
+            length_size: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // An IDR slice, or another one, behind a length of one byte.
+    let open_with = |kinds: [u8; 5]| {
+        let mut video = TestTrack::new(avc1.clone(), b"vide", 600);
+        video.offsets = vec![0, 4, 8, 12, 16];
+        // As a muxer marks the start of a gradual refresh too.
+        video.sync = Some(vec![1, 3, 4]);
+        let mut audio = TestTrack::new(opus(), b"soun", 600);
+        audio.offsets = vec![100, 104, 108, 112, 116];
+        let mut bytes = file(&[video, audio]);
+        for (at, kind) in kinds.into_iter().enumerate() {
+            let at = MEDIA_START as usize + 4 * at;
+            bytes[at..at + 4].copy_from_slice(&[3, kind, 0x88, at as u8]);
+        }
+        open(bytes)
+    };
+    let seek = |demuxer: &mut IsoBmffDemuxer<_>, track, to| {
+        demuxer
+            .seek(
+                TrackId::new(track),
+                SeekTo::Timestamp(to),
+                SeekMode::Precise,
+            )
+            .expect("seeks")
+    };
+    const IDR: u8 = 0x65;
+    const OTHER: u8 = 0x61;
+
+    let mut demuxer = open_with([IDR, OTHER, IDR, OTHER, OTHER]);
+    let landings = [4, 3, 2, 1, 0].map(|to| seek(&mut demuxer, 1, to));
+    assert_eq!(landings, [2, 2, 2, 0, 0]);
+    // The picture goes to a point to start on too when another track is asked.
+    assert_eq!(seek(&mut demuxer, 2, 3), 3);
+    let first = demuxer.next_packet().unwrap().unwrap();
+    assert_eq!((first.pts, first.is_keyframe), (Some(2), true));
+
+    // With none at all, the start of the track.
+    let mut demuxer = open_with([OTHER; 5]);
+    assert_eq!(seek(&mut demuxer, 1, 4), 0);
+    assert!(
+        drain(&mut demuxer)
+            .iter()
+            .all(|&(track, _, key)| track == 2 || !key)
+    );
+}
+
+#[test]
 fn a_codec_without_nal_units_takes_keyframes_from_the_sync_table() {
     let mut video = TestTrack::new(av1(), b"vide", 600);
     video.offsets = vec![0, 4, 8];

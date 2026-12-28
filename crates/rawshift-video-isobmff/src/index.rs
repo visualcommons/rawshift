@@ -50,7 +50,7 @@ pub struct Sample {
     /// Whether the container marks this as a sync sample.
     ///
     /// Advisory only: rawshift derives random access from the bitstream, which
-    /// is authoritative. Kept because it is what seeking indexes against.
+    /// is authoritative. Kept because it names the candidates of a seek.
     pub is_sync: bool,
 }
 
@@ -348,27 +348,17 @@ impl SampleIndex {
         &self.samples
     }
 
-    /// The index of the last sync sample at or before `timestamp` in
-    /// presentation order, or the first sample when none precedes it.
+    /// The indices of the sync samples at or before `timestamp` in presentation
+    /// order, the last one first.
     ///
-    /// This is the seek landing point: decoding can only resume at a random
+    /// These are where a seek can land: decoding can only resume at a random
     /// access point, so a request between two of them lands on the earlier
     /// one and the caller decodes forward.
-    #[must_use]
-    pub fn sync_sample_at_or_before(&self, timestamp: i64) -> Option<usize> {
-        if self.samples.is_empty() {
-            return None;
-        }
-        let landing = self
-            .samples
-            .iter()
-            .enumerate()
-            .rfind(|(_, s)| s.is_sync && s.pts <= timestamp)
-            .map(|(i, _)| i);
-
-        // Before the first sync sample there is nothing to resume from, so the
-        // start of the track is the only honest answer.
-        Some(landing.unwrap_or(0))
+    pub fn sync_samples_back_from(&self, timestamp: i64) -> impl Iterator<Item = usize> + '_ {
+        let samples = self.samples.iter().enumerate().rev();
+        samples
+            .filter(move |(_, s)| s.is_sync && s.pts <= timestamp)
+            .map(|(i, _)| i)
     }
 }
 
@@ -868,7 +858,7 @@ mod tests {
     }
 
     #[test]
-    fn seeking_lands_on_the_sync_sample_at_or_before_the_request() {
+    fn a_seek_goes_back_over_the_sync_samples_at_or_before_the_request() {
         let index = build(
             &stbl(
                 StszSamples::Identical { count: 6, size: 1 },
@@ -886,15 +876,17 @@ mod tests {
             TEST_FILE_LEN,
         );
 
+        let back_from =
+            |timestamp| -> Vec<usize> { index.sync_samples_back_from(timestamp).collect() };
         // Exactly on a sync sample.
-        assert_eq!(index.sync_sample_at_or_before(300), Some(3));
+        assert_eq!(back_from(300), [3, 0]);
         // Between two: must land on the earlier one, never the later.
-        assert_eq!(index.sync_sample_at_or_before(250), Some(0));
-        assert_eq!(index.sync_sample_at_or_before(450), Some(3));
+        assert_eq!(back_from(250), [0]);
+        assert_eq!(back_from(450), [3, 0]);
         // Past the end: the last sync sample.
-        assert_eq!(index.sync_sample_at_or_before(99_999), Some(3));
-        // Before the first: the start of the track is the only resumable point.
-        assert_eq!(index.sync_sample_at_or_before(-100), Some(0));
+        assert_eq!(back_from(99_999), [3, 0]);
+        // Before the first there is none.
+        assert!(back_from(-100).is_empty());
     }
 
     fn edts(media_time: Option<u64>) -> Edts {
@@ -1008,7 +1000,10 @@ mod tests {
 
     #[test]
     fn seeking_an_empty_index_yields_nothing() {
-        assert_eq!(SampleIndex::default().sync_sample_at_or_before(0), None);
+        assert_eq!(
+            SampleIndex::default().sync_samples_back_from(0).next(),
+            None
+        );
         assert!(SampleIndex::default().is_empty());
     }
 
@@ -1324,7 +1319,7 @@ mod tests {
             ]
         );
         assert!(index.samples().iter().all(|s| s.is_sync));
-        assert_eq!(index.sync_sample_at_or_before(9_999), Some(3));
+        assert_eq!(index.sync_samples_back_from(9_999).next(), Some(3));
     }
 
     #[test]

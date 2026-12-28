@@ -30,6 +30,10 @@ colour signalling and the `avcC`/`hvcC` record a decoder needs), the full
 timestamp is offset by the encoder's reorder delay and disagrees with every
 other tool.
 
+A seek lands on a sync sample at or before the request. Muxers also mark pictures that
+decoding cannot start on, such as the start of a gradual refresh, so for H.264 and HEVC the
+coded picture has to confirm the mark. Other codecs take the word of the file.
+
 Samples are read on demand, so opening a file costs only its headers however
 large the media is.
 
