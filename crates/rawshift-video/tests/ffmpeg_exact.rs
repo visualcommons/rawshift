@@ -1,0 +1,703 @@
+//! Compares every decoded sample, and the time of every frame, with the output of the
+//! `ffmpeg` command line, on files that `ffmpeg` generates.
+//!
+//! The tests skip on a machine without a supported FFmpeg, or without an `ffmpeg` program
+//! that has libx264, libx265, libaom, and libvpx. `RAWSHIFT_REQUIRE_LIBAV` makes them fail
+//! instead, which is how CI runs them.
+
+#![cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use rawshift_video::{
+    DecodeLimits, FramePixelFormat, Packet, SeekMode, SeekTo, TrackId, VideoCodecId, VideoDecoder,
+    VideoError, VideoFile, VideoFrame, decode_available,
+};
+
+/// Whether to run: `false` skips.
+fn available() -> bool {
+    let encoders = Command::new("ffmpeg")
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+        .unwrap_or_default();
+    let missing: Vec<_> = ["libx264", "libx265", "libaom-av1", "libvpx-vp9"]
+        .into_iter()
+        .filter(|name| !encoders.contains(name))
+        .collect();
+    let codecs = [
+        VideoCodecId::H264,
+        VideoCodecId::Hevc,
+        VideoCodecId::Av1,
+        VideoCodecId::Vp9,
+    ];
+    let undecodable: Vec<_> = codecs
+        .into_iter()
+        .filter(|&codec| !decode_available(codec))
+        .collect();
+    if missing.is_empty() && undecodable.is_empty() {
+        return true;
+    }
+    let message = format!("encoders missing: {missing:?}, decoders missing: {undecodable:?}");
+    assert!(
+        std::env::var_os("RAWSHIFT_REQUIRE_LIBAV").is_none(),
+        "RAWSHIFT_REQUIRE_LIBAV is set, but {message}"
+    );
+    eprintln!("Skipping FFmpeg video decode test: {message}");
+    false
+}
+
+/// Runs `ffmpeg` and returns its standard output.
+fn ffmpeg(args: &[&str]) -> Vec<u8> {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+        .args(args)
+        .output()
+        .expect("run ffmpeg");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "ffmpeg {args:?} failed: {log}");
+    out.stdout
+}
+
+/// A file of a test in the build directory.
+fn file(name: &str) -> PathBuf {
+    let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ffmpeg_exact");
+    std::fs::create_dir_all(&directory).expect("create the test directory");
+    directory.join(name)
+}
+
+fn text(path: &Path) -> &str {
+    path.to_str().expect("a UTF-8 path")
+}
+
+/// Encodes a noisy moving pattern to `name`, whose extension picks the container.
+fn encode(name: &str, size: &str, frames: u32, args: &[&str]) -> PathBuf {
+    let path = file(name);
+    let source = format!("testsrc2=size={size}:rate=25,noise=alls=20:all_seed=7:allf=t");
+    let count = frames.to_string();
+    let input = ["-f", "lavfi", "-i", &source, "-frames:v", &count];
+    ffmpeg(&[&input[..], args, &[text(&path)]].concat());
+    path
+}
+
+/// What `ffmpeg` decodes `path` to: the samples back to back, and the time of each frame
+/// in the units of the track.
+fn reference(path: &Path) -> (Vec<u8>, Vec<i64>) {
+    // Not libaom, which `ffmpeg` could choose.
+    let av1 = VideoFile::open(std::fs::File::open(path).unwrap())
+        .unwrap()
+        .primary_video_track()
+        .is_some_and(|track| track.codec == VideoCodecId::Av1);
+    let decoder: &[&str] = if av1 { &["-c:v", "libdav1d"] } else { &[] };
+    #[rustfmt::skip]
+    let input = [
+        "-i", text(path), "-map", "0:v:0", "-fps_mode", "passthrough", "-noautoscale",
+    ];
+    let samples = ffmpeg(&[decoder, &input, &["-f", "rawvideo", "pipe:1"]].concat());
+    let timed = [
+        "-copyts",
+        "-enc_time_base",
+        "demux",
+        "-f",
+        "framecrc",
+        "pipe:1",
+    ];
+    let lines = ffmpeg(&[decoder, &input, &timed].concat());
+    let times = String::from_utf8(lines)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| line.split(',').nth(2).unwrap().trim().parse().unwrap())
+        .collect();
+    (samples, times)
+}
+
+fn open(path: &Path) -> (VideoFile, TrackId) {
+    let file = VideoFile::open(std::fs::File::open(path).unwrap()).unwrap();
+    let track = file.primary_video_track().expect("a video track").id;
+    (file, track)
+}
+
+fn drain(decoder: &mut dyn VideoDecoder, frames: &mut Vec<VideoFrame>) -> Result<(), VideoError> {
+    while let Some(frame) = decoder.receive_frame()? {
+        frames.push(frame);
+    }
+    Ok(())
+}
+
+/// The packets of a track from the current position to the end.
+fn packets(file: &mut VideoFile, track: TrackId) -> Vec<Packet> {
+    std::iter::from_fn(|| file.next_packet().unwrap())
+        .filter(|packet| packet.track == track)
+        .collect()
+}
+
+/// Decodes packets to the end.
+fn decode_packets(
+    decoder: &mut dyn VideoDecoder,
+    packets: &[Packet],
+) -> Result<Vec<VideoFrame>, VideoError> {
+    let mut frames = Vec::new();
+    for packet in packets {
+        decoder.send_packet(packet)?;
+        drain(decoder, &mut frames)?;
+    }
+    decoder.flush()?;
+    drain(decoder, &mut frames)?;
+    Ok(frames)
+}
+
+/// Every frame of a file.
+fn decode(path: &Path) -> Vec<VideoFrame> {
+    let (mut file, track) = open(path);
+    let mut decoder = file.decoder(track).unwrap();
+    let packets = packets(&mut file, track);
+    decode_packets(decoder.as_mut(), &packets).unwrap_or_else(|error| panic!("{path:?}: {error}"))
+}
+
+/// A frame as `ffmpeg -f rawvideo` writes it. The planes have no row padding.
+fn raw(frame: &VideoFrame) -> Vec<u8> {
+    let planes = frame.planes().iter();
+    planes.flat_map(|plane| &plane.data).copied().collect()
+}
+
+fn times(frames: &[VideoFrame]) -> Vec<i64> {
+    frames.iter().map(|frame| frame.pts().unwrap()).collect()
+}
+
+/// Compares the frames that are shown with the command line. `ffmpeg` drops the ones an
+/// edit list places before the start.
+fn assert_exact(path: &Path, frames: &[VideoFrame]) {
+    let shown = frames.iter().position(|frame| frame.pts() >= Some(0));
+    let frames = &frames[shown.expect("a frame that is shown")..];
+    let (samples, expected_times) = reference(path);
+    assert_eq!(times(frames), expected_times, "{path:?}");
+    let decoded: Vec<u8> = frames.iter().flat_map(raw).collect();
+    assert!(decoded == samples, "{path:?}: samples differ");
+    assert!(times(frames).is_sorted_by(|a, b| a < b), "{path:?}");
+    let order: Vec<i32> = frames.iter().map(VideoFrame::poc).collect();
+    assert!(order.is_sorted_by(|a, b| a < b), "{path:?}");
+}
+
+/// The four formats, with their name for `ffmpeg`.
+const FORMATS: [(&str, FramePixelFormat, u8); 4] = [
+    ("yuv420p", FramePixelFormat::I420, 8),
+    ("yuv420p10le", FramePixelFormat::I010, 10),
+    ("yuv422p", FramePixelFormat::I422, 8),
+    ("yuv422p10le", FramePixelFormat::I210, 10),
+];
+
+/// Encodes 30 frames in every format with each of `kinds`, a name and the encoder's
+/// arguments, and compares each file.
+fn compare_all(codec: &str, extension: &str, kinds: &[(&str, &[&str])]) {
+    for (pix_fmt, format, bit_depth) in FORMATS {
+        for (kind, args) in kinds {
+            let name = format!("{codec}_{pix_fmt}_{kind}.{extension}");
+            // Not a whole number of blocks, so the stream crops the picture.
+            let path = encode(
+                &name,
+                "130x100",
+                30,
+                &[&["-pix_fmt", pix_fmt][..], args].concat(),
+            );
+            let frames = decode(&path);
+            assert_eq!(frames.len(), 30, "{name}");
+            for frame in &frames {
+                assert_eq!((frame.width(), frame.height()), (130, 100), "{name}");
+                assert_eq!((frame.format(), frame.bit_depth()), (format, bit_depth));
+            }
+            assert_exact(&path, &frames);
+        }
+    }
+}
+
+const X264: [&str; 4] = ["-c:v", "libx264", "-preset", "veryfast"];
+const X265: [&str; 4] = ["-c:v", "libx265", "-preset", "ultrafast"];
+
+/// Arguments for x264 or x265 with their own parameters.
+fn x26x<'a>(encoder: &[&'a str; 4], params: &'a str) -> Vec<&'a str> {
+    let option = if encoder[1] == "libx264" {
+        "-x264-params"
+    } else {
+        "-x265-params"
+    };
+    [&encoder[..], &[option, params]].concat()
+}
+
+const HEVC_INTRA: &str = "log-level=error:keyint=1";
+const HEVC_CLOSED: &str = "log-level=error:repeat-headers=1:keyint=8:min-keyint=8:scenecut=0:open-gop=0:bframes=3:b-adapt=0:ref=3";
+const HEVC_OPEN: &str =
+    "log-level=error:keyint=8:min-keyint=8:scenecut=0:open-gop=1:bframes=3:b-adapt=0:ref=3";
+const H264_INTRA: &str = "keyint=1";
+const H264_CLOSED: &str = "keyint=8:min-keyint=8:scenecut=0:bframes=3:b-adapt=0:b-pyramid=normal";
+const H264_OPEN: &str =
+    "keyint=8:min-keyint=8:scenecut=0:open-gop=1:bframes=3:b-adapt=0:b-pyramid=normal";
+
+#[test]
+fn hevc_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    let kinds = [
+        ("intra", x26x(&X265, HEVC_INTRA)),
+        ("closed", x26x(&X265, HEVC_CLOSED)),
+        ("open", x26x(&X265, HEVC_OPEN)),
+    ];
+    let kinds = kinds.each_ref().map(|(name, args)| (*name, &args[..]));
+    compare_all("hevc", "mp4", &kinds);
+    compare_all("hevc", "mkv", &kinds[1..]);
+}
+
+#[test]
+fn h264_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    let interlaced = "keyint=8:bframes=3:interlaced=1";
+    let kinds = [
+        ("intra", x26x(&X264, H264_INTRA)),
+        ("interlaced", x26x(&X264, interlaced)),
+        ("closed", x26x(&X264, H264_CLOSED)),
+        ("open", x26x(&X264, H264_OPEN)),
+    ];
+    let kinds = kinds.each_ref().map(|(name, args)| (*name, &args[..]));
+    compare_all("h264", "mp4", &kinds);
+    compare_all("h264", "mov", &kinds[2..]);
+    compare_all("h264", "mkv", &kinds[2..]);
+}
+
+#[rustfmt::skip]
+const VP9: [&str; 12] = [
+    "-c:v", "libvpx-vp9", "-g", "10", "-b:v", "300k",
+    "-cpu-used", "8", "-auto-alt-ref", "1", "-lag-in-frames", "16",
+];
+#[rustfmt::skip]
+const AV1: [&str; 12] = [
+    "-c:v", "libaom-av1", "-g", "10", "-b:v", "300k",
+    "-cpu-used", "8", "-usage", "good", "-lag-in-frames", "16",
+];
+
+#[test]
+fn vp9_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    for extension in ["webm", "mp4"] {
+        compare_all("vp9", extension, &[("inter", &VP9)]);
+    }
+}
+
+#[test]
+fn av1_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    for extension in ["webm", "mp4"] {
+        compare_all("av1", extension, &[("inter", &AV1)]);
+    }
+}
+
+/// Files of every codec with keyframes that are eight or ten frames apart.
+fn seekable(prefix: &str) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for extension in ["mp4", "mkv"] {
+        for (kind, args) in [
+            ("hevc_closed", x26x(&X265, HEVC_CLOSED)),
+            ("hevc_open", x26x(&X265, HEVC_OPEN)),
+            ("h264_closed", x26x(&X264, H264_CLOSED)),
+            ("h264_open", x26x(&X264, H264_OPEN)),
+            ("vp9", VP9.to_vec()),
+            ("av1", AV1.to_vec()),
+        ] {
+            let name = format!("{prefix}_{kind}.{extension}");
+            let args = [&["-pix_fmt", "yuv420p"], &args[..]].concat();
+            files.push(encode(&name, "128x64", 30, &args));
+        }
+    }
+    files
+}
+
+/// Seeking to any frame and decoding on from there gives what decoding from the start does,
+/// whether it is a keyframe or not.
+#[test]
+fn seeking_reaches_every_frame() {
+    if !available() {
+        return;
+    }
+    for path in seekable("seek") {
+        let expected = decode(&path);
+        assert_exact(&path, &expected);
+        let (mut file, track) = open(&path);
+        let mut decoder = file.decoder(track).unwrap();
+        // Leaves the decoder in the middle of the stream.
+        for packet in &packets(&mut file, track)[..13] {
+            decoder.send_packet(packet).unwrap();
+        }
+        let mut landings = Vec::new();
+        for (index, target) in times(&expected).into_iter().enumerate().rev() {
+            let at = SeekTo::Timestamp(target);
+            let landed = file.seek(track, at, SeekMode::Precise).unwrap();
+            assert!(landed <= target);
+            landings.push(landed);
+            decoder.reset();
+            let packets = packets(&mut file, track);
+            let frames = decode_packets(decoder.as_mut(), &packets)
+                .unwrap_or_else(|error| panic!("{path:?} at {target}: {error}"));
+            assert_eq!(
+                frames[0].pts(),
+                Some(landed),
+                "{path:?}: nothing before the keyframe comes out"
+            );
+            let from = frames
+                .iter()
+                .position(|frame| frame.pts() == Some(target))
+                .unwrap_or_else(|| panic!("{path:?}: no frame at {target}"));
+            let same = frames[from..]
+                .iter()
+                .map(raw)
+                .eq(expected[index..].iter().map(raw));
+            assert!(same, "{path:?}: frames after {target} differ");
+            assert_eq!(times(&frames[from..]), times(&expected[index..]));
+        }
+        landings.dedup();
+        assert!(landings.len() >= 3, "{path:?} has {landings:?} only");
+    }
+}
+
+/// A file cut between keyframes keeps the frames from the keyframe on, and an edit list
+/// that hides them.
+#[test]
+fn frames_before_an_edit_come_out_before_time_zero() {
+    if !available() {
+        return;
+    }
+    for (kind, args) in [
+        ("hevc", x26x(&X265, HEVC_CLOSED)),
+        ("h264", x26x(&X264, H264_CLOSED)),
+        ("h264_open", x26x(&X264, H264_OPEN)),
+    ] {
+        let args = [&["-pix_fmt", "yuv420p"], &args[..]].concat();
+        let whole = encode(&format!("edit_{kind}_whole.mp4"), "128x64", 30, &args);
+        // Ends without an edit of its own, because rawshift does not trim the end.
+        let cut = file(&format!("edit_{kind}.mp4"));
+        ffmpeg(&["-ss", "0.44", "-i", text(&whole), "-c", "copy", text(&cut)]);
+        let frames = decode(&cut);
+        assert!(frames[0].pts() < Some(0), "{kind}: {:?}", times(&frames));
+        assert_exact(&cut, &frames);
+
+        let fragmented = file(&format!("edit_{kind}_fragmented.mp4"));
+        let flags = "frag_keyframe+empty_moov+default_base_moof";
+        ffmpeg(&[
+            "-i",
+            text(&whole),
+            "-c",
+            "copy",
+            "-movflags",
+            flags,
+            text(&fragmented),
+        ]);
+        assert_exact(&fragmented, &decode(&fragmented));
+    }
+}
+
+/// Joins a small, a large, and another small stream in one track.
+fn changing_size(prefix: &str) -> Vec<(String, PathBuf)> {
+    let mut files = Vec::new();
+    for (kind, tag, args) in [
+        ("hevc", Some("hev1"), x26x(&X265, HEVC_CLOSED)),
+        ("h264", None, x26x(&X264, H264_CLOSED)),
+        ("vp9", None, VP9.to_vec()),
+        ("av1", None, AV1.to_vec()),
+    ] {
+        let args = [&["-pix_fmt", "yuv420p"], &args[..]].concat();
+        let mut list = String::new();
+        for (index, size) in ["128x64", "192x128", "64x64"].iter().enumerate() {
+            let part = encode(&format!("{prefix}_{kind}_{index}.mp4"), size, 10, &args);
+            list += &format!("file '{}'\n", text(&part));
+        }
+        let listed = file(&format!("{prefix}_{kind}.txt"));
+        std::fs::write(&listed, list).unwrap();
+        for extension in ["mp4", "mkv"] {
+            let joined = file(&format!("{prefix}_{kind}.{extension}"));
+            let input = [
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                text(&listed),
+                "-c",
+                "copy",
+            ];
+            let tag = match tag {
+                Some(tag) if extension == "mp4" => vec!["-tag:v", tag],
+                _ => vec![],
+            };
+            ffmpeg(&[&input[..], &tag, &[text(&joined)]].concat());
+            files.push((format!("{kind} in {extension}"), joined));
+        }
+    }
+    files
+}
+
+#[test]
+fn a_stream_can_change_its_size() {
+    if !available() {
+        return;
+    }
+    for (name, path) in changing_size("resize") {
+        let frames = decode(&path);
+        let mut sizes: Vec<_> = frames.iter().map(|f| (f.width(), f.height())).collect();
+        assert_eq!(sizes.len(), 30, "{name}");
+        sizes.dedup();
+        assert_eq!(sizes, [(128, 64), (192, 128), (64, 64)], "{name}");
+        assert_exact(&path, &frames);
+    }
+}
+
+/// The limits also hold for a size that only a later packet states.
+#[test]
+fn limits_hold_at_the_start_and_after_a_change() {
+    if !available() {
+        return;
+    }
+    let limited = |path: &Path, limits| {
+        let (file, track) = open(path);
+        (file.with_decode_limits(limits), track)
+    };
+    // Two bytes for each sample.
+    let exact = DecodeLimits::new()
+        .with_max_width(128)
+        .with_max_height(64)
+        .with_max_pixels(128 * 64)
+        .with_max_image_bytes(128 * 64 * 3);
+    for (name, path) in changing_size("limits") {
+        let expected = decode(&path);
+
+        // The first size is within the limits, and the second is not.
+        let (mut file, track) = limited(&path, exact);
+        let mut decoder = file.decoder(track).unwrap();
+        let (mut frames, mut refusals) = (Vec::new(), 0);
+        for packet in packets(&mut file, track) {
+            match decoder.send_packet(&packet) {
+                Ok(()) => {}
+                Err(VideoError::LimitExceeded { .. }) => refusals += 1,
+                Err(error) => panic!("{name}: {error}"),
+            }
+            drain(decoder.as_mut(), &mut frames).unwrap();
+        }
+        decoder.flush().unwrap();
+        drain(decoder.as_mut(), &mut frames).unwrap();
+        // One for each keyframe of the large part, as nothing before the next is tried.
+        assert!((1..=2).contains(&refusals), "{name}: {refusals} refusals");
+        assert_eq!(frames.len(), 20, "{name}");
+        assert!(frames[..10] == expected[..10], "{name}");
+        let same = frames[10..]
+            .iter()
+            .map(raw)
+            .eq(expected[20..].iter().map(raw));
+        assert!(same, "{name}: it goes on after the large part");
+
+        for refused in [
+            exact.with_max_width(127),
+            exact.with_max_height(63),
+            exact.with_max_pixels(128 * 64 - 1),
+            exact.with_max_image_bytes(128 * 64 * 3 - 1),
+        ] {
+            let (mut file, track) = limited(&path, refused);
+            let result = file.thumbnail();
+            let hidden = result.expect_err("too large");
+            assert!(
+                matches!(hidden, VideoError::LimitExceeded { .. }),
+                "{name}: {hidden}"
+            );
+            let _ = track;
+        }
+    }
+}
+
+/// Which frames have to be right although packet `at` is damaged: those of the packets
+/// before it, and those shown from the next keyframe on.
+fn intact(packets: &[Packet], at: usize) -> impl Fn(i64) -> bool + '_ {
+    let next = packets[at + 1..].iter().find(|packet| packet.is_keyframe);
+    let next = next.and_then(|packet| packet.pts);
+    move |pts| {
+        let before = packets[..at].iter().any(|packet| packet.pts == Some(pts));
+        before || next.is_some_and(|next| pts >= next)
+    }
+}
+
+/// Damage costs frames, not the process, and never a frame that does not depend on it.
+#[test]
+fn damaged_packets_cost_only_the_frames_that_depend_on_them() {
+    if !available() {
+        return;
+    }
+    // xorshift, so that a failure repeats.
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    for (kind, args) in [
+        ("hevc", x26x(&X265, HEVC_CLOSED)),
+        ("h264", x26x(&X264, H264_CLOSED)),
+        ("vp9", VP9.to_vec()),
+        ("av1", AV1.to_vec()),
+    ] {
+        let args = [&["-pix_fmt", "yuv420p"], &args[..]].concat();
+        let path = encode(&format!("damaged_{kind}.mp4"), "128x64", 30, &args);
+        let expected = decode(&path);
+        let (mut file, track) = open(&path);
+        let whole = packets(&mut file, track);
+        let mut reported = 0;
+        for round in 0..150 {
+            let mut packets = whole.clone();
+            let at = random(packets.len() - 1);
+            let data = &mut packets[at].data;
+            let cut_short = round % 3 == 0;
+            if cut_short {
+                data.truncate(random(data.len()));
+            } else {
+                for _ in 0..=random(8) {
+                    let byte = random(data.len());
+                    data[byte] ^= 1 << random(8);
+                }
+            }
+            let mut decoder = file.decoder(track).unwrap();
+            let (mut frames, mut errors) = (Vec::new(), Vec::new());
+            let mut late = false;
+            let mut take = |decoder: &mut dyn VideoDecoder, errors: &mut Vec<VideoError>| {
+                loop {
+                    match decoder.receive_frame() {
+                        Ok(Some(frame)) => frames.push(frame),
+                        Ok(None) => break,
+                        Err(error) => {
+                            errors.push(error);
+                            late = true;
+                        }
+                    }
+                }
+            };
+            for packet in &packets {
+                errors.extend(decoder.send_packet(packet).err());
+                take(decoder.as_mut(), &mut errors);
+            }
+            decoder.flush().unwrap();
+            take(decoder.as_mut(), &mut errors);
+            reported += usize::from(!errors.is_empty());
+
+            let what = format!("{kind}, round {round}, packet {at}");
+            assert!(errors.len() < 3, "{what}: {errors:?}");
+            let intact = intact(&whole, at);
+            let right = |frames: &[VideoFrame]| -> Vec<(i64, Vec<u8>)> {
+                let frames = frames.iter().map(|f| (f.pts().unwrap(), raw(f)));
+                frames.filter(|frame| intact(frame.0)).collect()
+            };
+            let (right_frames, mut all) = (right(&frames), right(&expected));
+            // Damage that FFmpeg reports with the picture itself also costs the frames that
+            // wait behind it. For H.264, a packet that fails takes the frame along that was
+            // due at that moment.
+            let from = whole[at + 1..].iter().find(|packet| packet.is_keyframe);
+            let from = from.map_or(i64::MAX, |packet| packet.pts.unwrap());
+            let count = all.len();
+            if late || (kind == "h264" && !errors.is_empty()) {
+                all.retain(|frame| frame.0 >= from || right_frames.contains(frame));
+            }
+            assert!(late || count - all.len() <= 1, "{what}: {errors:?}");
+            assert!(right_frames == all, "{what}: {errors:?}");
+        }
+        assert!(reported > 30, "{kind}: only {reported} of 150 were noticed");
+        eprintln!("{kind}: {reported} of 150 damaged streams were reported");
+    }
+}
+
+#[test]
+fn a_caller_can_stop_early_and_go_on_after_the_end() {
+    if !available() {
+        return;
+    }
+    for path in seekable("stop") {
+        let expected = decode(&path);
+        let (mut file, track) = open(&path);
+        let packets = packets(&mut file, track);
+        // Dropped with frames in every state: never sent, held back, and not taken.
+        for sent in 0..packets.len() {
+            let mut decoder = file.decoder(track).unwrap();
+            for packet in &packets[..sent] {
+                decoder.send_packet(packet).unwrap();
+            }
+            if sent % 2 == 0 {
+                decoder.flush().unwrap();
+            }
+            if sent % 3 == 0 {
+                let _ = decoder.receive_frame().unwrap();
+            }
+        }
+        // Without taking a frame between, nothing is lost.
+        let mut decoder = file.decoder(track).unwrap();
+        for packet in &packets {
+            decoder.send_packet(packet).unwrap();
+        }
+        decoder.flush().unwrap();
+        // The same stream once more, with the frames of the first pass still not taken.
+        for packet in &packets {
+            decoder.send_packet(packet).unwrap();
+        }
+        decoder.flush().unwrap();
+        let mut frames = Vec::new();
+        drain(decoder.as_mut(), &mut frames).unwrap();
+        let twice = expected.iter().chain(&expected).map(raw);
+        assert!(frames.iter().map(raw).eq(twice), "{path:?}");
+        // A reset drops them.
+        decoder.send_packet(&packets[0]).unwrap();
+        decoder.reset();
+        assert!(decoder.receive_frame().unwrap().is_none());
+    }
+}
+
+/// A packet in the middle of a group of pictures is no place to start.
+#[test]
+fn decoding_starts_on_a_keyframe() {
+    if !available() {
+        return;
+    }
+    for path in seekable("start") {
+        let expected = decode(&path);
+        let (mut file, track) = open(&path);
+        let packets = packets(&mut file, track);
+        let next = |from: usize| {
+            let rest = packets[from..].iter().position(|packet| packet.is_keyframe);
+            rest.map(|index| from + index)
+        };
+        let Some(keyframe) = next(1) else { continue };
+        let mut decoder = file.decoder(track).unwrap();
+        decoder.reset();
+        for packet in &packets[2..keyframe] {
+            decoder.send_packet(packet).unwrap();
+            assert!(decoder.receive_frame().unwrap().is_none(), "{path:?}");
+        }
+        let frames = decode_packets(decoder.as_mut(), &packets[keyframe..]).unwrap();
+        let from = expected
+            .iter()
+            .position(|frame| frame.pts() == packets[keyframe].pts);
+        let rest = &expected[from.unwrap()..];
+        assert!(frames.iter().map(raw).eq(rest.iter().map(raw)), "{path:?}");
+    }
+}
+
+#[test]
+fn a_thumbnail_is_the_next_keyframe() {
+    if !available() {
+        return;
+    }
+    for path in seekable("thumbnail") {
+        let expected = decode(&path);
+        let (mut file, _) = open(&path);
+        let first = file.thumbnail().unwrap().expect("a keyframe");
+        assert!(raw(&first) == raw(&expected[0]), "{path:?}");
+    }
+}

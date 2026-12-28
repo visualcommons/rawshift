@@ -78,3 +78,8 @@ xavc-hs = ["mp4", "hevc-decode"] # Sony XAVC HS — HEVC in MP4
 xavc-s = ["mp4", "h264-decode"]  # Sony XAVC S — H.264 in MP4
 
 serde = ["rawshift-video-core/serde"]
+
+# Compares decoded files with the ffmpeg command line; skips where it is not installed.
+[[test]]
+name = "ffmpeg_exact"
+required-features = ["mp4", "mkv", "h264", "hevc", "av1", "vp9", "libav"]

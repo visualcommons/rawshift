@@ -12,14 +12,13 @@
 //! # Damaged streams
 //!
 //! A packet FFmpeg finds an error in fails. The frames decoded before it still
-//! come out, and decoding goes on from the next random access point. The
-//! packets up to there are dropped without an error, because their pictures can
-//! refer to the damaged one.
+//! come out, with two exceptions in H.264, which the README describes. Then
+//! decoding goes on from the next random access point. The packets up to there
+//! are dropped without an error, because their pictures can refer to the damaged
+//! one.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
-
-mod start;
 
 use std::collections::VecDeque;
 
@@ -28,7 +27,7 @@ use rawshift_libav::{Codec, Decoder, Frame, LibavError, probe};
 use rawshift_video_core::{
     ChromaSubsampling, CicpColor, ColorRange, DecodeLimits, FrameDesc, FramePixelFormat,
     MatrixCoefficients, Packet, Plane, VideoCodecId, VideoDecoder, VideoDecoderFactory, VideoError,
-    VideoFrame, VideoResult, VideoTrack,
+    VideoFrame, VideoResult, VideoTrack, is_random_access_point,
 };
 
 /// Register a decoder for every codec compiled into this build.
@@ -260,7 +259,11 @@ impl LibavDecoder {
 
     fn submit(&mut self, packet: &Packet) -> VideoResult<()> {
         if matches!(self.phase, Phase::Opened | Phase::Interrupted) {
-            if !start::can_start_on(&self.track, packet) {
+            // Where the coded picture cannot say, the demuxer has already read it, or
+            // trusts the container.
+            let (codec, config) = (self.track.codec, &self.track.codec_config);
+            let starts = is_random_access_point(codec, config, &packet.data);
+            if !starts.unwrap_or(packet.is_keyframe) {
                 return Ok(());
             }
             if self.phase == Phase::Interrupted {
@@ -286,9 +289,15 @@ impl LibavDecoder {
         if damaged.is_none() || self.inner.flush().is_err() {
             return;
         }
-        while let Ok(Some(frame)) = self.receive() {
-            if frame.pts() != damaged {
-                self.ready.push_back(frame);
+        // The damaged one can itself come out as an error, with others behind it. FFmpeg
+        // holds at most 16 back.
+        let mut errors = 0;
+        while errors < 16 {
+            match self.receive() {
+                Ok(Some(frame)) if frame.pts() == damaged => {}
+                Ok(Some(frame)) => self.ready.push_back(frame),
+                Ok(None) => break,
+                Err(_) => errors += 1,
             }
         }
     }

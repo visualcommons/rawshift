@@ -5,8 +5,10 @@
 //! the track's `avcC`/`hvcC` configuration record. Both the demuxers and the
 //! decoders need to walk that framing, so it lives here rather than in either.
 //!
-//! This module reads *framing and NAL headers only*. It never parses a slice
-//! header, a parameter set, or anything else that would make it a decoder.
+//! This module reads framing, NAL headers, and what tells where decoding can
+//! start: the type of an H.264 slice, and the presence of a recovery point
+//! message. It never parses a parameter set, or anything else that would make it
+//! a decoder.
 
 use crate::id::VideoCodecId;
 use crate::track::CodecConfig;
@@ -112,6 +114,12 @@ impl<'a> Iterator for NalUnits<'a> {
 /// because the bitstream is authoritative and container indices are a
 /// well-known source of wrong keyframe flags.
 ///
+/// For H.264 that is an IDR picture, and also a picture of I slices only, or one
+/// with a recovery point message. Streams with open groups of pictures or with a
+/// gradual refresh have few IDR pictures, and containers mark these others as sync
+/// samples. A decoder that starts on one cannot decode every picture that is shown
+/// before it, nor, in a gradual refresh, the first few after it.
+///
 /// `None` when this function cannot tell: the codec has no NAL framing (AV1,
 /// VP9, ProRes), or `config` states no legal prefix width. A demuxer then uses
 /// what its container says. `Some(false)` for a malformed or empty access unit.
@@ -123,20 +131,97 @@ pub fn is_random_access_point(
 ) -> Option<bool> {
     let length_size = NalLengthSize::from_config(codec, config)?;
 
-    Some(split_length_prefixed(access_unit, length_size).any(|nal| {
-        match codec {
-            // H.264 (ITU-T H.264 Table 7-1): the type is the low 5 bits of the
-            // one-byte header, and type 5 is an IDR slice.
-            VideoCodecId::H264 => nal.first().is_some_and(|h| h & 0x1f == 5),
-            // HEVC (ITU-T H.265 Table 7-1): the type is bits 1..6 of the
-            // two-byte header. Types 16..=23 are the IRAP range — BLA, IDR and
-            // CRA — every one of which is a random access point.
-            VideoCodecId::Hevc => nal
-                .first()
-                .is_some_and(|h| matches!((h >> 1) & 0x3f, 16..=23)),
-            _ => false,
+    let mut units = split_length_prefixed(access_unit, length_size);
+    Some(match codec {
+        VideoCodecId::H264 => h264_random_access_point(units),
+        // HEVC (ITU-T H.265 Table 7-1): the type is bits 1..6 of the
+        // two-byte header. Types 16..=23 are the IRAP range — BLA, IDR and
+        // CRA — every one of which is a random access point.
+        VideoCodecId::Hevc => units.any(|nal| {
+            nal.first()
+                .is_some_and(|h| matches!((h >> 1) & 0x3f, 16..=23))
+        }),
+        _ => false,
+    })
+}
+
+/// The H.264 part of [`is_random_access_point`].
+fn h264_random_access_point<'a>(units: impl Iterator<Item = &'a [u8]>) -> bool {
+    let mut slices = 0;
+    let mut intra = true;
+    for unit in units {
+        // ITU-T H.264 Table 7-1.
+        match unit.first().map(|header| header & 0x1f) {
+            Some(1) => {
+                slices += 1;
+                intra &= is_intra_slice(unit).unwrap_or(false);
+            }
+            Some(5) => return true,
+            Some(6) if has_recovery_point(unit).unwrap_or(false) => return true,
+            _ => {}
         }
-    }))
+    }
+    slices > 0 && intra
+}
+
+/// The bytes of a NAL unit after its header, without emulation prevention (§7.4.1).
+fn payload(unit: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    let mut zeros = 0;
+    unit.iter().skip(1).copied().filter(move |&byte| {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0;
+            return false;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        true
+    })
+}
+
+/// Reads `slice_type`, the second field of a slice header (§7.3.3). 2 is I and 4 is SI,
+/// and five more says that the whole picture is so.
+fn is_intra_slice(unit: &[u8]) -> Option<bool> {
+    let mut bits = payload(unit).flat_map(|byte| (0..8).rev().map(move |at| byte >> at & 1));
+    // An unsigned Exp-Golomb code (§9.1).
+    let mut code = || {
+        let zeros = bits.by_ref().position(|bit| bit == 1)?;
+        if zeros > 31 {
+            return None;
+        }
+        let mut value = 1u64;
+        for _ in 0..zeros {
+            value = value << 1 | u64::from(bits.next()?);
+        }
+        Some(value - 1)
+    };
+    let _first_mb_in_slice = code()?;
+    Some(matches!(code()? % 5, 2 | 4))
+}
+
+/// Whether a supplemental enhancement unit has a recovery point message, type 6 (§D.1.8).
+fn has_recovery_point(unit: &[u8]) -> Option<bool> {
+    let mut bytes = payload(unit).peekable();
+    // The unit ends with a byte that holds the stop bit alone.
+    while *bytes.peek()? != 0x80 {
+        // A type or size is the sum of its bytes, the last of which is not 255 (§7.3.2.3.1).
+        let mut sum = || {
+            let mut sum = 0usize;
+            loop {
+                let byte = bytes.next()?;
+                sum += usize::from(byte);
+                if byte != 255 {
+                    return Some(sum);
+                }
+            }
+        };
+        let (kind, size) = (sum()?, sum()?);
+        if kind == 6 {
+            return Some(true);
+        }
+        if size > 0 {
+            bytes.nth(size - 1)?;
+        }
+    }
+    Some(false)
 }
 
 #[cfg(test)]
@@ -299,6 +384,50 @@ mod tests {
         // NAL type 1 = a non-IDR slice.
         let inter = framed(&[&[0x41, 0x9a]]);
         assert_eq!(is_rap(&inter), Some(false));
+    }
+
+    // `first_mb_in_slice` 0 is the bit 1. Then `slice_type`: 7 is 0001000, 5 is 00110,
+    // 2 is 011, and 6 is 00111.
+    const I_SLICE: &[u8] = &[0x61, 0b1000_1000];
+    const I_SLICE_AMONG_OTHERS: &[u8] = &[0x61, 0b1011_0000];
+    const P_SLICE: &[u8] = &[0x41, 0b1001_1000];
+    const B_SLICE: &[u8] = &[0x01, 0b1001_1100];
+
+    #[test]
+    fn h264_intra_and_recovery_point_pictures_are_random_access_points() {
+        let is_rap = |units: &[&[u8]]| {
+            is_random_access_point(VideoCodecId::H264, &avcc(), &framed(units)).unwrap()
+        };
+        assert!(is_rap(&[I_SLICE]));
+        assert!(is_rap(&[&[0x67, 1, 2], I_SLICE, I_SLICE_AMONG_OTHERS]));
+        assert!(!is_rap(&[P_SLICE]));
+        assert!(!is_rap(&[B_SLICE]));
+        assert!(!is_rap(&[I_SLICE, P_SLICE]), "one slice is not intra");
+        // The recovery point after a message with a size of 256.
+        let mut unit = vec![0x06, 5, 255, 1];
+        unit.extend([7; 256]);
+        assert!(!is_rap(&[&[&unit[..], &[0x80]].concat(), P_SLICE]));
+        unit.extend([6, 1, 0xc4, 0x80]);
+        assert!(is_rap(&[&unit, P_SLICE]));
+        // Nothing to go by.
+        assert!(!is_rap(&[]));
+        assert!(!is_rap(&[&[0x67, 1, 2]]));
+        for cut in [
+            &[0x06][..],
+            &[0x06, 255],
+            &[0x06, 5, 9, 1],
+            &[0x61],
+            &[0x61, 0],
+        ] {
+            assert!(!is_rap(&[cut]), "{cut:?}");
+        }
+    }
+
+    #[test]
+    fn emulation_prevention_is_not_part_of_a_message() {
+        // Without the 3 taken out, the size would end one byte early and leave a 6.
+        let unit = [0x06, 5, 4, 0, 0, 3, 1, 6, 9, 0, 0x80];
+        assert_eq!(has_recovery_point(&unit), Some(false));
     }
 
     #[test]

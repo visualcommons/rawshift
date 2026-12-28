@@ -30,8 +30,10 @@ drop frames until the one shown at that time.
 ## Damaged streams
 
 A packet that FFmpeg finds an error in fails with `VideoError::Decode`. The `ffmpeg`
-command line conceals the damage instead. The frames decoded before it still come out.
-The decoder then drops packets up to the next random access point, because the pictures
+command line conceals the damage instead. The frames decoded before it still come out,
+with two exceptions in H.264. The failing packet takes along the frame that was due at that
+moment, if there was one. And FFmpeg reports some damage, such as a missing slice, only
+when it outputs the picture, which also costs the frames that wait behind it. The decoder drops packets up to the next random access point, because the pictures
 before it can refer to the damaged one.
 
 FFmpeg does not notice all damage. `rawshift-libav` lists what it misses.
