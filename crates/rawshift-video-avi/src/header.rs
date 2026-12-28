@@ -52,6 +52,9 @@ pub struct Stream {
     /// Whether chunks are stored in the order they are shown in. AVI has no
     /// field for another order, so the time of a frame is unknown without this.
     pub display_order: bool,
+    /// What the format holds behind the fields that every codec has. For H.264 and HEVC that
+    /// can be a configuration record, or parameter sets with start codes.
+    pub extra: Vec<u8>,
     /// The body of the OpenDML index chunk.
     pub index: Option<Vec<u8>>,
 }
@@ -77,6 +80,7 @@ pub fn stream(slot: u32, frame_micros: u32, strh: &[u8], strf: &[u8]) -> Option<
         length,
         all_sync: true,
         display_order: true,
+        extra: Vec::new(),
         index: None,
     };
     let other = |kind| Track::Other(OtherTrack::new(id, kind, stated.unwrap_or(DEFAULT_FRAME)));
@@ -92,6 +96,7 @@ pub fn stream(slot: u32, frame_micros: u32, strh: &[u8], strf: &[u8]) -> Option<
             out.display_order = out.all_sync
                 || matches!(track.codec, VideoCodecId::Vp9 | VideoCodecId::Av1)
                 || code == *b"VP80";
+            out.extra = strf.get(40..).unwrap_or_default().to_vec();
             Track::Video(track)
         }
         b"auds" => {
@@ -128,7 +133,7 @@ fn video(id: TrackId, strf: &[u8], time_base: URational) -> VideoTrack {
     let extra = strf.get(40..).unwrap_or_default();
     let config = match codec {
         // An `avcC` or `hvcC` record starts with its version, 1. Anything else
-        // is a copy of the parameter sets, which the first frame has as well.
+        // is a copy of the parameter sets, which `Stream::extra` keeps.
         VideoCodecId::H264 | VideoCodecId::Hevc if extra.first() != Some(&1) => &[],
         _ => extra,
     };

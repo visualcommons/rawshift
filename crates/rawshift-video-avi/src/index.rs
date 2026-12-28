@@ -56,6 +56,8 @@ pub struct StreamIndex {
     pub samples: Vec<Sample>,
     /// The time at which the last chunk ends.
     pub end: i64,
+    /// Whether the index marks any keyframe.
+    pub is_marked: bool,
 }
 
 impl StreamIndex {
@@ -80,7 +82,21 @@ impl StreamIndex {
             }
             time = time.saturating_add(ticks.into());
         }
-        Self { samples, end: time }
+        Self {
+            samples,
+            end: time,
+            is_marked: stream.all_sync || !unmarked,
+        }
+    }
+
+    /// The chunks at or before `time` that a decoder could start on, the last one first. Those
+    /// are the marked ones, or all of them where nothing is marked.
+    pub fn starts_back_from(&self, time: i64) -> impl Iterator<Item = usize> + '_ {
+        let end = self.samples.partition_point(|sample| sample.time <= time);
+        let samples = self.samples[..end].iter().enumerate().rev();
+        samples
+            .filter(|(_, sample)| sample.is_sync || !self.is_marked)
+            .map(|(at, _)| at)
     }
 
     /// The last chunk at or before `time` that decoding can start on, or the
