@@ -33,7 +33,7 @@ RAW_DECODERS = [
     {"format": "arw", "label": "ARW",  "impl": "full",      "ext": ["ARW"]},
     {"format": "dng", "label": "DNG",  "impl": "full",      "ext": ["DNG"]},
     {"format": "cr2", "label": "CR2",  "impl": "full",      "ext": ["CR2"]},
-    {"format": "cr3", "label": "CR3",  "impl": "meta-only", "ext": ["CR3"]},
+    {"format": "cr3", "label": "CR3",  "impl": "full",      "ext": ["CR3"]},
     {"format": "crw", "label": "CRW",  "impl": "stub",      "ext": ["CRW"]},
     {"format": "nef", "label": "NEF",  "impl": "full",      "ext": ["NEF"]},
     {"format": "raf", "label": "RAF",  "impl": "full",      "ext": ["RAF"]},

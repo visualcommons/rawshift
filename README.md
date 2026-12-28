@@ -65,7 +65,7 @@ HEIC, GIF, TIFF, SVG, PPM) plus a growing set of RAW formats, prioritised as:
 - Sony ARW (lossless, uncompressed, and lossy; not ARW 1, ARW 6, M/S sizes, or pixel shift)
 - Adobe DNG (up to v1.7, including what is necessary for Apple ProRAW)
 - Standard TIFF
-- Canon CR3
+- Canon CR3 (RAW and C-RAW; not RAW burst)
 - Canon CR2
 
 The full per-format support table, with backend libraries and maturity status, is in

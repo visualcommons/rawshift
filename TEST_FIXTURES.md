@@ -167,7 +167,7 @@ independent decoder. A RAW format leaves the `raw-incomplete` feature once its s
 |--------|----------------|
 | ARW    | Sony ILCE-6700, ILCE-7M4 |
 | CR2    | Canon EOS 5D Mark II, EOS 80D |
-| CR3    | Canon EOS M50, EOS R6 (detection and metadata) |
+| CR3    | Canon EOS M50, EOS R6 |
 | CRW    | Canon EOS D30, EOS 10D, PowerShot G5, PowerShot G6 (detection and metadata) |
 | DNG    | Apple iPhone 12 Pro, Samsung SM-S901E |
 | NEF    | Nikon D300, Z 6 |

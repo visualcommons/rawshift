@@ -10,8 +10,12 @@
     feature = "avif-decode",
     feature = "arw-decode",
     feature = "cr2-decode",
+    feature = "cr3-decode",
     feature = "nef-decode"
 ))]
+
+#[cfg(feature = "cr3-decode")]
+mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -927,6 +931,267 @@ mod tiff_raw {
                 decode::<Cr2>(MIB, &data, limits),
                 Err(RawError::Format(_))
             ));
+        }
+    }
+}
+
+#[cfg(feature = "cr3-decode")]
+mod cr3 {
+    use std::io::{Cursor, Read};
+
+    use rawshift_image::core::image::RawImage;
+    use rawshift_image_core::ImageDecoder;
+    use rawshift_image_cr3::{Cr3, Cr3File};
+
+    use super::*;
+
+    fn make_box(ty: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = (8 + body.len()) as u32;
+        [&size.to_be_bytes(), &ty[..], body].concat()
+    }
+
+    /// The body of a box that starts with a version and flags of 0.
+    fn fields(values: &[u32]) -> Vec<u8> {
+        let values = values.iter().flat_map(|value| value.to_be_bytes());
+        [0; 4].into_iter().chain(values).collect()
+    }
+
+    /// What the `CMP1` box of a crafted file states.
+    #[derive(Debug, Clone, Copy)]
+    struct Shape {
+        size: (u32, u32),
+        tile_width: u32,
+        version: u16,
+        levels: u8,
+    }
+
+    impl Shape {
+        /// One tile of codec version `0x100`, transformed `levels` times.
+        fn new(size: (u32, u32), levels: u8) -> Self {
+            Self {
+                size,
+                tile_width: size.0,
+                version: 0x100,
+                levels,
+            }
+        }
+
+        fn tiles(&self) -> usize {
+            self.size.0.div_ceil(self.tile_width) as usize
+        }
+
+        fn subbands(&self) -> usize {
+            3 * usize::from(self.levels) + 1
+        }
+
+        fn header_size(&self) -> usize {
+            let record = if self.version == 0x200 { 20 } else { 12 };
+            self.tiles() * (record + 4 * (12 + record * self.subbands()))
+        }
+
+        /// Sensor data with `subband` bytes for each subband. All bits are set, which reads
+        /// as runs of 0, and that is the middle of the range. A map reads as quantisers of 0.
+        fn flat(&self, subband: usize) -> Vec<u8> {
+            let v2 = self.version == 0x200;
+            let plane = subband * self.subbands();
+            let map = if v2 {
+                // One bit for each quantiser.
+                let (width, height) = self.size;
+                (width.div_ceil(16) * height.div_ceil(4)).div_ceil(8)
+            } else {
+                0
+            };
+            let tile = map as usize + 4 * plane;
+            let mut data = Vec::new();
+            let mut record = |kind: u32, size: usize, fields: &[u32]| {
+                let marker = if v2 { 0xFF10 } else { 0xFF00 } | kind;
+                let words = [marker << 16 | (4 + 4 * fields.len() as u32), size as u32];
+                let words = words.iter().chain(fields);
+                data.extend(words.flat_map(|word| word.to_be_bytes()));
+            };
+            for index in 0..self.tiles() as u32 {
+                if v2 {
+                    record(1, tile, &[index << 16 | 0x4000, map, 0]);
+                } else {
+                    record(1, tile, &[index << 16]);
+                }
+                for index in 0..4 {
+                    record(2, plane, &[index << 28 | 1 << 27]);
+                    for band in 0..self.subbands() as u32 {
+                        if v2 {
+                            record(3, subband, &[band << 28, 1, 0]);
+                        } else {
+                            record(3, subband, &[band << 28]);
+                        }
+                    }
+                }
+            }
+            assert_eq!(data.len(), self.header_size());
+            data.resize(data.len() + self.tiles() * tile, 0xFF);
+            data
+        }
+
+        /// A CR3 with one track of this shape, which states `size` bytes of data at the end
+        /// of the file. That holds `data`.
+        fn file(&self, size: u32, data: &[u8]) -> Vec<u8> {
+            let (width, height) = self.size;
+            let mut cmp1 = vec![0; 4];
+            cmp1.extend((u32::from(self.version) << 16).to_be_bytes());
+            for side in [width, height, self.tile_width, height] {
+                cmp1.extend(side.to_be_bytes());
+            }
+            // 14 bits, four planes, the levels, and the size of the header.
+            cmp1.extend([14, 0x40, self.levels, 0]);
+            cmp1.extend((self.header_size() as u32).to_be_bytes());
+            let build = |offset: usize| {
+                let entry = [vec![0; 82], make_box(b"CMP1", &cmp1)].concat();
+                let stsd = [fields(&[1]), make_box(b"CRAW", &entry)].concat();
+                let stbl = [
+                    make_box(b"stsd", &stsd),
+                    make_box(b"stsz", &fields(&[size, 1])),
+                    make_box(b"stco", &fields(&[1, offset as u32])),
+                ]
+                .concat();
+                let minf = make_box(b"minf", &make_box(b"stbl", &stbl));
+                let trak = make_box(b"trak", &make_box(b"mdia", &minf));
+                let ftyp = make_box(b"ftyp", b"crx \0\0\0\x01crx isom");
+                [ftyp, make_box(b"moov", &trak)].concat()
+            };
+            let mut file = build(build(0).len());
+            file.extend(data);
+            file
+        }
+    }
+
+    /// Decodes `data` at the smallest byte budget that is admitted, which the refusal of a
+    /// smaller one states, and holds the decode to it.
+    #[track_caller]
+    fn decode_at_the_smallest_budget(name: &str, data: &[u8]) -> RawImage {
+        let open = |bytes| {
+            Cr3File::parse(Cursor::new(data))
+                .unwrap()
+                .with_limits(DecodeLimits::new().with_max_image_bytes(bytes))
+        };
+        let size = open(0).metadata().unwrap().sensor_size.unwrap();
+        let samples = size.width() as usize * size.height() as usize * 2;
+        let refused = open(samples).decode_raw().unwrap_err();
+        let RawError::LimitExceeded { reason, .. } = &refused else {
+            panic!("{name}: {refused}");
+        };
+        let budget = reason
+            .split(' ')
+            .find_map(|word| word.parse::<usize>().ok())
+            .unwrap();
+        assert!(matches!(
+            open(budget - 1).decode_raw(),
+            Err(RawError::LimitExceeded { .. })
+        ));
+
+        // In a pool of one thread, that thread allocates everything, and is counted. A caller
+        // outside the pool would also allocate blocks of its queue, 1.5 KB each, and not see
+        // that a worker frees them.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1);
+        let (image, peak) = pool.build().unwrap().install(|| {
+            let mut file = open(budget);
+            peak_of(|| file.decode_raw().unwrap())
+        });
+        assert!(peak <= budget, "{name}: held {peak} bytes of {budget}");
+        // A budget far above the need would refuse images for nothing.
+        assert!(budget - peak <= 8 << 10, "{name}: {peak} of {budget}");
+        println!("{name}: {peak} bytes of {budget}");
+        image
+    }
+
+    #[test]
+    fn the_image_size_does_not_size_the_output() {
+        let limits = DecodeLimits::new();
+        let shape = |side| Shape::new((side, side), 0);
+        let data = shape(65_534).flat(8);
+        let size = data.len() as u32;
+        let huge = shape(65_534).file(size, &data);
+        let error = within(MIB, || Cr3::decode(&huge, &limits)).unwrap_err();
+        assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+
+        // Within the budget, the data ends in the first rows. They take a few rows of
+        // memory, and the image would take 512 MiB.
+        let large = shape(16_384).file(size, &data);
+        let error = within(8 * MIB, || Cr3::decode(&large, &limits)).unwrap_err();
+        assert!(matches!(error, RawError::Format(_)), "{error}");
+    }
+
+    #[test]
+    fn a_stated_data_size_does_not_size_a_buffer() {
+        let shape = Shape::new((2048, 1024), 0);
+        let data = shape.file(u32::MAX, &shape.flat(8));
+        let error = within(MIB, || Cr3::decode(&data, &DecodeLimits::new())).unwrap_err();
+        assert!(matches!(error, RawError::Parse(_)), "{error}");
+    }
+
+    /// A few KiB that do hold 2048 x 1024 samples, which take 4 MiB.
+    #[test]
+    fn data_that_expands_is_held_to_the_budget() {
+        for (levels, subband) in [(0, 8 << 10), (3, 4 << 10)] {
+            let shape = Shape::new((2048, 1024), levels);
+            let data = shape.flat(subband);
+            let file = shape.file(data.len() as u32, &data);
+            let decode = |limits| Cr3::decode(&file, &limits);
+            for limits in [
+                DecodeLimits::new().with_max_pixels(1_000_000),
+                DecodeLimits::new().with_max_image_bytes(4 * MIB),
+            ] {
+                let error = within(MIB, || decode(limits)).unwrap_err();
+                assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+            }
+        }
+    }
+
+    /// The budget holds all that the decoder takes, rows and tables included, whatever the
+    /// shape of the image.
+    #[test]
+    fn a_decode_stays_within_the_smallest_budget_that_admits_it() {
+        let v2 = |size| Shape {
+            version: 0x200,
+            ..Shape::new(size, 3)
+        };
+        let tiles = |size, tile_width, levels| Shape {
+            tile_width,
+            ..Shape::new(size, levels)
+        };
+        for (name, shape, subband) in [
+            ("smallest RAW", Shape::new((44, 44), 0), 64),
+            ("smallest C-RAW", v2((44, 44)), 64),
+            ("wide C-RAW 0x100", Shape::new((16_384, 44), 3), 256),
+            ("wide C-RAW 0x200", v2((16_384, 44)), 256),
+            ("tall C-RAW 0x100", Shape::new((44, 16_384), 3), 8 << 10),
+            ("tall C-RAW 0x200", v2((44, 16_384)), 8 << 10),
+            ("two tiles", tiles((6288, 400), 3144, 3), 1 << 10),
+            ("372 tiles of RAW", tiles((16_368, 44), 44, 0), 64),
+            ("372 tiles of C-RAW", tiles((16_368, 44), 44, 3), 64),
+            ("large RAW", Shape::new((8192, 5464), 0), 8 << 10),
+            ("large C-RAW", v2((8192, 5464)), 8 << 10),
+        ] {
+            let data = shape.flat(subband);
+            let file = shape.file(data.len() as u32, &data);
+            let image = decode_at_the_smallest_budget(name, &file);
+            assert_eq!((image.width(), image.height()), shape.size, "{name}");
+            assert!(image.data.iter().all(|sample| *sample == 1 << 13), "{name}");
+        }
+    }
+
+    #[test]
+    fn camera_files_stay_within_the_smallest_budget_that_admits_them() {
+        for path in [
+            "Canon/Canon_EOS_M50/EOS_M50_RAW.CR3",
+            "Canon/Canon_EOS_M50/EOS_M50_CRAW.CR3",
+            "Canon/Canon_EOS_R6/EOS_R6_RAW.CR3",
+            "Canon/Canon_EOS_R6/EOS_R6_CRAW_crop.CR3",
+        ] {
+            let Some(mut file) = common::open_fixture(path) else {
+                return;
+            };
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).unwrap();
+            decode_at_the_smallest_budget(path, &data);
         }
     }
 }

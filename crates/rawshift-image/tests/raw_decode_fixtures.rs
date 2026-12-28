@@ -17,7 +17,7 @@ use rawshift_image::processing::{
 };
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Cursor, Read};
 
 /// The hash that `expected.json` states for decoded samples.
 fn sha256_u16le(samples: &[u16]) -> String {
@@ -355,7 +355,7 @@ fn cr2_matches_libraw() {
 /// The expected values are the ones ExifTool reads from the same files, as
 /// `PerChannelBlackLevel` and `SpecularWhiteLevel`. LibRaw 0.22.3 reads the same ones.
 #[test]
-fn cr2_levels() {
+fn canon_levels() {
     for (path, black_levels, white_level) in [
         (
             // This sensor starts with green and blue, and the file lists red first.
@@ -368,8 +368,19 @@ fn cr2_levels() {
             [512, 512, 511, 511],
             11892,
         ),
+        (
+            "Canon/Canon_EOS_M50/EOS_M50_RAW.CR3",
+            [510, 511, 511, 511],
+            11892,
+        ),
+        (
+            "Canon/Canon_EOS_R6/EOS_R6_CRAW_crop.CR3",
+            [512, 512, 512, 512],
+            14008,
+        ),
     ] {
-        let Some((mut raw, _)) = open_camera_file(path, "CR2") else {
+        let (_, format) = path.rsplit_once('.').unwrap();
+        let Some((mut raw, _)) = open_camera_file(path, format) else {
             return;
         };
         let image = raw.decode_raw().unwrap();
@@ -395,6 +406,18 @@ fn image_areas_match_libraw() {
             "CR2",
             (276, 46, 6000, 4000),
             Some((276, 46, 6000, 4000)),
+        ),
+        (
+            "Canon/Canon_EOS_M50/EOS_M50_RAW.CR3",
+            "CR3",
+            (276, 48, 6000, 4000),
+            Some((276, 48, 6000, 4000)),
+        ),
+        (
+            "Canon/Canon_EOS_R6/EOS_R6_CRAW_crop.CR3",
+            "CR3",
+            (156, 108, 3408, 2272),
+            Some((156, 108, 3408, 2272)),
         ),
         (
             "NIKON_CORPORATION/NIKON_Z_6/Z_6_14bit_lossless.NEF",
@@ -483,6 +506,8 @@ fn developed_pictures_have_no_masked_border() {
             bayer,
         ),
         ("Canon/Canon_EOS_80D/EOS_80D_RAW.CR2", "CR2", bayer),
+        ("Canon/Canon_EOS_M50/EOS_M50_CRAW.CR3", "CR3", bayer),
+        ("Canon/Canon_EOS_R6/EOS_R6_CRAW_crop.CR3", "CR3", bayer),
         (
             "NIKON_CORPORATION/NIKON_Z_6/Z_6_14bit_lossless.NEF",
             "NEF",
@@ -530,29 +555,54 @@ fn cr2_sraw_is_unsupported() {
     assert!(error.is_unsupported(), "{error}");
 }
 
-/// No pixel decode yet: rawshift#157.
 #[test]
-fn cr3_metadata() {
+fn cr3_matches_libraw() {
     for path in [
         "Canon/Canon_EOS_M50/EOS_M50_RAW.CR3",
         "Canon/Canon_EOS_M50/EOS_M50_CRAW.CR3",
         "Canon/Canon_EOS_R6/EOS_R6_RAW.CR3",
         "Canon/Canon_EOS_R6/EOS_R6_CRAW_crop.CR3",
     ] {
-        let Some((raw, gt)) = open_camera_file(path, "CR3") else {
-            return;
-        };
-        let RawFile::Cr3(file) = &raw else {
-            unreachable!()
-        };
-        let metadata = file.metadata().unwrap();
-        // The track states the picture, which leaves out borders of the sensor.
-        let size = metadata.sensor_size.unwrap();
-        assert!(size.width() <= gt.primary_raw_frame.width, "{path}");
-        assert!(size.height() <= gt.primary_raw_frame.height, "{path}");
-        assert_eq!(metadata.bit_depth, gt.primary_raw_frame.bit_depth, "{path}");
-        let end = metadata.raw_data_offset + metadata.raw_data_size;
-        assert!(metadata.raw_data_size > 0 && end <= gt.file_size, "{path}");
+        assert_matches_libraw(path, "CR3");
+    }
+}
+
+/// Cuts a C-RAW and changes bits in it, in its boxes, in the header of its sensor data, and
+/// in the data. None of it may panic, and cut data is always an error.
+#[test]
+fn a_damaged_cr3_does_not_panic() {
+    let path = "Canon/Canon_EOS_R6/EOS_R6_CRAW_crop.CR3";
+    let Some((raw, _)) = open_camera_file(path, "CR3") else {
+        return;
+    };
+    let RawFile::Cr3(file) = &raw else {
+        unreachable!()
+    };
+    let metadata = file.metadata().unwrap();
+    let start = metadata.raw_data_offset as usize;
+    let end = start + metadata.raw_data_size as usize;
+    let mut data = Vec::new();
+    open_fixture(path).unwrap().read_to_end(&mut data).unwrap();
+    let decode = |data: &[u8]| RawFile::open(Cursor::new(data))?.decode_raw();
+
+    let step = data.len() / 40;
+    for length in (0..end).step_by(step).chain([start, start + 100, end - 1]) {
+        assert!(decode(&data[..length]).is_err(), "cut to {length} bytes");
+    }
+
+    // The boxes up to the previews, the header of the sensor data and the start of the map
+    // of quantisers behind it, and some of the coefficients.
+    let boxes = (0..30_000).step_by(211);
+    let header = (start..start + 1100).step_by(23);
+    let coefficients = (start + 1100..end).step_by((end - start) / 8);
+    for at in boxes.chain(header).chain(coefficients) {
+        let bits = 1 << (at % 8);
+        data[at] ^= bits;
+        if let Ok(image) = decode(&data) {
+            let pixels = image.width() as usize * image.height() as usize;
+            assert_eq!(image.data.len(), pixels, "{at}");
+        }
+        data[at] ^= bits;
     }
 }
 
