@@ -99,9 +99,15 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   timeline, and a recording cut short keeps the samples that are complete.
   AVI, behind the `avi` feature, and MXF, behind `mxf`, are read by demuxers of our
   own. They cover OpenDML files over 2 GB, OP1a and OP-Atom, and recordings that were
-  cut short. H.264 packets come out of both with start codes, as they are stored.
-  Rotation is read from MP4 and QuickTime only, and colour signalling from those and
+  cut short. Rotation is read from MP4 and QuickTime only, and colour signalling from those and
   MXF.
+- **H.264 and HEVC in AVI and MXF** — both decode like those in MP4. The two containers store
+  start codes, no configuration record, and often not when a frame is shown. The demuxers now
+  give each NAL unit a length, build the `avcC` or `hvcC` record from the first parameter sets,
+  and take the display times and the keyframes from the bitstream. HEVC in MXF, which was listed
+  as `VideoCodecId::Other`, is recognised. Opening such a file reads its first frames. A track
+  without parameter sets, as some AVC-Intra cameras record it, is refused by the decoders, and
+  its packets keep their start codes.
 - **Frame rate** — `VideoTrack::frame_rate` is set for all containers. MP4 and QuickTime give
   the average over the frames of the track, without the last one, so a variable rate has one
   too. Matroska and WebM give the rate of the track's `DefaultDuration`, or `None` without one.

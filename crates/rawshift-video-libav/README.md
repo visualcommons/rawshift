@@ -19,8 +19,11 @@ Applications normally use it through `rawshift-video` with its `libav` feature.
 - ProRes 422 at 10 bits, and 4444 at 12, progressive and interlaced. A frame with alpha has
   it as a fourth plane.
 - Every frame, in display order, with the display time of its packet.
-- HEVC and H.264 tracks need a configuration record (`hvcC`, `avcC`), which AVI and MXF
-  files do not have.
+- HEVC and H.264 tracks need a configuration record (`hvcC`, `avcC`). AVI and MXF files have
+  none, and their demuxers build it from the parameter sets in the stream.
+- An H.264 packet without a display time only starts a stream if it is an IDR picture. After
+  another recovery point, pictures can come that are shown before it and cannot be decoded,
+  and only the time tells which those are.
 
 ## ProRes
 

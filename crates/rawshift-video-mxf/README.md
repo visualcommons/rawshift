@@ -17,26 +17,35 @@ from 2017. It covers:
 - The writing application, as `mxf.*` entries, and the creation and modification
   times. The file does not state their time zone.
 
-Opening a file reads its metadata and index tables, and not the essence.
+- H.264 and HEVC, which are stored with start codes. The packets come out with a length
+  before each NAL unit, and the track has the configuration record, `avcC` or `hvcC`, that
+  a decoder needs. `NalStream` in `rawshift-video-core` builds both.
+
+Opening a file reads its metadata and index tables. Of the essence it reads only the first
+frame of an H.264 or HEVC track, and if that has no parameter sets, the start of up to 511
+more.
 
 ## Times
 
 Times count from the first frame that is stored. PCM sound counts samples, and every
-other track counts frames. Where frames may be reordered and no index says how,
-`Packet::pts` is `None`.
+other track counts frames. The index says in what order frames are shown. Some writers,
+`ffmpeg` among them, leave that out, or write no index. For H.264 and HEVC the bitstream
+then says it. For another codec that may reorder frames, `Packet::pts` is `None`.
 
-A seek lands on a frame that decoding can start on. Sound that is stored between the
-frames lands with them. Without an index, the frame is found by counting from the
-start of the file, and a codec whose frames depend on each other lands on its first
-one.
+A seek lands on a frame that decoding can start on. The frames of H.264 and HEVC have to
+say so themselves, whatever the index marks. Sound that is stored between the frames lands
+with them. Without an index, the frame is found by counting from the start of the file, and
+a codec whose frames depend on each other lands on its first one.
 
 ## Not covered
 
-- Start codes. H.264 has no configuration record in an MXF. Its packets come out with
-  start codes, as they are stored, and the track has an empty `CodecConfig`.
-- Codecs other than H.264 and ProRes, HEVC included, are listed as
-  `VideoCodecId::Other`, without a four-character code, because MXF has none. The label of
-  a ProRes track names its profile, and the track gets the code of that profile.
+- H.264 without parameter sets, as some AVC-Intra cameras record it. A decoder has to know
+  the sets for each class and size, and rawshift does not have them. The track has an empty
+  `CodecConfig`, its packets come out as they are stored, and decoders refuse it.
+- H.264 or HEVC that is stored in one piece, without an index to say where the frames are.
+- Codecs other than H.264, HEVC, and ProRes are listed as `VideoCodecId::Other`. MXF has no
+  four-character codes. Only the label of a ProRes track names its profile, and the track
+  gets the code of that profile.
 - Edits. The material package can present the essence from another point than its
   start, or join essence of several files.
 - Timecode tracks, which have no packets, and encrypted essence.

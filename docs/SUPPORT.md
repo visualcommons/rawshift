@@ -155,7 +155,7 @@ What it covers:
 | FFmpeg versions | 7, 8, and 9 (`libavcodec` 61, 62, and 63). The layout of FFmpeg's structures changes between major versions, so any other is refused. With several installed, the newest that has the codec is used |
 | Codecs | HEVC, for HEIC. HEVC, H.264, AV1, VP9, and ProRes, for video. AV1 needs an FFmpeg built with libdav1d |
 | HEIC | 8 to 16 bits, monochrome, 4:2:0, 4:2:2, and 4:4:4, as far as the installed FFmpeg decodes them. An image with two different sequence parameter sets is refused |
-| Video | ProRes: see below. Other codecs: 8 and 10 bits, 4:2:0 and 4:2:2. HEVC and H.264 need a configuration record, which MP4, MOV, and Matroska files have, and AVI and MXF files do not |
+| Video | ProRes: see below. Other codecs: 8 and 10 bits, 4:2:0 and 4:2:2. HEVC and H.264 from every container. In AVI and MXF, the file has to have parameter sets, which some AVC-Intra cameras leave out |
 
 - **ProRes.** The six profiles, from 422 Proxy to 4444 XQ, progressive and interlaced,
   in MOV, AVI, and MXF. 422 comes out at 10 bits and 4444 at 12, with its alpha where it
@@ -236,8 +236,9 @@ such as ProRes, is listed as a data track, and opening a decoder for it fails wi
 
 AVI files list every video track with the code of its format, like MP4. OpenDML files
 over 2 GB read to their end, and a recording that was cut short reads up to its last
-whole chunk. AVI has no display times. A packet of a codec that can reorder frames,
-such as MPEG-4, therefore has a decode time and no presentation time.
+whole chunk. AVI has no display times. H.264 and HEVC get theirs from the bitstream. A
+packet of another codec that can reorder frames, such as MPEG-4, has a decode time and no
+presentation time.
 
 MXF files with one element per frame, such as the OP1a files of cameras, and with one
 element per track, such as the OP-Atom files of Avid systems, read on every target. A
@@ -246,9 +247,14 @@ profile. Not read are encrypted essence, edits in
 the material package, files with bytes before their first partition, and files that
 store several tracks of one essence container in one piece each.
 
-H.264 in AVI and MXF, and HEVC in AVI, are normally stored with start codes and without
-a configuration record. rawshift passes the packets on as they are, and no decoder in it
-takes them yet. HEVC in MXF is listed as a codec that rawshift does not know.
+AVI and MXF normally store H.264 and HEVC with start codes and without a configuration
+record. rawshift converts the packets to those of MP4, with a length before each NAL unit,
+and builds the record from the parameter sets of the first frames. The bitstream also tells
+which frames are keyframes and, where the file does not, in what order they are shown. The
+times start at 0, and are earlier than those the `ffmpeg` command line reports for AVI by
+the number of frames that its decoder holds back. A track without parameter sets, as some
+AVC-Intra cameras record it, is listed, and opening a decoder for it fails with an error
+that says so.
 
 ### Limits and refusals
 
@@ -369,7 +375,7 @@ setting "Custom" without a number on those PowerShots, and are reported as absen
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. Pixels through FFmpeg 7, 8, and 9, equal to what its command line decodes: single images and grids, 8 and 10 bits, 4:2:0 and 4:2:2, with and without scaling lists, all encoded by libx265. No camera file. **Pixel decode on a GPU was not run** |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
 | Video containers | MP4, MOV, MKV, and WebM files that the tests build in memory. Further MP4 and MOV tests, fragmented files among them, generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
-| Video decode through FFmpeg 7, 8, and 9 | Every sample and display time, compared with its command line. HEVC and H.264 at 8 and 10 bits, 4:2:0 and 4:2:2: intra only, and closed and open groups of pictures with B-frames, and interlaced H.264. AV1 and VP9 likewise, with one structure. Seeking to every frame, also with the default settings of x264 and x265, past scene cuts, gradual refreshes, and AV1 intra-only and switch frames, a stream that changes its colour, edit lists, files cut and joined at H.264 recovery points, changing sizes, and damaged packets, at 8-bit 4:2:0. ProRes in all six profiles, progressive and in both field orders, with and without alpha, at odd sizes, with cut and changed frames, and slices without their alpha. Encoded by libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's `prores_ks` and `prores_aw`. No camera file, and no ProRes file from an Apple encoder |
+| Video decode through FFmpeg 7, 8, and 9 | Every sample and display time, compared with its command line. HEVC and H.264 at 8 and 10 bits, 4:2:0 and 4:2:2: intra only, and closed and open groups of pictures with B-frames, and interlaced H.264. The same in AVI, and H.264 in MXF, with AVC-Intra 100. `ffmpeg` cannot write HEVC into MXF, so the test puts such a stream behind the header of an H.264 file, and compares it with the same stream in Matroska. AV1 and VP9 likewise, with one structure. Seeking to every frame, also with the default settings of x264 and x265, past scene cuts, gradual refreshes, and AV1 intra-only and switch frames, a stream that changes its colour, edit lists, files cut and joined at H.264 recovery points, changing sizes, and damaged packets, at 8-bit 4:2:0. ProRes in all six profiles, progressive and in both field orders, with and without alpha, at odd sizes, with cut and changed frames, and slices without their alpha. Encoded by libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's `prores_ks` and `prores_aw`. No camera file, and no ProRes file from an Apple encoder |
 | Video decode on a GPU | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU. **Inter frames of HEVC, and H.264 as a whole, were not run on a device.** The parameter buffers, reference lists, and output order were compared with those of FFmpeg, which gave the same streams to a stand-in driver that decodes nothing: the public conformance streams of both codecs that are within scope, and streams from libx264 and libx265. HEIC stills go through the same code. Since then, `collocated_from_l0_flag`, `collocated_ref_idx`, and `num_ref_idx_l0/l1_active_minus1` of their I slices are those that FFmpeg gives. HEVC gives them no meaning there, but Intel's drivers pass `collocated_from_l0_flag` on to the hardware, as with FFmpeg's same value. **That was not run on a device either** |
 | VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits, error kinds, and session handling changed since were **not run on a device** |
 | MediaCodec | Not implemented yet ([#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |

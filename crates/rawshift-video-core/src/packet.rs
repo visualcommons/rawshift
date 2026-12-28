@@ -9,9 +9,11 @@ use crate::id::TrackId;
 /// One demuxed access unit — the coded data for a single presentation time on
 /// one track.
 ///
-/// For H.264 and HEVC in MP4 or Matroska this is a **length-prefixed** NAL
-/// stream, never Annex B; the prefix width comes from the track's
-/// [`CodecConfig`](crate::track::CodecConfig).
+/// For H.264 and HEVC this is a **length-prefixed** NAL stream, never Annex B;
+/// the prefix width comes from the track's
+/// [`CodecConfig`](crate::track::CodecConfig). The one exception is a track whose
+/// record is empty, because its AVI or MXF file has no parameter sets. Its
+/// packets are as the file stores them.
 ///
 /// For uncompressed audio it is a run of adjacent audio frames. `pts` is the
 /// time of the first one, and `duration` covers them all.
@@ -25,7 +27,8 @@ pub struct Packet {
     pub pts: Option<i64>,
     /// Decode timestamp, in the same units.
     ///
-    /// Differs from `pts` exactly when the stream reorders. rawshift never
+    /// Differs from `pts` exactly when the stream reorders. In AVI it can then be
+    /// later than the `pts`, because both count from the first frame. rawshift never
     /// orders output by `dts` — the bitstream's picture order is
     /// authoritative — so this is carried for diagnostics and for callers
     /// remuxing rather than decoding.
