@@ -106,12 +106,13 @@ fn for_each_child(mut atoms: &mut [u8], mut f: impl FnMut(FourCC, &mut [u8], usi
     }
 }
 
-/// Read `2023-07-14T21:03:11+0200`, where the offset can also be `+02:00`, `Z`, or absent.
+/// Read `2023-07-14T21:03:11+0200`, where the seconds can have a fraction, and the offset can
+/// also be `+02:00`, `+02`, `Z`, or absent.
 ///
 /// `None` for anything else, for a date or time that does not exist, for an offset that no
 /// place uses, and for the zero of the QuickTime or the Unix clock, which means "not set".
 fn parse_date(text: &str) -> Option<DateTimeInfo> {
-    let (date_time, offset) = text.split_at_checked(19)?;
+    let (date_time, rest) = text.split_at_checked(19)?;
     let numbers = digits(date_time, "0000-00-00T00:00:00")?;
     let number = |at: std::ops::Range<usize>| {
         numbers[at]
@@ -126,38 +127,71 @@ fn parse_date(text: &str) -> Option<DateTimeInfo> {
         && hour < 24
         && minute < 60
         && second < 60;
-    let unset = matches!(date_time, "1904-01-01T00:00:00" | "1970-01-01T00:00:00");
-    if !exists || unset {
+    if !exists {
         return None;
     }
 
-    let offset_time = match offset {
-        "" => None,
-        "Z" => Some("+00:00".to_owned()),
-        _ => Some(parse_offset(offset)?),
+    let (fraction, offset) = match rest.strip_prefix(['.', ',']) {
+        Some(rest) => {
+            let end = rest.find(|c: char| !c.is_ascii_digit());
+            let (fraction, offset) = rest.split_at(end.unwrap_or(rest.len()));
+            (Some(fraction).filter(|digits| !digits.is_empty())?, offset)
+        }
+        None => ("", rest),
     };
+    let (offset_minutes, offset_time) = match offset {
+        "" => (0, None),
+        "Z" => (0, Some("+00:00".to_owned())),
+        _ => {
+            let (minutes, text) = parse_offset(offset)?;
+            (minutes, Some(text))
+        }
+    };
+
+    // A clock at zero shows its offset as the local time, which can be in the year before.
+    let since_midnight = (hour * 60 + minute) as i32;
+    let since_new_year = match (month, day) {
+        (1, 1) => Some((year, since_midnight)),
+        (12, 31) => Some((year + 1, since_midnight - 24 * 60)),
+        _ => None,
+    };
+    let at_epoch = matches!(since_new_year, Some((1904 | 1970, m)) if m == offset_minutes);
+    if at_epoch && second == 0 && fraction.bytes().all(|digit| digit == b'0') {
+        return None;
+    }
+
     Some(DateTimeInfo {
         datetime_original: Some(format!(
             "{year:04}:{month:02}:{day:02} {hour:02}:{minute:02}:{second:02}"
         )),
         offset_time,
+        subsec_time: (!fraction.is_empty()).then(|| fraction.to_owned()),
         ..Default::default()
     })
 }
 
-/// `+0200` or `+02:00`, as `+02:00`.
-fn parse_offset(text: &str) -> Option<String> {
+/// `+0200`, `+02:00`, or `+02`, as minutes and as `+02:00`.
+fn parse_offset(text: &str) -> Option<(i32, String)> {
     let (sign, limit) = match text.as_bytes().first()? {
         b'+' => ('+', 14 * 60),
         b'-' => ('-', 12 * 60),
         _ => return None,
     };
     let time = &text[1..];
-    let digits = digits(time, "0000").or_else(|| digits(time, "00:00"))?;
-    let [h1, h0, m1, m0] = digits[..].try_into().ok()?;
-    let (hours, minutes) = (u32::from(h1 * 10 + h0), u32::from(m1 * 10 + m0));
-    (minutes < 60 && hours * 60 + minutes <= limit)
-        .then(|| format!("{sign}{hours:02}:{minutes:02}"))
+    let digits = ["0000", "00:00", "00"]
+        .iter()
+        .find_map(|pattern| digits(time, pattern))?;
+    let number = |at: usize| {
+        digits
+            .get(at..at + 2)
+            .map_or(0, |d| i32::from(d[0] * 10 + d[1]))
+    };
+    let (hours, minutes) = (number(0), number(2));
+    let total = hours * 60 + minutes;
+    (minutes < 60 && total <= limit).then(|| {
+        let signed = if sign == '-' { -total } else { total };
+        (signed, format!("{sign}{hours:02}:{minutes:02}"))
+    })
 }
 
 /// The digits of `text`, if it has one wherever `pattern` has `0`, and is equal elsewhere.
@@ -201,6 +235,8 @@ mod tests {
         for (offset, expected) in [
             ("+0200", Some("+02:00")),
             ("+02:00", Some("+02:00")),
+            ("+02", Some("+02:00")),
+            ("-11", Some("-11:00")),
             ("-0330", Some("-03:30")),
             ("+05:45", Some("+05:45")),
             ("+1400", Some("+14:00")),
@@ -214,6 +250,57 @@ mod tests {
                 Some(("2023:07:14 21:03:11".into(), expected.map(Into::into))),
                 "{offset}"
             );
+        }
+    }
+
+    #[test]
+    fn the_fraction_of_a_second_is_kept_as_written() {
+        for (rest, fraction, offset) in [
+            (".123+0200", Some("123"), Some("+02:00")),
+            (",5-03", Some("5"), Some("-03:00")),
+            (".000Z", Some("000"), Some("+00:00")),
+            (".050", Some("050"), None),
+            ("+0200", None, Some("+02:00")),
+        ] {
+            let date = parse_date(&format!("2023-07-14T21:03:11{rest}")).expect(rest);
+            assert_eq!(
+                date.datetime_original.as_deref(),
+                Some("2023:07:14 21:03:11")
+            );
+            assert_eq!(date.subsec_time.as_deref(), fraction, "{rest}");
+            assert_eq!(date.offset_time.as_deref(), offset, "{rest}");
+        }
+    }
+
+    #[test]
+    fn a_clock_at_zero_is_no_value_in_any_offset() {
+        for text in [
+            "1904-01-01T00:00:00",
+            "1904-01-01T00:00:00Z",
+            "1903-12-31T19:00:00-0500",
+            "1904-01-01T05:45:00+05:45",
+            "1970-01-01T00:00:00",
+            "1970-01-01T00:00:00Z",
+            "1970-01-01T00:00:00.000Z",
+            "1970-01-01T01:00:00+0100",
+            "1970-01-01T14:00:00+14",
+            "1969-12-31T19:00:00-0500",
+            "1969-12-31T12:00:00-1200",
+        ] {
+            assert_eq!(read(text), None, "{text}");
+        }
+        // These show midnight or an offset, but are not zero.
+        for text in [
+            "1970-01-01T00:00:00+0200",
+            "1904-01-01T00:00:00-0500",
+            "1970-01-01T01:00:00",
+            "1970-01-01T01:00:00-0100",
+            "1970-01-01T01:00:01+0100",
+            "1970-01-01T00:00:00.001Z",
+            "1970-12-31T19:00:00-0500",
+            "1971-01-01T00:00:00Z",
+        ] {
+            assert!(read(text).is_some(), "{text}");
         }
     }
 
@@ -244,8 +331,6 @@ mod tests {
             // Zero.
             "0000-00-00T00:00:00Z",
             "0000-01-01T00:00:00Z",
-            "1904-01-01T00:00:00Z",
-            "1970-01-01T00:00:00Z",
             // Out of range.
             "2023-00-14T21:03:11Z",
             "2023-13-14T21:03:11Z",
@@ -257,10 +342,19 @@ mod tests {
             "2023-07-14T24:00:00Z",
             "2023-07-14T21:60:11Z",
             "2023-07-14T21:03:60Z",
+            // The fraction.
+            "2023-07-14T21:03:11.",
+            "2023-07-14T21:03:11.+0200",
+            "2023-07-14T21:03:11.1.2Z",
+            "2023-07-14T21:03:11.1é",
+            "2023-07-14T21:03:11:123Z",
             // The offset.
             "2023-07-14T21:03:11z",
             "2023-07-14T21:03:11+",
-            "2023-07-14T21:03:11+02",
+            "2023-07-14T21:03:11+2",
+            "2023-07-14T21:03:11+15",
+            "2023-07-14T21:03:11-13",
+            "2023-07-14T21:03:11+02:",
             "2023-07-14T21:03:11+2:00",
             "2023-07-14T21:03:11+02:0",
             "2023-07-14T21:03:11+020",

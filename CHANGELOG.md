@@ -105,7 +105,8 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
 - **Local creation time** — the time that Apple devices write as
   `com.apple.quicktime.creationdate`, with its UTC offset, is read from MOV and MP4 into
   `VideoMetadata::common.datetime`. The UTC time of the movie header stays in
-  `container.creation_time`. A file whose metadata atoms are damaged or repeated now opens.
+  `container.creation_time`. A file now opens where a metadata atom of the movie or a track is
+  repeated, or is damaged inside while its own size is right.
 - **Decode through FFmpeg** — with the `libav` feature, HEVC, H.264, AV1, and VP9
   streams decode completely through FFmpeg 7, 8, or 9, where it is installed on a
   64-bit linux-gnu system: 8 and 10 bits, 4:2:0 and 4:2:2, every frame in display
