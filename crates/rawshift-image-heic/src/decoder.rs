@@ -26,8 +26,8 @@
 //! [`heic_decode_available`].
 //!
 //! An image with no `nclx` colour box, such as one whose only colour box is an ICC
-//! profile, is converted to RGB with the range the decoder reports. FFmpeg also
-//! reports the matrix the codestream states. Without that, it is BT.601.
+//! profile, is converted to RGB with the range and matrix its codestream states,
+//! whichever decoder it goes to. The matrix is BT.601 where the codestream states none.
 //!
 //! HEIC is also reachable through the generic standard-format API
 //! ([`decode_standard_image`](crate::formats::decode_standard_image)); use
@@ -770,13 +770,18 @@ mod hw {
     /// The colour `frame` reports, which gamut-heic converts with when the item has
     /// no `nclx` box. Without it, gamut-heic assumes limited range.
     ///
-    /// A hardware frame states its range only. The rest is unspecified (2), and
-    /// gamut-heic reads an unspecified matrix as BT.601.
+    /// What the frame does not state is unspecified (2), and gamut-heic reads an
+    /// unspecified matrix as BT.601. So is a matrix whose code point H.273 reserves,
+    /// as in FFmpeg.
     fn reported_colour(frame: &HwFrame) -> Cicp {
+        let matrix = frame.signal().and_then(|signal| signal.matrix_coefficients);
         Cicp {
             color_primaries: 2,
             transfer_characteristics: 2,
-            matrix_coefficients: 2,
+            matrix_coefficients: match matrix {
+                None | Some(3 | 18..) => 2,
+                Some(matrix) => matrix.into(),
+            },
             full_range: frame.range() == ColorRange::Full,
         }
     }
@@ -1716,11 +1721,13 @@ mod tests {
         use super::super::hw::{self, hvcc_bytes, hw_frame_to_planar};
         use super::super::pipeline::{self, Decoders};
         use super::*;
-        use gamut_color::{ColorRange, bt601_ycbcr_to_rgb};
+        use gamut_color::{
+            BitDepth, ColorRange, MatrixCoefficients, YcbcrMatrix, bt601_ycbcr_to_rgb,
+        };
         use gamut_heic::{ChromaSubsampling, HevcConfig};
         use rawshift_hwdec::{
             CodecConfig, DecodedFrame as HwFrame, HwDecodeError, HwStillDecoder, PixelFormat,
-            Plane, StillDecodeRequest,
+            Plane, StillDecodeRequest, VideoSignal,
         };
 
         /// Decodes with `decoder` as the only decoder there is.
@@ -1991,6 +1998,72 @@ mod tests {
             // An `nclx` box, here a full-range one, outranks the surface.
             let nclx = nclx(ColorDescription::SRGB);
             assert_eq!(decode(vec![prof(), nclx], limited), expected(full));
+        }
+
+        /// Without an `nclx` box, the matrix is the one the stream states.
+        #[test]
+        fn image_without_nclx_decodes_with_the_matrix_of_the_stream() {
+            struct Stating(Option<VideoSignal>);
+            impl HwStillDecoder for Stating {
+                fn decode_still(
+                    &mut self,
+                    _: &StillDecodeRequest<'_>,
+                ) -> Result<HwFrame, HwDecodeError> {
+                    Ok(hw_frame_i420(2, 2, 81, 90, 240).with_signal(self.0))
+                }
+            }
+            let decode = |boxes, signal| {
+                let file = HeicFile::open(with_colr(&synthetic_heic(), 1, boxes)).unwrap();
+                let decoder = Box::new(Stating(signal));
+                let image = decode_item(&file.image, 1, decoder, DecodeLimits::new())?;
+                RawResult::Ok(image.data()[..3].to_vec())
+            };
+            let stated = |matrix_coefficients| {
+                Some(VideoSignal {
+                    full_range: false,
+                    matrix_coefficients,
+                })
+            };
+            let converted = |matrix, range| {
+                let matrix = YcbcrMatrix::new(matrix, range, BitDepth::Eight).unwrap();
+                let (r, g, b) = matrix.to_rgb(81, 90, 240);
+                [r, g, b].map(|sample| sample * 257)
+            };
+            let limited = |matrix| converted(matrix, ColorRange::Limited);
+            let bt709 = limited(MatrixCoefficients::Bt709);
+            let bt2020 = limited(MatrixCoefficients::Bt2020Ncl);
+            let (r, g, b) = bt601_ycbcr_to_rgb(81, 90, 240, ColorRange::Limited);
+            let bt601 = [r, g, b].map(|sample| u16::from(sample) * 257);
+            assert!(bt709 != bt601 && bt2020 != bt601 && bt709 != bt2020);
+
+            let prof = || ColourInformation::UnrestrictedIcc(b"icc".to_vec());
+            for boxes in [vec![], vec![prof()]] {
+                let decode = |signal| decode(boxes.clone(), signal).expect("decode");
+                assert_eq!(decode(stated(Some(1))), bt709);
+                assert_eq!(decode(stated(Some(9))), bt2020);
+                assert_eq!(decode(stated(Some(6))), bt601);
+                // Nothing stated, unspecified, and the ends of the reserved ranges.
+                let unstated = [None, Some(2), Some(3), Some(18), Some(255)];
+                for signal in unstated.map(stated).into_iter().chain([None]) {
+                    assert_eq!(decode(signal), bt601, "{signal:?}");
+                }
+            }
+
+            // Constant luminance BT.2020 has no such matrix, and is not guessed.
+            let error = decode(vec![], stated(Some(10))).unwrap_err();
+            assert!(error.to_string().contains("matrix"), "{error}");
+
+            // An `nclx` box outranks the stream.
+            let nclx = ColourInformation::Nclx(gamut_core::Cicp {
+                color_primaries: 1,
+                transfer_characteristics: 13,
+                matrix_coefficients: 1,
+                full_range: true,
+            });
+            assert_eq!(
+                decode(vec![prof(), nclx], stated(Some(9))).unwrap(),
+                converted(MatrixCoefficients::Bt709, ColorRange::Full)
+            );
         }
 
         /// A decoder that fails every request with a fixed error.

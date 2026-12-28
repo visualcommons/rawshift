@@ -909,7 +909,7 @@ impl VaapiStillDecoder {
         } else {
             ColorRange::Limited
         };
-        self.read_surface(
+        let frame = self.read_surface(
             surface,
             (
                 sps.pic_width_in_luma_samples,
@@ -919,7 +919,8 @@ impl VaapiStillDecoder {
             fourcc,
             sps.bit_depth_luma.max(sps.bit_depth_chroma),
             range,
-        )
+        )?;
+        Ok(frame.with_signal(sps.video_signal))
     }
 
     // ── AV1 ─────────────────────────────────────────────────────────────────

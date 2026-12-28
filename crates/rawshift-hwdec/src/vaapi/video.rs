@@ -22,7 +22,7 @@
 
 use crate::{
     CodecConfig, DecodeLimits, DecodedFrame, HwCodec, HwDecodeError, HwVideoDecoder,
-    StillDecodeRequest, VideoConfig, VideoFrame, VideoPacket, VideoSignal,
+    StillDecodeRequest, VideoConfig, VideoFrame, VideoPacket,
 };
 
 use super::hevc;
@@ -107,20 +107,6 @@ fn avcc_nal_length_size(record: &[u8]) -> Option<usize> {
     }
 }
 
-/// What the parameter sets of an HEVC access unit state about its samples.
-///
-/// In-band sets win over the configuration record, as they do for decoding.
-fn video_signal(record: &[u8], access_unit: &[&[u8]]) -> Option<VideoSignal> {
-    let record = hevc::parse_hvcc(record).ok()?;
-    let sps = record
-        .nal_units
-        .iter()
-        .map(Vec::as_slice)
-        .chain(access_unit.iter().copied())
-        .rfind(|nal| hevc::nal_type(nal) == Ok(hevc::NAL_SPS))?;
-    hevc::parse_sps(sps).ok()?.video_signal
-}
-
 struct VaapiVideoDecoder {
     codec: HwCodec,
     /// The configuration record, kept because every decode submits it and it
@@ -175,12 +161,10 @@ impl HwVideoDecoder for VaapiVideoDecoder {
         }
         self.started = true;
 
-        let signal = video_signal(&self.record, &nals);
         let frame = self.decode_random_access_point(packet.data)?;
         let poc = self.next_poc;
         self.next_poc = self.next_poc.saturating_add(1);
-        self.ready
-            .push(VideoFrame::new(frame, packet.pts, poc).with_signal(signal));
+        self.ready.push(VideoFrame::new(frame, packet.pts, poc));
         Ok(())
     }
 
@@ -239,26 +223,29 @@ mod tests {
     use super::*;
     use crate::{ColorRange, HwStillDecoder, PixelFormat, Plane};
 
-    /// Stands in for the driver: every request gives the same small frame.
+    /// Stands in for the still decoder: every request gives the same small frame,
+    /// with what its parameter sets state.
     struct StubStill;
 
     impl HwStillDecoder for StubStill {
         fn decode_still(
             &mut self,
-            _request: &StillDecodeRequest<'_>,
+            request: &StillDecodeRequest<'_>,
         ) -> Result<DecodedFrame, HwDecodeError> {
             let plane = |rows: usize| Plane {
                 data: vec![0; 2 * rows],
                 stride: 2,
             };
-            DecodedFrame::new(
+            let frame = DecodedFrame::new(
                 PixelFormat::Nv12,
                 2,
                 2,
                 8,
                 ColorRange::Limited,
                 vec![plane(2), plane(1)],
-            )
+            )?;
+            let signal = crate::hevc_video_signal(request.config.bytes(), request.payload);
+            Ok(frame.with_signal(signal))
         }
     }
 

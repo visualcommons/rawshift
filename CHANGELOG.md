@@ -432,6 +432,8 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
 
 ### Added
 
+- *(hwdec)* `DecodedFrame::signal`: the range and YCbCr matrix an HEVC picture states,
+  which the VAAPI and VideoToolbox backends set. `VideoFrame::signal` returns it.
 - *(hwdec)* The VAAPI backend decodes 10-bit 4:2:2 HEVC, the format of Sony's HIF photos
   and of some XAVC HS video, where the driver has the Main 4:2:2 10 profile
   ([#147](https://github.com/visualcommons/rawshift/issues/147)). It was `Unavailable`, and
@@ -546,8 +548,9 @@ hung off them:
 
 - **AVIF** and **HEIC** images whose only colour box is an ICC profile decode. They
   were `Unsupported`. The YCbCr matrix and range of an AVIF come from its AV1 stream.
-  A HEIC takes the matrix and range of its HEVC stream when FFmpeg decodes it, and the
-  range of the decoded surface with the BT.601 matrix when a GPU does.
+  Those of a HEIC come from its HEVC stream, whether a GPU or FFmpeg decodes it. A stream
+  that states no matrix is BT.601, and one that states a matrix rawshift does not convert,
+  such as BT.2020 constant luminance, is `Unsupported`.
 - A full-range **HEIC** without an `nclx` box keeps its contrast. Its samples were
   read as limited range.
 - **CR2** lays components out along the row and puts slices side by side. Files
