@@ -319,13 +319,15 @@ fn limits_hold_before_a_picture_is_decoded() {
     // configuration states a size or not.
     let large = encode("yuv420p", "512x512", "1", "keyint=1");
     for configured in [&extradata[..], &[]] {
-        let error = decode(configured, &[large.clone()], exact).unwrap_err();
+        let error = decode(configured, std::slice::from_ref(&large), exact).unwrap_err();
         assert!(
             matches!(&error, LibavError::LimitExceeded { reason, .. } if reason.contains("512x512")),
             "{error}"
         );
         assert_eq!(
-            decode(configured, &[large.clone()], limits).unwrap().len(),
+            decode(configured, std::slice::from_ref(&large), limits)
+                .unwrap()
+                .len(),
             1
         );
     }
