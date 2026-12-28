@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use rawshift_core::metadata::URational;
 use rawshift_video_core::{
-    ContainerId, Demuxer, Packet, SeekMode, SeekTo, Track, TrackId, VideoError, VideoMetadata,
-    VideoResult,
+    ContainerId, Demuxer, NalStream, Packet, SeekMode, SeekTo, Track, TrackId, VideoError,
+    VideoMetadata, VideoResult,
 };
 
 use crate::header::{EssenceTrack, Sets};
@@ -20,10 +20,14 @@ const CONTAINER_NAME: &str = "MXF";
 /// How many samples a packet holds at most, for PCM that is read in parts.
 const PCM_SAMPLES: u64 = 4096;
 
+/// How many frames one seek looks at to find one that decoding can start on.
+const SEEK_FRAMES: usize = 4096;
+
 /// A demuxer for MXF files.
 ///
-/// Opening reads the header metadata and the index tables, and not the essence.
-/// Frames are read on demand.
+/// Opening reads the header metadata and the index tables, and of the essence only the first
+/// frame of an H.264 or HEVC track, or a few more until one has parameter sets. Frames are
+/// read on demand.
 pub struct MxfDemuxer<R> {
     source: Source<R>,
     tracks: Vec<Track>,
@@ -31,6 +35,9 @@ pub struct MxfDemuxer<R> {
     containers: Vec<Container>,
     /// The next unit of each track: a sample for PCM, and otherwise an element.
     units: Vec<u64>,
+    /// What describes each H.264 or HEVC track in place of the file, and how far it has read
+    /// ahead.
+    coded: Vec<Option<(NalStream, Ahead)>>,
     metadata: VideoMetadata,
 }
 
@@ -62,6 +69,17 @@ struct Clip {
     stream: u64,
 }
 
+/// Where the frames of a track are read ahead of the packets.
+#[derive(Clone, Copy, Default)]
+struct Ahead {
+    span: usize,
+    position: u64,
+    /// The number of the next element of the track from there on.
+    unit: u64,
+    /// The element before that.
+    last: Option<Klv>,
+}
+
 impl<R: Read + Seek + Send> MxfDemuxer<R> {
     /// Open an MXF file.
     ///
@@ -83,7 +101,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             .find(|(_, tracks)| !tracks.is_empty())
             .ok_or_else(|| malformed("no track with essence in this file"))?;
 
-        let containers = containers(&essence, sets, parts.spans, parts.index);
+        let mut containers = containers(&essence, sets, parts.spans, parts.index);
         // The index has one unit for all the tracks of a container, so it does
         // not say where the frames of each are.
         if containers.iter().any(|container| {
@@ -104,6 +122,21 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
                 }
             }
         }
+        let mut coded: Vec<_> = essence.iter().map(|_| None).collect();
+        for container in &mut containers {
+            let clip = container.first_clip(&mut source, &essence)?;
+            for &slot in &container.slots {
+                coded[slot] = describe(&mut source, container, &essence, slot, clip)?;
+                if let Some((stream, _)) = &coded[slot]
+                    && let Track::Video(video) = &mut essence[slot].track
+                {
+                    let stated = (video.bit_depth, video.chroma);
+                    *video = video.clone().with_codec_config(stream.config().clone());
+                    video.bit_depth = video.bit_depth.or(stated.0);
+                    video.chroma = video.chroma.or(stated.1);
+                }
+            }
+        }
         Ok(Self {
             source,
             metadata: sets.metadata(&essence),
@@ -111,8 +144,32 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             units: vec![0; essence.len()],
             essence,
             containers,
+            coded,
         })
     }
+}
+
+/// Reads what the file does not say about an H.264 or HEVC track out of its frames. `None` for
+/// any other track, and for one whose frames cannot be told apart.
+fn describe<R: Read + Seek>(
+    source: &mut Source<R>,
+    container: &Container,
+    essence: &[EssenceTrack],
+    slot: usize,
+    clip: Option<Clip>,
+) -> VideoResult<Option<(NalStream, Ahead)>> {
+    let Some(video) = essence[slot].track.as_video() else {
+        return Ok(None);
+    };
+    if clip.is_some() && container.index.is_empty() {
+        return Ok(None);
+    }
+    let start = container.ahead_from(0);
+    let mut ahead = start;
+    let stream = NalStream::open(video.codec, &[], |unit, most| {
+        container.read_ahead(source, essence, slot, clip, &mut ahead, unit, most)
+    })?;
+    Ok(stream.map(|stream| (stream, start)))
 }
 
 /// Sort the tracks, the partitions, and the index by essence container.
@@ -200,17 +257,127 @@ impl Container {
         source: &mut Source<R>,
         essence: &[EssenceTrack],
     ) -> VideoResult<Option<(usize, Klv)>> {
-        while let Some(span) = self.spans.get(self.span) {
-            let Some(klv) = source.klv(self.position, span.end)? else {
-                self.go_to(self.span + 1);
+        let (mut span, mut position) = (self.span, self.position);
+        let found = self.element_from(source, essence, &mut span, &mut position);
+        (self.span, self.position) = (span, position);
+        found
+    }
+
+    /// The same from another place, which this moves on.
+    fn element_from<R: Read + Seek>(
+        &self,
+        source: &mut Source<R>,
+        essence: &[EssenceTrack],
+        at: &mut usize,
+        position: &mut u64,
+    ) -> VideoResult<Option<(usize, Klv)>> {
+        while let Some(span) = self.spans.get(*at) {
+            let Some(klv) = source.klv(*position, span.end)? else {
+                *at += 1;
+                *position = self.spans.get(*at).map_or(0, |span| span.start);
                 continue;
             };
-            self.position = klv.end;
+            *position = klv.end;
             if let Some(slot) = self.slot_of(&klv, essence) {
                 return Ok(Some((slot, klv)));
             }
         }
         Ok(None)
+    }
+
+    /// Reading ahead from the current position, where the next element of the track is number
+    /// `unit`.
+    fn ahead_from(&self, unit: u64) -> Ahead {
+        Ahead {
+            span: self.span,
+            position: self.position,
+            unit,
+            last: None,
+        }
+    }
+
+    /// At most `most` bytes from the start of frame `unit` of a track, or `None` past the last
+    /// one. The numbers never go down, except to a frame that was just read.
+    #[expect(clippy::too_many_arguments)]
+    fn read_ahead<R: Read + Seek>(
+        &self,
+        source: &mut Source<R>,
+        essence: &[EssenceTrack],
+        slot: usize,
+        clip: Option<Clip>,
+        ahead: &mut Ahead,
+        unit: u64,
+        most: usize,
+    ) -> VideoResult<Option<Vec<u8>>> {
+        let (start, end) = if let Some(clip) = clip {
+            let Some((start, end)) = self.frame_in(clip, unit) else {
+                return Ok(None);
+            };
+            (clip.start + start, clip.start + end)
+        } else {
+            while ahead.unit <= unit {
+                let Ahead { span, position, .. } = ahead;
+                let Some((found, klv)) = self.element_from(source, essence, span, position)? else {
+                    return Ok(None);
+                };
+                if found == slot {
+                    ahead.last = Some(klv);
+                    ahead.unit += 1;
+                }
+            }
+            match &ahead.last {
+                Some(klv) if klv.end <= source.len() => (klv.value, klv.end),
+                _ => return Ok(None),
+            }
+        };
+        let most = u64::try_from(most).unwrap_or(u64::MAX);
+        source
+            .read(start, end.min(start.saturating_add(most)))
+            .map(Some)
+    }
+
+    /// Where frame `unit` starts and ends in a clip, by the index.
+    fn frame_in(&self, clip: Clip, unit: u64) -> Option<(u64, u64)> {
+        let len = clip.end.saturating_sub(clip.start);
+        let place = |unit| self.index.offset(unit)?.checked_sub(clip.stream);
+        let start = place(unit)?;
+        let end = place(unit.checked_add(1)?).unwrap_or(len).min(len);
+        (start < end).then_some((start, end))
+    }
+
+    /// The clip that `klv` is, or `None` if it is one frame.
+    fn clip_of(&mut self, slot: usize, klv: &Klv, track: &EssenceTrack, len: u64) -> Option<Clip> {
+        let is_clip = self.is_clip(klv, track);
+        let span = self.spans.get(self.span)?;
+        is_clip.then_some(Clip {
+            slot,
+            start: klv.value,
+            end: klv.end.min(len),
+            stream: span.body_offset,
+        })
+    }
+
+    /// Goes to the start, and tells which clip is there, unless the first element is a frame.
+    fn first_clip<R: Read + Seek>(
+        &mut self,
+        source: &mut Source<R>,
+        essence: &[EssenceTrack],
+    ) -> VideoResult<Option<Clip>> {
+        self.rewind();
+        let clip = self
+            .next_element(source, essence)?
+            .and_then(|(slot, klv)| self.clip_of(slot, &klv, &essence[slot], source.len()));
+        self.rewind();
+        Ok(clip)
+    }
+
+    /// The bytes of essence in this container.
+    fn size(&self) -> u64 {
+        let ends = self.spans.iter().map(|span| {
+            let size = span.end.saturating_sub(span.start);
+            span.body_offset.saturating_add(size)
+        });
+        ends.max().unwrap_or(0)
     }
 
     /// The track that `klv` is an element of.
@@ -301,6 +468,18 @@ impl Container {
         source: &mut Source<R>,
         package: u64,
     ) -> VideoResult<u64> {
+        if self.go_by_index(source, package)? {
+            return Ok(package);
+        }
+        self.walk_to_package(source, package)
+    }
+
+    /// Move to stored unit `package`, if the index knows where it is.
+    fn go_by_index<R: Read + Seek>(
+        &mut self,
+        source: &mut Source<R>,
+        package: u64,
+    ) -> VideoResult<bool> {
         if let Some(offset) = self.index.offset(package)
             && let Some(at) = self.spans.iter().rposition(|s| s.body_offset <= offset)
         {
@@ -312,10 +491,10 @@ impl Container {
             {
                 self.span = at;
                 self.position = position;
-                return Ok(package);
+                return Ok(true);
             }
         }
-        self.walk_to_package(source, package)
+        Ok(false)
     }
 
     /// Find a unit without an index, by counting from the start.
@@ -370,14 +549,8 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             };
             let track = &self.essence[slot];
             let unit = self.units[slot];
-            if container.is_clip(&klv, track) {
-                let span = container.spans[container.span];
-                container.clip = Some(Clip {
-                    slot,
-                    start: klv.value,
-                    end: klv.end.min(self.source.len()),
-                    stream: span.body_offset,
-                });
+            container.clip = container.clip_of(slot, &klv, track, self.source.len());
+            if container.clip.is_some() {
                 continue;
             }
             if klv.end > self.source.len() {
@@ -391,10 +564,13 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             };
             self.units[slot] = unit.saturating_add(count);
             if klv.len() == 0 {
+                if let Some((stream, _)) = &mut self.coded[slot] {
+                    stream.advance();
+                }
                 continue;
             }
             let data = self.source.read(klv.value, klv.end)?;
-            return Ok(Some(self.packet(at, slot, unit, count, data)));
+            return self.packet(at, slot, unit, count, None, data).map(Some);
         }
     }
 
@@ -421,25 +597,31 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
                 "a track is stored in one piece, and no index table says where its frames are",
             ));
         } else {
-            let place = |unit| {
-                let offset = container.index.offset(unit)?;
-                offset.checked_sub(clip.stream)
-            };
-            let Some(start) = place(unit) else {
+            let Some((start, end)) = container.frame_in(clip, unit) else {
                 return Ok(None);
             };
-            (start, place(unit + 1).unwrap_or(len).min(len), 1)
+            (start, end, 1)
         };
         if start >= end {
             return Ok(None);
         }
         let data = self.source.read(clip.start + start, clip.start + end)?;
         self.units[clip.slot] = unit + count;
-        Ok(Some(self.packet(at, clip.slot, unit, count, data)))
+        self.packet(at, clip.slot, unit, count, Some(clip), data)
+            .map(Some)
     }
 
-    /// Wrap `data`, which is `count` units of a track from `unit` on.
-    fn packet(&self, at: usize, slot: usize, unit: u64, count: u64, data: Vec<u8>) -> Packet {
+    /// Wrap `data`, which is `count` units of a track from `unit` on, and of `clip` if it is
+    /// stored in one.
+    fn packet(
+        &mut self,
+        at: usize,
+        slot: usize,
+        unit: u64,
+        count: u64,
+        clip: Option<Clip>,
+        data: Vec<u8>,
+    ) -> VideoResult<Packet> {
         let track = &self.essence[slot];
         let index = &self.containers[at].index;
         let stored = i64::try_from(unit).unwrap_or(i64::MAX);
@@ -454,20 +636,113 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             packet.dts = Some(index.decode_time(unit));
             packet.is_keyframe = index.is_sync(unit).unwrap_or(unit == 0);
         }
-        packet
+        if let Some((stream, _)) = &mut self.coded[slot] {
+            // The frame itself tells what it is, whatever the index says.
+            packet.is_keyframe = stream.is_start(&packet.data);
+            if !index.states_order() {
+                let (shown, is_start) = self.place(at, slot, clip)?;
+                packet.pts = shown;
+                packet.is_keyframe = is_start;
+            }
+            if let Some((stream, _)) = &mut self.coded[slot] {
+                stream.advance();
+                packet.data = stream.into_packet(packet.data);
+            }
+        }
+        Ok(packet)
+    }
+
+    /// When the next frame of an H.264 or HEVC track is shown, by the bitstream, and whether
+    /// decoding can start on it.
+    fn place(
+        &mut self,
+        at: usize,
+        slot: usize,
+        clip: Option<Clip>,
+    ) -> VideoResult<(Option<i64>, bool)> {
+        let Some((stream, ahead)) = &mut self.coded[slot] else {
+            return Ok((None, false));
+        };
+        let container = &self.containers[at];
+        let place = stream.place(|unit, most| {
+            let (source, essence) = (&mut self.source, &self.essence);
+            container.read_ahead(source, essence, slot, clip, ahead, unit, most)
+        })?;
+        // The label of an AVC-Intra track tells that nothing is moved, also where its
+        // parameter sets are missing.
+        let stored = self.essence[slot].is_intra.then_some(self.units[slot]);
+        let shown = place.shown.or(stored);
+        let shown = shown.map(|at| i64::try_from(at).unwrap_or(i64::MAX));
+        Ok((shown, place.is_start))
+    }
+
+    /// Prepares the H.264 or HEVC track `slot` for reading on from frame `unit`, which is the
+    /// next in container `at`.
+    fn restart(&mut self, at: usize, slot: usize, unit: u64) {
+        self.units[slot] = unit;
+        if let Some((stream, ahead)) = &mut self.coded[slot] {
+            stream.restart(unit);
+            *ahead = self.containers[at].ahead_from(unit);
+        }
+    }
+
+    /// The last frame of an H.264 or HEVC track that is shown at `time` or before, and that
+    /// decoding can start on, or the first frame. Leaves the container at any place.
+    ///
+    /// The index says which to look at, and each has to confirm it. Without an index only an
+    /// intra track has any but the first.
+    fn find_start(
+        &mut self,
+        at: usize,
+        slot: usize,
+        clip: Option<Clip>,
+        time: i64,
+    ) -> VideoResult<u64> {
+        let container = &mut self.containers[at];
+        let candidates: Vec<_> = if container.index.is_empty() {
+            let is_intra = self.essence[slot].is_intra && clip.is_none();
+            let target = u64::try_from(time).unwrap_or(0);
+            is_intra
+                .then(|| container.go_to_package(&mut self.source, target))
+                .into_iter()
+                .collect::<VideoResult<_>>()?
+        } else {
+            let starts = container.index.starts_back_from(time, container.size());
+            starts.take(SEEK_FRAMES).collect()
+        };
+        for unit in candidates {
+            let container = &mut self.containers[at];
+            if clip.is_none()
+                && !container.index.is_empty()
+                && !container.go_by_index(&mut self.source, unit)?
+            {
+                continue;
+            }
+            self.restart(at, slot, unit);
+            let (by_stream, is_start) = self.place(at, slot, clip)?;
+            let index = &self.containers[at].index;
+            let shown = if index.states_order() {
+                index.display_time(unit)
+            } else {
+                by_stream.or(i64::try_from(unit).ok())
+            };
+            if is_start && shown.is_some_and(|shown| shown <= time) {
+                return Ok(unit);
+            }
+        }
+        Ok(0)
     }
 
     /// Move container `at` to `time`, in ticks of the track `slot` in it. Returns
     /// where that track landed.
     fn seek_container(&mut self, at: usize, slot: usize, time: i64) -> VideoResult<i64> {
         let container = &mut self.containers[at];
+        let clip = container.first_clip(&mut self.source, &self.essence)?;
+        let wrapped = clip.is_some();
+        // Land where the pictures can be decoded from, whichever track asks.
+        let is_video = |slot: usize| self.essence[slot].track.as_video().is_some();
+        let video = container.slots.iter().copied().find(|&at| is_video(at));
         let time_base = |slot: usize| self.essence[slot].track.time_base();
-        container.rewind();
-
-        let wrapped = container
-            .next_element(&mut self.source, &self.essence)?
-            .is_some_and(|(slot, klv)| container.is_clip(&klv, &self.essence[slot]));
-        container.rewind();
 
         let target = time.max(0);
         let is_pcm = self.essence[slot].sample_size.is_some();
@@ -489,13 +764,13 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             } else {
                 target
             };
-            // Land where the pictures can be decoded from, whichever track asks.
-            let video = container
-                .slots
-                .iter()
-                .find(|&&slot| self.essence[slot].track.as_video().is_some());
             let package = match video {
-                Some(&video) if !self.essence[video].is_intra => {
+                Some(video) if self.coded[video].is_some() => {
+                    let package = self.find_start(at, video, clip, package)?;
+                    self.containers[at].rewind();
+                    package
+                }
+                Some(video) if !self.essence[video].is_intra => {
                     if container.index.has_entries() {
                         container.index.sync_at_or_before(package)
                     } else if container.index.is_empty() {
@@ -506,6 +781,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
                 }
                 _ => package as u64,
             };
+            let container = &mut self.containers[at];
             let package = match container.index.len() {
                 Some(count) => package.min(count - 1),
                 None => package,
@@ -517,23 +793,28 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             }
         };
 
-        for &other in &container.slots {
+        for position in 0..self.containers[at].slots.len() {
+            let container = &self.containers[at];
+            let other = container.slots[position];
             let essence = &self.essence[other];
-            self.units[other] = if wrapped || essence.sample_size.is_none() {
+            let unit = if wrapped || essence.sample_size.is_none() {
                 landed
             } else {
-                container.first_sample(landed, time_base(other))
+                container.first_sample(landed, essence.track.time_base())
             };
+            self.restart(at, other, unit);
         }
         let unit = self.units[slot];
-        let shown = if self.essence[slot].track.as_video().is_some() && !self.essence[slot].is_intra
-        {
-            let index = &container.index;
-            index.display_time(unit).unwrap_or(index.decode_time(unit))
-        } else {
-            i64::try_from(unit).unwrap_or(i64::MAX)
-        };
-        Ok(shown)
+        let stored = i64::try_from(unit).unwrap_or(i64::MAX);
+        let index = &self.containers[at].index;
+        if self.coded[slot].is_some() && !index.states_order() {
+            let (shown, _) = self.place(at, slot, clip)?;
+            return Ok(shown.unwrap_or(stored));
+        }
+        if self.essence[slot].track.as_video().is_none() || self.essence[slot].is_intra {
+            return Ok(stored);
+        }
+        Ok(index.display_time(unit).unwrap_or(index.decode_time(unit)))
     }
 }
 

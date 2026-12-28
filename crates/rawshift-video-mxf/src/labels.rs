@@ -27,10 +27,15 @@ impl Mapping {
     const UNCOMPRESSED: u8 = 0x05;
     const WAVE: u8 = 0x06;
     const JPEG_2000: u8 = 0x0c;
+    /// H.264 as NAL units, and as a byte stream. The register tells them apart, and also
+    /// for HEVC.
+    const AVC_UNITS: u8 = 0x0f;
     const AVC: u8 = 0x10;
     const VC3: u8 = 0x11;
     const AAC: [u8; 3] = [0x16, 0x17, 0x18];
     const PRORES: u8 = 0x1c;
+    const HEVC_UNITS: u8 = 0x1f;
+    const HEVC: u8 = 0x20;
 
     /// Read an essence container label. `None` for one outside the register,
     /// such as those of Avid.
@@ -53,13 +58,18 @@ impl Mapping {
     /// frame. `None` for a wrapping that this does not know.
     pub fn is_clip_wrapped(self) -> Option<bool> {
         let [a, b] = self.detail;
+        let is_coded_by_mpeg = matches!(
+            self.kind,
+            Self::MPEG | Self::AVC_UNITS | Self::AVC | Self::HEVC_UNITS | Self::HEVC
+        );
         match (self.kind, a, b) {
             (Self::D10, ..) => Some(false),
-            (Self::DV | Self::MPEG | Self::AVC, _, 1) => Some(false),
-            (Self::DV | Self::MPEG | Self::AVC, _, 2) => Some(true),
+            (kind, _, 1) if is_coded_by_mpeg || kind == Self::DV => Some(false),
+            (kind, _, 2) if is_coded_by_mpeg || kind == Self::DV => Some(true),
+            _ if is_coded_by_mpeg => None,
             (Self::UNCOMPRESSED, _, b) if b % 4 == 1 => Some(false),
             (Self::UNCOMPRESSED, _, b) if b % 4 == 2 => Some(true),
-            (Self::UNCOMPRESSED | Self::DV | Self::MPEG | Self::AVC, ..) => None,
+            (Self::UNCOMPRESSED | Self::DV, ..) => None,
             // Broadcast Wave and AES3, in that order.
             (Self::WAVE, 1 | 3, _) => Some(false),
             (Self::WAVE, 2 | 4, _) => Some(true),
@@ -76,13 +86,15 @@ impl Mapping {
 pub fn video_codec(coding: Option<Label>, mapping: Option<Mapping>) -> VideoCodecId {
     match (name(coding), mapping.map(|mapping| mapping.kind)) {
         ([0x04, 0x01, 0x02, 0x02, 0x01, 0x30..=0x3f, ..], _) => VideoCodecId::H264,
+        ([0x04, 0x01, 0x02, 0x02, 0x01, 0x40..=0x46, ..], _) => VideoCodecId::Hevc,
         // The register's label, and that of Avid.
         (
             [0x04, 0x01, 0x02, 0x02, 0x03, 0x06, ..] | [0x0e, 0x04, 0x02, 0x01, 0x02, 0x11, ..],
             _,
         ) => VideoCodecId::ProRes,
         ([0x04, 0x01, 0x02, ..], _) => VideoCodecId::Other,
-        (_, Some(Mapping::AVC)) => VideoCodecId::H264,
+        (_, Some(Mapping::AVC_UNITS | Mapping::AVC)) => VideoCodecId::H264,
+        (_, Some(Mapping::HEVC_UNITS | Mapping::HEVC)) => VideoCodecId::Hevc,
         (_, Some(Mapping::PRORES)) => VideoCodecId::ProRes,
         _ => VideoCodecId::Other,
     }
@@ -111,8 +123,8 @@ pub fn is_intra(coding: Option<Label>, mapping: Option<Mapping>) -> bool {
     let by_coding = match name(coding) {
         // Uncompressed, and DV.
         [0x04, 0x01, 0x02, 0x01, ..] | [0x04, 0x01, 0x02, 0x02, 0x02, ..] => true,
-        // D-10, and the Intra profiles of H.264.
-        [0x04, 0x01, 0x02, 0x02, 0x01, 0x02 | 0x32, ..] => true,
+        // D-10, and the Intra profiles of H.264 and HEVC.
+        [0x04, 0x01, 0x02, 0x02, 0x01, 0x02 | 0x32 | 0x44..=0x46, ..] => true,
         // JPEG 2000, VC-3, ProRes, and JPEG XS.
         [0x04, 0x01, 0x02, 0x02, 0x03, 0x01 | 0x02 | 0x06 | 0x08, ..] => true,
         // VC-3 again, under its older name.
@@ -219,11 +231,16 @@ mod tests {
 
     #[test]
     fn a_picture_codec_comes_from_its_coding_or_its_mapping() {
-        use VideoCodecId::{H264, Other, ProRes};
+        use VideoCodecId::{H264, Hevc, Other, ProRes};
         let codec = |coding, mapping| video_codec(coding, mapping);
         let avc = mapping(0x10, 0x60, 1);
         assert_eq!(codec(label([4, 1, 2, 2, 1, 0x31, 0x11, 1]), None), H264);
         assert_eq!(codec(None, avc), H264);
+        assert_eq!(codec(None, mapping(0x0f, 0x60, 1)), H264);
+        assert_eq!(codec(label([4, 1, 2, 2, 1, 0x41, 0x20, 1]), None), Hevc);
+        assert_eq!(codec(label([4, 1, 2, 2, 1, 0x45, 0x20, 0]), None), Hevc);
+        assert_eq!(codec(None, mapping(0x1f, 0x60, 1)), Hevc);
+        assert_eq!(codec(None, mapping(0x20, 0x60, 2)), Hevc);
         assert_eq!(codec(label([4, 1, 2, 2, 3, 6, 3, 0]), None), ProRes);
         assert_eq!(codec(label([0x0e, 4, 2, 1, 2, 0x11, 0, 0]), None), ProRes);
         assert_eq!(codec(None, mapping(0x1c, 1, 0)), ProRes);
@@ -241,6 +258,8 @@ mod tests {
     fn intra_codecs_are_known_by_either_label() {
         assert!(is_intra(label([4, 1, 2, 2, 1, 0x32, 0x21, 1]), None));
         assert!(!is_intra(label([4, 1, 2, 2, 1, 0x31, 0x11, 1]), None));
+        assert!(is_intra(label([4, 1, 2, 2, 1, 0x45, 0x20, 0]), None));
+        assert!(!is_intra(label([4, 1, 2, 2, 1, 0x42, 0x20, 0]), None));
         assert!(!is_intra(None, mapping(0x10, 0x60, 1)));
         assert!(is_intra(None, mapping(0x02, 0x41, 1)));
         assert!(!is_intra(None, None));
@@ -271,6 +290,10 @@ mod tests {
         assert_eq!(clip(0x02, 0x41, 2), Some(true));
         assert_eq!(clip(0x04, 0x60, 1), Some(false));
         assert_eq!(clip(0x04, 0x60, 3), None);
+        for kind in [0x0f, 0x10, 0x1f, 0x20] {
+            let wrapping = [1, 2, 9].map(|b| clip(kind, 0x60, b));
+            assert_eq!(wrapping, [Some(false), Some(true), None]);
+        }
         assert_eq!(clip(0x05, 1, 0x71), Some(false));
         assert_eq!(clip(0x05, 1, 0x72), Some(true));
         assert_eq!(clip(0x06, 3, 0), Some(false));
