@@ -1421,8 +1421,8 @@ fn parse_independent_header(
             sh.slice_sao_chroma = r.flag()?;
         }
     }
-    // Inferred, also in an I slice, where nothing uses it (§7.4.7.1). FFmpeg gives it to the
-    // drivers.
+    // Inferred (§7.4.7.1), also in an I slice, where it has no meaning. Intel's drivers pass it
+    // on to the hardware there too, as with FFmpeg's same value.
     sh.collocated_from_l0 = true;
     if sh.slice_type != SLICE_I {
         parse_inter_header(r, sps, pps, &mut sh)?;
@@ -2797,7 +2797,8 @@ mod tests {
         assert!(param.RefPicList.iter().flatten().all(|&i| i == 0xff));
     }
 
-    /// Nothing decodes an I slice with these fields. They hold what FFmpeg gives the drivers,
+    /// HEVC gives these fields no meaning in an I slice, but Intel's drivers pass
+    /// `collocated_from_l0_flag` on to the hardware. They hold what FFmpeg gives the drivers,
     /// in stills and in videos, and not the defaults of the picture parameter set.
     #[cfg(hwdec_backend = "vaapi")]
     #[test]

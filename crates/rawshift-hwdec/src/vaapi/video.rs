@@ -14,9 +14,11 @@
 //!
 //! # Lost pictures
 //!
-//! A picture that refers to one that is not there is an error, and is never decoded with
-//! another one in its place. After an error in a picture that others can refer to, packets are
-//! dropped up to the next random access point. The error is what tells the caller about them.
+//! A picture that refers to one that is known to be missing is an error. H.264 and HEVC do not
+//! always show that one is, and frames can then be wrong, or come out in the wrong order,
+//! without an error: [`dpb`](crate::bitstream::dpb) says when. After an error in a picture that
+//! others can refer to, packets are dropped up to the next random access point. The error is
+//! what tells the caller about them.
 
 use std::collections::VecDeque;
 

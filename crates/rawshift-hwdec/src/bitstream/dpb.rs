@@ -16,16 +16,18 @@
 //! others can refer to, everything up to the next random access point is dropped, as
 //! [`HwVideoDecoder`](crate::HwVideoDecoder) says. Frames that wait for output still come out.
 //!
-//! H.264 does not always tell that a picture is missing, and then others decode with the wrong
-//! references and without an error:
+//! H.264 and HEVC do not always tell that a picture is missing. Others then decode with the
+//! wrong references, and can come out in the wrong order, without an error:
 //!
-//! - `frame_num` is a small number that starts again. After a lost IDR picture, or where two
-//!   streams were joined, the next one can be the number that was due. Its order count then
-//!   fits too, as only the low bits of that are coded.
-//! - A stream can allow gaps in `frame_num`. A lost picture is one more of them, and the lists
-//!   of B slices leave it out (§8.2.4.2.3), as they do for a frame that was never sent.
+//! - In H.264, `frame_num` is a small number that starts again. After a lost IDR picture, or
+//!   where two streams were joined, the next one can be the number that was due.
+//! - An H.264 stream can allow gaps in `frame_num`. A lost picture is one more of them, and the
+//!   lists of B slices leave it out (§8.2.4.2.3), as they do for a frame that was never sent.
+//! - HEVC codes only the low bits of the order count, as few as 4. After a lost IDR picture,
+//!   the count made from them can fit, and older pictures then pass for the references.
 //!
-//! A healthy stream can have the same headers, so neither can be refused.
+//! Order counts can then go back behind frames that were already output. A check for that
+//! would find only some of these cases, and none is made.
 //!
 //! Section numbers are those of ITU-T H.264 (V14, 08/2021) and H.265 (V9, 09/2023).
 
@@ -1908,18 +1910,20 @@ mod tests {
             panic!("{:?}", sps.order_count);
         };
         let mut buffer = H264Buffer::new();
-        // 40 is closer to 20 than 40 - 64 is, but not to 0.
+        // 40 is closer to 20 than 40 - 64 is, but not to 0, where the frames of a gap leave the
+        // low part. After 40, in the upper half, they also raise the high part by 64.
         for (nal, frame_num, lsb, expected) in [
             (IDR, 0, 0, 0),
             (REFERENCE, 1, 20, 20),
             (REFERENCE, 3, 40, 40),
+            (REFERENCE, 5, 44, 44),
         ] {
             let picture = avc(&sps, nal, coded(I, frame_num, lsb, [0, 0]));
             let plan = send(&mut buffer, &picture, lsb).expect("decodes");
             assert_eq!(plan.expect("a plan").order_counts, [expected; 2]);
         }
         buffer.flush();
-        assert_eq!(names(&mut buffer), [0, 20, 40]);
+        assert_eq!(names(&mut buffer), [0, 20, 40, 44]);
     }
 
     /// However long a gap is, only as many frames are added as the stream keeps.
