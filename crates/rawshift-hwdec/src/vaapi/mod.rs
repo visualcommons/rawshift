@@ -359,6 +359,56 @@ struct SessionKey {
     num_surfaces: u32,
 }
 
+impl SessionKey {
+    /// For an HEVC picture whose sequence needs `surfaces`. Refuses one that a driver with
+    /// `caps` lacks the profile for, or that does not fit `limits`.
+    fn of_hevc(
+        caps: &Caps,
+        picture: &hevc::Picture<'_>,
+        surfaces: usize,
+        limits: &DecodeLimits,
+    ) -> Result<Self, HwDecodeError> {
+        let codec = HwCodec::Hevc;
+        let (sps, pps) = (&picture.sps, &picture.pps);
+        let (profile, rt_format, fourcc) =
+            hevc_surface(sps, pps).map_err(|e| header_err(codec, e))?;
+        caps.require_hevc(profile)?;
+        let (width, height) = (
+            sps.pic_width_in_luma_samples,
+            sps.pic_height_in_luma_samples,
+        );
+        check_limits(codec, limits, width, height)?;
+        Ok(Self {
+            profile,
+            width,
+            height,
+            rt_format,
+            fourcc,
+            num_surfaces: check_surfaces(codec, limits, width, height, surfaces)?,
+        })
+    }
+
+    /// The same for an H.264 picture.
+    fn of_h264(
+        caps: &Caps,
+        picture: &h264::Picture<'_>,
+        surfaces: usize,
+        limits: &DecodeLimits,
+    ) -> Result<Self, HwDecodeError> {
+        let codec = HwCodec::H264;
+        let (width, height) = picture.sps.coded_size();
+        check_limits(codec, limits, width, height)?;
+        Ok(Self {
+            profile: caps.h264_profile(&picture.sps)?,
+            width,
+            height,
+            rt_format: sys::VA_RT_FORMAT_YUV420,
+            fourcc: sys::VA_FOURCC_NV12,
+            num_surfaces: check_surfaces(codec, limits, width, height, surfaces)?,
+        })
+    }
+}
+
 /// A live VA config/context/surface set for one picture geometry. Grid HEICs
 /// decode hundreds of identically-sized tiles, so reusing the session across
 /// [`decode_still`](HwStillDecoder::decode_still) calls is a large win.
@@ -919,10 +969,9 @@ impl VaapiStillDecoder {
         let err = |e| header_err(codec, e);
         let (sps, pps) = (&picture.sps, &picture.pps);
 
-        let (profile, rt_format, fourcc) = hevc_surface(sps, pps).map_err(err)?;
-        probe().require_hevc(profile)?;
+        let key = SessionKey::of_hevc(&probe(), picture, plan.surfaces, limits)?;
         // A profile of the range extensions takes larger parameter buffers.
-        let extended = profile == sys::VA_PROFILE_HEVC_MAIN422_10;
+        let extended = key.profile == sys::VA_PROFILE_HEVC_MAIN422_10;
 
         // Filled before the driver is asked for anything, as this can fail.
         let last = picture.slices.len() - 1;
@@ -931,20 +980,6 @@ impl VaapiStillDecoder {
             .collect::<bits::PResult<Vec<_>>>()
             .map_err(err)?;
 
-        let (width, height) = (
-            sps.pic_width_in_luma_samples,
-            sps.pic_height_in_luma_samples,
-        );
-        check_limits(codec, limits, width, height)?;
-        let num_surfaces = check_surfaces(codec, limits, width, height, plan.surfaces)?;
-        let key = SessionKey {
-            profile,
-            width,
-            height,
-            rt_format,
-            fourcc,
-            num_surfaces,
-        };
         // A driver that opens no session for this geometry has not taken
         // the stream.
         let session = self.session(key).map_err(|m| unavailable(codec, m))?;
@@ -991,9 +1026,9 @@ impl VaapiStillDecoder {
         };
         let frame = self.read_surface(
             surface,
-            (width, height),
+            (key.width, key.height),
             (sps.crop_left, sps.crop_top, out_w, out_h),
-            fourcc,
+            key.fourcc,
             sps.bit_depth_luma.max(sps.bit_depth_chroma),
             range,
         )?;
@@ -1012,16 +1047,7 @@ impl VaapiStillDecoder {
         let err = |e| header_err(codec, e);
         let sps = &picture.sps;
 
-        let (width, height) = sps.coded_size();
-        check_limits(codec, limits, width, height)?;
-        let key = SessionKey {
-            profile: probe().h264_profile(sps)?,
-            width,
-            height,
-            rt_format: sys::VA_RT_FORMAT_YUV420,
-            fourcc: sys::VA_FOURCC_NV12,
-            num_surfaces: check_surfaces(codec, limits, width, height, plan.surfaces)?,
-        };
+        let key = SessionKey::of_h264(&probe(), picture, plan.surfaces, limits)?;
         let session = self.session(key).map_err(|m| unavailable(codec, m))?;
         let (context, surfaces) = (session.context, &session.surfaces);
         let pic_param = h264::build_pic_param(picture, plan, surfaces).map_err(err)?;
@@ -1052,7 +1078,7 @@ impl VaapiStillDecoder {
         };
         let frame = self.read_surface(
             surface,
-            (width, height),
+            (key.width, key.height),
             (left, top, out_width, out_height),
             key.fourcc,
             8,
@@ -1296,6 +1322,54 @@ mod tests {
                 .is_ok()
         );
         assert!(only_422.require_hevc(sys::VA_PROFILE_HEVC_MAIN).is_err());
+    }
+
+    /// The two ways to a session refuse surfaces that do not fit the limits together, though
+    /// one picture does.
+    #[test]
+    fn the_surfaces_of_a_sequence_fit_the_limits_together() {
+        let caps = Caps {
+            hevc_main: true,
+            h264_high: true,
+            ..Caps::default()
+        };
+        let limits = DecodeLimits::new().with_max_pixels(3 * 64 * 64);
+        let hevc = hevc::Picture {
+            sps: hevc::parse_sps(hevc::SPS_64X64_X265).expect("reads"),
+            pps: hevc::Pps::default(),
+            slices: Vec::new(),
+            nal_type: hevc::NAL_IDR_W_RADL,
+            temporal_id: 0,
+        };
+        let sps = h264::Sps {
+            width_in_mbs: 4,
+            height_in_mbs: 4,
+            ..h264::parse_sps(h264::tests::SPS_GOP).expect("reads")
+        };
+        let h264 = h264::Picture {
+            pps: h264::parse_pps(h264::tests::PPS_PLAIN, &sps).expect("reads"),
+            sps,
+            slices: Vec::new(),
+            is_reference: true,
+            is_random_access_point: true,
+        };
+        type Key<'a> = &'a dyn Fn(usize) -> Result<SessionKey, HwDecodeError>;
+        let keys: [Key<'_>; 2] = [
+            &|surfaces| SessionKey::of_hevc(&caps, &hevc, surfaces, &limits),
+            &|surfaces| SessionKey::of_h264(&caps, &h264, surfaces, &limits),
+        ];
+        for key in keys {
+            for surfaces in [1, 3] {
+                let key = key(surfaces).expect("fits");
+                assert_eq!((key.width, key.height), (64, 64));
+                assert_eq!(key.num_surfaces, surfaces as u32);
+            }
+            let error = key(4).unwrap_err();
+            assert!(
+                matches!(error, HwDecodeError::LimitExceeded { .. }),
+                "{error}"
+            );
+        }
     }
 
     #[test]

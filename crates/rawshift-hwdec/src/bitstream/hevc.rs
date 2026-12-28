@@ -1421,6 +1421,8 @@ fn parse_independent_header(
             sh.slice_sao_chroma = r.flag()?;
         }
     }
+    // Inferred, also in an I slice, where nothing uses it (§7.4.7.1). FFmpeg gives it to the
+    // drivers.
     sh.collocated_from_l0 = true;
     if sh.slice_type != SLICE_I {
         parse_inter_header(r, sps, pps, &mut sh)?;
@@ -2027,6 +2029,7 @@ pub fn build_slice_param(
         } else {
             0xff
         },
+        // 0 in I slices too, and not the default of the parameter set, as from FFmpeg.
         num_ref_idx_l0_active_minus1: sh.ref_counts[0].saturating_sub(1),
         num_ref_idx_l1_active_minus1: sh.ref_counts[1].saturating_sub(1),
         slice_qp_delta: sh.slice_qp_delta,
@@ -2792,6 +2795,35 @@ mod tests {
         assert_eq!((param.LongSliceFlags >> 2) & 0x3, 2, "slice_type I");
         assert_eq!(param.slice_data_byte_offset, 7);
         assert!(param.RefPicList.iter().flatten().all(|&i| i == 0xff));
+    }
+
+    /// Nothing decodes an I slice with these fields. They hold what FFmpeg gives the drivers,
+    /// in stills and in videos, and not the defaults of the picture parameter set.
+    #[cfg(hwdec_backend = "vaapi")]
+    #[test]
+    fn an_i_slice_fills_the_fields_of_other_slices_as_ffmpeg_does() {
+        let (mut sps, mut pps) = full_sets();
+        sps.long_term_ref_pics_present = false;
+        pps.num_ref_idx_l1_default_active_minus1 = 2;
+        // Of a CRA picture, which says whether it has temporal vectors, and an IDR picture.
+        let references = |vectors| ["0110", "1", "0", vectors].concat();
+        for (nal_type, references, collocated) in [
+            (21, references("1"), 0),
+            (21, references("0"), 0xff),
+            (NAL_IDR_W_RADL, String::new(), 0xff),
+        ] {
+            let start = ["1", "0", &ue(0), &ue(SLICE_I), "1", &references, "00"].concat();
+            let end = [&se(0), &se(0), &se(0), "0", "1"].concat();
+            let nal = segment(nal_type, &(start + &end));
+            let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+            assert_eq!(nal[header.slice_data_byte_offset as usize..], [0xff]);
+            let slice = Slice { nal: &nal, header };
+            let param = build_slice_param(&slice, &Default::default(), true).unwrap();
+            assert_eq!(param.LongSliceFlags >> 12 & 1, 1, "collocated_from_l0_flag");
+            assert_eq!(param.collocated_ref_idx, collocated);
+            assert_eq!(param.num_ref_idx_l0_active_minus1, 0);
+            assert_eq!(param.num_ref_idx_l1_active_minus1, 0);
+        }
     }
 
     #[test]
