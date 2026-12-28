@@ -7,6 +7,9 @@
 //! ticks. Every packet up to the next cluster then has the wrong time, and
 //! nothing tells the caller. Without the block, it reads the cluster from its
 //! start, and the times are right.
+//!
+//! The same walk collects the `DefaultDuration` of the tracks, which the backend
+//! reads but does not tell.
 
 use std::io::{BufReader, ErrorKind, Read, Result, Seek, SeekFrom};
 
@@ -20,12 +23,27 @@ const SEEK_HEAD: u32 = 0x114d_9b74;
 const SEEK: u32 = 0x4dbb;
 const SEEK_POSITION: u32 = 0x53ac;
 const CLUSTER: u32 = 0x1f43_b675;
+const TRACKS: u32 = 0x1654_ae6b;
+const TRACK_ENTRY: u32 = 0xae;
+const TRACK_NUMBER: u32 = 0xd7;
+const DEFAULT_DURATION: u32 = 0x23_e383;
 const CUES: u32 = 0x1c53_bb6b;
 const CUE_POINT: u32 = 0xbb;
 const CUE_TRACK_POSITIONS: u32 = 0xb7;
 const CUE_RELATIVE_POSITION: u32 = 0xf0;
 
-/// Where the id of every `CueRelativePosition` in `source` is, in order.
+/// What the walk over a file finds.
+#[derive(Debug, Default)]
+pub struct Found {
+    /// Where the id of every `CueRelativePosition` is, in order.
+    pub relative_positions: Vec<u64>,
+    /// The number of a track and its `DefaultDuration`, neither of them zero, for the
+    /// tracks that state one. The backend goes by the last element of a kind, so the last
+    /// pair of a number counts.
+    pub default_durations: Vec<(u64, u64)>,
+}
+
+/// Find what [`Found`] lists in `source`.
 ///
 /// This looks where the backend does: before the first cluster, and where a
 /// `SeekHead` there points. A malformed file ends the search early, and is left
@@ -34,12 +52,13 @@ const CUE_RELATIVE_POSITION: u32 = 0xf0;
 /// # Errors
 ///
 /// Any failure of the reader other than the end of the file.
-pub fn relative_positions<R: Read + Seek>(source: R) -> Result<Vec<u64>> {
+pub fn find<R: Read + Seek>(source: R) -> Result<Found> {
     let mut walk = Walk {
         reader: BufReader::new(source),
         position: 0,
         seeks: Vec::new(),
-        found: Vec::new(),
+        track: (0, 0),
+        found: Found::default(),
     };
     match walk.file() {
         Err(e) if e.kind() != ErrorKind::UnexpectedEof => Err(e),
@@ -60,7 +79,9 @@ struct Walk<R> {
     position: u64,
     /// The `SeekPosition` values seen, which count from the segment's body.
     seeks: Vec<u64>,
-    found: Vec<u64>,
+    /// The number and `DefaultDuration` of the current track, or 0 until they are read.
+    track: (u64, u64),
+    found: Found,
 }
 
 impl<R: Read + Seek> Walk<R> {
@@ -94,7 +115,12 @@ impl<R: Read + Seek> Walk<R> {
             }
             self.reader.seek(SeekFrom::Start(start))?;
             self.position = start;
-            if let Some(Header { id: CUES, size, .. }) = self.header()? {
+            if let Some(Header {
+                id: CUES | TRACKS,
+                size,
+                ..
+            }) = self.header()?
+            {
                 let end = size.map_or(u64::MAX, |size| self.position.saturating_add(size));
                 self.elements(end)?;
             }
@@ -109,14 +135,26 @@ impl<R: Read + Seek> Walk<R> {
             match (header.id, header.size) {
                 (CLUSTER, _) => break,
                 // The children come next.
-                (SEEK_HEAD | SEEK | CUES | CUE_POINT | CUE_TRACK_POSITIONS, _) => {}
+                (SEEK_HEAD | SEEK | TRACKS | CUES | CUE_POINT | CUE_TRACK_POSITIONS, _) => {}
+                (TRACK_ENTRY, _) => self.track = (0, 0),
+                (id @ (TRACK_NUMBER | DEFAULT_DURATION), Some(size @ 0..=8)) => {
+                    let value = self.uint(0, size)?;
+                    if id == TRACK_NUMBER {
+                        self.track.0 = value;
+                    } else {
+                        self.track.1 = value;
+                    }
+                    if self.track.0 != 0 && self.track.1 != 0 {
+                        self.found.default_durations.push(self.track);
+                    }
+                }
                 (SEEK_POSITION, Some(size @ 0..=8)) => {
                     let value = self.uint(0, size)?;
                     self.seeks.push(value);
                 }
                 (id, Some(size)) => {
                     if id == CUE_RELATIVE_POSITION {
-                        self.found.push(header.start);
+                        self.found.relative_positions.push(header.start);
                     }
                     self.skip(size)?;
                 }
@@ -193,21 +231,45 @@ mod tests {
 
     #[test]
     fn a_seek_head_leads_to_the_cues() {
-        assert_eq!(relative_positions(Cursor::new(FILE)).unwrap(), [40]);
+        let found = find(Cursor::new(FILE)).unwrap();
+        assert_eq!(found.relative_positions, [40]);
+    }
+
+    #[test]
+    fn a_track_and_its_default_duration_are_found_in_either_order() {
+        let mut file = FILE[..10].to_vec();
+        // A seek head that points to the tracks, past a cluster.
+        file.extend([
+            0x11, 0x4d, 0x9b, 0x74, 0x87, 0x4d, 0xbb, 0x84, 0x53, 0xac, 0x81, 17,
+        ]);
+        file.extend([0x1f, 0x43, 0xb6, 0x75, 0x80]);
+        file.extend([0x16, 0x54, 0xae, 0x6b, 0xff]);
+        file.extend([0xae, 0x88, 0xd7, 0x81, 1, 0x23, 0xe3, 0x83, 0x81, 40]);
+        file.extend([0xae, 0x83, 0xd7, 0x81, 2]); // none stated
+        file.extend([0xae, 0x88, 0x23, 0xe3, 0x83, 0x81, 50, 0xd7, 0x81, 3]);
+        file.extend([0xae, 0x88, 0xd7, 0x81, 4, 0x23, 0xe3, 0x83, 0x81, 0]); // zero
+        let found = find(Cursor::new(file)).unwrap();
+        assert_eq!(found.default_durations, [(1, 40), (3, 50)]);
     }
 
     #[test]
     fn a_malformed_file_ends_the_search() {
         for length in 0..FILE.len() - 1 {
-            let found = relative_positions(Cursor::new(&FILE[..length])).unwrap();
-            assert!(found.is_empty(), "{length} bytes: {found:?}");
+            let found = find(Cursor::new(&FILE[..length])).unwrap();
+            assert!(
+                found.relative_positions.is_empty(),
+                "{length} bytes: {found:?}"
+            );
         }
         for at in 0..FILE.len() {
             for byte in 0..=0xff {
                 let mut file = FILE;
                 file[at] = byte;
-                let found = relative_positions(Cursor::new(file)).unwrap();
-                assert!(found.len() <= 3, "{byte:#x} at {at}: {found:?}");
+                let found = find(Cursor::new(file)).unwrap();
+                assert!(
+                    found.relative_positions.len() <= 3,
+                    "{byte:#x} at {at}: {found:?}"
+                );
             }
         }
     }
@@ -225,7 +287,7 @@ mod tests {
                 Ok(0)
             }
         }
-        let error = relative_positions(Broken).unwrap_err();
+        let error = find(Broken).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
     }
 }

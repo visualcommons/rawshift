@@ -242,6 +242,33 @@ fn opening_reads_the_container_and_its_tracks() {
 }
 
 #[test]
+fn the_frame_rate_is_that_of_the_default_duration() {
+    // The entries of two video tracks, of which one states a duration.
+    let stated = |number, nanos| {
+        let entry = track(number, "V_VP9", Some((64, 64)), &[]);
+        let body = [&entry[5..], &uint(&[0x23, 0xe3, 0x83], nanos)].concat();
+        element(&[0xae], &body)
+    };
+    let bytes = file(
+        "webm",
+        &[
+            stated(1, 33_366_667),
+            track(2, "V_VP9", Some((64, 64)), &[]),
+            track(3, "A_OPUS", None, &[]),
+            stated(4, 40_000_000),
+        ],
+        &[(0, vec![block(1, 0, &vp9(true, 0))])],
+    );
+    let rates: Vec<_> = open(bytes)
+        .tracks()
+        .iter()
+        .filter_map(|track| track.as_video())
+        .map(|video| video.frame_rate.map(|r| (r.numerator, r.denominator)))
+        .collect();
+    assert_eq!(rates, [Some((30_000, 1_001)), None, Some((25, 1))]);
+}
+
+#[test]
 fn packets_come_in_stored_order_and_then_end() {
     let mut demuxer = open(av1_file());
     assert_eq!(
