@@ -31,7 +31,7 @@ default = []
 # ── Tier 1: bundles ──────────────────────────────────────────────────────────
 full = ["video", "hw", "libav"]
 # Every container and codec rawshift implements.
-video = ["mp4", "mkv", "avi", "mxf", "h264", "hevc", "av1", "vp9"]
+video = ["mp4", "mkv", "avi", "mxf", "h264", "hevc", "av1", "vp9", "prores"]
 
 # ── Tier 2: containers ───────────────────────────────────────────────────────
 # MP4 / M4V / QuickTime. One feature: they share a box grammar and a demuxer.
@@ -48,14 +48,16 @@ h264 = ["h264-decode"]
 hevc = ["hevc-decode"]
 av1 = ["av1-decode"]
 vp9 = ["vp9-decode"]
+prores = ["prores-decode"]
 
 # ── Tier 3: decode ───────────────────────────────────────────────────────────
 # Decode only: rawshift encodes nothing.
 h264-decode = ["dep:rawshift-video-hwdec", "rawshift-video-hwdec/h264", "rawshift-video-libav?/h264"]
 hevc-decode = ["dep:rawshift-video-hwdec", "rawshift-video-hwdec/hevc", "rawshift-video-libav?/hevc"]
-# These two have no hardware path, so they add a decoder only with `libav`.
+# These three have no hardware path, so they add a decoder only with `libav`.
 av1-decode = ["rawshift-video-libav?/av1"]
 vp9-decode = ["rawshift-video-libav?/vp9"]
+prores-decode = ["rawshift-video-libav?/prores"]
 
 # ── Tier 4: hardware backends ────────────────────────────────────────────────
 # Verified flags, forwarded to rawshift-hwdec: `hw` is portable and selects the
@@ -82,4 +84,4 @@ serde = ["rawshift-video-core/serde"]
 # Compares decoded files with the ffmpeg command line; skips where it is not installed.
 [[test]]
 name = "ffmpeg_exact"
-required-features = ["mp4", "mkv", "h264", "hevc", "av1", "vp9", "libav"]
+required-features = ["mp4", "mkv", "h264", "hevc", "av1", "vp9", "prores", "avi", "mxf", "libav"]

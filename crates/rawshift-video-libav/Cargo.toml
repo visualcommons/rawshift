@@ -8,7 +8,7 @@ repository.workspace = true
 homepage.workspace = true
 description = "Software video decoders for rawshift through the FFmpeg already installed on a Linux system"
 documentation = "https://docs.rs/rawshift-video-libav"
-keywords = ["video", "ffmpeg", "h264", "hevc", "decode"]
+keywords = ["video", "ffmpeg", "h264", "hevc", "prores"]
 categories = ["multimedia::video"]
 readme = "README.md"
 
@@ -24,3 +24,4 @@ h264 = []
 hevc = []
 av1 = []
 vp9 = []
+prores = []

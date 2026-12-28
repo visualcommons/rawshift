@@ -50,6 +50,11 @@ mod decoder;
     all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")
 ))]
 mod layout;
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")
+))]
+mod prores;
 #[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")))]
 mod stub;
 #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
@@ -77,6 +82,8 @@ pub enum Codec {
     Av1,
     /// VP9.
     Vp9,
+    /// Apple ProRes 422 and 4444. ProRes RAW is another codec, and not this one.
+    ProRes,
 }
 
 impl Codec {
@@ -88,6 +95,7 @@ impl Codec {
             Codec::H264 => "H.264",
             Codec::Av1 => "AV1",
             Codec::Vp9 => "VP9",
+            Codec::ProRes => "ProRes",
         }
     }
 }
@@ -170,6 +178,7 @@ pub struct Frame<S = u16> {
     colour: Cicp,
     pts: Option<i64>,
     planes: [Vec<S>; 3],
+    alpha: Option<Vec<S>>,
 }
 
 impl<S> Frame<S> {
@@ -221,7 +230,22 @@ impl<S> Frame<S> {
         &self.planes
     }
 
-    /// Takes the planes out of the frame.
+    /// The alpha samples, at the size and depth of the luma ones, for a picture that has
+    /// them. Zero is transparent, and the largest value opaque, also where the range of
+    /// the colours is limited. Only ProRes has them here.
+    #[must_use]
+    pub fn alpha(&self) -> Option<&[S]> {
+        self.alpha.as_deref()
+    }
+
+    /// Takes the alpha samples out of the frame, which has none after that.
+    #[must_use]
+    pub fn take_alpha(&mut self) -> Option<Vec<S>> {
+        self.alpha.take()
+    }
+
+    /// Takes the planes out of the frame. The [`alpha`](Self::alpha) samples are not among
+    /// them.
     #[must_use]
     pub fn into_planes(self) -> [Vec<S>; 3] {
         self.planes
@@ -247,7 +271,13 @@ mod tests {
     /// Whatever is installed, the probe and `open` agree, and a failure says why.
     #[test]
     fn probe_agrees_with_open() {
-        for wanted in [Codec::Hevc, Codec::H264, Codec::Av1, Codec::Vp9] {
+        for wanted in [
+            Codec::Hevc,
+            Codec::H264,
+            Codec::Av1,
+            Codec::Vp9,
+            Codec::ProRes,
+        ] {
             let opened = Decoder::open(wanted, &[], DecodeLimits::new());
             match probe(wanted) {
                 Ok(version) => assert!(opened.is_ok(), "{version}: {opened:?}"),
@@ -257,6 +287,18 @@ mod tests {
                     assert!(matches!(opened, Err(LibavError::Unavailable { .. })));
                 }
                 Err(other) => panic!("a probe can only be unavailable, got: {other}"),
+            }
+        }
+    }
+
+    /// Whatever is installed, a code that is none does not open.
+    #[test]
+    fn a_container_code_has_four_bytes() {
+        for code in [&b"apc"[..], b"apch1"] {
+            let error = Decoder::open(Codec::ProRes, code, DecodeLimits::new()).unwrap_err();
+            match probe(Codec::ProRes) {
+                Ok(_) => assert!(matches!(error, LibavError::Decode { .. }), "{error}"),
+                Err(missing) => assert_eq!(error, missing),
             }
         }
     }

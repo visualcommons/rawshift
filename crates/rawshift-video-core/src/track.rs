@@ -233,7 +233,8 @@ pub struct VideoTrack {
     /// For MP4 and QuickTime this is the type of the sample entry, such as
     /// `hvc1` or `mp4v`, and it is what identifies a
     /// [`VideoCodecId::Other`] track. `None` for Matroska and WebM, which
-    /// identify codecs in another way.
+    /// identify codecs in another way, and for MXF, except that the label of a
+    /// ProRes track names its profile, which becomes the code of that profile.
     pub fourcc: Option<FourCc>,
     /// Coded picture size, before [`rotation`](Self::rotation) is applied.
     ///

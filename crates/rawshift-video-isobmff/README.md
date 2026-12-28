@@ -25,14 +25,15 @@ which has none of these problems.
 
 `ftyp` brands, the `mvhd` timescale and times, per-track `tkhd` rotation,
 `mdhd` timescale and language, the `stsd` sample entry (including `colr`
-colour signalling and the `avcC`/`hvcC` record a decoder needs), the full
+colour signalling and the `avcC`/`hvcC` record a decoder needs, and for ProRes the coded size), the full
 `stbl` sample tables, and the `elst` presentation shift — without which every
 timestamp is offset by the encoder's reorder delay and disagrees with every
 other tool.
 
 A seek lands on a sync sample at or before the request. Muxers also mark pictures that
 decoding cannot start on, such as the start of a gradual refresh, so for H.264 and HEVC the
-coded picture has to confirm the mark. Other codecs take the word of the file.
+coded picture has to confirm the mark. Every ProRes frame counts as one, whatever the file
+says. Other codecs take the word of the file.
 
 One seek reads at most 4096 of those samples, and 256 MiB or the length of the file, whichever
 is less, for all tracks together. Samples can overlap, so a crafted file could otherwise make it

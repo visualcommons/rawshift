@@ -35,7 +35,8 @@ one.
 - Start codes. H.264 has no configuration record in an MXF. Its packets come out with
   start codes, as they are stored, and the track has an empty `CodecConfig`.
 - Codecs other than H.264 and ProRes, HEVC included, are listed as
-  `VideoCodecId::Other`, without a four-character code, because MXF has none.
+  `VideoCodecId::Other`, without a four-character code, because MXF has none. The label of
+  a ProRes track names its profile, and the track gets the code of that profile.
 - Edits. The material package can present the essence from another point than its
   start, or join essence of several files.
 - Timecode tracks, which have no packets, and encrypted essence.
