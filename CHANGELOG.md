@@ -19,6 +19,7 @@ a goal.
 
 - AVIF decodes in software on every target, at 8, 10, and 12 bits.
 - Canon CR3 files decode: lossless RAW and lossy C-RAW.
+- Canon CRW files decode, except those of the PowerShot Pro90 IS and G1.
 - Uncompressed and lossy Sony ARW files decode, and the lens correction arrays of
   an ARW are readable.
 - Images keep the colour space of their file through decode. Display P3
@@ -36,15 +37,15 @@ a goal.
 - `DecodeOptions` names formats, not libraries.
 - A decoded image is no longer always tagged `SRGB`.
 - `Demosaic::demosaic` returns a `Result`.
-- The `ImageDecoder` options of ARW, CR2, CR3, DNG, NEF, and RAF are `DecodeLimits`, and
-  those of AVIF and HEIC are config types that hold one. In earlier commits on
+- The `ImageDecoder` options of ARW, CR2, CR3, CRW, DNG, NEF, and RAF are `DecodeLimits`,
+  and those of AVIF and HEIC are config types that hold one. In earlier commits on
   `master` they were `()`.
 - `RawError` has the new variants `Gamut`, `HwDecoderUnavailable`,
   `LimitExceeded`, and `FormatMismatch`. A file this build cannot decode is
   `Unsupported`, where several cases used to read as a malformed file.
 - 2- and 32-bit and floating-point TIFFs, 4-bit ones other than grey, and YCbCr ones
   that are not JPEG-compressed are `Unsupported`.
-- `ImageMetadata` and `ArwMetadata` have new public fields. Code that lists every field has to add them.
+- `ImageMetadata`, `ArwMetadata`, and `CrwMetadata` have new public fields. Code that lists every field has to add them.
 - HEIC pixels need a hardware HEVC decoder or, with the `libav` feature on Linux, an
   installed FFmpeg. libheif is gone.
 
@@ -69,9 +70,12 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 - The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
   on an M3 Pro; the size limits, error kinds, and session handling changed since were not
   run on a Mac.
-- CR2 and NEF pictures of cameras that state no black level or image area, such as the
-  PowerShot G9 and the D300. They keep a black level of 0 or the full sensor
+- CR2, CRW, and NEF pictures of cameras that state no black level or image area, such as the
+  PowerShot G5, G6, and G9 and the D300. They keep a black level of 0 or the full sensor
   ([#191](https://github.com/visualcommons/rawshift/issues/191)).
+- The white balance of CRW files from the PowerShot G2, S30, and S40, and of those from other
+  PowerShots and the EOS D30 with a preset or a custom setting. No such file was found. With an
+  automatic white balance, the D30 and the PowerShots from the G3 on state none.
 - C2PA stores written by a real signer.
 
 ### Added
@@ -272,8 +276,19 @@ rawshift decodes. It no longer writes any format, and needs no C++ toolchain.
 
 #### RAW storage variants
 
-- The `raw-stabilizing` feature now includes `cr2`, `cr3`, `nef`, and `raf`, whose sensor
-  values match LibRaw on camera files. `raw-incomplete` is `crw` alone.
+- The `raw-stabilizing` feature now includes `cr2`, `cr3`, `crw`, `nef`, and `raf`, whose
+  sensor values match LibRaw on camera files.
+- The `raw-incomplete` feature is gone, because no format is left in it. Name the format, such
+  as `crw`, or use `raw-stabilizing`. `experimental` still selects every RAW format.
+- CRW sensor data decodes, in 12 and 10 bits. The complementary colours of the PowerShot
+  Pro90 IS and G1 are `RawError::Unsupported`, which every CRW used to be.
+- `CrwMetadata` has the black levels and the bit depth of the file, which were 0 and 12, and
+  the new field `as_shot_neutral`, so developed pictures of an EOS D60, 10D, or 300D have the
+  white balance of the camera. What a file does not state, such as the black level of a
+  PowerShot, is still 0 or `None`.
+- `CrwFile::with_limits` holds a decode to `DecodeLimits`, which are now the
+  `ImageDecoder` options of `Crw` instead of `()`.
+- The errors for a file without a known signature name the raw dumps of CHDK.
 - CR3 sensor data decodes: lossless RAW and lossy C-RAW, in full-frame and cropped modes, and
   the normal picture of a Dual Pixel RAW. RAW burst, and samples of other than 14 bits, are
   `RawError::Unsupported`. Every CR3 used to fail as a malformed file.

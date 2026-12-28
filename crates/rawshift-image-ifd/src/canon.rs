@@ -1,5 +1,5 @@
 //! What the MakerNote of a Canon file says about the sensor data, for the CR2 and CR3
-//! decoders.
+//! decoders, and the part of it that CRW files share.
 //!
 //! See `references/canon-cr2/README.md` and `references/canon-cr3/README.md` for the
 //! sources.
@@ -147,8 +147,9 @@ impl MakerNote {
     }
 }
 
-/// The image area in the values of SensorInfo, whose borders belong to the picture.
-fn image_area(info: &[u32]) -> Option<Rect> {
+/// The image area in the values of SensorInfo, whose borders belong to the picture. A CRW
+/// file has the same values outside of a MakerNote.
+pub fn image_area(info: &[u32]) -> Option<Rect> {
     let &[left, top, right, bottom] = info.get(5..9)? else {
         return None;
     };
