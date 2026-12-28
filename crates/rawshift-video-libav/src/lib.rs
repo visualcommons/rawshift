@@ -6,9 +6,9 @@
 //!
 //! HEVC, H.264, AV1, VP9, and ProRes decode completely: every frame, in display
 //! order. ProRes comes out at 10 or 12 bits, in 4:2:2 or 4:4:4, with its alpha
-//! where it has any, and the others at 8 or 10 bits, in 4:2:0 or 4:2:2. Without a supported FFmpeg, or on a
-//! target other than 64-bit linux-gnu, a factory supports no track, and says
-//! why.
+//! where it has any, and the others at 8 or 10 bits, in 4:2:0 or 4:2:2. Without
+//! a supported FFmpeg, or on a target other than 64-bit linux-gnu, a factory
+//! supports no track, and says why.
 //!
 //! # Damaged streams
 //!
