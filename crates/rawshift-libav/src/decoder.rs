@@ -51,6 +51,8 @@ pub struct Decoder {
     codec: Codec,
     limits: DecodeLimits,
     extradata: Vec<u8>,
+    /// Whether FFmpeg fails on every error now.
+    strict: bool,
     /// Why the stream was refused, until the next reset.
     refused: Option<LibavError>,
     /// Never null. Shared with `context`, which passes it to [`choose_format`].
@@ -110,6 +112,7 @@ impl Decoder {
                 codec,
                 limits,
                 extradata: extradata.to_vec(),
+                strict: true,
                 refused: None,
                 guard,
                 context: (api.avcodec_alloc_context3)(av_codec),
@@ -204,6 +207,29 @@ impl Decoder {
         self.check(sent, "the packet was refused")
     }
 
+    /// Whether the packets from here on may tell this decoder to forget pictures that it never
+    /// had. It stays so until this is called again, or [`reset`](Self::reset).
+    ///
+    /// A healthy H.264 stream does so after a recovery point, where decoding started there or
+    /// another stream was joined on there. FFmpeg refuses such a packet, and with it the frame
+    /// that was due. It has no setting for this one check. So with `true`, FFmpeg fails on
+    /// nothing that it can conceal, and only marks the picture. Then
+    /// [`receive_frame`](Self::receive_frame) reports damaged slices, but not a reference
+    /// picture that is missing, nor the damaged header of a slice in a picture that is coded as
+    /// two fields. Allow it for single packets that are known to need it.
+    ///
+    /// # Errors
+    ///
+    /// [`LibavError::Decode`] when FFmpeg does not take the setting.
+    pub fn allow_unknown_pictures(&mut self, allow: bool) -> Result<(), LibavError> {
+        if self.strict == allow {
+            let value = if allow { c"0" } else { c"explode" };
+            self.set_flags(c"err_detect", value)?;
+            self.strict = !allow;
+        }
+        Ok(())
+    }
+
     /// Signals the end of the stream, which releases every frame still held back.
     ///
     /// # Errors
@@ -280,6 +306,8 @@ impl Decoder {
         }
         // SAFETY: `context` is open.
         unsafe { (self.api.avcodec_flush_buffers)(self.context) }
+        // FFmpeg took this value when the decoder was opened.
+        let _ = self.allow_unknown_pictures(false);
     }
 
     /// Copies the received picture out of FFmpeg's buffers.

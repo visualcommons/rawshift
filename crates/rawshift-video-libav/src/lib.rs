@@ -20,6 +20,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod h264;
+
 use std::collections::VecDeque;
 
 use rawshift_core::{CodecId, Dimensions};
@@ -29,6 +31,8 @@ use rawshift_video_core::{
     MatrixCoefficients, Packet, Plane, VideoCodecId, VideoDecoder, VideoDecoderFactory, VideoError,
     VideoFrame, VideoResult, VideoTrack, is_random_access_point,
 };
+
+use h264::References;
 
 /// Register a decoder for every codec compiled into this build.
 ///
@@ -143,6 +147,7 @@ impl VideoDecoderFactory for LibavDecoderFactory {
         Ok(Box::new(LibavDecoder {
             track: track.clone(),
             inner,
+            references: (codec == Codec::H264).then(|| References::new(&track.codec_config)),
             ready: VecDeque::new(),
             phase: Phase::Opened,
             start: None,
@@ -187,6 +192,8 @@ struct Failure {
 struct LibavDecoder {
     track: VideoTrack,
     inner: Decoder,
+    /// Which pictures an H.264 stream names. `None` for the other codecs.
+    references: Option<References>,
     /// Frames taken from FFmpeg before the caller asked for them.
     ready: VecDeque<VideoFrame>,
     phase: Phase,
@@ -246,6 +253,9 @@ impl LibavDecoder {
     /// Forgets the stream up to here, except for the frames in `ready`.
     fn interrupt(&mut self) {
         self.inner.reset();
+        if let Some(references) = &mut self.references {
+            references.reset();
+        }
         self.phase = Phase::Interrupted;
         self.start = None;
         self.starts.clear();
@@ -311,6 +321,12 @@ impl LibavDecoder {
             self.starts.extend(packet.pts);
         }
         self.last = packet.pts;
+        if let Some(references) = &mut self.references {
+            let earlier = references.names_earlier(&packet.data, starts);
+            self.inner
+                .allow_unknown_pictures(earlier)
+                .map_err(|error| video_error(codec, error))?;
+        }
         match self.inner.send_packet(&packet.data, packet.pts) {
             Ok(()) => Ok(()),
             // It may refer to a picture before the start, and is not shown either way.

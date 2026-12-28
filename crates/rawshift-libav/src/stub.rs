@@ -43,6 +43,15 @@ impl Decoder {
         match self.0 {}
     }
 
+    /// Whether packets may name pictures that this decoder never had.
+    ///
+    /// # Errors
+    ///
+    /// Never called on this target.
+    pub fn allow_unknown_pictures(&mut self, _: bool) -> Result<(), LibavError> {
+        match self.0 {}
+    }
+
     /// Signals the end of the stream.
     ///
     /// # Errors
