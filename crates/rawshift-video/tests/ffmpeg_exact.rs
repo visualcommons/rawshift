@@ -55,12 +55,23 @@ fn available() -> bool {
 }
 
 /// Runs `ffmpeg` and returns its standard output.
+///
+/// On a busy machine, SVT-AV1 sometimes waits for itself for ever, and then does not even end
+/// when it is asked to. So this kills it after a minute, and tries again.
 fn ffmpeg(args: &[&str]) -> Vec<u8> {
-    let out = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
-        .args(args)
-        .output()
-        .expect("run ffmpeg");
+    let run = || {
+        Command::new("timeout")
+            .args(["--signal=KILL", "60", "ffmpeg"])
+            .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
+            .args(args)
+            .output()
+            .expect("run ffmpeg")
+    };
+    // `timeout` ends by the same signal, and so without a code.
+    let out = (0..3)
+        .map(|_| run())
+        .find(|out| !matches!(out.status.code(), None | Some(137)))
+        .unwrap_or_else(|| panic!("ffmpeg {args:?} did not end in three attempts"));
     let log = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "ffmpeg {args:?} failed: {log}");
     out.stdout
