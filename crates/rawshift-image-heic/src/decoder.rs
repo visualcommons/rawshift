@@ -1433,9 +1433,10 @@ mod tests {
         type Answer = fn() -> gamut_core::Result<DecodedFrame>;
 
         fn picture() -> gamut_core::Result<DecodedFrame> {
-            let (y, chroma) = (vec![81; 4], vec![128]);
+            // Not grey, which every matrix converts alike.
+            let (y, cb, cr) = (vec![81; 4], vec![90], vec![240]);
             let size = Dimensions::new(2, 2)?;
-            DecodedFrame::new(size, 8, ChromaSubsampling::Cs420, y, chroma.clone(), chroma)
+            DecodedFrame::new(size, 8, ChromaSubsampling::Cs420, y, cb, cr)
         }
         fn declines() -> gamut_core::Result<DecodedFrame> {
             Err(pipeline::unavailable("not this stream"))
@@ -1469,13 +1470,15 @@ mod tests {
         }
 
         /// Decodes the primary image under `hvcc` with two decoders that answer as
-        /// given, and returns the result and the decoders that were asked, in order.
+        /// given, and returns the result and the decoders that were asked, in order. The
+        /// image has no `colr` box, which would outrank the colour a decoder reports.
         fn decode(
             hvcc: Vec<u8>,
             hardware: Option<Answer>,
             software: Option<Answer>,
         ) -> (RawResult<RgbImage>, Vec<&'static str>) {
-            let mut image = IsoBmffImage::parse(&synthetic_heic()).unwrap();
+            let data = with_colr(&synthetic_heic(), 1, vec![]);
+            let mut image = IsoBmffImage::parse(&data).unwrap();
             let config = image.items[0]
                 .properties
                 .iter_mut()
