@@ -123,8 +123,8 @@ run = [
 
 # RAWSHIFT_REQUIRE_LIBAV makes a test fail, not skip, without a supported FFmpeg that
 # decodes HEVC, H.264, VP9, AV1 (libdav1d), and ProRes, and an `ffmpeg` program with libx265,
-# libx264, libvpx, libaom, and SVT-AV1. Set it to a major version of libavcodec, as CI does, to
-# require that one.
+# libx264, libvpx, libaom, SVT-AV1, prores_ks, and prores_aw. Set it to a major version of
+# libavcodec, as CI does, to require that one.
 [tasks."test:libav"]
 description = "Test HEIC and video decode through this system's FFmpeg against its command line"
 env = { RAWSHIFT_REQUIRE_LIBAV = "{{ get_env(name='RAWSHIFT_REQUIRE_LIBAV', default='any') }}" }

@@ -109,7 +109,8 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   new layouts for that, those with alpha as a fourth plane. Every frame counts as a
   keyframe. The size and the colour of a ProRes track in MOV now come from its sample
   entry, and in MXF such a track has the four-character code of its profile. ProRes RAW is
-  listed and refused.
+  listed and refused, and ProRes in MKV is a data track that no decoder opens. The tests use
+  files from FFmpeg's own encoders. No file from a camera or an Apple encoder was tested.
 - **Decode through hardware** — HEVC random access points through `rawshift-hwdec`,
   which covers keyframe extraction, thumbnails, scrubbing, and All-Intra HEVC
   recordings. H.264's seam is final and its backend path is a follow-up.

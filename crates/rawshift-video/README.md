@@ -64,8 +64,8 @@ as `VideoCodecId::Other`. See the READMEs of
 **Through FFmpeg**, streams of 8 and 10 bits, 4:2:0 and 4:2:2, decode completely, in
 display order. So does ProRes at 10 and 12 bits, 4:2:2 and 4:4:4. HEVC and H.264 need a configuration record, so those in AVI and MXF files
 do not decode yet. The tests compare every sample with the `ffmpeg` command line, on files
-from libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's own ProRes encoders, and not on
-camera files. FFmpeg goes before the
+from libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's own ProRes encoders. No
+camera file was tested, and no ProRes file from an Apple encoder. FFmpeg goes before the
 hardware. [`rawshift-video-libav`](../rawshift-video-libav/README.md) describes seeking
 and damaged streams.
 
