@@ -290,4 +290,16 @@ mod tests {
             }
         }
     }
+
+    /// Whatever is installed, a code that is none does not open.
+    #[test]
+    fn a_container_code_has_four_bytes() {
+        for code in [&b"apc"[..], b"apch1"] {
+            let error = Decoder::open(Codec::ProRes, code, DecodeLimits::new()).unwrap_err();
+            match probe(Codec::ProRes) {
+                Ok(_) => assert!(matches!(error, LibavError::Decode { .. }), "{error}"),
+                Err(missing) => assert_eq!(error, missing),
+            }
+        }
+    }
 }
