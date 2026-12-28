@@ -13,7 +13,7 @@
 //! search for the cues goes on after them.
 
 use std::collections::HashMap;
-use std::io::{BufReader, ErrorKind, Read, Result, Seek, SeekFrom};
+use std::io::{BufReader, Error, ErrorKind, Read, Result, Seek, SeekFrom};
 
 /// The id of an element that readers skip. It is as long as that of
 /// `CueRelativePosition`, so it can take its place.
@@ -57,7 +57,7 @@ pub struct Found {
 ///
 /// # Errors
 ///
-/// Any failure of the reader other than the end of the file.
+/// Any failure of the reader, except that the file ends or that it refuses an offset.
 pub fn find<R: Read + Seek>(source: R) -> Result<Found> {
     let mut walk = Walk {
         reader: BufReader::new(source),
@@ -67,7 +67,7 @@ pub fn find<R: Read + Seek>(source: R) -> Result<Found> {
         found: Found::default(),
     };
     match walk.file() {
-        Err(e) if e.kind() != ErrorKind::UnexpectedEof => return Err(e),
+        Err(e) if !past_the_end(&e) => return Err(e),
         _ => {}
     }
     // Cues after tracks of open size can be read twice.
@@ -75,6 +75,18 @@ pub fn find<R: Read + Seek>(source: R) -> Result<Found> {
     found.relative_positions.sort_unstable();
     found.relative_positions.dedup();
     Ok(found)
+}
+
+/// Whether `error` means that a damaged size or position led past the end of the file.
+///
+/// Most readers let a seek go there and then read nothing. A file system refuses an offset
+/// larger than any file it can hold, which is 2^44 on ext4, with `InvalidInput`. That comes
+/// from the seek, or from the next read when the reader puts the seek off until then.
+fn past_the_end(error: &Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::UnexpectedEof | ErrorKind::InvalidInput
+    )
 }
 
 /// An element, up to where its body starts.
@@ -116,7 +128,7 @@ impl<R: Read + Seek> Walk<R> {
         let stopped = self.position;
         while open_tracks && self.tracks(u64::MAX)? {
             open_tracks = match self.elements(u64::MAX) {
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => false,
+                Err(e) if past_the_end(&e) => false,
                 other => other?,
             };
         }
@@ -198,7 +210,7 @@ impl<R: Read + Seek> Walk<R> {
             return Ok(false);
         }
         let ended = match self.track_entries(end) {
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(false),
+            Err(e) if past_the_end(&e) => Ok(false),
             other => other,
         };
         self.tracks_read = self.position;
@@ -321,6 +333,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::bridge::SharedSource;
 
     /// A segment of open size with a seek head that points to cues past a
     /// cluster. The relative position is at offset 40.
@@ -483,6 +496,91 @@ mod tests {
                 assert_eq!(found.relative_positions, [at], "{tracks:x?}");
                 assert_eq!(found.default_durations, HashMap::from([(1, 40)]));
             }
+        }
+    }
+
+    /// Some file systems do so for offsets that no file of theirs can reach.
+    #[test]
+    fn a_refused_seek_ends_the_search_as_the_end_of_the_file_does() {
+        #[derive(Clone)]
+        struct Limited(Cursor<Vec<u8>>);
+        impl Read for Limited {
+            fn read(&mut self, out: &mut [u8]) -> Result<usize> {
+                self.0.read(out)
+            }
+        }
+        impl Seek for Limited {
+            fn seek(&mut self, to: SeekFrom) -> Result<u64> {
+                let before = self.0.position();
+                let position = self.0.seek(to)?;
+                if position > 1 << 44 {
+                    self.0.set_position(before);
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                Ok(position)
+            }
+        }
+
+        // The largest size that is not an open one.
+        const DAMAGED: [u8; 8] = [0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe];
+        let entry = element(&[0xae], &[&NUMBER[..], &DURATION].concat());
+        let child = [&entry[..], &[0x86], &DAMAGED].concat();
+        let info = [&[0x15, 0x49, 0xa9, 0x66][..], &DAMAGED].concat();
+        let cluster = &FILE[22..31];
+        for (what, before, tracks, cues_are_found) in [
+            ("open tracks", &[][..], open(&TRACKS_ID, &child), true),
+            (
+                "open tracks after a seek",
+                cluster,
+                open(&TRACKS_ID, &child),
+                true,
+            ),
+            (
+                "tracks of known size after a seek",
+                cluster,
+                element(&TRACKS_ID, &child),
+                true,
+            ),
+            (
+                "an element after open tracks",
+                &[],
+                [open(&TRACKS_ID, &entry), info].concat(),
+                true,
+            ),
+            // The walk goes by their size, as the backend does, so it does not come to the
+            // seeks.
+            (
+                "the size of the tracks",
+                &[],
+                [&TRACKS_ID[..], &DAMAGED, &entry].concat(),
+                false,
+            ),
+        ] {
+            let seek = |to: usize| element(&[0x4d, 0xbb], &[0x53, 0xac, 0x81, to as u8]);
+            let to_tracks = 19 + before.len();
+            let seeks = [seek(to_tracks), seek(to_tracks + tracks.len())].concat();
+            let head = element(&FILE[10..14], &seeks);
+            assert_eq!(head.len(), 19);
+            let file = [&FILE[..10], &head, before, &tracks, &FILE[31..]].concat();
+            let at = file.len() - 2;
+            let positions = if cues_are_found {
+                vec![at as u64]
+            } else {
+                vec![]
+            };
+            let durations = HashMap::from([(1, 40)]);
+            let reader = Limited(Cursor::new(file));
+
+            let found = find(reader.clone()).expect(what);
+            assert_eq!(found.relative_positions, positions, "{what}");
+            assert_eq!(found.default_durations, durations, "{what}");
+
+            // This one refuses at the read after the seek.
+            let (mut view, found) = SharedSource::new(reader).expect(what);
+            assert_eq!(found, durations, "{what}, shared");
+            let mut shown = Vec::new();
+            view.read_to_end(&mut shown).expect(what);
+            assert_eq!(shown[at] == VOID, cues_are_found, "{what}, shared");
         }
     }
 

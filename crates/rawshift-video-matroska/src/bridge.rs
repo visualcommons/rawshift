@@ -71,7 +71,7 @@ impl SharedSource {
     ///
     /// # Errors
     ///
-    /// Any failure of `source`, except that it ends too soon.
+    /// Any failure of `source`, except that it ends too soon or refuses an offset.
     pub fn new<R: Read + Seek + Send + Sync + 'static>(
         source: R,
     ) -> std::io::Result<(Self, HashMap<u64, u64>)> {
