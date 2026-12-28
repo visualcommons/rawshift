@@ -2765,6 +2765,11 @@ mod tests {
         let parts = uniform_partition_minus1(10, 3);
         assert_eq!(parts.iter().map(|&p| u32::from(p) + 1).sum::<u32>(), 10);
         assert_eq!(parts.len(), 3);
+        assert!(tile_sizes::<4>(3, 3, true, &[]).is_ok());
+        assert!(
+            tile_sizes::<4>(2, 3, true, &[]).is_err(),
+            "a column of nothing"
+        );
     }
 
     // Exercises the VAAPI parameter-buffer builders, which only exist in a
@@ -3137,6 +3142,16 @@ mod tests {
         let nal = segment(0, &[&*bits.concat(), &end].concat());
         let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
         assert_eq!((header.weights, header.ref_counts), (None, [2, 1]));
+
+        // One picture to choose from, so the slice cannot change the order.
+        pps.lists_modification_present = true;
+        let one = ["0", "0", &ue(1), &ue(0), &ue(0), "1"].concat();
+        let start = ["1", &ue(0), &ue(SLICE_B), "1", "0110", &one, "0", "11"].concat();
+        let nal = segment(0, &[&*start, &end].concat());
+        let header = parse_slice_header(&nal, &sps, &pps, None).expect("reads");
+        assert_eq!(nal[header.slice_data_byte_offset as usize..], [0xff]);
+        assert_eq!(header.list_entries, [None, None]);
+        assert!(!header.mvd_l1_zero && !header.cabac_init);
     }
 
     /// Each row changes one part of the slices above.
@@ -3297,7 +3312,7 @@ mod tests {
             one(pps.pps_slice_chroma_qp_offsets_present, "11"),
             one(pps.deblocking_filter_override_enabled, "0"),
             one(pps.pps_loop_filter_across_slices_enabled, "1"),
-            one(pps.entropy_coding_sync_enabled, "1"),
+            one(pps.entropy_coding_sync_enabled || pps.tiles_enabled, "1"),
         ]
         .concat()
     }
@@ -3337,6 +3352,36 @@ mod tests {
             );
         }
         assert!(read(&[]).is_err());
+
+        // Tiles are coded one after the other, so the second of two columns starts above the
+        // end of the first one. Each place is there once still.
+        let flags = [
+            "0000000",
+            &ue(0),
+            &ue(0),
+            &se(0),
+            "000",
+            &se(0),
+            &se(0),
+            "0000",
+        ]
+        .concat();
+        let tiles = ["1", "0", &ue(1), &ue(0), "10"].concat();
+        let pps = [&ue(0), &ue(0), &*flags, &tiles, "0000", &ue(0), "00", "1"].concat();
+        let mut tiled = ParameterSets::default();
+        for nal in [SPS_BIG, &[&[0x44, 0x01], &*pack(&pps)].concat()] {
+            tiled.store(nal).expect("a parameter set");
+        }
+        let in_tiles = tiled.active(0).expect("both");
+        assert!(in_tiles.1.tiles_enabled && in_tiles.1.num_tile_columns_minus1 == 1);
+        let read_tiled = |addresses: &[u32]| {
+            let slice = |&address: &u32| segment(1, &big_slice(&in_tiles, address, 5));
+            let slices: Vec<_> = addresses.iter().map(slice).collect();
+            let nals: Vec<_> = slices.iter().map(Vec::as_slice).collect();
+            tiled.picture(&nals).map(|picture| picture.slices.len())
+        };
+        assert_eq!(read_tiled(&[0, 256, 64, 320]), Ok(4));
+        assert!(read_tiled(&[0, 256, 64, 256]).is_err());
 
         // A header each, but no more than the buffers for them may take.
         let mut slices: Vec<_> = (0..8192).map(|address| slice(address, 5)).collect();

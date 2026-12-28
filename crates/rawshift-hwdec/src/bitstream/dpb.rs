@@ -282,8 +282,7 @@ impl Counters {
             }
             h264::OrderCountCoding::FrameNum => {
                 let count = frame_num.wrapping_mul(2);
-                let is_between = !is_reference && frame_num > 0;
-                [count.wrapping_sub(i32::from(is_between)); 2]
+                [count.wrapping_sub(i32::from(!is_reference)); 2]
             }
         }
     }
@@ -1102,14 +1101,8 @@ impl<F> HevcBuffer<F> {
         let roles = self.reference_roles(picture, order_count, max)?;
         self.pictures.drop_unused();
         let most = usize::from(sps.sps_max_dec_pic_buffering_minus1);
-        let reordered = usize::from(sps.max_num_reorder);
-        loop {
-            let waiting = self.pictures.waiting().count();
-            let is_full = self.pictures.entries.len() > most;
-            if !(waiting > reordered || self.is_late(sps) || is_full) || !self.pictures.bump() {
-                break;
-            }
-        }
+        // `finish` output those that wait for too long or for too many.
+        while self.pictures.entries.len() > most && self.pictures.bump() {}
         if self.pictures.entries.len() > most {
             return Err(ParseError(
                 "an HEVC stream with more reference pictures than it states",
@@ -1520,8 +1513,8 @@ mod tests {
             let plan = plan.expect("decodes").expect("a plan");
             assert_eq!(numbers(&plan, 0), expected, "{modifications:?}");
         }
-        // Pictures that are not there, and a step past the largest number.
-        for modification in [Subtract(5), LongTermNumber(0), Add(17)] {
+        // Pictures that are not there, and a step past the largest number, to one that is.
+        for modification in [Subtract(5), LongTermNumber(0), Add(31)] {
             let mut buffer = four_references(&sps);
             let mut header = coded(P, 1, 34, [2, 0]);
             header.list_modifications[0] = vec![modification];
@@ -1676,6 +1669,11 @@ mod tests {
                 vec![long(2, 3), Operation::ForgetLongTerm(3)],
                 vec![1, 0, 14, 13],
             ),
+            // Long-term ones come in the order of their indices.
+            (
+                vec![long(2, 3), long(3, 0), Operation::ForgetShortTerm(1)],
+                vec![1, 13, 100, 103],
+            ),
             // The current picture.
             (
                 vec![
@@ -1791,6 +1789,27 @@ mod tests {
             drain(&mut buffer),
             [(0, 0), (2, 4), (1, 8), (3, 9), (5, 13), (4, 17)]
         );
+
+        // They start again at the next random access point, even at one with the operation.
+        let mut header = coded(I, 2, 12, [0, 0]);
+        header.marking = h264::Marking::Adaptive(vec![Operation::ForgetAll]);
+        // The low bits go on from those of the top field, 2 after the bottom one.
+        header.order_count_deltas = [-2, 0];
+        let start = h264::Picture {
+            is_random_access_point: true,
+            ..avc(&sps, REFERENCE, header)
+        };
+        send(&mut buffer, &start, 0)
+            .expect("decodes")
+            .expect("a plan");
+        let next = avc(&sps, REFERENCE, coded(P, 1, 33, [1, 0]));
+        let plan = send(&mut buffer, &next, 1)
+            .expect("decodes")
+            .expect("a plan");
+        assert_eq!(plan.references[0].order_counts, [2, 0]);
+        assert_eq!(plan.order_counts, [33, 33], "31 ahead and not 33");
+        buffer.flush();
+        assert_eq!(drain(&mut buffer), [(0, 0), (1, 33)]);
     }
 
     #[test]
@@ -1826,6 +1845,15 @@ mod tests {
         let plan = send(&mut buffer, &avc(&sps, UNUSED, coded(B, 3, 1, [1, 1])), 2);
         let plan = plan.expect("decodes").expect("a plan");
         assert_eq!([numbers(&plan, 0), numbers(&plan, 1)], [[0], [1]]);
+
+        // Two of them push number 0 out of the three.
+        for (back, is_there) in [(3, true), (4, false)] {
+            let mut buffer = start();
+            let mut header = coded(P, 4, 6, [1, 0]);
+            header.list_modifications[0] = vec![Subtract(back)];
+            let plan = send(&mut buffer, &avc(&sps, UNUSED, header), 2);
+            assert_eq!(plan.is_ok(), is_there, "{plan:?}");
+        }
 
         // A gap of as many as the buffer holds leaves nothing.
         let mut buffer = start();
@@ -2375,9 +2403,30 @@ mod tests {
             max_latency_increase_plus1: 1,
             ..sps.clone()
         };
+        // 0 and 2 leave as the fifth that wait. Then 8 and 9 have waited for four pictures that
+        // come before them. The wait of 8 for 9 does not count.
+        let before: Vec<(u32, &[i32])> = [8, 9, 2, 3, 4, 5].map(|count| (count, &[][..])).to_vec();
+        let output = frames(&latency, &before);
+        let expected = [
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![0],
+            vec![2],
+            vec![3, 4, 5, 8, 9],
+        ];
+        assert_eq!(output, expected);
+        // A picture that is not output does not count.
+        let mut buffer = HevcBuffer::new();
+        for (count, is_output) in [(8, true), (2, true), (3, false), (4, true), (5, true)] {
+            let nal_type = if count == 8 { hevc::NAL_CRA } else { TRAIL_R };
+            let mut picture = hevc_picture(&latency, nal_type, count, &[], [0, 0]);
+            header_of(&mut picture).is_output = is_output;
+            send_hevc(&mut buffer, &picture, count).expect("decodes");
+        }
+        assert_eq!(hevc_names(&mut buffer), []);
         let rising: Vec<(u32, &[i32])> = (1..=5).map(|count| (count, &[][..])).collect();
-        let output = frames(&latency, &rising);
-        assert_eq!(output.concat(), [0, 1], "after four pictures each");
         // Three beside the current one. The first goes to make room, not earlier.
         let room = hevc::Sps {
             max_num_reorder: 4,
@@ -2432,6 +2481,28 @@ mod tests {
         let start = hevc_picture(&hevc_sps(4), hevc::NAL_IDR_N_LP, 0, &[], [0, 0]);
         send_hevc(&mut buffer, &start, 0).expect("decodes");
         buffer
+    }
+
+    /// Its RASL pictures would refer to it, and to nothing that decoding started after.
+    #[test]
+    fn a_lost_cra_picture_is_not_silent() {
+        let sps = hevc_sps(4);
+        let leading = hevc_picture(&sps, RASL_N, 14, &[-6, 2], [1, 1]);
+        for coded in [
+            vec![hevc_picture(&sps, hevc::NAL_IDR_N_LP, 0, &[], [0, 0])],
+            vec![
+                hevc_picture(&sps, hevc::NAL_CRA, 4, &[], [0, 0]),
+                hevc_picture(&sps, TRAIL_R, 8, &[-4], [1, 0]),
+            ],
+        ] {
+            let mut buffer = HevcBuffer::new();
+            for picture in &coded {
+                let plan = send_hevc(&mut buffer, picture, 0);
+                assert!(plan.expect("decodes").is_some());
+            }
+            let error = send_hevc(&mut buffer, &leading, 1);
+            assert!(matches!(error, Err(ParseError(_))), "{error:?}");
+        }
     }
 
     #[test]

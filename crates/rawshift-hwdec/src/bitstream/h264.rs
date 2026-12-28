@@ -1927,6 +1927,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_picture_has_no_more_marking_operations_than_it_can_need() {
+        let read = |count: usize| {
+            let forget = ue(1) + &ue(0);
+            let bits = pack(&["1", &forget.repeat(count), &ue(0)].concat());
+            parse_marking(&mut BitReader::new(&bits), false)
+        };
+        let marking = Marking::Adaptive(vec![MarkingOperation::ForgetShortTerm(1); 66]);
+        assert_eq!(read(66), Ok(marking));
+        assert!(read(67).is_err());
+    }
+
+    #[test]
     fn slices_that_refer_to_other_pictures_are_read_whole() {
         let p = header(SPS_GOP, PPS_GOP, SLICE_P).expect("reads");
         assert_eq!(
