@@ -40,6 +40,10 @@ pub struct ContainerMetadata {
     /// The movie header's own unit, distinct from any track's `time_base`.
     pub timescale: Option<u32>,
     /// Creation time, as the container states it.
+    ///
+    /// The movie header of MP4 and MOV states one in UTC, so it cannot tell the local day of a
+    /// recording. The local time and its UTC offset, where an MP4 or MOV file has them, are
+    /// `datetime_original` and `offset_time` of `VideoMetadata::common.datetime`, as for a still.
     pub creation_time: Option<String>,
     /// Modification time, as the container states it.
     pub modification_time: Option<String>,

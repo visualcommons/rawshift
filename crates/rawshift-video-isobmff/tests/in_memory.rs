@@ -1233,3 +1233,236 @@ fn a_run_that_claims_more_than_the_file_holds_is_bounded() {
     push_raw_runs(&mut bytes, &[raw_run(&[0x101, 3, 0, 5, 6])]);
     assert_eq!(packets(&mut open(bytes)).len(), 2);
 }
+
+/// An atom of type `kind` around `parts`.
+fn atom(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+    let body = parts.concat();
+    let size = u32::try_from(body.len() + 8).expect("a small atom");
+    [&size.to_be_bytes()[..], kind, &body].concat()
+}
+
+const CREATION_DATE: &str = "com.apple.quicktime.creationdate";
+
+/// The `hdlr`, `keys`, and `ilst` atoms that give each key its value, as text.
+fn key_atoms(pairs: &[(&str, &str)]) -> Vec<u8> {
+    let mut keys = [0u32.to_be_bytes(), (pairs.len() as u32).to_be_bytes()].concat();
+    let mut items = Vec::new();
+    for ((key, value), number) in pairs.iter().zip(1u32..) {
+        keys.extend(atom(b"mdta", &[key.as_bytes()]));
+        // UTF-8, in any locale.
+        let data = atom(b"data", &[&[0, 0, 0, 1, 0, 0, 0, 0], value.as_bytes()]);
+        items.extend(atom(&number.to_be_bytes(), &[&data]));
+    }
+    [
+        atom(b"hdlr", &[&[0; 8], b"mdta", &[0; 13]]),
+        atom(b"keys", &[&keys]),
+        atom(b"ilst", &[&items]),
+    ]
+    .concat()
+}
+
+/// A `meta` atom as QuickTime has it, without a version.
+fn quicktime_meta(pairs: &[(&str, &str)]) -> Vec<u8> {
+    atom(b"meta", &[&key_atoms(pairs)])
+}
+
+/// A `meta` atom as MP4 has it, with a version and flags.
+fn mp4_meta(pairs: &[(&str, &str)]) -> Vec<u8> {
+    atom(b"meta", &[&[0; 4], &key_atoms(pairs)])
+}
+
+/// A file whose `moov` ends with `in_moov`, and whose only `trak` ends with `in_trak`.
+fn file_with(in_moov: &[u8], in_trak: &[u8]) -> Vec<u8> {
+    let mut bytes = file(&[TestTrack::new(av1(), b"vide", 600)]);
+    // The `trak` is the last atom of the `moov`, and that is the last one of the file.
+    for (kind, extra) in [
+        (b"trak", in_trak.len()),
+        (b"moov", in_trak.len() + in_moov.len()),
+    ] {
+        let at = bytes.windows(4).position(|w| w == kind).expect("is there") - 4;
+        let size = u32::try_from(bytes.len() - at + extra).expect("a small atom");
+        bytes[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    bytes.extend(in_trak);
+    bytes.extend(in_moov);
+    bytes
+}
+
+/// The local creation time and its offset, of a file that has to open with its track.
+fn recorded(bytes: Vec<u8>) -> Option<(String, Option<String>)> {
+    let demuxer = open(bytes);
+    assert_eq!(demuxer.tracks().len(), 1);
+    let date = &demuxer.metadata().common.datetime;
+    Some((date.datetime_original.clone()?, date.offset_time.clone()))
+}
+
+fn date(date_time: &str, offset: &str) -> Option<(String, Option<String>)> {
+    Some((date_time.to_owned(), Some(offset.to_owned())))
+}
+
+#[test]
+fn the_local_creation_time_is_read_with_its_offset() {
+    let pairs = [
+        ("com.apple.quicktime.make", "Apple"),
+        (CREATION_DATE, "2023-07-14T21:03:11+0200"),
+        ("com.apple.quicktime.model", "2001-01-01T00:00:00Z"),
+    ];
+    let expected = date("2023:07:14 21:03:11", "+02:00");
+    for meta in [quicktime_meta(&pairs), mp4_meta(&pairs)] {
+        assert_eq!(recorded(file_with(&meta, b"")), expected);
+        // FFmpeg puts it into the user data, which can end with four zero bytes.
+        let udta = atom(b"udta", &[&meta, &[0; 4]]);
+        assert_eq!(recorded(file_with(&udta, b"")), expected);
+    }
+
+    // It is apart from the time in the movie header.
+    let demuxer = open(file_with(&mp4_meta(&pairs), b""));
+    let container = &demuxer.metadata().container;
+    assert!(!container.creation_time.as_ref().unwrap().contains("2023"));
+
+    let no_offset = mp4_meta(&[(CREATION_DATE, "2023-07-14T21:03:11")]);
+    assert_eq!(
+        recorded(file_with(&no_offset, b"")),
+        Some(("2023:07:14 21:03:11".to_owned(), None))
+    );
+}
+
+/// A source that fails when the bytes in `closed` are read.
+struct Guarded {
+    inner: Cursor<Vec<u8>>,
+    closed: std::ops::Range<u64>,
+}
+
+impl std::io::Read for Guarded {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let start = self.inner.position();
+        let count = self.inner.read(out)?;
+        let end = start + count as u64;
+        if start < self.closed.end && self.closed.start < end {
+            return Err(std::io::Error::other("the media was read"));
+        }
+        Ok(count)
+    }
+}
+
+impl std::io::Seek for Guarded {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+#[test]
+fn the_local_creation_time_is_read_on_both_sides_of_the_media_without_reading_it() {
+    let meta = quicktime_meta(&[(CREATION_DATE, "2023-07-14T21:03:11Z")]);
+    let after = file_with(&meta, b"");
+    let (ftyp, rest) = after.split_at(FTYP_BYTES as usize);
+    let (mdat, moov) = rest.split_at(8 + 256);
+    let before = [ftyp, moov, mdat].concat();
+
+    for (bytes, media) in [
+        (after.clone(), u64::from(MEDIA_START)),
+        (before, after.len() as u64 - 256),
+    ] {
+        let source = Guarded {
+            inner: Cursor::new(bytes),
+            closed: media..media + 256,
+        };
+        let mut demuxer = IsoBmffDemuxer::open(source).expect("the file opens");
+        let date = &demuxer.metadata().common.datetime;
+        assert_eq!(
+            date.datetime_original.as_deref(),
+            Some("2023:07:14 21:03:11")
+        );
+        assert_eq!(date.offset_time.as_deref(), Some("+00:00"));
+        // The guard does work.
+        if media == u64::from(MEDIA_START) {
+            assert!(demuxer.next_packet().is_err());
+        }
+    }
+}
+
+#[test]
+fn the_first_valid_creation_time_of_the_movie_counts() {
+    let meta = |value| mp4_meta(&[(CREATION_DATE, value)]);
+    let (first, second) = (meta("2023-07-14T21:03:11Z"), meta("2024-07-14T21:03:11Z"));
+    let (y2023, y2024) = (
+        date("2023:07:14 21:03:11", "+00:00"),
+        date("2024:07:14 21:03:11", "+00:00"),
+    );
+    let read = |atoms: &[&[u8]]| recorded(file_with(&atoms.concat(), b""));
+
+    assert_eq!(read(&[&first, &second]), y2023);
+    assert_eq!(read(&[&meta("0000-00-00T00:00:00Z"), &second]), y2024);
+    assert_eq!(read(&[&mp4_meta(&[("title", "x")]), &second]), y2024);
+    // `moov/meta` goes before the user data, whatever their order.
+    assert_eq!(read(&[&atom(b"udta", &[&second]), &first]), y2023);
+
+    // What a track says is about the track. It may say it more than once.
+    let twice = [&first[..], &first, &atom(b"udta", &[&first])].concat();
+    assert_eq!(recorded(file_with(b"", &twice)), None);
+    assert_eq!(recorded(file_with(&second, &twice)), y2024);
+}
+
+#[test]
+fn metadata_that_cannot_be_read_is_no_value_and_no_error() {
+    let value = "2023-07-14T21:03:11+0200";
+    let whole = quicktime_meta(&[(CREATION_DATE, value)]);
+    let find = |what: &[u8]| {
+        let at = whole.windows(what.len()).position(|w| w == what);
+        at.expect("is there")
+    };
+    let patched = |at: usize, bytes: &[u8]| {
+        let mut meta = whole.clone();
+        meta[at..at + bytes.len()].copy_from_slice(bytes);
+        meta
+    };
+
+    let mut damaged = vec![
+        atom(b"meta", &[]),
+        atom(b"meta", &[&[0; 4]]),
+        atom(b"meta", &[&[0xff; 64]]),
+        // Another type of value than UTF-8 text, and another namespace.
+        patched(find(b"data") + 4, &2u32.to_be_bytes()),
+        patched(find(CREATION_DATE.as_bytes()) - 4, b"udta"),
+        // An item without a key, and text that is no text.
+        patched(find(b"data") - 8, &2u32.to_be_bytes()),
+        patched(find(value.as_bytes()), &[0xff]),
+        // No key, by the count.
+        patched(find(b"keys") + 8, &0u32.to_be_bytes()),
+        // Plain user data, as QuickTime has it: text after its length and language.
+        atom(
+            b"udta",
+            &[&atom(b"\xa9day", &[&[0, 24, 0, 0], value.as_bytes()])],
+        ),
+    ];
+    // Sizes that are too small, or run past the end: of a key, of the lists, and of the value.
+    let sizes = [
+        find(CREATION_DATE.as_bytes()) - 8,
+        find(b"keys") - 4,
+        find(b"ilst") - 4,
+        find(b"data") - 4,
+    ];
+    for at in sizes {
+        for size in [2, 7, 12, 0x7fff_ffff, u32::MAX] {
+            damaged.push(patched(at, &size.to_be_bytes()));
+        }
+    }
+    // Cut short anywhere, with a correct size for the `meta` atom.
+    for len in 8..whole.len() {
+        damaged.push(atom(b"meta", &[&whole[8..len]]));
+    }
+
+    for meta in &damaged {
+        assert_eq!(recorded(file_with(meta, b"")), None, "{meta:x?}");
+        assert_eq!(recorded(file_with(b"", meta)), None, "{meta:x?}");
+        let udta = atom(b"udta", &[meta]);
+        assert_eq!(recorded(file_with(&udta, &udta)), None, "{meta:x?}");
+    }
+
+    // A count of keys that is too high does no harm.
+    let count = patched(find(b"keys") + 8, &u32::MAX.to_be_bytes());
+    assert_eq!(
+        recorded(file_with(&count, b"")),
+        date("2023:07:14 21:03:11", "+02:00")
+    );
+}

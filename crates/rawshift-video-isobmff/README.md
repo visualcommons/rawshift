@@ -30,6 +30,14 @@ colour signalling and the `avcC`/`hvcC` record a decoder needs, and for ProRes t
 timestamp is offset by the encoder's reorder delay and disagrees with every
 other tool.
 
+The local time of recording that Apple devices write, with its UTC offset, comes from the
+QuickTime metadata key `com.apple.quicktime.creationdate`, in MOV and MP4. It is in
+`VideoMetadata::common.datetime`: `datetime_original` as `2023:07:14 21:03:11`, and `offset_time`
+as `+02:00`, or `None` where the file states no offset. The time of the `mvhd` atom, which is in
+UTC, stays in `VideoMetadata::container.creation_time`. A value that is malformed, zero, or
+impossible is no value. Only the metadata of the movie counts, not that of a track, and damaged
+metadata does not keep a file from opening.
+
 A seek lands on a sync sample at or before the request. Muxers also mark pictures that
 decoding cannot start on, such as the start of a gradual refresh, so for H.264 and HEVC the
 coded picture has to confirm the mark. Every ProRes frame counts as one, whatever the file

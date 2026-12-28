@@ -5,8 +5,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::time::Duration;
 
 use mp4_atom::{
-    Atom, Av01, Avc1, Codec, Colr, Decode, Encode, Ftyp, Header, Hev1, Hvc1, Mdia, Minf, Moof,
-    Moov, Mvex, ReadAtom, ReadFrom, Stbl, Stsd, Trak, Uncv, Visual, Vp08, Vp09,
+    Atom, Av01, Avc1, Codec, Colr, Decode, DecodeAtom, Encode, Ftyp, Header, Hev1, Hvc1, Mdia,
+    Minf, Moof, Moov, Mvex, ReadAtom, ReadFrom, Stbl, Stsd, Trak, Uncv, Visual, Vp08, Vp09,
 };
 
 use rawshift_core::metadata::URational;
@@ -18,6 +18,7 @@ use rawshift_video_core::{
 };
 
 use crate::index::{SampleIndex, child, children, index_fragment, presentation_shift};
+use crate::quicktime::{creation_date, hide_metadata};
 
 /// The name that appears in [`VideoError::Container`] messages.
 pub const CONTAINER_NAME: &str = "MP4";
@@ -60,6 +61,7 @@ impl Movie {
         let mut ftyp: Option<Ftyp> = None;
         let mut moov: Option<Moov> = None;
         let mut moov_at = 0..end;
+        let mut recorded = None;
 
         while let Some((header, next)) = next_atom(reader, end)? {
             if next > end {
@@ -78,8 +80,15 @@ impl Movie {
                 }
                 Moov::KIND => {
                     moov_at = reader.stream_position()?..next;
+                    let mut body = Vec::new();
+                    reader
+                        .by_ref()
+                        .take(next - moov_at.start)
+                        .read_to_end(&mut body)?;
+                    recorded = creation_date(&body);
+                    hide_metadata(&mut body);
                     moov = Some(
-                        Moov::read_atom(&header, reader)
+                        Moov::decode_atom(&header, &mut body.as_slice())
                             .map_err(|e| VideoError::container(CONTAINER_NAME, e))?,
                     );
                 }
@@ -136,6 +145,7 @@ impl Movie {
         }
 
         let mut metadata = build_metadata(&moov, ftyp.as_ref(), container);
+        metadata.common.datetime = recorded.unwrap_or_default();
 
         if let Some(mvex) = &moov.mvex {
             reader.seek(SeekFrom::Start(moov_at.end))?;

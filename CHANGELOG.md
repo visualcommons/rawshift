@@ -102,6 +102,10 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   cut short. H.264 packets come out of both with start codes, as they are stored.
   Rotation is read from MP4 and QuickTime only, and colour signalling from those and
   MXF.
+- **Local creation time** — the time that Apple devices write as
+  `com.apple.quicktime.creationdate`, with its UTC offset, is read from MOV and MP4 into
+  `VideoMetadata::common.datetime`. The UTC time of the movie header stays in
+  `container.creation_time`. A file whose metadata atoms are damaged or repeated now opens.
 - **Decode through FFmpeg** — with the `libav` feature, HEVC, H.264, AV1, and VP9
   streams decode completely through FFmpeg 7, 8, or 9, where it is installed on a
   64-bit linux-gnu system: 8 and 10 bits, 4:2:0 and 4:2:2, every frame in display

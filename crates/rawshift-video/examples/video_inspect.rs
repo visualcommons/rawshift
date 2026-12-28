@@ -27,6 +27,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(created) = &md.container.creation_time {
         println!("created   : {created}");
     }
+    if let Some(recorded) = &md.common.datetime.datetime_original {
+        let offset = md.common.datetime.offset_time.as_deref();
+        println!("recorded  : {recorded} {}", offset.unwrap_or("(no offset)"));
+    }
 
     println!("\ntracks");
     for track in video.tracks() {
