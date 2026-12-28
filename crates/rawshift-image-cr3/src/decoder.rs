@@ -1160,6 +1160,56 @@ mod tests {
         }
     }
 
+    /// `data`, with `find` replaced by `replacement` of the same length, in every place.
+    fn replaced(mut data: Vec<u8>, find: &[u8], replacement: &[u8]) -> Vec<u8> {
+        let places: Vec<usize> = (0..=data.len() - find.len())
+            .filter(|at| data[*at..].starts_with(find))
+            .collect();
+        assert!(!places.is_empty());
+        for at in places {
+            data[at..at + find.len()].copy_from_slice(replacement);
+        }
+        data
+    }
+
+    /// Where a `CMP1` body has the bit depth, then the planes and the pattern in one byte, and
+    /// then the encoding and the levels in another.
+    const CODEC: usize = 24;
+
+    #[test]
+    fn a_file_without_a_decoder_is_unsupported_and_still_has_metadata() {
+        let file = TestFile::new();
+        let (_, data) = file.build();
+        let body = file.config.cmp1();
+        for (at, value) in [
+            // An unknown version.
+            (4, 0x03),
+            // Samples of 12 bits, one plane, and RAW burst.
+            (CODEC, 12),
+            (CODEC + 1, 0x10),
+            (CODEC + 2, 0x30),
+        ] {
+            let mut edited = body[..28].to_vec();
+            edited[at] = value;
+            let data = replaced(data.clone(), &body[..28], &edited);
+            let mut cr3 = Cr3File::parse(Cursor::new(data)).unwrap();
+            let error = cr3.decode_raw().unwrap_err();
+            assert!(error.is_unsupported(), "{at}: {error}");
+            assert_eq!(cr3.metadata().unwrap().model, "Canon EOS R5");
+        }
+    }
+
+    #[test]
+    fn a_file_cut_in_its_sensor_data_is_not_unsupported() {
+        let (_, data) = TestFile::new().build();
+        let cr3 = Cr3File::parse(Cursor::new(&data)).unwrap();
+        let start = cr3.metadata().unwrap().raw_data_offset as usize;
+        let mut cut = Cr3File::parse(Cursor::new(&data[..start + 100])).unwrap();
+        let error = cut.decode_raw().unwrap_err();
+        assert!(matches!(error, RawError::Parse(_)), "{error}");
+        assert!(!error.is_unsupported());
+    }
+
     #[test]
     fn a_file_without_sensor_data_is_an_error() {
         let moov = make_box(b"moov", &make_moov_body(full_box(b"stco", &[1, 512], &[])));
@@ -1167,10 +1217,9 @@ mod tests {
             let mut data = make_ftyp_box(b"crx ");
             data.extend(moov);
             let mut cr3 = Cr3File::parse(Cursor::new(data)).unwrap();
-            assert!(matches!(
-                cr3.decode_raw(),
-                Err(RawError::Format(FormatError::Cr3(_)))
-            ));
+            let error = cr3.decode_raw().unwrap_err();
+            assert!(matches!(error, RawError::Format(FormatError::Cr3(_))));
+            assert!(!error.is_unsupported());
         }
     }
 }
