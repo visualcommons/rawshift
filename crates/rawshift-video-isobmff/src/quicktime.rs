@@ -1,10 +1,10 @@
 //! QuickTime metadata: the `meta` atoms that name their values in a `keys` table.
 //!
 //! The box layer keeps neither the table nor the values, and refuses a whole `moov` for one
-//! damaged `meta` atom, or for two of them. So rawshift reads the atoms itself, and hides them
-//! from the box layer.
+//! damaged `meta` atom, or for two of them. So rawshift reads the atoms itself, and `allow.rs`
+//! keeps them from the box layer.
 
-use mp4_atom::{Atom, DecodeMaybe, FourCC, Free, Header, Ilst, Meta, Trak, Udta};
+use mp4_atom::{Atom, FourCC, Ilst, Meta, Udta};
 use rawshift_core::metadata::DateTimeInfo;
 
 use crate::index::children;
@@ -67,43 +67,6 @@ fn key_number(table: &[u8], key: &str) -> Option<u32> {
         entries = rest;
     }
     None
-}
-
-/// Rename the metadata atoms of the movie and its tracks to `free`, which the box layer skips.
-/// `moov` is the body of the atom.
-pub fn hide_metadata(moov: &mut [u8]) {
-    for_each_child(moov, |kind, atom, body| match kind {
-        Meta::KIND | Udta::KIND => hide(atom),
-        Trak::KIND => for_each_child(&mut atom[body..], |kind, atom, _| {
-            if matches!(kind, Meta::KIND | Udta::KIND) {
-                hide(atom);
-            }
-        }),
-        _ => {}
-    });
-}
-
-fn hide(atom: &mut [u8]) {
-    // The type follows the 32-bit size, also where a 64-bit one follows the type.
-    atom[4..8].copy_from_slice(Free::KIND.as_ref());
-}
-
-/// Call `f` with the type of every atom in `atoms`, its bytes, and where its body starts.
-/// Ends where [`children`] does.
-fn for_each_child(mut atoms: &mut [u8], mut f: impl FnMut(FourCC, &mut [u8], usize)) {
-    loop {
-        let mut rest = &*atoms;
-        let Ok(Some(header)) = Header::decode_maybe(&mut rest) else {
-            return;
-        };
-        let body = atoms.len() - rest.len();
-        let end = body.saturating_add(header.size.unwrap_or(rest.len()));
-        let Some((atom, rest)) = atoms.split_at_mut_checked(end) else {
-            return;
-        };
-        f(header.kind, atom, body);
-        atoms = rest;
-    }
 }
 
 /// Read `2023-07-14T21:03:11+0200`, where the seconds can have a fraction after a `.` or a `,`,
@@ -400,34 +363,5 @@ mod tests {
         for short in 0..8 {
             assert_eq!(key_number(&vec![0xff; short], "b"), None);
         }
-    }
-
-    #[test]
-    fn only_the_metadata_of_the_movie_and_its_tracks_is_hidden() {
-        let atom = |kind: &[u8; 4], body: &[u8]| {
-            let size = body.len() as u32 + 8;
-            [&size.to_be_bytes()[..], kind, body].concat()
-        };
-        let movie = |meta: &[u8; 4], udta: &[u8; 4]| {
-            let long = [&[0, 0, 0, 1], &udta[..], &[0, 0, 0, 0, 0, 0, 0, 18], b"xy"].concat();
-            let trak = [
-                atom(udta, b""),
-                atom(b"mdia", &atom(b"meta", b"")),
-                atom(meta, b"1"),
-            ];
-            [
-                atom(b"mvhd", b"meta"),
-                atom(meta, b"123"),
-                atom(b"trak", &trak.concat()),
-                long,
-                atom(meta, b""),
-                // Cut short.
-                b"\0\0\0\x09meta".to_vec(),
-            ]
-            .concat()
-        };
-        let mut hidden = movie(b"meta", b"udta");
-        hide_metadata(&mut hidden);
-        assert_eq!(hidden, movie(b"free", b"free"));
     }
 }
