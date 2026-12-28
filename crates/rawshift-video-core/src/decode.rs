@@ -42,15 +42,15 @@ pub trait VideoDecoder: Send {
     ///
     /// # Errors
     ///
-    /// [`VideoError::Decode`] when the access unit is malformed or the backend
-    /// fails, and [`VideoError::HwDecoderUnavailable`] when it is intact but
-    /// needs something the backend does not do. For the hardware backends that
-    /// includes every packet that refers to other pictures.
+    /// [`VideoError::Decode`] when the access unit is malformed, refers to a
+    /// picture that is missing, or the backend fails, and
+    /// [`VideoError::HwDecoderUnavailable`] when it is intact but needs
+    /// something the backend does not do.
     /// [`VideoError::LimitExceeded`] when the picture is larger than the
     /// decoder was opened for. The decoder stays usable after any of them: a
-    /// caller can skip the packet and go on, and a backend that decodes
-    /// pictures that refer to others goes on from the next random access
-    /// point, dropping the packets before it.
+    /// caller can skip the packet and go on. Where later pictures can refer to
+    /// the one that failed, the packets up to the next random access point are
+    /// dropped.
     fn send_packet(&mut self, packet: &Packet) -> VideoResult<()>;
 
     /// Take the next frame in display order, or `None` when none is ready.

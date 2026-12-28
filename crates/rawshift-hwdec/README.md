@@ -87,13 +87,25 @@ Still-picture scope:
 | HEVC (HEIC) | Main 4:2:2 10, where the driver has it — as above, with range extensions; 8-bit 4:2:2 is `Unavailable`. **Not yet run on a device** | P210 (10-bit), split from the driver's packed Y210 |
 | AV1 (AVIF) | Profile 0 (Main) — one intra frame, any tiling, film grain OK; profiles 1/2 and large-scale tile are `Unavailable` | NV12 (8-bit), P010 (10-bit) |
 
-Sequence scope, through `video_decoder()`. Only random access points decode; a frame that
-refers to others is `Unavailable`:
+Sequence scope, through `video_decoder()`. Frames come out in output order:
 
-| Codec | Random access points | Output |
+| Codec | Streams | Output |
 | --- | --- | --- |
-| HEVC | IRAP pictures, with the scope above | as above |
-| H.264 | IDR pictures, and recovery points with a count of 0 and an exact match. Baseline, Main, and High at 8-bit 4:2:0, all scaling lists, frames with or without field macroblocks. Field pictures, slice groups, slices of one picture with different picture parameter sets, arbitrary slice order, switching slices, data partitioning, and lossless are `Unavailable`. **Not yet run on a device** | NV12 |
+| HEVC | I, P, and B pictures, in the profiles above. **Inter frames were not yet run on a device** | as above |
+| H.264 | I, P, and B frames of Baseline, Main, and High at 8-bit 4:2:0, all scaling lists, with or without field macroblocks. Field pictures, slice groups, slices of one picture with different picture parameter sets, arbitrary slice order, switching slices, data partitioning, lossless, and frames that refer to one that a gap in `frame_num` stands for are `Unavailable`. **Not yet run on a device** | NV12 |
+
+The picture buffer is safe Rust in `src/bitstream/dpb.rs`, without platform types. Its
+reference lists, order counts, and output order were compared with FFmpeg's on the public
+conformance streams and on streams from x264 and x265. No GPU has decoded an inter frame
+with them. [`tests/vaapi_video_device.rs`](tests/vaapi_video_device.rs) names the command
+that compares every sample with FFmpeg on a machine that has one.
+
+Decoding starts at a random access point: an IRAP picture in HEVC, and in H.264 an IDR
+picture or a recovery point with a count of 0 and an exact match. After a seek, frames that
+need pictures from before that point are dropped. Anywhere else, a frame whose reference is
+missing fails with `Decode`, and no other picture takes the place of the missing one. If
+later frames can need the one that failed, packets are dropped up to the next random access
+point.
 
 ### GPU vendors — including NVIDIA
 

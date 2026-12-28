@@ -90,11 +90,11 @@ mod tests {
 
     const CODEC: VideoCodecId = VideoCodecId::H264;
 
-    /// Fails as the hardware does on a frame that refers to others, and on an empty packet
-    /// as on a damaged one.
-    struct Keyframes;
+    /// Fails as the hardware does on a field picture, and on an empty packet as on a damaged
+    /// one.
+    struct Frames;
 
-    impl VideoDecoder for Keyframes {
+    impl VideoDecoder for Frames {
         fn codec(&self) -> VideoCodecId {
             CODEC
         }
@@ -102,14 +102,14 @@ mod tests {
             Err(if packet.data.is_empty() {
                 VideoError::decode(CODEC, "damaged")
             } else {
-                VideoError::hw_unavailable(CODEC, "keyframes only")
+                VideoError::hw_unavailable(CODEC, "field pictures")
             })
         }
         fn receive_frame(&mut self) -> VideoResult<Option<VideoFrame>> {
-            Err(VideoError::hw_unavailable(CODEC, "keyframes only"))
+            Err(VideoError::hw_unavailable(CODEC, "field pictures"))
         }
         fn flush(&mut self) -> VideoResult<()> {
-            Err(VideoError::hw_unavailable(CODEC, "keyframes only"))
+            Err(VideoError::hw_unavailable(CODEC, "field pictures"))
         }
         fn reset(&mut self) {}
     }
@@ -135,7 +135,7 @@ mod tests {
         }
         fn open(&self, _: &VideoTrack, _: DecodeLimits) -> VideoResult<Box<dyn VideoDecoder>> {
             if self.opens {
-                Ok(Box::new(Keyframes))
+                Ok(Box::new(Frames))
             } else {
                 Err(VideoError::hw_unavailable(CODEC, "10 bits"))
             }
@@ -176,7 +176,7 @@ mod tests {
         ] {
             assert!(error.is_capability_gap());
             let message = error.to_string();
-            assert!(message.contains("keyframes only"), "{message}");
+            assert!(message.contains("field pictures"), "{message}");
             assert!(message.contains("no FFmpeg here"), "{message}");
         }
         // A damaged file is not the fault of a missing decoder.

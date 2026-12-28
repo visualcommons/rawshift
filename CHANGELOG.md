@@ -113,11 +113,11 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   entry, and in MXF such a track has the four-character code of its profile. ProRes RAW is
   listed and refused, and ProRes in MKV is a data track that no decoder opens. The tests use
   files from FFmpeg's own encoders. No file from a camera or an Apple encoder was tested.
-- **Decode through hardware** — random access points of HEVC and H.264 through
-  `rawshift-hwdec`, with VAAPI only, which covers keyframe extraction, thumbnails,
-  scrubbing, and recordings of nothing else. For H.264 those are IDR pictures and exact
-  recovery points, at 8 bits and 4:2:0, and coded as frames. No device has decoded an
-  H.264 frame through it yet.
+- **Decode through hardware** — HEVC and H.264 streams through `rawshift-hwdec`, with VAAPI
+  only: I, P, and B pictures, in display order. H.264 decodes at 8 bits and 4:2:0, and field
+  pictures do not. A frame whose reference is missing fails, and is never decoded with
+  another one in its place. No device has decoded an inter frame of either codec, or any
+  H.264 frame, through it yet, so FFmpeg goes first where it is available.
 - **Limits** — `VideoFile::with_decode_limits` holds pictures to `DecodeLimits`, also
   where a stream changes its size. One past them fails with
   `VideoError::LimitExceeded`.

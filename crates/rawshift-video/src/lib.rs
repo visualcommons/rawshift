@@ -67,8 +67,8 @@
 //! - **Containers** — `mp4` (MP4/M4V/QuickTime), `mkv` (Matroska/WebM), `avi`,
 //!   `mxf`.
 //! - **Codecs** — `h264`, `hevc`, `av1`, `vp9`, `prores`.
-//! - **Backends** — `libav` (the FFmpeg installed on a Linux system; the only one
-//!   that decodes complete streams, and the only one for `av1`, `vp9`, and
+//! - **Backends** — `libav` (the FFmpeg installed on a Linux system; it goes
+//!   first where it is available, and is the only one for `av1`, `vp9`, and
 //!   `prores`), `hw`
 //!   (portable), `hw-vaapi` / `hw-videotoolbox` / `hw-mediacodec` (pinned; these
 //!   fail to compile off-target by design).
@@ -116,9 +116,9 @@ fn registry() -> &'static DecoderRegistry {
         let mut registry = DecoderRegistry::new();
         // `dep:` optional dependencies create no implicit feature, so this
         // keys off the direction features that pull the crate in.
-        // FFmpeg goes first: it decodes every frame and is compared with a
-        // reference, where the hardware paths decode keyframes only. The
-        // H.264 one has not been run on a device.
+        // FFmpeg goes first: every sample is compared with a reference, where
+        // the hardware paths have never decoded an inter frame, or any H.264
+        // one, on a device.
         #[cfg(feature = "libav")]
         rawshift_video_libav::register(&mut registry);
         #[cfg(any(feature = "h264-decode", feature = "hevc-decode"))]

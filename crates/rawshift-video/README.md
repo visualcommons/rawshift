@@ -53,8 +53,8 @@ as `VideoCodecId::Other`. See the READMEs of
 
 | Codec | With `libav` (FFmpeg 7, 8, or 9 installed) | With `hw` | Notes |
 | --- | --- | --- | --- |
-| HEVC / H.265 | ✅ every frame | random access points, VAAPI only | |
-| H.264 / AVC | ✅ every frame | random access points of 8-bit 4:2:0, VAAPI only | the VAAPI path has not been run on a device |
+| HEVC / H.265 | ✅ every frame | every frame, VAAPI only | with `hw`, only keyframes have been run on a device |
+| H.264 / AVC | ✅ every frame | every frame of 8-bit 4:2:0 without field pictures, VAAPI only | the VAAPI path has not been run on a device |
 | AV1 | ✅ every frame, where FFmpeg has libdav1d | no | AV1 stills decode through `rawshift-image` |
 | VP9 | ✅ every frame | no | |
 | ProRes 422 and 4444 | ✅ every frame, with alpha | no | in MOV, AVI, and MXF; Matroska lists it as a data track |
@@ -69,12 +69,12 @@ camera file was tested, and no ProRes file from an Apple encoder. FFmpeg goes be
 hardware. [`rawshift-video-libav`](../rawshift-video-libav/README.md) describes seeking
 and damaged streams.
 
-**Through hardware**, only random access points of HEVC and H.264 decode, which covers
-keyframe extraction, thumbnails and scrubbing, and completely a recording in which every
-frame is one. For H.264 those are IDR pictures and exact recovery points, at 8 bits and
-4:2:0, and no device has decoded one yet. A
-frame between them reports `VideoError::HwDecoderUnavailable`, and the
-decoder stays usable for the next keyframe.
+**Through hardware**, HEVC and H.264 streams decode in display order, H.264 at 8 bits and
+4:2:0. No device has decoded an inter frame of either codec, or any H.264 frame, through
+this path yet, so a wrong picture without an error is possible there. That is why FFmpeg
+goes first. What the hardware path does not take, such as H.264 field pictures, reports
+`VideoError::HwDecoderUnavailable`. A frame whose reference is missing fails, and decoding
+goes on from the next keyframe.
 
 **No software decoder ships with rawshift**, deliberately. `docs/SUPPORT.md` rules out
 H.264 and HEVC: both are patent-encumbered independently of any

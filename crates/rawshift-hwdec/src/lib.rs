@@ -718,12 +718,16 @@ pub trait HwVideoDecoder: Send {
     ///
     /// # Errors
     ///
-    /// [`HwDecodeError::Decode`] when the access unit is malformed, and
-    /// [`HwDecodeError::Unavailable`] when it is intact but outside what the
-    /// backend decodes. That covers an access unit that refers to other
-    /// pictures, on a backend that decodes random access points only, and
-    /// in-band parameter sets that change the stream to something the driver
-    /// cannot decode. The session stays usable after `Unavailable`.
+    /// [`HwDecodeError::Decode`] when the access unit is malformed or refers to
+    /// a picture that is missing, and [`HwDecodeError::Unavailable`] when it is
+    /// intact but outside what the backend decodes. That covers in-band
+    /// parameter sets that change the stream to something the driver cannot
+    /// decode. [`HwDecodeError::LimitExceeded`] when the pictures that the
+    /// stream keeps are too large together.
+    ///
+    /// The session stays usable after each of them. If later pictures can refer
+    /// to the one that failed, packets are dropped with `Ok(())` up to the next
+    /// random access point, so an error here can stand for more than one frame.
     fn send_packet(&mut self, packet: &VideoPacket<'_>) -> Result<(), HwDecodeError>;
 
     /// Take the next frame in output order, or `None` when none is ready.
