@@ -309,8 +309,12 @@ states. No model table fills in for a file that states none:
 multiple of 6, and rawshift keeps the stated start. Finding the missing values is [#191].
 
 `DngColorInfo::as_shot_neutral` is set for a CRW whose white balance is known. The EOS D60, 10D,
-and 300D state it. The EOS D30 and the PowerShots from the G3 on state only presets, so a
-picture taken with an automatic white balance has none, as in the D30, G5, and G6 files above.
+and 300D state it. The EOS D30 and the PowerShots from the G3 on state only presets and custom
+settings, so a picture taken with an automatic white balance has none, as in the D30, G5, and G6
+files above. No camera file with a preset or a custom setting was available, so those are tested
+only on values that the tests write. A few settings have no known values in the file, among them the
+setting "Custom" without a number on those PowerShots, and are reported as absent:
+[the list](../references/canon-crw/README.md#white-balance).
 
 [rawshift-test-fixtures]: https://github.com/visualcommons/rawshift-test-fixtures
 [#177]: https://github.com/visualcommons/rawshift/issues/177

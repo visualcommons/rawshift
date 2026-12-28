@@ -107,7 +107,8 @@ impl Properties<'_> {
     /// the picture was taken with. `None` if the file does not state it.
     ///
     /// The EOS D30 and the PowerShots from the G3 on do not state what an automatic white
-    /// balance came to.
+    /// balance came to. For the other settings without a set, see "White balance" in
+    /// `references/canon-crw/README.md`.
     pub(crate) fn as_shot_neutral(&self) -> Option<[f64; 3]> {
         if self.has_complementary_filters() {
             return None;
@@ -168,6 +169,9 @@ impl Properties<'_> {
             5 if long => 10,
             5 => 7,
             14 if long => 6,
+            // Custom 1 and Custom 2.
+            15 => 0,
+            16 => 1,
             17 if long => 8,
             _ => return None,
         };
@@ -259,7 +263,9 @@ mod tests {
             let expected = Some((red / green, blue / green));
             assert_balance(properties, setting as u16, expected);
         }
-        assert_balance(properties, 10, None);
+        for setting in 10..=u8::MAX.into() {
+            assert_balance(properties, setting, None);
+        }
         assert_eq!(properties.as_shot_neutral(), None, "no ShotInfo");
     }
 
@@ -321,17 +327,25 @@ mod tests {
         assert_balance(properties, 1, Some(expected));
     }
 
+    /// Settings 15 and 16 are the custom white balances. No camera file with one was available.
     #[test]
-    fn powershot_presets_are_found_by_setting() {
+    fn powershot_sets_are_found_by_setting() {
+        let short = [(1, 2), (2, 3), (3, 4), (4, 5), (5, 7), (15, 0), (16, 1)];
+        let long = [
+            (1, 2),
+            (2, 3),
+            (3, 4),
+            (4, 5),
+            (5, 10),
+            (14, 6),
+            (15, 0),
+            (16, 1),
+            (17, 8),
+        ];
         for (marker, length, start, settings) in [
-            (0, 1024, 40, &[(1, 2), (2, 3), (3, 4), (4, 5), (5, 7)][..]),
-            (0x0410, 1024, 44, &[(1, 2), (2, 3), (3, 4), (4, 5), (5, 7)]),
-            (
-                0x0410,
-                1536,
-                48,
-                &[(1, 2), (2, 3), (3, 4), (4, 5), (5, 10), (14, 6), (17, 8)],
-            ),
+            (0, 1024, 40, &short[..]),
+            (0x0410, 1024, 44, &short),
+            (0x0410, 1536, 48, &long),
         ] {
             let mut info = vec![0; length];
             for (set, values) in info[start..start + 44]
@@ -355,13 +369,12 @@ mod tests {
                 color_info_1: words(&info),
                 ..Properties::default()
             };
-            for &(setting, set) in settings {
-                let red = f64::from(1000 + set) / 800.0;
-                assert_balance(properties, setting, Some((red, 2.0)));
-            }
-            // Automatic and custom.
-            for setting in [0, 6, 7, 15, 99] {
-                assert_balance(properties, setting, None);
+            for setting in 0..=u8::MAX.into() {
+                let expected = settings
+                    .iter()
+                    .find(|(known, _)| *known == setting)
+                    .map(|(_, set)| (f64::from(1000 + set) / 800.0, 2.0));
+                assert_balance(properties, setting, expected);
             }
         }
     }

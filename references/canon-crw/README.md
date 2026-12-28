@@ -69,9 +69,12 @@ The sets of `0x10a9` are, in this order: automatic, daylight, shade, cloudy, tun
 fluorescent, flash, custom, and kelvin ([ExifTool], `ColorBalance` in `Canon.pm`). The D60 has
 no set for the last two. The camera setting is that of ShotInfo: 0 automatic, 1 daylight,
 2 cloudy, 3 tungsten, 4 fluorescent, 5 flash, 6 custom, 7 black and white, 8 shade, 9 kelvin,
-14 daylight fluorescent, 17 underwater ([ExifTool]).
+10 to 12 PC set 1 to 3, 14 daylight fluorescent, 15 custom 1, 16 custom 2, 17 underwater,
+18 custom 3, 19 custom 4, 20 PC set 4, 21 PC set 5, 23 automatic with priority for ambience
+([ExifTool][ExifTool-Canon], `canonWhiteBalance`).
 
-The sets of `0x0032` in PowerShots start with two custom ones, at these indices:
+The sets of `0x0032` in PowerShots start at these indices, with custom 1 as set 0 and custom 2 as
+set 1:
 
 | First word | Size | Start | Sets, counted from 0 |
 | --- | --- | --- | --- |
@@ -79,11 +82,34 @@ The sets of `0x0032` in PowerShots start with two custom ones, at these indices:
 | `0x0410` | 2048 bytes (Pro1) | 44 | The same |
 | `0x0410` | 3072 bytes | 48 | Daylight 2, cloudy 3, tungsten 4, fluorescent 5, daylight fluorescent 6, underwater 8, flash 10 |
 
-They are from `wblists.cpp` and `ciff.cpp` in [LibRaw]. In the files of the PowerShot G5 and G6
+They are from [`wblists.cpp`][LibRaw-wblists] and `ciff.cpp` in [LibRaw]. In the files of the
+PowerShot G5 and G6
 the presets are in the expected order: red is weakest and blue strongest in tungsten light, and
-the other way round in cloudy light and with flash. No file with a preset was found. LibRaw does
+the other way round in cloudy light and with flash. No file with a preset or a custom setting was
+found. LibRaw does
 not use the presets of an unencrypted table if the firmware is older than 1.02, and gives no
 reason. The G5 file has firmware 1.00 and a plausible table, so rawshift has no such condition.
+
+**Custom 1 and 2** (settings 15 and 16) are the first two sets. With the setting in the G5 and G6
+files changed to 15, and the firmware in the G5 file to 1.02, LibRaw 0.22.3 reports set 0: red,
+green, and blue of 1192, 824, and 1547 for the G5, and of 1302, 811, and 1484 for the G6
+([rawshift#158]). Setting 16 rests on the table of LibRaw alone. When LibRaw develops a picture, it
+prefers the WhiteSample for settings 6, 15, and 16 if that has values. In the G5 and G6
+files it is all zeros, so whether it agrees with the custom sets is not known.
+
+These settings have no known set, and rawshift reports no white balance for them:
+
+| Bodies | Settings | What is known |
+| --- | --- | --- |
+| EOS D30, and PowerShots from the G3 on | 0 | See below |
+| EOS D60 | 6, 9 | Its table has no such sets. LibRaw reports the automatic one |
+| EOS D60, 10D, 300D | 10 and above | The same |
+| PowerShots from the G3 on | 6 | LibRaw reports the daylight set, without a reason. The WhiteSample may state it (CRW-7) |
+| PowerShots from the G3 on | 7 to 13, and 18 and above | LibRaw names no set |
+| PowerShot G3, G5, S45, S50, Pro1 | 14, 17 | LibRaw names no set. Set 6 has plausible values in the G5 file, and may be 14, as in the longer table (CRW-7) |
+
+The PowerShot G2, S30, and S40 state the white balance of the picture for every setting. So does the
+D30, except for 0.
 
 **An automatic white balance is not in these tables**, except in `0x10a9` and `0x102c`. [LibRaw]
 reports none for the D30, G5, and G6 files, while [rawspeed] takes a fixed set for it. rawshift
@@ -172,7 +198,8 @@ As of [rawshift#158], in `crates/rawshift-image-crw/src`:
   the [black levels](#black-levels) that the file states, or 0. White is the highest value of the bit
   depth.
 - Reports the [white balance](#white-balance) of the picture where the file states it: always
-  on the EOS D60, 10D, 300D, and the PowerShot G2, S30, and S40, and for presets on the others.
+  on the PowerShot G2, S30, and S40, for the settings that have a set on the EOS D60, 10D, and 300D,
+  and for presets and custom settings on the others.
 - Assumes RGGB. Refuses the sensor data of the Pro90 IS and G1, whose complementary colours it
   cannot describe.
 - Does not read the rotation, the exposure, the embedded JPEGs, or the WhiteSample values.
@@ -200,8 +227,8 @@ entries 1267, 1271, 1981, 2026, 2889, 4729, and 4811. The first four and 4729 ar
 a bzip2 archive, and 4811 is a TIFF file.
 
 Not compared, for want of a CC0 file: PowerShot Pro90 IS, G2, G3, S30, S40, S45, S50, S60, S70,
-and Pro1. The white balance of the G2, S30, and S40, the presets of all PowerShots and the D30, and
-files in big-endian order are tested only on values that the tests write themselves.
+and Pro1. The white balance of the G2, S30, and S40, the presets and custom settings of all PowerShots
+and the D30, and files in big-endian order are tested only on values that the tests write themselves.
 
 ## Open questions
 
@@ -213,12 +240,14 @@ files in big-endian order are tested only on values that the tests write themsel
 | CRW-4 | How are the WhiteSample values encrypted? | Resolved | XORed with two alternating 16-bit keys. [See above](#white-balance), from `ciff_block_1030` in [LibRaw]. |
 | CRW-5 | Why are values below 512 too low by 2 on sensors 2672 pixels wide? | Open | [LibRaw] and [rawspeed] both correct it. Files of these bodies with a flat dark area may show the reason. |
 | CRW-6 | Where is an automatic white balance in files of the EOS D30 and the PowerShots from the G3 on? | Open | Not in the known tables. [See above](#white-balance). Two files of the same body under different light would show which values change. |
+| CRW-7 | What states the white balance of a PowerShot from the G3 on for setting 6, and which settings do the unnamed sets belong to? | Open | [See above](#white-balance). A file with setting 6, 14, or 15 would show whether the WhiteSample or a set fits its preview. |
 
 ## Sources
 
 - [canon-raw]: Phil Harvey, "The Canon RAW (CRW) File Format", revised
   21 March 2018. It cites Canon's own CIFF specification.
-- [ExifTool], Phil Harvey and contributors: `CanonRaw.pm`, at `e326221`.
+- [ExifTool], Phil Harvey and contributors: `CanonRaw.pm` and
+  [`Canon.pm`][ExifTool-Canon], at `e326221`.
 - [LibRaw], building on dcraw: `src/metadata/ciff.cpp`, `src/metadata/identify.cpp`,
   `src/tables/wblists.cpp`, and `src/decoders/decoders_dcraw.cpp`, at `a8f6488`.
 - [rawspeed], the darktable project: `CiffParser.cpp`, `CrwDecoder.cpp`,
@@ -228,7 +257,9 @@ files in big-endian order are tested only on values that the tests write themsel
 
 [canon-raw]: https://exiftool.org/canon_raw.html
 [ExifTool]: https://github.com/exiftool/exiftool/blob/e326221318b6a720bc2009e9594a32975968f3da/lib/Image/ExifTool/CanonRaw.pm
+[ExifTool-Canon]: https://github.com/exiftool/exiftool/blob/e326221318b6a720bc2009e9594a32975968f3da/lib/Image/ExifTool/Canon.pm
 [LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
+[LibRaw-wblists]: https://github.com/LibRaw/LibRaw/blob/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src/tables/wblists.cpp
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
 [rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
 [rawshift#158]: https://github.com/visualcommons/rawshift/issues/158

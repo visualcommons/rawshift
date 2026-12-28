@@ -74,8 +74,8 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
   PowerShot G5, G6, and G9 and the D300. They keep a black level of 0 or the full sensor
   ([#191](https://github.com/visualcommons/rawshift/issues/191)).
 - The white balance of CRW files from the PowerShot G2, S30, and S40, and of those from other
-  PowerShots and the EOS D30 with a preset. No such file was found. With an automatic
-  white balance, the D30 and the PowerShots from the G3 on state none.
+  PowerShots and the EOS D30 with a preset or a custom setting. No such file was found. With an
+  automatic white balance, the D30 and the PowerShots from the G3 on state none.
 - C2PA stores written by a real signer.
 
 ### Added
