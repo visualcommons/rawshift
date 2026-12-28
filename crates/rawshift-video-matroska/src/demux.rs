@@ -215,7 +215,7 @@ impl Demuxer for MatroskaDemuxer {
     /// The file states its keyframes only in the packets themselves, so this
     /// reads from an earlier point up to the request, and starts further back
     /// until it finds one. A seek that fails moves nothing. One seek reads at most
-    /// 12 times the length of the file.
+    /// about 12 times the length of the file.
     fn seek(&mut self, track: TrackId, to: SeekTo, _mode: SeekMode) -> VideoResult<i64> {
         let Some(track) = self.track(track) else {
             return Err(VideoError::NoSuchTrack { id: track });

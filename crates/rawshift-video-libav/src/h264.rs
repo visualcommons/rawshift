@@ -17,6 +17,7 @@ use rawshift_video_core::{CodecConfig, NalLengthSize, VideoCodecId, split_length
 /// Follows a stream packet by packet.
 pub struct References {
     length_size: Option<NalLengthSize>,
+    /// By their numbers, of which there are 32 and 256 (§7.4.2).
     sequences: HashMap<u32, Sequence>,
     pictures: HashMap<u32, Picture>,
     /// The recovery point that decoding went through last, unless every picture from before
@@ -279,7 +280,7 @@ impl Sequence {
     fn read(bits: &mut Bits<'_>) -> Option<(u32, Self)> {
         let profile = bits.take(8)?;
         bits.take(16)?;
-        let id = bits.unsigned()?;
+        let id = bits.unsigned().filter(|&id| id < 32)?;
         let (mut chroma, mut separate_planes) = (1, false);
         if matches!(
             profile,
@@ -329,7 +330,7 @@ impl Sequence {
 impl Picture {
     /// Reads a picture parameter set (§7.3.2.2), and its number.
     fn read(bits: &mut Bits<'_>) -> Option<(u32, Self)> {
-        let id = bits.unsigned()?;
+        let id = bits.unsigned().filter(|&id| id < 256)?;
         let sequence = bits.unsigned()?;
         bits.flag()?;
         let bottom_order = bits.flag()?;
@@ -674,6 +675,17 @@ mod tests {
         };
         assert_eq!(slice, expected);
         assert!(stream.names_earlier(&packet(&[unit]), false));
+    }
+
+    #[test]
+    fn parameter_sets_do_not_pile_up() {
+        let mut stream = References::new(&CodecConfig::new(vec![1, 77, 0, 30, 0xff, 0xe0, 0]));
+        for id in 0..1_000 {
+            let sequence = Writer::default().put(24, 77 << 16).codes(&[id, 0, 2, 4]);
+            let sequence = sequence.put(1, 0).codes(&[7, 3]).put(1, 1).unit(0x67);
+            stream.names_earlier(&packet(&[sequence, picture(id, false)]), false);
+        }
+        assert_eq!((stream.sequences.len(), stream.pictures.len()), (32, 256));
     }
 
     #[test]
