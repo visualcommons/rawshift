@@ -5,6 +5,7 @@
 //! rawshift ones, and this module is private, so no symphonia type leaves the
 //! crate.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -73,7 +74,7 @@ impl SharedSource {
     /// Any failure of `source`, except that it ends too soon.
     pub fn new<R: Read + Seek + Send + Sync + 'static>(
         source: R,
-    ) -> std::io::Result<(Self, Vec<(u64, u64)>)> {
+    ) -> std::io::Result<(Self, HashMap<u64, u64>)> {
         let mut view = Self::unchanged(source);
         let found = cues::find(view.clone())?;
         view.hidden = found.relative_positions.into();
@@ -148,7 +149,7 @@ impl MediaSource for SharedSource {
 /// A video track keeps the default rotation and colour, because the backend
 /// surfaces neither; see the crate documentation.
 #[must_use]
-pub fn map_track(track: &SymTrack, default_durations: &[(u64, u64)]) -> Track {
+pub fn map_track(track: &SymTrack, default_durations: &HashMap<u64, u64>) -> Track {
     let id = TrackId::new(track.id);
     let time_base = map_time_base(track.time_base);
     let duration = track
@@ -161,9 +162,8 @@ pub fn map_track(track: &SymTrack, default_durations: &[(u64, u64)]) -> Track {
             out.duration = duration;
             out.frame_count = track.num_frames;
             out.frame_rate = default_durations
-                .iter()
-                .rfind(|(number, _)| *number == u64::from(track.id))
-                .and_then(|&(_, duration)| frame_rate(duration));
+                .get(&u64::from(track.id))
+                .and_then(|&duration| frame_rate(duration));
             Track::Video(out)
         }
         Some(CodecParameters::Audio(a)) => {
