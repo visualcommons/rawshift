@@ -1,7 +1,7 @@
 //! Damaged files that would fill the memory or the stack, which aborts the process.
 //!
-//! A test of such files runs itself again in a process that may use little memory, so that a regression
-//! fails that test, and does not take down the machine or the other tests.
+//! A test of such files runs itself again in a process that may use little memory, so that a
+//! regression fails that test, and does not take down the machine or the other tests.
 
 // Other systems have no `ulimit -v`, or do not enforce it.
 #![cfg(target_os = "linux")]
