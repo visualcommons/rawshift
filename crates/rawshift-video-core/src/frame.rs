@@ -23,7 +23,7 @@ pub struct Plane {
 
 /// The sample layout of a decoded picture.
 ///
-/// These are the layouts hardware decoders produce. rawshift's own
+/// These are the layouts hardware decoders and FFmpeg produce. rawshift's own
 /// type rather than the backend's, so swapping backends is not a breaking
 /// change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,6 +42,11 @@ pub enum FramePixelFormat {
     /// 10-bit 4:2:2, otherwise like [`P010`](Self::P010): the CbCr plane has as many
     /// rows as the Y plane. Two planes.
     P210,
+    /// 8-bit 4:2:2 planar Y, Cb, Cr. Three planes.
+    I422,
+    /// 10-bit 4:2:2 planar Y, Cb, Cr in 16-bit words, value in the **least**
+    /// significant bits. Three planes.
+    I210,
 }
 
 impl FramePixelFormat {
@@ -50,7 +55,7 @@ impl FramePixelFormat {
     pub const fn chroma_subsampling(self) -> ChromaSubsampling {
         match self {
             Self::Nv12 | Self::P010 | Self::I420 | Self::I010 => ChromaSubsampling::Cs420,
-            Self::P210 => ChromaSubsampling::Cs422,
+            Self::P210 | Self::I422 | Self::I210 => ChromaSubsampling::Cs422,
         }
     }
 
@@ -59,7 +64,7 @@ impl FramePixelFormat {
     pub const fn plane_count(self) -> usize {
         match self {
             Self::Nv12 | Self::P010 | Self::P210 => 2,
-            Self::I420 | Self::I010 => 3,
+            Self::I420 | Self::I010 | Self::I422 | Self::I210 => 3,
         }
     }
 
@@ -67,8 +72,8 @@ impl FramePixelFormat {
     #[must_use]
     pub const fn bytes_per_sample(self) -> usize {
         match self {
-            Self::Nv12 | Self::I420 => 1,
-            Self::P010 | Self::I010 | Self::P210 => 2,
+            Self::Nv12 | Self::I420 | Self::I422 => 1,
+            Self::P010 | Self::I010 | Self::P210 | Self::I210 => 2,
         }
     }
 
@@ -82,12 +87,12 @@ impl FramePixelFormat {
     /// How far to shift a stored 16-bit word right to recover the sample.
     ///
     /// `P010` and `P210` park the 10-bit value in the top of the word; `I010`
-    /// stores it at the bottom. Zero for the 8-bit layouts.
+    /// and `I210` store it at the bottom. Zero for the 8-bit layouts.
     #[must_use]
     pub const fn sample_shift(self) -> u32 {
         match self {
             Self::P010 | Self::P210 => 6,
-            Self::Nv12 | Self::I420 | Self::I010 => 0,
+            Self::Nv12 | Self::I420 | Self::I010 | Self::I422 | Self::I210 => 0,
         }
     }
 }
@@ -112,7 +117,8 @@ pub struct FrameDesc {
     pub matrix: MatrixCoefficients,
     /// Presentation timestamp of the packet this picture was coded from.
     pub pts: Option<i64>,
-    /// Picture order count derived from the bitstream.
+    /// Picture order count derived from the bitstream, or a count of the pictures
+    /// output so far where the decoder does not report it.
     pub poc: i32,
 }
 
@@ -305,7 +311,9 @@ impl VideoFrame {
         self.pts
     }
 
-    /// The picture order count derived from the bitstream.
+    /// The picture order count derived from the bitstream, or a count of the
+    /// pictures output so far where the decoder does not report it, as FFmpeg
+    /// does not.
     ///
     /// Strictly increasing across the frames emitted between two random access
     /// points, which makes it the reliable ordering key even where a container
@@ -409,6 +417,27 @@ mod tests {
         assert_eq!(FramePixelFormat::P010.plane_count(), 2);
         assert_eq!(FramePixelFormat::I420.plane_count(), 3);
         assert_eq!(FramePixelFormat::I010.plane_count(), 3);
+        assert_eq!(FramePixelFormat::I422.plane_count(), 3);
+        assert_eq!(FramePixelFormat::I210.plane_count(), 3);
+    }
+
+    #[test]
+    fn planar_422_has_two_chroma_planes_of_half_the_width() {
+        for (format, bytes) in [(FramePixelFormat::I422, 1), (FramePixelFormat::I210, 2)] {
+            // 5x3, so that a chroma row holds the three samples of an odd width.
+            let plane = |columns: usize, rows: usize| Plane {
+                data: vec![0; columns * bytes * rows],
+                stride: columns * bytes,
+            };
+            let frame = |chroma: &[Plane]| {
+                let planes = [&[plane(5, 3)], chroma].concat();
+                frame_from(planes, format, 5, 3)
+            };
+            assert!(frame(&[plane(3, 3), plane(3, 3)]).is_ok(), "{format:?}");
+            assert!(frame(&[plane(3, 3), plane(3, 2)]).is_err(), "{format:?}");
+            assert!(frame(&[plane(2, 3), plane(3, 3)]).is_err(), "{format:?}");
+            assert!(frame(&[plane(3, 3)]).is_err(), "{format:?}");
+        }
     }
 
     #[test]
@@ -432,6 +461,7 @@ mod tests {
         assert_eq!(FramePixelFormat::P010.sample_shift(), 6);
         assert_eq!(FramePixelFormat::P210.sample_shift(), 6);
         assert_eq!(FramePixelFormat::I010.sample_shift(), 0);
+        assert_eq!(FramePixelFormat::I210.sample_shift(), 0);
         assert_eq!(FramePixelFormat::Nv12.sample_shift(), 0);
     }
 

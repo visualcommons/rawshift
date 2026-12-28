@@ -5,13 +5,8 @@
 //! vocabulary and the hardware layer's. No `rawshift_hwdec` type appears in
 //! this crate's public API.
 //!
-//! # No software fallback, deliberately
-//!
-//! `docs/SUPPORT.md` rules out shipping software H.264 or HEVC: both are
-//! patent-encumbered independently of any implementation's own license, and
-//! the OpenH264 royalty grant covers Cisco's prebuilt binary rather than a
-//! from-source or clean-slate build. Hardware decoders carry the device OEM's
-//! licence, so that is the only path offered.
+//! Software decode, through an FFmpeg installed on the system, is
+//! `rawshift-video-libav`.
 //!
 //! Where no backend exists — `wasm32`, `musl`, Windows, or a Linux host with
 //! no libva — [`VideoError::HwDecoderUnavailable`] is reported, and container
@@ -23,8 +18,8 @@
 use rawshift_core::CodecId;
 use rawshift_hwdec as hw;
 use rawshift_video_core::{
-    CicpColor, ColorRange, FrameDesc, FramePixelFormat, MatrixCoefficients, Packet, Plane,
-    VideoCodecId, VideoDecoder, VideoDecoderFactory, VideoError, VideoFrame, VideoResult,
+    CicpColor, ColorRange, DecodeLimits, FrameDesc, FramePixelFormat, MatrixCoefficients, Packet,
+    Plane, VideoCodecId, VideoDecoder, VideoDecoderFactory, VideoError, VideoFrame, VideoResult,
     VideoTrack,
 };
 
@@ -105,7 +100,10 @@ impl VideoDecoderFactory for HwDecoderFactory {
             .is_some_and(|codec| hw::available_video_codecs().contains(&codec))
     }
 
-    fn open(&self, track: &VideoTrack) -> VideoResult<Box<dyn VideoDecoder>> {
+    fn open(&self, track: &VideoTrack, limits: DecodeLimits) -> VideoResult<Box<dyn VideoDecoder>> {
+        if let Some(size) = track.dimensions {
+            check_size(self.codec, limits, size)?;
+        }
         let record = track.codec_config.as_bytes();
         let config = hw_config(self.codec, record).ok_or(VideoError::UnsupportedCodec {
             codec: self.codec,
@@ -118,6 +116,7 @@ impl VideoDecoderFactory for HwDecoderFactory {
             codec: self.codec,
             inner,
             color: track.color,
+            limits,
         }))
     }
 }
@@ -132,12 +131,34 @@ fn video_error(codec: VideoCodecId, error: hw::HwDecodeError) -> VideoError {
     }
 }
 
+/// Holds a picture to `limits`. The hardware layer takes no limits for a
+/// sequence, so the size a container states is checked before it opens one, and
+/// the size a picture has once it is decoded.
+fn check_size(
+    codec: VideoCodecId,
+    limits: DecodeLimits,
+    size: rawshift_core::Dimensions,
+) -> VideoResult<()> {
+    if limits.admits_dimensions(size.width(), size.height()) {
+        return Ok(());
+    }
+    Err(VideoError::LimitExceeded {
+        codec,
+        reason: format!(
+            "the {}x{} picture is too large",
+            size.width(),
+            size.height()
+        ),
+    })
+}
+
 /// A decoder driving one hardware sequence session.
 struct HwVideoDecoder {
     codec: VideoCodecId,
     inner: Box<dyn hw::HwVideoDecoder>,
     /// What the container states.
     color: CicpColor,
+    limits: DecodeLimits,
 }
 
 /// The range and matrix to read a decoded frame with.
@@ -215,6 +236,7 @@ impl HwVideoDecoder {
 
         let dimensions = rawshift_core::Dimensions::new(decoded.width(), decoded.height())
             .map_err(|e| VideoError::decode(self.codec, e))?;
+        check_size(self.codec, self.limits, dimensions)?;
         let (range, matrix) = resolve_color(signal, self.color, decoded.height());
 
         let planes = decoded
@@ -342,6 +364,7 @@ mod tests {
                 full_range: true,
                 ..CicpColor::UNSPECIFIED
             },
+            limits: DecodeLimits::new(),
         };
 
         let frame = decoder.receive_frame().expect("receives").expect("a frame");
@@ -369,10 +392,22 @@ mod tests {
             codec: VideoCodecId::Hevc,
             inner: Box::new(StubSession(None)),
             color: CicpColor::UNSPECIFIED,
+            limits: DecodeLimits::new().with_max_width(2),
         };
-        let frame = decoder
-            .lift(hw::VideoFrame::new(decoded, None, 0))
-            .expect("lifts");
+        let coded = hw::VideoFrame::new(decoded, None, 0);
+        let small = HwVideoDecoder {
+            inner: Box::new(StubSession(None)),
+            limits: decoder.limits.with_max_width(1),
+            ..decoder
+        };
+        let refused = small.lift(coded.clone());
+        assert!(matches!(refused, Err(VideoError::LimitExceeded { .. })));
+        let frame = HwVideoDecoder {
+            limits: DecodeLimits::new().with_max_width(2),
+            ..small
+        }
+        .lift(coded)
+        .expect("lifts");
         assert_eq!(frame.format(), FramePixelFormat::P210);
         assert_eq!(frame.planes()[1].data, plane(8).data);
     }
@@ -447,7 +482,13 @@ mod tests {
             eprintln!("skipping: this machine has an HEVC decoder");
             return;
         }
-        match hevc.open(&track(VideoCodecId::Hevc, vec![0u8; 32])) {
+        let track = track(VideoCodecId::Hevc, vec![0u8; 32]);
+        let small = DecodeLimits::new().with_max_width(1919);
+        assert!(matches!(
+            hevc.open(&track, small),
+            Err(VideoError::LimitExceeded { .. })
+        ));
+        match hevc.open(&track, DecodeLimits::new()) {
             Ok(_) => panic!("no backend, yet a decoder opened"),
             Err(e) => assert!(e.is_capability_gap(), "{e}"),
         }

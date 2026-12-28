@@ -1,5 +1,6 @@
 //! The decoding contracts and the backend registry.
 
+use gamut_core::DecodeLimits;
 use rawshift_core::CodecId;
 
 use crate::error::{VideoError, VideoResult};
@@ -43,10 +44,13 @@ pub trait VideoDecoder: Send {
     ///
     /// [`VideoError::Decode`] when the access unit is malformed or the backend
     /// fails, and [`VideoError::HwDecoderUnavailable`] when it is intact but
-    /// needs something the backend does not do. Today that includes every
-    /// packet that refers to other pictures. The decoder stays usable after
-    /// the second one, so a caller that wants only keyframes can skip the
-    /// packet and go on.
+    /// needs something the backend does not do. For the hardware backends that
+    /// includes every packet that refers to other pictures.
+    /// [`VideoError::LimitExceeded`] when the picture is larger than the
+    /// decoder was opened for. The decoder stays usable after any of them: a
+    /// caller can skip the packet and go on, and a backend that decodes
+    /// pictures that refer to others goes on from the next random access
+    /// point, dropping the packets before it.
     fn send_packet(&mut self, packet: &Packet) -> VideoResult<()>;
 
     /// Take the next frame in display order, or `None` when none is ready.
@@ -57,14 +61,17 @@ pub trait VideoDecoder: Send {
     ///
     /// # Errors
     ///
-    /// [`VideoError::Decode`] when reading the decoded picture back fails.
+    /// [`VideoError::Decode`] when the picture turns out to be damaged, or
+    /// reading it back fails. As in [`send_packet`](Self::send_packet), the
+    /// decoder stays usable.
     fn receive_frame(&mut self) -> VideoResult<Option<VideoFrame>>;
 
     /// Signal end of stream: every buffered picture becomes available to
     /// [`receive_frame`](Self::receive_frame).
     ///
     /// Without this the last few frames of every reordered stream are never
-    /// emitted. The decoder stays usable afterwards.
+    /// emitted. The decoder stays usable afterwards, from the next random
+    /// access point on.
     ///
     /// # Errors
     ///
@@ -95,13 +102,22 @@ pub trait VideoDecoderFactory: Send + Sync {
     /// [`open`](Self::open) is reported to the caller rather than retried.
     fn supports(&self, track: &VideoTrack) -> bool;
 
-    /// Open a decoder for `track`.
+    /// What is missing where [`supports`](Self::supports) is `false`, for the
+    /// message of the error a caller gets when no backend takes the track.
+    ///
+    /// Provided: says nothing.
+    fn unsupported_reason(&self, _track: &VideoTrack) -> Option<String> {
+        None
+    }
+
+    /// Open a decoder for `track` that refuses a picture past `limits`.
     ///
     /// # Errors
     ///
-    /// Any failure to start a session. Reaching here after `supports` returned
+    /// Any failure to start a session, and [`VideoError::LimitExceeded`] when
+    /// the track's configuration already states a larger picture. Reaching here after `supports` returned
     /// `true` is terminal for the whole open, by the contract above.
-    fn open(&self, track: &VideoTrack) -> VideoResult<Box<dyn VideoDecoder>>;
+    fn open(&self, track: &VideoTrack, limits: DecodeLimits) -> VideoResult<Box<dyn VideoDecoder>>;
 }
 
 /// Backends to try, in order.
@@ -153,28 +169,38 @@ impl DecoderRegistry {
     ///
     /// # Errors
     ///
+    /// Whatever that backend's [`open`](VideoDecoderFactory::open) fails with.
     /// [`VideoError::UnsupportedCodec`] when no factory for the codec is
     /// registered at all, and
     /// [`VideoError::HwDecoderUnavailable`] when factories for the codec exist
     /// but none supports this track on this machine — the distinction between
     /// "not built" and "no device", which callers act on differently.
-    pub fn open(&self, track: &VideoTrack) -> VideoResult<Box<dyn VideoDecoder>> {
+    pub fn open(
+        &self,
+        track: &VideoTrack,
+        limits: DecodeLimits,
+    ) -> VideoResult<Box<dyn VideoDecoder>> {
         let mut saw_codec = false;
+        let mut reasons = Vec::new();
         for factory in &self.factories {
             if factory.codec() != track.codec {
                 continue;
             }
             saw_codec = true;
             if factory.supports(track) {
-                return factory.open(track);
+                return factory.open(track, limits);
             }
+            reasons.extend(factory.unsupported_reason(track));
         }
 
         if saw_codec {
-            Err(VideoError::hw_unavailable(
-                track.codec,
-                "a decoder is compiled in, but no backend on this machine supports this track",
-            ))
+            let mut reason =
+                "a decoder is compiled in, but no backend on this machine supports this track"
+                    .to_owned();
+            if !reasons.is_empty() {
+                reason = format!("{reason} ({})", reasons.join("; "));
+            }
+            Err(VideoError::hw_unavailable(track.codec, reason))
         } else {
             Err(VideoError::UnsupportedCodec {
                 codec: track.codec,
@@ -258,7 +284,14 @@ mod tests {
         fn supports(&self, _t: &VideoTrack) -> bool {
             self.supports
         }
-        fn open(&self, _t: &VideoTrack) -> VideoResult<Box<dyn VideoDecoder>> {
+        fn unsupported_reason(&self, _t: &VideoTrack) -> Option<String> {
+            Some(format!("{} found no device", self.id))
+        }
+        fn open(
+            &self,
+            _t: &VideoTrack,
+            _limits: DecodeLimits,
+        ) -> VideoResult<Box<dyn VideoDecoder>> {
             self.opens.fetch_add(1, Ordering::SeqCst);
             if self.open_fails {
                 Err(VideoError::decode(self.codec, "backend fault"))
@@ -321,7 +354,10 @@ mod tests {
                 false,
             ));
 
-        expect_ok(reg.open(&track(VideoCodecId::H264)), "a supporting backend");
+        expect_ok(
+            reg.open(&track(VideoCodecId::H264), DecodeLimits::new()),
+            "a supporting backend",
+        );
         assert_eq!(FIRST.load(Ordering::SeqCst), 1, "first should have won");
         assert_eq!(
             SECOND.load(Ordering::SeqCst),
@@ -350,7 +386,10 @@ mod tests {
                 false,
             ));
 
-        expect_ok(reg.open(&track(VideoCodecId::H264)), "a supporting backend");
+        expect_ok(
+            reg.open(&track(VideoCodecId::H264), DecodeLimits::new()),
+            "a supporting backend",
+        );
         assert_eq!(
             FIRST.load(Ordering::SeqCst),
             0,
@@ -383,7 +422,7 @@ mod tests {
             ));
 
         let err = expect_err(
-            reg.open(&track(VideoCodecId::H264)),
+            reg.open(&track(VideoCodecId::H264), DecodeLimits::new()),
             "the fault must propagate",
         );
         assert!(err.to_string().contains("backend fault"), "{err}");
@@ -399,7 +438,10 @@ mod tests {
             &FIRST,
             false,
         ));
-        let err = expect_err(reg.open(&track(VideoCodecId::ProRes)), "no ProRes factory");
+        let err = expect_err(
+            reg.open(&track(VideoCodecId::ProRes), DecodeLimits::new()),
+            "no ProRes factory",
+        );
         assert!(
             matches!(err, VideoError::UnsupportedCodec { .. }),
             "expected UnsupportedCodec, got {err}"
@@ -418,7 +460,7 @@ mod tests {
             false,
         ));
         let err = expect_err(
-            reg.open(&track(VideoCodecId::Hevc)),
+            reg.open(&track(VideoCodecId::Hevc), DecodeLimits::new()),
             "no backend supports it",
         );
         assert!(
@@ -426,6 +468,7 @@ mod tests {
             "expected HwDecoderUnavailable, got {err}"
         );
         assert!(err.is_capability_gap());
+        assert!(err.to_string().contains("hevc/vaapi found no device"));
     }
 
     #[test]
@@ -433,7 +476,7 @@ mod tests {
         let reg = DecoderRegistry::new();
         assert!(!reg.supports(&track(VideoCodecId::H264)));
         assert!(matches!(
-            reg.open(&track(VideoCodecId::H264)),
+            reg.open(&track(VideoCodecId::H264), DecodeLimits::new()),
             Err(VideoError::UnsupportedCodec { .. })
         ));
     }
