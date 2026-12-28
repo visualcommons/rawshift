@@ -2,7 +2,7 @@
 //! `ffmpeg` command line, on files that `ffmpeg` generates.
 //!
 //! The tests skip on a machine without a supported FFmpeg, or without an `ffmpeg` program
-//! that has libx264, libx265, libaom, and libvpx. `RAWSHIFT_REQUIRE_LIBAV` makes them fail
+//! that has libx264, libx265, libaom, SVT-AV1, and libvpx. `RAWSHIFT_REQUIRE_LIBAV` makes them fail
 //! instead, which is how CI runs them.
 
 #![cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rawshift_video::{
-    DecodeLimits, FramePixelFormat, Packet, SeekMode, SeekTo, TrackId, VideoCodecId, VideoDecoder,
-    VideoError, VideoFile, VideoFrame, decode_available,
+    ColorRange, DecodeLimits, FramePixelFormat, MatrixCoefficients, Packet, SeekMode, SeekTo,
+    TrackId, VideoCodecId, VideoDecoder, VideoError, VideoFile, VideoFrame, decode_available,
 };
 
 /// Whether to run: `false` skips.
@@ -22,10 +22,16 @@ fn available() -> bool {
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default();
-    let missing: Vec<_> = ["libx264", "libx265", "libaom-av1", "libvpx-vp9"]
-        .into_iter()
-        .filter(|name| !encoders.contains(name))
-        .collect();
+    let missing: Vec<_> = [
+        "libx264",
+        "libx265",
+        "libaom-av1",
+        "libsvtav1",
+        "libvpx-vp9",
+    ]
+    .into_iter()
+    .filter(|name| !encoders.contains(name))
+    .collect();
     let codecs = [
         VideoCodecId::H264,
         VideoCodecId::Hevc,
@@ -298,6 +304,30 @@ fn av1_matches_the_command_line() {
     }
 }
 
+/// Encodes two scenes, of 12 and of 38 frames, like [`encode`].
+fn encode_scenes(name: &str, args: &[&str]) -> PathBuf {
+    let path = file(name);
+    let source = "testsrc2=size=128x64:rate=25:duration=0.48[a];\
+        rgbtestsrc=size=128x64:rate=25:duration=1.52,format=yuv420p,rotate=n/40[b];\
+        [a][b]concat,noise=alls=20:all_seed=7:allf=t[out0]";
+    let input = ["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p"];
+    ffmpeg(&[&input[..], args, &[text(&path)]].concat());
+    path
+}
+
+/// The type of every picture, in the order they are shown.
+fn picture_types(path: &Path) -> String {
+    let out = Command::new("ffprobe")
+        .args(["-loglevel", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "frame=pict_type", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .expect("run ffprobe");
+    assert!(out.status.success(), "ffprobe {path:?} failed");
+    let types = String::from_utf8(out.stdout).unwrap();
+    types.chars().filter(char::is_ascii_alphabetic).collect()
+}
+
 /// Files of every codec with keyframes that are eight or ten frames apart.
 fn seekable(prefix: &str) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -318,6 +348,46 @@ fn seekable(prefix: &str) -> Vec<PathBuf> {
     files
 }
 
+/// Seeks to every frame, the last one first, and decodes on from there. Each time that has
+/// to give what decoding from the start does.
+/// Returns the frames that seeks landed on, in the order they are shown.
+fn seek_to_every_frame(path: &Path) -> Vec<usize> {
+    let expected = decode(path);
+    assert_exact(path, &expected);
+    let shown = times(&expected);
+    let (mut file, track) = open(path);
+    let mut decoder = file.decoder(track).unwrap();
+    // Leaves the decoder in the middle of the stream.
+    for packet in &packets(&mut file, track)[..13] {
+        decoder.send_packet(packet).unwrap();
+    }
+    let mut landings = Vec::new();
+    for (index, &target) in shown.iter().enumerate().rev() {
+        let at = SeekTo::Timestamp(target);
+        let landed = file.seek(track, at, SeekMode::Precise).unwrap();
+        let start = shown.iter().position(|&time| time == landed);
+        let start = start.unwrap_or_else(|| panic!("{path:?}: no frame at {landed}"));
+        assert!(start <= index, "{path:?}: {target} landed on {landed}");
+        landings.push(start);
+        decoder.reset();
+        let packets = packets(&mut file, track);
+        assert!(packets[0].is_keyframe, "{path:?} at {target}");
+        let frames = decode_packets(decoder.as_mut(), &packets)
+            .unwrap_or_else(|error| panic!("{path:?} at {target}: {error}"));
+        // From the keyframe on, and nothing before it.
+        assert_eq!(times(&frames), shown[start..], "{path:?} at {target}");
+        let same = frames.iter().map(raw).eq(expected[start..].iter().map(raw));
+        assert!(same, "{path:?}: frames after {target} differ");
+
+        file.seek(track, at, SeekMode::Precise).unwrap();
+        let thumbnail = file.thumbnail().unwrap().expect("a keyframe");
+        assert!(raw(&thumbnail) == raw(&expected[start]), "{path:?}");
+    }
+    landings.reverse();
+    landings.dedup();
+    landings
+}
+
 /// Seeking to any frame and decoding on from there gives what decoding from the start does,
 /// whether it is a keyframe or not.
 #[test]
@@ -326,42 +396,194 @@ fn seeking_reaches_every_frame() {
         return;
     }
     for path in seekable("seek") {
-        let expected = decode(&path);
-        assert_exact(&path, &expected);
+        let landings = seek_to_every_frame(&path);
+        // Every eight or ten frames, at open groups of pictures too.
+        let far = landings.windows(2).any(|pair| pair[1] - pair[0] > 10);
+        assert!(landings.len() >= 3 && !far, "{path:?}: {landings:?}");
+    }
+}
+
+/// The same for pictures that look like a start and are none: decoding that starts there
+/// gives wrong frames, or no frame for a while.
+#[test]
+fn seeking_passes_over_pictures_that_only_look_like_a_start() {
+    if !available() {
+        return;
+    }
+    let interlaced = format!("{H264_OPEN}:interlaced=1");
+    let svt = |params| {
+        #[rustfmt::skip]
+        let args = vec!["-c:v", "libsvtav1", "-preset", "10", "-svtav1-params", params];
+        args
+    };
+    for extension in ["mp4", "mkv"] {
+        // Which frames a seek has to land on, and an intra picture or the like among the
+        // others: its place, and its letter.
+        for (kind, args, starts, decoy) in [
+            // x264 inserts an intra picture at a cut that is close to the last keyframe, and
+            // later pictures refer past it.
+            ("h264_scenes", X264.to_vec(), vec![0], Some((12, 'I'))),
+            (
+                "h264_scenes_open",
+                x26x(&X264, "open-gop=1"),
+                vec![0],
+                Some((12, 'I')),
+            ),
+            // A recovery point there is complete at once, at the cut in frame 12, but the
+            // next, in frame 32, says that the picture is complete some frames later.
+            (
+                "h264_refresh",
+                x26x(&X264, "intra-refresh=1:keyint=20"),
+                vec![0, 12],
+                None,
+            ),
+            (
+                "h264_refresh_in_order",
+                x26x(&X264, "intra-refresh=1:keyint=20:bframes=0:scenecut=0"),
+                vec![0],
+                None,
+            ),
+            (
+                "h264_interlaced_open",
+                x26x(&X264, &interlaced),
+                vec![0, 8, 16, 24, 32, 40, 48],
+                None,
+            ),
+            ("hevc_scenes", X265.to_vec(), vec![0], None),
+            (
+                "hevc_refresh",
+                x26x(&X265, "log-level=error:intra-refresh=1:keyint=20"),
+                vec![0],
+                None,
+            ),
+            // Leading pictures that can be decoded, after an IDR picture.
+            (
+                "hevc_radl",
+                x26x(
+                    &X265,
+                    "log-level=error:keyint=10:min-keyint=10:scenecut=0:open-gop=0:radl=2:bframes=3:b-adapt=0",
+                ),
+                vec![0, 10, 20, 30, 40],
+                None,
+            ),
+            // Intra-only frames, which are SVT-AV1's open groups, and switch frames.
+            (
+                "av1_intra_only",
+                svt("irefresh-type=1:keyint=8:lp=1"),
+                vec![0],
+                Some((8, 'I')),
+            ),
+            (
+                "av1_switch",
+                svt("sframe-dist=8:sframe-mode=1:pred-struct=1:lp=1"),
+                vec![0],
+                Some((8, 'p')),
+            ),
+        ] {
+            let path = encode_scenes(&format!("decoy_{kind}.{extension}"), &args);
+            let types = picture_types(&path);
+            assert_eq!(types.len(), 50, "{path:?}");
+            if let Some((at, letter)) = decoy {
+                assert_eq!(types.chars().nth(at), Some(letter), "{path:?}: {types}");
+            }
+            assert_eq!(seek_to_every_frame(&path), starts, "{path:?}: {types}");
+        }
+    }
+}
+
+/// Packets that decoding cannot start on do not look like the end of the stream.
+#[test]
+fn a_stream_without_a_start_is_an_error() {
+    if !available() {
+        return;
+    }
+    let refresh = x26x(&X264, "intra-refresh=1:keyint=20:scenecut=0");
+    for (kind, args) in [
+        ("scenes", X264.to_vec()),
+        ("refresh", refresh),
+        ("hevc", X265.to_vec()),
+    ] {
+        let path = encode_scenes(&format!("no_start_{kind}.mkv"), &args);
         let (mut file, track) = open(&path);
         let mut decoder = file.decoder(track).unwrap();
-        // Leaves the decoder in the middle of the stream.
-        for packet in &packets(&mut file, track)[..13] {
-            decoder.send_packet(packet).unwrap();
+        // Without the one picture to start on.
+        let rest = &packets(&mut file, track)[1..];
+        assert!(rest.iter().all(|packet| !packet.is_keyframe), "{kind}");
+        let error = decode_packets(decoder.as_mut(), rest).unwrap_err();
+        assert!(
+            matches!(error, VideoError::Decode { .. }),
+            "{kind}: {error}"
+        );
+        assert!(error.to_string().contains("49 packets"), "{kind}: {error}");
+
+        // The file is at its end now, which is no error.
+        assert!(file.thumbnail().unwrap().is_none(), "{kind}");
+        // One packet after the keyframe, it is.
+        file.seek(track, SeekTo::Timestamp(0), SeekMode::Precise)
+            .unwrap();
+        assert!(file.next_packet().unwrap().unwrap().is_keyframe, "{kind}");
+        let error = file.thumbnail().unwrap_err();
+        assert!(
+            matches!(error, VideoError::Decode { .. }),
+            "{kind}: {error}"
+        );
+    }
+}
+
+/// A frame that waits behind the first pictures of a new colour keeps its own.
+#[test]
+fn a_stream_can_change_its_colour() {
+    if !available() {
+        return;
+    }
+    use {ColorRange::*, MatrixCoefficients::*};
+    let x264 = |colour| format!("{H264_CLOSED}:{colour}");
+    let x265 = |colour| format!("{HEVC_CLOSED}:{colour}");
+    // `-color_range` tells the encoder what the samples are.
+    for (kind, encoder, params) in [
+        (
+            "h264",
+            &X264,
+            [
+                x264("colorprim=bt709:transfer=bt709:colormatrix=bt709"),
+                x264("colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"),
+            ],
+        ),
+        (
+            "hevc",
+            &X265,
+            [
+                x265("range=limited:colorprim=bt709:transfer=bt709:colormatrix=bt709"),
+                x265("range=full:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc"),
+            ],
+        ),
+    ] {
+        let (mut list, mut parts) = (String::new(), Vec::new());
+        for (index, params) in params.iter().enumerate() {
+            let range = ["tv", "pc"][index];
+            let args = x26x(encoder, params);
+            let args = [&["-pix_fmt", "yuv420p", "-color_range", range], &args[..]].concat();
+            let part = encode(&format!("colour_{kind}_{index}.mkv"), "128x64", 20, &args);
+            list += &format!("file '{}'\n", text(&part));
+            parts.push(part);
         }
-        let mut landings = Vec::new();
-        for (index, target) in times(&expected).into_iter().enumerate().rev() {
-            let at = SeekTo::Timestamp(target);
-            let landed = file.seek(track, at, SeekMode::Precise).unwrap();
-            assert!(landed <= target);
-            landings.push(landed);
-            decoder.reset();
-            let packets = packets(&mut file, track);
-            let frames = decode_packets(decoder.as_mut(), &packets)
-                .unwrap_or_else(|error| panic!("{path:?} at {target}: {error}"));
-            assert_eq!(
-                frames[0].pts(),
-                Some(landed),
-                "{path:?}: nothing before the keyframe comes out"
-            );
-            let from = frames
+        let listed = file(&format!("colour_{kind}.txt"));
+        std::fs::write(&listed, list).unwrap();
+        let joined = file(&format!("colour_{kind}.mkv"));
+        let input = ["-f", "concat", "-safe", "0", "-i", text(&listed)];
+        ffmpeg(&[&input[..], &["-c", "copy", text(&joined)]].concat());
+
+        let frames = decode(&joined);
+        // Not compared with the command line, which converts the samples to the first colour.
+        let mut parts = parts.iter().flat_map(|part| decode(part));
+        assert!(
+            frames
                 .iter()
-                .position(|frame| frame.pts() == Some(target))
-                .unwrap_or_else(|| panic!("{path:?}: no frame at {target}"));
-            let same = frames[from..]
-                .iter()
-                .map(raw)
-                .eq(expected[index..].iter().map(raw));
-            assert!(same, "{path:?}: frames after {target} differ");
-            assert_eq!(times(&frames[from..]), times(&expected[index..]));
-        }
-        landings.dedup();
-        assert!(landings.len() >= 3, "{path:?} has {landings:?} only");
+                .all(|frame| raw(frame) == raw(&parts.next().unwrap()))
+        );
+        let colours: Vec<_> = frames.iter().map(|f| (f.range(), f.matrix())).collect();
+        let expected = [vec![(Limited, Bt709); 20], vec![(Full, Bt2020Ncl); 20]].concat();
+        assert_eq!(colours, expected, "{kind}");
     }
 }
 
