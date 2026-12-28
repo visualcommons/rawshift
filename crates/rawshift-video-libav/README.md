@@ -64,7 +64,8 @@ packet, usually one for each group of pictures:
 
 - a reference picture that is missing. Also one lost before the recovery point, if this
   packet would have been the first to name it
-- the damaged header of a slice, in a picture that is coded as two fields
+- the header of a slice that was changed and can still be read. Where rawshift cannot read
+  one, as when it is cut off, FFmpeg stays strict and the packet fails
 
 Where files are joined at a recovery point, the pictures stored after it and shown before it
 refer to the part that was cut off. They can come out wrong or not at all, as with the `ffmpeg`

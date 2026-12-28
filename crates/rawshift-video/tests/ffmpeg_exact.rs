@@ -729,9 +729,8 @@ fn damage_after_a_recovery_point_is_an_error() {
     assert_exact(&path, &frames);
 }
 
-/// Seeking needs the headers of slices, and so what the parameter sets say about them. Here
-/// that changes in the middle of the file, which starts with an unused profile that FFmpeg
-/// still decodes.
+/// Decoding on from a recovery point needs the headers of slices, and so what the parameter
+/// sets say about them. That can change in the middle of a file.
 #[test]
 fn seeking_works_where_the_parameter_sets_change() {
     if !available() {
@@ -800,10 +799,15 @@ fn a_slice_header_that_is_cut_off_is_an_error() {
     if !available() {
         return;
     }
-    let settings = "preset=slower:open-gop=1:keyint=24:bff=1:slices=3";
-    let (preset, params) = settings.split_once(':').unwrap();
-    let preset = preset.split_once('=').unwrap().1;
-    let args = ["-c:v", "libx264", "-preset", preset, "-x264-params", params];
+    let params = "open-gop=1:keyint=24:bff=1:slices=3";
+    let args = [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "slower",
+        "-x264-params",
+        params,
+    ];
     for (source, cuts) in [("zoom", false), ("cuts", true)] {
         for extension in ["mp4", "mkv"] {
             let path = encode_motion(&format!("cut_header_{source}.{extension}"), cuts, &args);
