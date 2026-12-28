@@ -191,13 +191,13 @@ pub fn available_video_codecs() -> &'static [HwCodec];
 ## Software decode through FFmpeg (rawshift-libav)
 
 ```rust
-#[non_exhaustive] pub enum Codec { Hevc, H264, Av1, Vp9 }
+#[non_exhaustive] pub enum Codec { Hevc, H264, Av1, Vp9, ProRes }
 pub fn probe(codec: Codec) -> Result<LibavVersion, LibavError>;
 impl Decoder {
     pub fn open(codec: Codec, extradata: &[u8], limits: DecodeLimits) -> Result<Self, LibavError>;
     /* send_packet(data, pts) / receive_frame / receive_bytes / flush / reset */
 }
-pub struct Frame<S = u16> { /* width, height, bit_depth, chroma, colour (Cicp), pts, planes: [Vec<S>; 3] */ }
+pub struct Frame<S = u16> { /* width, height, bit_depth, chroma, colour (Cicp), pts, planes: [Vec<S>; 3], alpha: Option<Vec<S>> */ }
 ```
 
 - The interface does not depend on the codec and handles sequences. rawshift-image-heic
@@ -208,7 +208,8 @@ pub struct Frame<S = u16> { /* width, height, bit_depth, chroma, colour (Cicp), 
 - A size that `extradata` states is held to the limits before FFmpeg gets a packet. One
   that a packet states is checked in the `get_format` callback, which FFmpeg calls for
   each new size before it allocates pictures. libdav1d makes no such call and gets a
-  pixel limit instead.
+  pixel limit instead. The ProRes decoder makes it only for a new format before FFmpeg 9,
+  so for ProRes the crate reads the size from the frame header before it sends the packet.
 - gamut-heic asks a backend once whether it takes a stream, before the backend sees the
   picture. rawshift-image-heic therefore gives it one backend, which tries the GPU and
   FFmpeg itself, in the order that [SUPPORT.md](./SUPPORT.md#ffmpeg-installed-on-the-system)

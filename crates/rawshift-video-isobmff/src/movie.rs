@@ -5,8 +5,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::time::Duration;
 
 use mp4_atom::{
-    Atom, Av01, Avc1, Codec, Colr, Encode, Ftyp, Header, Hev1, Hvc1, Moof, Moov, Mvex, ReadAtom,
-    ReadFrom, Trak, Uncv, Vp08, Vp09,
+    Atom, Av01, Avc1, Codec, Colr, Decode, Encode, Ftyp, Header, Hev1, Hvc1, Mdia, Minf, Moof,
+    Moov, Mvex, ReadAtom, ReadFrom, Stbl, Stsd, Trak, Uncv, Visual, Vp08, Vp09,
 };
 
 use rawshift_core::metadata::URational;
@@ -17,7 +17,7 @@ use rawshift_video_core::{
     VideoResult, VideoTrack,
 };
 
-use crate::index::{SampleIndex, index_fragment, presentation_shift};
+use crate::index::{SampleIndex, child, children, index_fragment, presentation_shift};
 
 /// The name that appears in [`VideoError::Container`] messages.
 pub const CONTAINER_NAME: &str = "MP4";
@@ -59,7 +59,7 @@ impl Movie {
 
         let mut ftyp: Option<Ftyp> = None;
         let mut moov: Option<Moov> = None;
-        let mut moov_end = end;
+        let mut moov_at = 0..end;
 
         while let Some((header, next)) = next_atom(reader, end)? {
             if next > end {
@@ -77,11 +77,11 @@ impl Movie {
                     ftyp = Ftyp::read_atom(&header, reader).ok();
                 }
                 Moov::KIND => {
+                    moov_at = reader.stream_position()?..next;
                     moov = Some(
                         Moov::read_atom(&header, reader)
                             .map_err(|e| VideoError::container(CONTAINER_NAME, e))?,
                     );
-                    moov_end = next;
                 }
                 _ => {}
             }
@@ -121,15 +121,35 @@ impl Movie {
             ));
         }
 
+        if tracks.iter().any(is_prores) {
+            reader.seek(SeekFrom::Start(moov_at.start))?;
+            let mut body = Vec::new();
+            let size = moov_at.end - moov_at.start;
+            reader.by_ref().take(size).read_to_end(&mut body)?;
+            for (track, trak) in tracks.iter_mut().zip(children(&body, Trak::KIND)) {
+                if let Track::Video(video) = track
+                    && video.codec == VideoCodecId::ProRes
+                {
+                    read_prores_entry(video, trak);
+                }
+            }
+        }
+
         let mut metadata = build_metadata(&moov, ftyp.as_ref(), container);
 
         if let Some(mvex) = &moov.mvex {
-            reader.seek(SeekFrom::Start(moov_end))?;
+            reader.seek(SeekFrom::Start(moov_at.end))?;
             read_fragments(reader, end, &moov, mvex, &mut indices, &mut budget)?;
             for (track, index) in tracks.iter_mut().zip(&indices) {
                 count_fragments(track, index);
             }
             metadata.container.duration = fragmented_duration(&moov, mvex, &tracks);
+        }
+
+        for (track, index) in tracks.iter().zip(&mut indices) {
+            if is_prores(track) {
+                index.mark_all_sync();
+            }
         }
 
         Ok(Self {
@@ -374,6 +394,35 @@ fn map_unread_video_track(
         })
         .and_then(Result::ok);
     Some(VideoTrack::new(id, codec, size, time_base))
+}
+
+fn is_prores(track: &Track) -> bool {
+    track
+        .as_video()
+        .is_some_and(|video| video.codec == VideoCodecId::ProRes)
+}
+
+/// Take the size and the colour of a ProRes track from its sample entry, which the box
+/// layer drops. `trak` is the body of the atom. What cannot be read changes nothing.
+///
+/// The size there is the coded one. The one in the track header, which is all there is for
+/// other such codecs, can be cropped, or stretched to square pixels.
+fn read_prores_entry(video: &mut VideoTrack, trak: &[u8]) -> Option<()> {
+    let mut body = trak;
+    for kind in [Mdia::KIND, Minf::KIND, Stbl::KIND, Stsd::KIND] {
+        body = children(body, kind).next()?;
+    }
+    // A version, flags, and the number of entries. The first entry is the one that counts,
+    // as for the codec.
+    let mut entries = body.get(8..)?;
+    let size = Header::decode(&mut entries).ok()?.size?;
+    let mut entry = entries.get(..size)?;
+    let visual = Visual::decode(&mut entry).ok()?;
+    if let Ok(size) = Dimensions::new(visual.width.into(), visual.height.into()) {
+        video.dimensions = Some(size);
+    }
+    video.color = colour_of(child::<Colr>(entry).as_ref());
+    Some(())
 }
 
 /// The type of a video sample entry, or `None` for an entry the box layer reads

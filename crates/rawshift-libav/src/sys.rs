@@ -301,6 +301,7 @@ impl Api {
             Codec::H264 => c"h264",
             Codec::Av1 => c"libdav1d",
             Codec::Vp9 => c"vp9",
+            Codec::ProRes => c"prores",
         };
         // SAFETY: `name` is NUL-terminated. The result is null or points to a constant of
         // the library, which is never closed.
@@ -368,6 +369,7 @@ mod tests {
     #[test]
     fn layouts_match_the_headers() {
         assert_eq!(offset_of!(AVCodecContext, log_level_offset), 8);
+        assert_eq!(offset_of!(AVCodecContext, codec_tag), 28);
         assert_eq!(offset_of!(AVCodecContext, opaque), 48);
         assert_eq!(offset_of!(AVCodecContext, extradata), 72);
         assert_eq!(offset_of!(AVCodecContext, extradata_size), 80);

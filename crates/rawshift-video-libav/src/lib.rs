@@ -4,10 +4,11 @@
 //! which opens FFmpeg at run time and holds all of its FFI. No `rawshift_libav`
 //! type appears in this crate's public API.
 //!
-//! HEVC, H.264, AV1, and VP9 decode completely: every frame, in display order,
-//! at 8 or 10 bits and in 4:2:0 or 4:2:2. Without a supported FFmpeg, or on a
-//! target other than 64-bit linux-gnu, a factory supports no track, and says
-//! why.
+//! HEVC, H.264, AV1, VP9, and ProRes decode completely: every frame, in display
+//! order. ProRes comes out at 10 or 12 bits, in 4:2:2 or 4:4:4, with its alpha
+//! where it has any, and the others at 8 or 10 bits, in 4:2:0 or 4:2:2. Without
+//! a supported FFmpeg, or on a target other than 64-bit linux-gnu, a factory
+//! supports no track, and says why.
 //!
 //! # Damaged streams
 //!
@@ -47,6 +48,8 @@ pub fn register(registry: &mut rawshift_video_core::DecoderRegistry) {
     registry.push(Box::new(LibavDecoderFactory::new(VideoCodecId::Av1)));
     #[cfg(feature = "vp9")]
     registry.push(Box::new(LibavDecoderFactory::new(VideoCodecId::Vp9)));
+    #[cfg(feature = "prores")]
+    registry.push(Box::new(LibavDecoderFactory::new(VideoCodecId::ProRes)));
     let _ = registry;
 }
 
@@ -71,13 +74,35 @@ fn libav_codec(codec: VideoCodecId) -> Option<Codec> {
         VideoCodecId::H264 => Some(Codec::H264),
         VideoCodecId::Av1 => Some(Codec::Av1),
         VideoCodecId::Vp9 => Some(Codec::Vp9),
+        VideoCodecId::ProRes => Some(Codec::ProRes),
         _ => None,
     }
 }
 
 /// The layout of a decoded frame, or `None` for one that [`FramePixelFormat`] does not
-/// have.
-fn pixel_format(chroma: ChromaSubsampling, bit_depth: u8) -> Option<FramePixelFormat> {
+/// have, or that is not tested for the codec.
+fn pixel_format(
+    codec: VideoCodecId,
+    chroma: ChromaSubsampling,
+    bit_depth: u8,
+    has_alpha: bool,
+) -> Option<FramePixelFormat> {
+    if codec == VideoCodecId::ProRes {
+        return match (chroma, bit_depth, has_alpha) {
+            (ChromaSubsampling::Cs422, 10, false) => Some(FramePixelFormat::I210),
+            (ChromaSubsampling::Cs422, 12, false) => Some(FramePixelFormat::I212),
+            (ChromaSubsampling::Cs444, 10, false) => Some(FramePixelFormat::I410),
+            (ChromaSubsampling::Cs444, 12, false) => Some(FramePixelFormat::I412),
+            (ChromaSubsampling::Cs422, 10, true) => Some(FramePixelFormat::I210Alpha),
+            (ChromaSubsampling::Cs422, 12, true) => Some(FramePixelFormat::I212Alpha),
+            (ChromaSubsampling::Cs444, 10, true) => Some(FramePixelFormat::I410Alpha),
+            (ChromaSubsampling::Cs444, 12, true) => Some(FramePixelFormat::I412Alpha),
+            _ => None,
+        };
+    }
+    if has_alpha {
+        return None;
+    }
     match (chroma, bit_depth) {
         (ChromaSubsampling::Cs420, 8) => Some(FramePixelFormat::I420),
         (ChromaSubsampling::Cs420, 10) => Some(FramePixelFormat::I010),
@@ -87,8 +112,9 @@ fn pixel_format(chroma: ChromaSubsampling, bit_depth: u8) -> Option<FramePixelFo
     }
 }
 
-fn unsupported_format(chroma: ChromaSubsampling, bit_depth: u8) -> String {
-    format!("{bit_depth}-bit {chroma:?} video is not supported")
+fn unsupported_format(chroma: ChromaSubsampling, bit_depth: u8, has_alpha: bool) -> String {
+    let alpha = if has_alpha { " with alpha" } else { "" };
+    format!("{bit_depth}-bit {chroma:?} video{alpha} is not supported")
 }
 
 impl VideoDecoderFactory for LibavDecoderFactory {
@@ -98,6 +124,7 @@ impl VideoDecoderFactory for LibavDecoderFactory {
             VideoCodecId::H264 => CodecId::new("h264/libav"),
             VideoCodecId::Av1 => CodecId::new("av1/libav"),
             VideoCodecId::Vp9 => CodecId::new("vp9/libav"),
+            VideoCodecId::ProRes => CodecId::new("prores/libav"),
             _ => CodecId::new("unknown/libav"),
         }
     }
@@ -118,10 +145,12 @@ impl VideoDecoderFactory for LibavDecoderFactory {
         if track.codec_config.is_empty() && matches!(codec, Codec::Hevc | Codec::H264) {
             return Some("the track has no configuration record".to_owned());
         }
-        if let (Some(chroma), Some(depth)) = (track.chroma, track.bit_depth)
-            && pixel_format(chroma, depth.bits()).is_none()
+        // The depth that ProRes comes out at does not depend on what a container states.
+        if codec != Codec::ProRes
+            && let (Some(chroma), Some(depth)) = (track.chroma, track.bit_depth)
+            && pixel_format(self.codec, chroma, depth.bits(), false).is_none()
         {
-            return Some(unsupported_format(chroma, depth.bits()));
+            return Some(unsupported_format(chroma, depth.bits(), false));
         }
         match probe(codec) {
             Ok(_) => None,
@@ -137,9 +166,12 @@ impl VideoDecoderFactory for LibavDecoderFactory {
                 codec: track.codec,
                 fourcc: track.fourcc,
             })?;
-        let config = match codec {
+        let code = track.fourcc.map_or(Vec::new(), |code| code.get().to_vec());
+        let config: &[u8] = match codec {
             // MP4 has a `vpcC` record, which the decoder has no use for.
             Codec::Vp9 => &[],
+            // The code says at how many bits the samples come out.
+            Codec::ProRes => &code,
             _ => track.codec_config.as_bytes(),
         };
         let inner =
@@ -389,16 +421,19 @@ impl LibavDecoder {
     }
 
     /// Translates a frame into rawshift's own.
-    fn lift(&mut self, frame: Frame<u8>) -> VideoResult<VideoFrame> {
+    fn lift(&mut self, mut frame: Frame<u8>) -> VideoResult<VideoFrame> {
         let codec = self.track.codec;
         let (width, height, bit_depth) = (frame.width(), frame.height(), frame.bit_depth());
         let (chroma, pts) = (frame.chroma(), frame.pts());
-        let format = pixel_format(chroma, bit_depth).ok_or_else(|| {
-            VideoError::hw_unavailable(codec, unsupported_format(chroma, bit_depth))
+        let alpha = frame.take_alpha();
+        let has_alpha = alpha.is_some();
+        let format = pixel_format(codec, chroma, bit_depth, has_alpha).ok_or_else(|| {
+            let reason = unsupported_format(chroma, bit_depth, has_alpha);
+            VideoError::hw_unavailable(codec, reason)
         })?;
         let dimensions =
             Dimensions::new(width, height).map_err(|error| VideoError::decode(codec, error))?;
-        let (range, matrix) = resolve_color(frame.colour(), self.track.color, height);
+        let (range, matrix) = resolve_color(codec, frame.colour(), self.track.color, height);
 
         // The rows have no padding.
         let sample = format.bytes_per_sample();
@@ -408,11 +443,12 @@ impl LibavDecoder {
             data,
             stride: columns as usize * sample,
         };
-        let planes = vec![
+        let mut planes = vec![
             plane(y, width),
             plane(cb, chroma_width),
             plane(cr, chroma_width),
         ];
+        planes.extend(alpha.map(|alpha| plane(alpha, width)));
         let desc = FrameDesc::new(format, dimensions, bit_depth, range, matrix)
             .with_timing(pts, self.output);
         self.output = self.output.wrapping_add(1);
@@ -426,18 +462,35 @@ impl LibavDecoder {
 /// reports a stream without a colour description like one that states the limited range
 /// and nothing else, so for such a stream the container answers, and the picture height
 /// where neither names a matrix.
+///
+/// ProRes differs in two ways. Its frame header has no range, and FFmpeg reports every
+/// frame as limited, whatever the container states. And the header also writes a colour that
+/// is not stated as 0 (SMPTE RDD 36, 6.1.1), which as a matrix would be RGB elsewhere.
 fn resolve_color(
+    codec: VideoCodecId,
     stream: rawshift_libav::Cicp,
     container: CicpColor,
     height: u32,
 ) -> (ColorRange, MatrixCoefficients) {
-    let stream = CicpColor {
+    let mut stream = CicpColor {
         primaries: stream.color_primaries,
         transfer: stream.transfer_characteristics,
         matrix: stream.matrix_coefficients,
         full_range: stream.full_range,
     };
     let mut color = container;
+    if codec == VideoCodecId::ProRes {
+        color.full_range = false;
+        for code_point in [
+            &mut stream.primaries,
+            &mut stream.transfer,
+            &mut stream.matrix,
+        ] {
+            if *code_point == 0 {
+                *code_point = CicpColor::UNSPECIFIED.matrix;
+            }
+        }
+    }
     if stream != CicpColor::UNSPECIFIED {
         color.full_range = stream.full_range;
         if stream.matrix != CicpColor::UNSPECIFIED.matrix {
@@ -453,11 +506,12 @@ mod tests {
     use rawshift_core::metadata::URational;
     use rawshift_video_core::{CodecConfig, DecoderRegistry, TrackId};
 
-    const CODECS: [VideoCodecId; 4] = [
+    const CODECS: [VideoCodecId; 5] = [
         VideoCodecId::Hevc,
         VideoCodecId::H264,
         VideoCodecId::Av1,
         VideoCodecId::Vp9,
+        VideoCodecId::ProRes,
     ];
 
     fn track(codec: VideoCodecId, config: Vec<u8>) -> VideoTrack {
@@ -507,8 +561,16 @@ mod tests {
         deep.chroma = Some(ChromaSubsampling::Cs420);
         assert!(reason(&deep).contains("12-bit"));
 
+        let other = LibavDecoderFactory::new(VideoCodecId::Other);
+        assert!(!other.supports(&track(VideoCodecId::Other, Vec::new())));
+
+        // What an MXF states about ProRes is not what decides.
         let prores = LibavDecoderFactory::new(VideoCodecId::ProRes);
-        assert!(!prores.supports(&track(VideoCodecId::ProRes, Vec::new())));
+        let mut stated = track(VideoCodecId::ProRes, Vec::new());
+        let bare = prores.supports(&stated);
+        stated.bit_depth = rawshift_core::BitDepth::from_bits(8);
+        stated.chroma = Some(ChromaSubsampling::Cs420);
+        assert_eq!(prores.supports(&stated), bare);
     }
 
     #[test]
@@ -521,11 +583,12 @@ mod tests {
             ("h264/libav", cfg!(feature = "h264")),
             ("av1/libav", cfg!(feature = "av1")),
             ("vp9/libav", cfg!(feature = "vp9")),
+            ("prores/libav", cfg!(feature = "prores")),
         ];
         let expected: Vec<_> = expected.iter().filter(|e| e.1).map(|e| e.0).collect();
         assert_eq!(ids, expected);
         assert_eq!(
-            LibavDecoderFactory::new(VideoCodecId::ProRes).id().id,
+            LibavDecoderFactory::new(VideoCodecId::Other).id().id,
             "unknown/libav"
         );
     }
@@ -591,11 +654,24 @@ mod tests {
             ),
             (stream(2, false), nothing, (Limited, Bt709)),
         ] {
-            assert_eq!(resolve_color(stream, container, 1080), expected);
+            let hevc = VideoCodecId::Hevc;
+            assert_eq!(resolve_color(hevc, stream, container, 1080), expected);
         }
         assert_eq!(
-            resolve_color(stream(2, false), nothing, 480),
+            resolve_color(VideoCodecId::Hevc, stream(2, false), nothing, 480),
             (Limited, Bt601)
         );
+        // ProRes states no range, and writes 0 for a matrix that it does not state.
+        for (matrix, expected) in [(1, Bt709), (9, Bt2020Ncl), (0, Bt601), (2, Bt601)] {
+            let mut header = stream(matrix, false);
+            for stated in [0, 2, 1] {
+                (header.color_primaries, header.transfer_characteristics) = (stated, stated);
+                assert_eq!(
+                    resolve_color(VideoCodecId::ProRes, header, container(Bt601, true), 1080),
+                    (Limited, expected),
+                    "matrix {matrix}, primaries {stated}"
+                );
+            }
+        }
     }
 }

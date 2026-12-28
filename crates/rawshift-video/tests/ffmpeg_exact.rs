@@ -2,8 +2,8 @@
 //! `ffmpeg` command line, on files that `ffmpeg` generates.
 //!
 //! The tests skip on a machine without a supported FFmpeg, or without an `ffmpeg` program
-//! that has libx264, libx265, libaom, SVT-AV1, and libvpx. `RAWSHIFT_REQUIRE_LIBAV` makes them fail
-//! instead, which is how CI runs them.
+//! that has libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's own two ProRes encoders.
+//! `RAWSHIFT_REQUIRE_LIBAV` makes them fail instead, which is how CI runs them.
 
 #![cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
 
@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rawshift_video::{
-    ColorRange, DecodeLimits, FramePixelFormat, MatrixCoefficients, Packet, SeekMode, SeekTo,
-    TrackId, VideoCodecId, VideoDecoder, VideoError, VideoFile, VideoFrame, decode_available,
+    ColorRange, DecodeLimits, FourCc, FramePixelFormat, MatrixCoefficients, Packet, SeekMode,
+    SeekTo, TrackId, VideoCodecId, VideoDecoder, VideoError, VideoFile, VideoFrame,
+    decode_available,
 };
 
 /// Whether to run: `false` skips.
@@ -28,6 +29,8 @@ fn available() -> bool {
         "libaom-av1",
         "libsvtav1",
         "libvpx-vp9",
+        "prores_aw",
+        "prores_ks",
     ]
     .into_iter()
     .filter(|name| !encoders.contains(name))
@@ -37,6 +40,7 @@ fn available() -> bool {
         VideoCodecId::Hevc,
         VideoCodecId::Av1,
         VideoCodecId::Vp9,
+        VideoCodecId::ProRes,
     ];
     let undecodable: Vec<_> = codecs
         .into_iter()
@@ -1097,7 +1101,8 @@ fn a_caller_can_stop_early_and_go_on_after_the_end() {
     if !available() {
         return;
     }
-    for path in seekable("stop") {
+    let prores = prores("stop.mov", "64x32", 14, &PRORES_PROFILES[4], FIELDS[1]);
+    for path in seekable("stop").into_iter().chain([prores]) {
         let expected = decode(&path);
         let (mut file, track) = open(&path);
         let packets = packets(&mut file, track);
@@ -1177,4 +1182,717 @@ fn a_thumbnail_is_the_next_keyframe() {
         let first = file.thumbnail().unwrap().expect("a keyframe");
         assert!(raw(&first) == raw(&expected[0]), "{path:?}");
     }
+}
+
+/// A profile of ProRes: its name for the encoder, the format the encoder takes, and what
+/// comes out of the decoder.
+struct Profile {
+    encoder: &'static str,
+    name: &'static str,
+    input: &'static str,
+    format: FramePixelFormat,
+    bit_depth: u8,
+}
+
+const fn profile(
+    encoder: &'static str,
+    name: &'static str,
+    input: &'static str,
+    format: FramePixelFormat,
+    bit_depth: u8,
+) -> Profile {
+    Profile {
+        encoder,
+        name,
+        input,
+        format,
+        bit_depth,
+    }
+}
+
+/// The six profiles, from FFmpeg's two encoders, and what else the frame header allows: the
+/// chroma format and alpha do not depend on the profile, and only the bit depth does.
+#[rustfmt::skip]
+const PRORES_PROFILES: [Profile; 14] = [
+    profile("prores_ks", "proxy", "yuv422p10le", FramePixelFormat::I210, 10),
+    profile("prores_ks", "lt", "yuv422p10le", FramePixelFormat::I210, 10),
+    profile("prores_ks", "standard", "yuv422p10le", FramePixelFormat::I210, 10),
+    profile("prores_ks", "hq", "yuv422p10le", FramePixelFormat::I210, 10),
+    profile("prores_ks", "4444", "yuva444p10le", FramePixelFormat::I412Alpha, 12),
+    profile("prores_ks", "4444", "yuv444p10le", FramePixelFormat::I412, 12),
+    profile("prores_ks", "4444xq", "yuva444p10le", FramePixelFormat::I412Alpha, 12),
+    profile("prores_ks", "4444xq", "yuv444p10le", FramePixelFormat::I412, 12),
+    profile("prores_ks", "4444", "yuv422p10le", FramePixelFormat::I212, 12),
+    profile("prores_ks", "hq", "yuv444p10le", FramePixelFormat::I410, 10),
+    profile("prores_aw", "0", "yuv422p10le", FramePixelFormat::I210, 10),
+    profile("prores_aw", "3", "yuv422p10le", FramePixelFormat::I210, 10),
+    profile("prores_aw", "4", "yuva444p10le", FramePixelFormat::I412Alpha, 12),
+    profile("prores_aw", "5", "yuv444p10le", FramePixelFormat::I412, 12),
+];
+
+/// Progressive, and the two orders of fields.
+const FIELDS: [&str; 3] = ["prog", "tff", "bff"];
+
+/// Encodes a noisy moving pattern, with an alpha plane that also moves.
+fn prores_with(
+    name: &str,
+    size: &str,
+    frames: u32,
+    profile: &Profile,
+    fields: &str,
+    args: &[&str],
+) -> PathBuf {
+    let alpha = if profile.input.starts_with("yuva") {
+        ",geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='mod(X*7+Y*13+N*50,1024)'"
+    } else {
+        ""
+    };
+    // The source only comes in even sizes.
+    let scale = format!("scale={}:flags=neighbor", size.replace('x', ":"));
+    let filter = format!("format={},{scale}{alpha},setfield={fields}", profile.input);
+    let coding = [
+        "-vf",
+        &filter,
+        "-pix_fmt",
+        profile.input,
+        "-c:v",
+        profile.encoder,
+        "-profile:v",
+        profile.name,
+    ];
+    let interlaced: &[&str] = if fields == "prog" {
+        &[]
+    } else {
+        &["-flags", "+ildct"]
+    };
+    encode(
+        name,
+        "320x240",
+        frames,
+        &[&coding[..], interlaced, args].concat(),
+    )
+}
+
+fn prores(name: &str, size: &str, frames: u32, profile: &Profile, fields: &str) -> PathBuf {
+    prores_with(name, size, frames, profile, fields, &[])
+}
+
+/// What `ffprobe` says about every frame, one line for each.
+fn probe(path: &Path, entries: &str) -> Vec<String> {
+    let out = Command::new("ffprobe")
+        .args(["-loglevel", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", &format!("frame={entries}")])
+        .args(["-of", "default=nokey=1:noprint_wrappers=1"])
+        .arg(path)
+        .output()
+        .expect("run ffprobe");
+    assert!(out.status.success(), "ffprobe {path:?} failed");
+    let values = String::from_utf8(out.stdout).unwrap();
+    let values: Vec<_> = values.lines().collect();
+    let count = entries.split(',').count();
+    values.chunks(count).map(|frame| frame.join(" ")).collect()
+}
+
+/// Decodes a ProRes file, checks what comes out against `profile`, and compares it.
+fn check_prores(path: &Path, size: (u32, u32), frames: usize, profile: &Profile) {
+    let decoded = decode(path);
+    assert_eq!(decoded.len(), frames, "{path:?}");
+    for frame in &decoded {
+        assert_eq!((frame.width(), frame.height()), size, "{path:?}");
+        assert_eq!(frame.format(), profile.format, "{path:?}");
+        assert_eq!(frame.bit_depth(), profile.bit_depth, "{path:?}");
+        // Not one that is the same everywhere.
+        if frame.format().has_alpha() && frame.width() > 2 {
+            let alpha = &frame.planes()[3].data;
+            assert!(alpha.iter().any(|&byte| byte != alpha[0]), "{path:?}");
+        }
+    }
+    assert_exact(path, &decoded);
+}
+
+#[test]
+fn prores_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    let check = |extension, (mut width, height): (u32, u32), fields, coded: &str| {
+        for (index, profile) in PRORES_PROFILES.iter().enumerate() {
+            // This encoder takes no odd width.
+            if profile.encoder == "prores_aw" {
+                width &= !1;
+            }
+            let size = format!("{width}x{height}");
+            let name = format!("prores_{index}_{fields}_{size}.{extension}");
+            let path = prores(&name, &size, 5, profile, fields);
+            let fields = probe(&path, "interlaced_frame,top_field_first");
+            assert_eq!(fields, [coded; 5], "{name}");
+            check_prores(&path, (width, height), 5, profile);
+        }
+    };
+    let check = &check;
+    std::thread::scope(|scope| {
+        for (fields, coded) in FIELDS.into_iter().zip(["0 0", "1 1", "1 0"]) {
+            scope.spawn(move || {
+                // Whole macroblocks, and an odd size.
+                check("mov", (128, 64), fields, coded);
+                for extension in ["mov", "avi", "mxf"] {
+                    check(extension, (131, 101), fields, coded);
+                }
+            });
+        }
+    });
+}
+
+/// Sizes and settings that change how a frame is cut into slices, and alpha at 8 bits.
+#[test]
+fn prores_of_other_shapes_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    let [hq, alpha] = [&PRORES_PROFILES[3], &PRORES_PROFILES[4]];
+    for (size, dimensions) in [
+        ("2x2", (2, 2)),
+        ("1x1", (1, 1)),
+        ("17x33", (17, 33)),
+        ("719x575", (719, 575)),
+        ("1920x1080", (1920, 1080)),
+    ] {
+        for (kind, profile) in [("hq", hq), ("alpha", alpha)] {
+            for fields in FIELDS {
+                let name = format!("prores_{kind}_{fields}_{size}.mov");
+                let path = prores(&name, size, 2, profile, fields);
+                check_prores(&path, dimensions, 2, profile);
+            }
+        }
+    }
+    for macroblocks in ["1", "2", "4", "8"] {
+        for bits in ["8", "16"] {
+            let args = ["-mbs_per_slice", macroblocks, "-alpha_bits", bits];
+            let name = format!("prores_slices_{macroblocks}_{bits}.mov");
+            let path = prores_with(&name, "210x101", 3, alpha, "tff", &args);
+            check_prores(&path, (210, 101), 3, alpha);
+        }
+    }
+    let whole = prores("prores_whole.mov", "128x64", 14, hq, "prog");
+    let copy = |name: &str, before: &[&str], after: &[&str]| {
+        let path = file(name);
+        let input = ["-i", text(&whole), "-c", "copy"];
+        ffmpeg(&[before, &input, after, &[text(&path)]].concat());
+        path
+    };
+    let flags = ["-movflags", "frag_keyframe+empty_moov+default_base_moof"];
+    let fragmented = copy("prores_fragmented.mov", &[], &flags);
+    check_prores(&fragmented, (128, 64), 14, hq);
+    let cut = copy("prores_cut.mov", &["-ss", "0.2"], &[]);
+    check_prores(&cut, (128, 64), 9, hq);
+}
+
+/// Changes the bytes of a file, and writes it to `name`.
+fn patched(path: &Path, name: &str, change: impl Fn(&mut Vec<u8>)) -> PathBuf {
+    let mut bytes = std::fs::read(path).unwrap();
+    change(&mut bytes);
+    let patched = file(name);
+    std::fs::write(&patched, bytes).unwrap();
+    patched
+}
+
+/// Calls `change` with the header of every ProRes frame in a file (SMPTE RDD 36, 5.1.1).
+fn each_header(bytes: &mut [u8], change: impl Fn(&mut [u8])) {
+    for at in 0..bytes.len() - 24 {
+        if &bytes[at..at + 4] == b"icpf" {
+            change(&mut bytes[at + 4..at + 24]);
+        }
+    }
+}
+
+/// Replaces every four-character code `from` in a file.
+fn replace_code(bytes: &mut [u8], from: &[u8; 4], to: &[u8; 4]) {
+    let mut found = 0;
+    for at in 0..bytes.len() - 4 {
+        if &bytes[at..at + 4] == from {
+            bytes[at..at + 4].copy_from_slice(to);
+            found += 1;
+        }
+    }
+    assert!(found > 0, "no {}", from.escape_ascii());
+}
+
+/// Files that no encoder of FFmpeg writes.
+#[test]
+fn prores_with_unusual_headers_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    let source = &PRORES_PROFILES[4];
+    // The profile gives the bit depth, and the frame the rest. So 4444 that is labelled as
+    // 422 comes out at 10 bits, as it does with a code in capitals, which AVI files can have.
+    let ten = Profile {
+        format: FramePixelFormat::I410Alpha,
+        bit_depth: 10,
+        ..*source
+    };
+    let mov = prores("prores_unusual.mov", "131x101", 3, source, "bff");
+    let relabelled = patched(&mov, "prores_relabelled.mov", |bytes| {
+        replace_code(bytes, b"ap4h", b"apch");
+    });
+    check_prores(&relabelled, (131, 101), 3, &ten);
+    let avi = prores("prores_unusual.avi", "131x101", 3, source, "bff");
+    let capitals = patched(&avi, "prores_capitals.avi", |bytes| {
+        replace_code(bytes, b"ap4h", b"AP4H");
+    });
+    check_prores(&capitals, (131, 101), 3, &ten);
+
+    // 4:2:2 with alpha. The first slice is opaque, and each after it has less.
+    for (code, depth, format) in [
+        (b"ap4h", 12, FramePixelFormat::I212Alpha),
+        (b"apch", 10, FramePixelFormat::I210Alpha),
+    ] {
+        let mov = prores("prores_422.mov", "131x101", 1, &PRORES_PROFILES[8], "prog");
+        let (mut source, track) = open(&mov);
+        let frame = packets(&mut source, track).remove(0).data;
+        let mut with_alpha = with_slices(&frame, |at, slice| add_alpha(slice, !(at as u16 * 999)));
+        with_alpha[8 + 17] = 2;
+        let name = format!("prores_422_alpha_{depth}.mov");
+        let path = patched(&mov, &name, |bytes| {
+            replace_code(bytes, b"ap4h", code);
+            replace_only_frame(bytes, &frame, &with_alpha);
+        });
+        let frames = decode(&path);
+        assert_eq!((frames[0].format(), frames[0].bit_depth()), (format, depth));
+        let alpha = &frames[0].planes()[3].data;
+        let largest = (1_u16 << depth) - 1;
+        assert_eq!(alpha[..2], largest.to_le_bytes());
+        assert_ne!(alpha[alpha.len() - 2..], largest.to_le_bytes());
+        assert_exact(&path, &frames);
+    }
+}
+
+/// Rebuilds a ProRes frame from its slices, after `change` had each with its number in the
+/// frame (SMPTE RDD 36, 5.1 to 5.3).
+fn with_slices(frame: &[u8], mut change: impl FnMut(usize, &mut Vec<u8>)) -> Vec<u8> {
+    let number = |bytes: &[u8]| bytes.iter().fold(0, |n, &b| n << 8 | usize::from(b));
+    let first = 8 + number(&frame[8..10]);
+    let mut out = frame[..first].to_vec();
+    let mut rest = &frame[first..];
+    let mut at = 0;
+    while !rest.is_empty() {
+        let (picture, after) = rest.split_at(number(&rest[1..5]));
+        rest = after;
+        let (header, table) = picture.split_at(usize::from(picture[0] >> 3));
+        let (table, mut data) = table.split_at(2 * number(&header[5..7]));
+        let (mut sizes, mut slices) = (Vec::new(), Vec::new());
+        for size in table.as_chunks::<2>().0 {
+            let (slice, after) = data.split_at(number(size));
+            data = after;
+            let mut slice = slice.to_vec();
+            change(at, &mut slice);
+            at += 1;
+            sizes.extend((slice.len() as u16).to_be_bytes());
+            slices.extend(slice);
+        }
+        let length = (header.len() + sizes.len() + slices.len()) as u32;
+        let start = out.len();
+        out.extend([header, &sizes, &slices].concat());
+        out[start + 1..start + 5].copy_from_slice(&length.to_be_bytes());
+    }
+    let length = out.len() as u32;
+    out[..4].copy_from_slice(&length.to_be_bytes());
+    out
+}
+
+/// Where the alpha of a slice starts, after the header and the other planes.
+fn alpha_start(slice: &[u8]) -> usize {
+    let size = |at| usize::from(u16::from_be_bytes([slice[at], slice[at + 1]]));
+    usize::from(slice[0] >> 3) + size(2) + size(4) + size(6)
+}
+
+/// Gives a slice without alpha one that is `value` everywhere, at 16 bits.
+fn add_alpha(slice: &mut Vec<u8>, value: u16) {
+    assert_eq!(slice[0] >> 3, 6);
+    // The third plane had what was left. Now its size is in the header.
+    let size = |at| usize::from(u16::from_be_bytes([slice[at], slice[at + 1]]));
+    let third = (slice.len() - 6 - size(2) - size(4)) as u16;
+    slice.splice(6..6, third.to_be_bytes());
+    slice[0] = 8 << 3;
+    // One bit, the difference to -1, and a bit that ends the values without a run. Then the
+    // longest run there is, which FFmpeg cuts at the end of the slice: 4 zero bits, and 11
+    // for its length (RDD 36, 7.1.2).
+    let bits = 1_u64 << 32 | u64::from(value.wrapping_add(1)) << 16 | 0x7ff;
+    slice.extend(&(bits << 7).to_be_bytes()[3..]);
+}
+
+/// Replaces the frame of a MOV file that has only one, and that ends with its `moov` box.
+fn replace_only_frame(bytes: &mut Vec<u8>, from: &[u8], to: &[u8]) {
+    let find = |bytes: &[u8], what: &[u8]| {
+        let found = bytes.windows(what.len()).position(|bytes| bytes == what);
+        found.unwrap_or_else(|| panic!("no {}", what[..4].escape_ascii()))
+    };
+    let at = find(bytes, from);
+    bytes.splice(at..at + from.len(), to.iter().copied());
+    // The size of the box around it, and the only one in the table of sizes.
+    let mdat = find(bytes, b"mdat");
+    let size = (at - (mdat - 4) + to.len()) as u32;
+    bytes[mdat - 4..mdat].copy_from_slice(&size.to_be_bytes());
+    let stsz = find(bytes, b"stsz") + 8;
+    assert_eq!(bytes[stsz..stsz + 4], (from.len() as u32).to_be_bytes());
+    bytes[stsz..stsz + 4].copy_from_slice(&(to.len() as u32).to_be_bytes());
+}
+
+/// Alpha that takes the fewest bytes is still there, so a frame that has it is not taken
+/// for one that lacks it.
+#[test]
+fn prores_with_opaque_and_empty_alpha_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    let check = |index: usize, fields: &str| {
+        let profile = &PRORES_PROFILES[index];
+        // `prores_ks` takes odd widths, and has alpha at 8 bits too. But at a height of 1 or
+        // 33, two fields make it code memory that it never wrote for the last line.
+        // `prores_aw` pads 10 bits with zeros, and `ffmpeg` refuses its smallest interlaced
+        // frames of an odd height.
+        let is_ks = profile.encoder == "prores_ks";
+        let depths: &[&[&str]] = if is_ks {
+            &[&["-alpha_bits", "8"], &["-alpha_bits", "16"]]
+        } else {
+            &[&[]]
+        };
+        let sizes = if is_ks {
+            [(1, 2), (17, 35), (131, 101)]
+        } else {
+            [(2, 2), (18, 32), (130, 101)]
+        };
+        let opaque = if is_ks { 4095 } else { 4092 };
+        for (depth, bits) in depths.iter().enumerate() {
+            for (width, height) in sizes {
+                // Both in turn is the case where old samples would show.
+                for (kind, alpha, values) in [
+                    ("opaque", "1023", [opaque; 3]),
+                    ("empty", "0", [0; 3]),
+                    ("both", "1023*mod(N,2)", [0, opaque, 0]),
+                ] {
+                    let filter = format!(
+                        "format=yuva444p10le,scale={width}:{height}:flags=neighbor,\
+                         geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='{alpha}',\
+                         setfield={fields}"
+                    );
+                    let name = format!("prores_{kind}_{index}_{fields}_{depth}_{width}.mov");
+                    let args = [&["-vf", &filter], *bits].concat();
+                    let size = format!("{width}x{height}");
+                    let path = prores_with(&name, &size, 3, profile, fields, &args);
+                    let frames = decode(&path);
+                    assert_eq!(frames.len(), 3, "{name}");
+                    for (frame, value) in frames.iter().zip(values) {
+                        let alpha = &frame.planes()[3].data;
+                        let samples = alpha.as_chunks().0;
+                        let is_value = |&sample| u16::from_le_bytes(sample) == value;
+                        assert!(samples.iter().all(is_value), "{name}");
+                    }
+                    assert_exact(&path, &frames);
+                }
+            }
+        }
+    };
+    let check = &check;
+    std::thread::scope(|scope| {
+        for fields in FIELDS {
+            scope.spawn(move || [4, 6, 12].map(|index| check(index, fields)));
+        }
+    });
+}
+
+/// FFmpeg leaves what an earlier frame had in such a slice, and reports nothing.
+#[test]
+fn a_prores_slice_without_its_alpha_is_an_error() {
+    if !available() {
+        return;
+    }
+    for index in [4, 6, 12] {
+        for fields in FIELDS {
+            let name = format!("prores_slice_{index}_{fields}.mov");
+            let path = prores(&name, "130x101", 3, &PRORES_PROFILES[index], fields);
+            let expected: Vec<_> = decode(&path).iter().map(raw).collect();
+            let (mut file, track) = open(&path);
+            let whole = packets(&mut file, track);
+            let mut decoder = file.decoder(track).unwrap();
+            let mut count = 0;
+            let same = with_slices(&whole[1].data, |_, _| count += 1);
+            assert!(same == whole[1].data, "{name}");
+            assert!(count > 1, "{name}");
+            for dropped in 0..count {
+                decoder.reset();
+                let mut packets = whole.clone();
+                packets[1].data = with_slices(&whole[1].data, |at, slice| {
+                    if at == dropped {
+                        slice.truncate(alpha_start(slice));
+                    }
+                });
+                for (at, packet) in packets.iter().enumerate() {
+                    let mut frames = Vec::new();
+                    let sent = decoder.send_packet(packet);
+                    let result = sent.and_then(|()| drain(decoder.as_mut(), &mut frames));
+                    let what = format!("{name}, slice {dropped}, frame {at}");
+                    if at == 1 {
+                        let error = result.expect_err(&what).to_string();
+                        assert!(error.contains("lacks its alpha"), "{what}: {error}");
+                        assert!(frames.is_empty(), "{what}");
+                    } else {
+                        result.unwrap_or_else(|error| panic!("{what}: {error}"));
+                        assert!(raw(&frames[0]) == expected[at], "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The colour in the frame header wins over that of the container, as on the command line.
+#[test]
+fn prores_takes_its_colour_from_the_frame_header() {
+    if !available() {
+        return;
+    }
+    use {ColorRange::*, MatrixCoefficients::*};
+    let hq = &PRORES_PROFILES[3];
+    let filter = "format=yuv422p10le,\
+        setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc";
+    let args = ["-vf", filter, "-c:v", "prores_ks", "-profile:v", "hq"];
+    let both = encode("prores_colour.mov", "128x64", 2, &args);
+    let stated = |name: &str, code_point: u8| {
+        patched(&both, name, |bytes| {
+            each_header(bytes, |header| header[14..17].fill(code_point));
+        })
+    };
+    let (range, colr) = ("color_range,color_space", (9, 16, 9));
+    let plain = prores("prores_plain.mov", "128x64", 2, hq, "prog");
+    for (path, container, probed, matrix) in [
+        (both.clone(), colr, &["tv bt2020nc"][..], Bt2020Ncl),
+        (stated("prores_colour_1.mov", 1), colr, &["tv bt709"], Bt709),
+        // Not stated. FFmpeg 7 and 8 then report what the container states, and 9 nothing.
+        (
+            stated("prores_colour_2.mov", 2),
+            colr,
+            &["tv bt2020nc", "tv unknown"],
+            Bt2020Ncl,
+        ),
+        // Not stated either, in the way of ProRes. FFmpeg reports the RGB that 0 stands for
+        // elsewhere, although ProRes is always YCbCr.
+        (
+            stated("prores_colour_0.mov", 0),
+            colr,
+            &["tv gbr"],
+            Bt2020Ncl,
+        ),
+        // Nowhere, so the size decides.
+        (plain, (2, 2, 2), &["tv unknown"], Bt601),
+    ] {
+        let (opened, _) = open(&path);
+        let color = opened.primary_video_track().unwrap().color;
+        let color = (color.primaries, color.transfer, color.matrix);
+        assert_eq!(color, container, "{path:?}");
+        let reported = probe(&path, range);
+        assert!(
+            probed.contains(&reported[0].as_str()),
+            "{path:?}: {reported:?}"
+        );
+        let frames = decode(&path);
+        for frame in &frames {
+            assert_eq!(
+                (frame.range(), frame.matrix()),
+                (Limited, matrix),
+                "{path:?}"
+            );
+        }
+        assert_exact(&path, &frames);
+    }
+}
+
+/// A seek lands on the frame itself, and a thumbnail is that frame.
+#[test]
+fn every_prores_frame_can_be_sought() {
+    if !available() {
+        return;
+    }
+    for extension in ["mov", "avi", "mxf"] {
+        for (index, fields) in [(0, "prog"), (4, "tff")] {
+            let name = format!("prores_seek_{index}.{extension}");
+            let path = prores(&name, "64x32", 14, &PRORES_PROFILES[index], fields);
+            let landings = seek_to_every_frame(&path);
+            assert_eq!(landings, (0..14).collect::<Vec<_>>(), "{path:?}");
+        }
+    }
+}
+
+/// Every frame states its size, so each is held to the limits on its own.
+#[test]
+fn prores_frames_are_held_to_the_limits() {
+    if !available() {
+        return;
+    }
+    // Two bytes for each sample: four samples for two pixels, or four for one.
+    for (index, bytes) in [(3, 4), (4, 8)] {
+        let mut list = String::new();
+        let sizes = ["128x64", "192x128", "64x64"];
+        for size in sizes {
+            let name = format!("prores_limits_{index}_{size}.mov");
+            let part = prores(&name, size, 3, &PRORES_PROFILES[index], "prog");
+            list += &format!("file '{}'\n", text(&part));
+        }
+        let listed = file(&format!("prores_limits_{index}.txt"));
+        std::fs::write(&listed, list).unwrap();
+        let joined = file(&format!("prores_limits_{index}.mov"));
+        let input = ["-f", "concat", "-safe", "0", "-i", text(&listed)];
+        ffmpeg(&[&input[..], &["-c", "copy", text(&joined)]].concat());
+        let expected = decode(&joined);
+        let mut sizes: Vec<_> = expected.iter().map(|f| (f.width(), f.height())).collect();
+        sizes.dedup();
+        assert_eq!(sizes, [(128, 64), (192, 128), (64, 64)]);
+        assert_exact(&joined, &expected);
+
+        let exact = DecodeLimits::new()
+            .with_max_width(128)
+            .with_max_height(64)
+            .with_max_pixels(128 * 64)
+            .with_max_image_bytes(128 * 64 * bytes);
+        let limited = |limits| {
+            let (file, track) = open(&joined);
+            (file.with_decode_limits(limits), track)
+        };
+        let (mut file, track) = limited(exact);
+        let mut decoder = file.decoder(track).unwrap();
+        let mut frames = Vec::new();
+        for (at, packet) in packets(&mut file, track).iter().enumerate() {
+            let sent = decoder.send_packet(packet);
+            if (3..6).contains(&at) {
+                let refused = sent.unwrap_err();
+                assert!(
+                    matches!(refused, VideoError::LimitExceeded { .. }),
+                    "{refused}"
+                );
+            } else {
+                sent.unwrap();
+            }
+            drain(decoder.as_mut(), &mut frames).unwrap();
+        }
+        let whole = [&expected[..3], &expected[6..]].concat();
+        assert!(frames.iter().map(raw).eq(whole.iter().map(raw)));
+
+        for refused in [
+            exact.with_max_width(127),
+            exact.with_max_height(63),
+            exact.with_max_pixels(128 * 64 - 1),
+            exact.with_max_image_bytes(128 * 64 * bytes - 1),
+        ] {
+            let error = limited(refused).0.thumbnail().expect_err("too large");
+            assert!(matches!(error, VideoError::LimitExceeded { .. }), "{error}");
+        }
+    }
+}
+
+/// A damaged frame costs that frame alone, and one that is cut short is always noticed.
+#[test]
+fn a_damaged_prores_frame_costs_only_itself() {
+    if !available() {
+        return;
+    }
+    // xorshift, so that a failure repeats.
+    let mut state = 0x2545_f491_4f6c_dd1d_u64;
+    let mut random = move |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    for index in [0, 3, 4, 7] {
+        for fields in FIELDS {
+            let name = format!("prores_damaged_{index}_{fields}.mov");
+            let path = prores(&name, "131x101", 4, &PRORES_PROFILES[index], fields);
+            let expected: Vec<_> = decode(&path).iter().map(raw).collect();
+            let (mut file, track) = open(&path);
+            let whole = packets(&mut file, track);
+            // The first field ends where its picture does (SMPTE RDD 36, 5.1 and 5.2.1).
+            let number = |bytes: &[u8]| bytes.iter().fold(0, |n, &b| n << 8 | usize::from(b));
+            let frame = &whole[1].data;
+            let first = 8 + number(&frame[8..10]);
+            let field = first + number(&frame[first + 1..first + 5]);
+            assert_eq!(field == frame.len(), fields == "prog", "{name}");
+            let cuts = [1, 7, 8, 27, 28, 29, first, first + 1, field - 1, field + 1];
+            let cuts = cuts.into_iter().chain([field, frame.len() - 1]);
+            let cuts: Vec<_> = cuts.filter(|&cut| cut < frame.len()).collect();
+
+            let mut decoder = file.decoder(track).unwrap();
+            let mut reported = 0;
+            for round in 0..200 {
+                let mut packets = whole.clone();
+                let data = &mut packets[1].data;
+                let cut_short = round < 100;
+                if cut_short {
+                    let cut = cuts.get(round).copied();
+                    data.truncate(cut.unwrap_or_else(|| 1 + random(data.len() - 1)));
+                } else {
+                    for _ in 0..=random(8) {
+                        // Half of them in the headers and the table of slices.
+                        let within = [data.len(), 120][random(2)];
+                        let byte = random(within);
+                        data[byte] ^= 1 << random(8);
+                    }
+                }
+                let what = format!("{name}, round {round}, {} bytes", data.len());
+                let mut failed = false;
+                decoder.reset();
+                for (at, packet) in packets.iter().enumerate() {
+                    let mut frames = Vec::new();
+                    let sent = decoder.send_packet(packet);
+                    let result = sent.and_then(|()| drain(decoder.as_mut(), &mut frames));
+                    if at == 1 {
+                        failed = result.is_err();
+                        assert_eq!(frames.len(), usize::from(!failed), "{what}");
+                    } else {
+                        result.unwrap_or_else(|error| panic!("{what}, frame {at}: {error}"));
+                        assert_eq!(frames.len(), 1, "{what}, frame {at}");
+                        assert!(raw(&frames[0]) == expected[at], "{what}, frame {at}");
+                    }
+                }
+                assert!(failed || !cut_short, "{what}: not noticed");
+                reported += usize::from(failed && !cut_short);
+            }
+            eprintln!("{name}: {reported} of 100 frames with flipped bits were reported");
+            assert!(reported > 0, "{name}");
+        }
+    }
+}
+
+/// ProRes RAW is another codec, and Matroska's demuxer does not tell what ProRes is there.
+/// Both are listed, and refused with an error that can be matched.
+#[test]
+fn what_is_not_decoded_as_prores_is_refused() {
+    if !available() {
+        return;
+    }
+    let hq = &PRORES_PROFILES[3];
+    for extension in ["mov", "avi"] {
+        let path = prores(&format!("prores_raw.{extension}"), "64x32", 2, hq, "prog");
+        for code in [b"aprn", b"aprh"] {
+            let name = format!("prores_raw_{}.{extension}", code.escape_ascii());
+            let raw = patched(&path, &name, |bytes| replace_code(bytes, b"apch", code));
+            let (opened, track) = open(&raw);
+            let listed = opened.primary_video_track().unwrap();
+            assert_eq!(listed.codec, VideoCodecId::Other);
+            assert_eq!(listed.fourcc, Some(FourCc::new(*code)));
+            let error = opened.decoder(track).err().expect("refused");
+            assert!(
+                matches!(
+                    error,
+                    VideoError::UnsupportedCodec { fourcc, .. }
+                        if fourcc == Some(FourCc::new(*code))
+                ),
+                "{error}"
+            );
+        }
+    }
+    let path = prores("prores_in.mkv", "64x32", 2, hq, "prog");
+    let opened = VideoFile::open(std::fs::File::open(&path).unwrap()).unwrap();
+    assert!(opened.primary_video_track().is_none());
+    let error = opened.decoder(opened.tracks()[0].id()).err().unwrap();
+    assert!(matches!(error, VideoError::NoSuchTrack { .. }), "{error}");
 }

@@ -84,7 +84,8 @@ pub enum VideoCodecId {
     Av1,
     /// VP9.
     Vp9,
-    /// Apple ProRes. Named, not implemented — see the crate README.
+    /// Apple ProRes 422 and 4444. ProRes RAW is another codec, which rawshift does not
+    /// name.
     ProRes,
     /// A codec rawshift does not name.
     ///
