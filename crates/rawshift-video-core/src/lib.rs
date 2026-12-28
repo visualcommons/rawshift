@@ -26,6 +26,9 @@
 //!   [`CicpColor`] and [`Rotation`]. All header-derived, so a full track list
 //!   is available on targets with no decoder at all.
 //! - **Packets and frames** — [`Packet`] in, [`VideoFrame`] out.
+//! - **Coded streams** — [`NalStream`], which gives an H.264 or HEVC stream with
+//!   start codes the lengths, the configuration record, and the display order that
+//!   AVI and MXF leave out.
 //! - **Contracts** — [`Demuxer`], [`VideoDecoder`], and the
 //!   [`DecoderRegistry`] that picks between decoder backends.
 //!
@@ -39,15 +42,19 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod bits;
 pub mod decode;
 pub mod demux;
 pub mod error;
 pub mod frame;
+pub mod h264;
+mod hevc;
 pub mod id;
 pub mod metadata;
 pub mod nal;
 pub mod packet;
 pub mod sniff;
+pub mod stream;
 pub mod track;
 
 pub use decode::{DecoderRegistry, VideoDecoder, VideoDecoderFactory};
@@ -56,8 +63,9 @@ pub use error::{VideoError, VideoResult};
 pub use frame::{FrameDesc, FramePixelFormat, Plane, VideoFrame};
 pub use id::{AudioCodecId, ContainerId, FourCc, TrackId, TrackKind, VideoCodecId};
 pub use metadata::{ContainerMetadata, VideoMetadata};
-pub use nal::{NalLengthSize, is_random_access_point, split_length_prefixed};
+pub use nal::{NalLengthSize, is_random_access_point, split_length_prefixed, split_start_codes};
 pub use packet::{Packet, SeekMode, SeekTo};
+pub use stream::{NalStream, Placement};
 pub use track::{AudioTrack, CicpColor, CodecConfig, OtherTrack, Rotation, Track, VideoTrack};
 
 // The budget a decoder holds its pictures to.

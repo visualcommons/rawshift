@@ -1,13 +1,16 @@
 //! NAL-unit framing for the H.264 and HEVC families.
 //!
-//! MP4 and Matroska store H.264/HEVC access units as **length-prefixed** NAL
-//! units — never Annex B start codes — with the prefix width declared once, in
-//! the track's `avcC`/`hvcC` configuration record. Both the demuxers and the
-//! decoders need to walk that framing, so it lives here rather than in either.
+//! A [`Packet`](crate::Packet) holds an H.264/HEVC access unit as
+//! **length-prefixed** NAL units, with the prefix width declared once, in the
+//! track's `avcC`/`hvcC` configuration record. MP4 and Matroska store them so.
+//! AVI and MXF normally store Annex B start codes, and [`NalStream`](crate::NalStream)
+//! converts those. Both the demuxers and the decoders need to walk that framing,
+//! so it lives here rather than in either.
 //!
 //! This module reads framing, NAL headers, and the one message that tells where
 //! decoding can start, the recovery point of H.264. It never parses a parameter
-//! set or a slice, or anything else that would make it a decoder.
+//! set or a slice, which [`h264`](crate::h264) does as far as the order of the
+//! pictures needs it.
 
 use crate::id::VideoCodecId;
 use crate::track::CodecConfig;
@@ -106,6 +109,96 @@ impl<'a> Iterator for NalUnits<'a> {
     }
 }
 
+/// Walk the NAL units of a byte stream with start codes (ITU-T H.264 and H.265, Annex B).
+///
+/// A start code is two zero bytes and a one, and the zeros before it belong to
+/// no unit. What comes before the first start code is left out.
+pub fn split_start_codes(data: &[u8]) -> StartCodeUnits<'_> {
+    StartCodeUnits {
+        rest: find_start_code(data).map(|at| &data[at + 3..]),
+    }
+}
+
+/// Iterator over the NAL units between start codes. See [`split_start_codes`].
+#[derive(Debug, Clone)]
+pub struct StartCodeUnits<'a> {
+    /// What follows the last start code found.
+    rest: Option<&'a [u8]>,
+}
+
+impl<'a> Iterator for StartCodeUnits<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<&'a [u8]> {
+        loop {
+            let data = self.rest?;
+            let next = find_start_code(data);
+            self.rest = next.map(|at| &data[at + 3..]);
+            let unit = &data[..next.unwrap_or(data.len())];
+            // A unit never ends with a zero byte (§7.4.1).
+            let end = unit.iter().rposition(|&byte| byte != 0);
+            if let Some(end) = end {
+                return Some(&unit[..=end]);
+            }
+        }
+    }
+}
+
+/// Where the first `00 00 01` of `data` is.
+fn find_start_code(data: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    // The last byte of three tells how far the next start code is at least.
+    while let Some(&[a, b, c]) = data.get(at..).and_then(<[u8]>::first_chunk) {
+        match (a, b, c) {
+            (0, 0, 1) => return Some(at),
+            (_, _, 0) => at += 1,
+            _ => at += 3,
+        }
+    }
+    None
+}
+
+/// The parameter sets, and other NAL units, in the body of an `avcC` or `hvcC` record
+/// (ISO/IEC 14496-15 §5.3.3.1 and §8.3.3.1). Those of a damaged record end where it does.
+pub(crate) fn configuration_units(codec: VideoCodecId, record: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    match codec {
+        VideoCodecId::H264 => avcc_units(record, &mut out),
+        VideoCodecId::Hevc => hvcc_units(record, &mut out),
+        _ => None,
+    };
+    out
+}
+
+fn avcc_units<'a>(record: &'a [u8], out: &mut Vec<&'a [u8]>) -> Option<()> {
+    let mut rest = record.get(5..)?;
+    for mask in [0x1f, 0xff] {
+        let (&count, units) = rest.split_first()?;
+        rest = sized_units(units, (count & mask).into(), out)?;
+    }
+    Some(())
+}
+
+fn hvcc_units<'a>(record: &'a [u8], out: &mut Vec<&'a [u8]>) -> Option<()> {
+    let (&arrays, mut rest) = record.get(22..)?.split_first()?;
+    for _ in 0..arrays {
+        let (&[_kind, high, low], units) = rest.split_first_chunk()?;
+        rest = sized_units(units, u16::from_be_bytes([high, low]), out)?;
+    }
+    Some(())
+}
+
+/// Adds `count` units, each behind its length in two bytes, and returns what follows.
+fn sized_units<'a>(mut rest: &'a [u8], count: u16, out: &mut Vec<&'a [u8]>) -> Option<&'a [u8]> {
+    for _ in 0..count {
+        let (size, tail) = rest.split_first_chunk()?;
+        let (unit, tail) = tail.split_at_checked(u16::from_be_bytes(*size).into())?;
+        out.push(unit);
+        rest = tail;
+    }
+    Some(rest)
+}
+
 /// Whether an access unit is a random access point — a picture a decoder can
 /// start on with no earlier data, and get it and every picture shown after it
 /// exactly as when decoding from the start.
@@ -134,8 +227,17 @@ pub fn is_random_access_point(
 ) -> Option<bool> {
     let length_size = NalLengthSize::from_config(codec, config)?;
 
-    let mut units = split_length_prefixed(access_unit, length_size);
-    Some(match codec {
+    let units = split_length_prefixed(access_unit, length_size);
+    Some(starts_decoding(codec, units))
+}
+
+/// Whether the NAL units of an access unit make it a random access point, as
+/// [`is_random_access_point`] describes it.
+pub(crate) fn starts_decoding<'a>(
+    codec: VideoCodecId,
+    mut units: impl Iterator<Item = &'a [u8]>,
+) -> bool {
+    match codec {
         VideoCodecId::H264 => h264_random_access_point(units),
         // HEVC (ITU-T H.265 §7.3.1.2 and Table 7-1): a bit, six bits of type, six
         // of layer, and three of temporal id. Types 16..=21 are BLA, IDR and CRA,
@@ -146,7 +248,7 @@ pub fn is_random_access_point(
                 if matches!(first >> 1, 16..=21) && first & 1 == 0 && second >> 3 == 0)
         }),
         _ => false,
-    })
+    }
 }
 
 /// The H.264 part of [`is_random_access_point`].

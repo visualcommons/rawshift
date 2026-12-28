@@ -29,8 +29,9 @@ use rawshift_core::{CodecId, Dimensions};
 use rawshift_libav::{Codec, Decoder, Frame, LibavError, probe};
 use rawshift_video_core::{
     ChromaSubsampling, CicpColor, ColorRange, DecodeLimits, FrameDesc, FramePixelFormat,
-    MatrixCoefficients, Packet, Plane, VideoCodecId, VideoDecoder, VideoDecoderFactory, VideoError,
-    VideoFrame, VideoResult, VideoTrack, is_random_access_point,
+    MatrixCoefficients, NalLengthSize, Packet, Plane, VideoCodecId, VideoDecoder,
+    VideoDecoderFactory, VideoError, VideoFrame, VideoResult, VideoTrack, is_random_access_point,
+    split_length_prefixed,
 };
 
 use h264::References;
@@ -141,9 +142,12 @@ impl VideoDecoderFactory for LibavDecoderFactory {
         let Some(codec) = libav_codec(self.codec).filter(|_| track.codec == self.codec) else {
             return Some(format!("no FFmpeg decoder is used for {}", track.codec));
         };
-        // Such a track is in an AVI or MXF file, and its packets have start codes.
+        // AVI and MXF files have none, but the demuxers build one if they find parameter sets.
         if track.codec_config.is_empty() && matches!(codec, Codec::Hevc | Codec::H264) {
-            return Some("the track has no configuration record".to_owned());
+            return Some(
+                "the track has no configuration record, and no parameter sets were found in it"
+                    .to_owned(),
+            );
         }
         // The depth that ProRes comes out at does not depend on what a container states.
         if codec != Codec::ProRes
@@ -337,7 +341,9 @@ impl LibavDecoder {
         let starts = is_random_access_point(codec, config, &packet.data);
         let starts = starts.unwrap_or(packet.is_keyframe);
         if matches!(self.phase, Phase::Opened | Phase::Interrupted) {
-            if !starts {
+            // After another H.264 picture than an IDR one, pictures can come that are shown
+            // before it and refer to what is missing. Only the display time tells them apart.
+            if !starts || (packet.pts.is_none() && self.may_have_leading(packet)) {
                 return Ok(());
             }
             if self.phase == Phase::Interrupted {
@@ -371,6 +377,17 @@ impl LibavDecoder {
                 }))
             }
         }
+    }
+
+    /// Whether the pictures after a random access point can be some that FFmpeg cannot decode
+    /// and does not leave out. It leaves out those of HEVC.
+    fn may_have_leading(&self, packet: &Packet) -> bool {
+        let codec = self.track.codec;
+        codec == VideoCodecId::H264
+            && NalLengthSize::from_config(codec, &self.track.codec_config).is_some_and(|size| {
+                !split_length_prefixed(&packet.data, size)
+                    .any(|unit| unit.first().is_some_and(|header| header & 0x1f == 5))
+            })
     }
 
     /// Takes the frames FFmpeg still holds, except for a damaged one.
