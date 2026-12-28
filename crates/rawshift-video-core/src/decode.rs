@@ -43,7 +43,7 @@ pub trait VideoDecoder: Send {
     /// # Errors
     ///
     /// [`VideoError::Decode`] when the access unit is malformed, refers to a
-    /// picture that is missing, or the backend fails, and
+    /// picture that is known to be missing, or the backend fails, and
     /// [`VideoError::HwDecoderUnavailable`] when it is intact but needs
     /// something the backend does not do.
     /// [`VideoError::LimitExceeded`] when the picture is larger than the

@@ -719,10 +719,10 @@ pub trait HwVideoDecoder: Send {
     /// # Errors
     ///
     /// [`HwDecodeError::Decode`] when the access unit is malformed or refers to
-    /// a picture that is missing, and [`HwDecodeError::Unavailable`] when it is
-    /// intact but outside what the backend decodes. That covers in-band
-    /// parameter sets that change the stream to something the driver cannot
-    /// decode. [`HwDecodeError::LimitExceeded`] when the pictures that the
+    /// a picture that is known to be missing, which H.264 does not always show,
+    /// and [`HwDecodeError::Unavailable`] when it is intact but outside what
+    /// the backend decodes. That covers in-band parameter sets that change the
+    /// stream to something the driver cannot decode. [`HwDecodeError::LimitExceeded`] when the pictures that the
     /// stream keeps are too large together.
     ///
     /// The session stays usable after each of them. If later pictures can refer

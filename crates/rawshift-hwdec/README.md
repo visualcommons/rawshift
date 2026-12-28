@@ -92,7 +92,7 @@ Sequence scope, through `video_decoder()`. Frames come out in output order:
 | Codec | Streams | Output |
 | --- | --- | --- |
 | HEVC | I, P, and B pictures, in the profiles above. **Inter frames were not yet run on a device** | as above |
-| H.264 | I, P, and B frames of Baseline, Main, and High at 8-bit 4:2:0, all scaling lists, with or without field macroblocks. Field pictures, slice groups, slices of one picture with different picture parameter sets, arbitrary slice order, switching slices, data partitioning, lossless, and frames that refer to one that a gap in `frame_num` stands for are `Unavailable`. **Not yet run on a device** | NV12 |
+| H.264 | I, P, and B frames of Baseline, Main, and High at 8-bit 4:2:0, all scaling lists, with or without field macroblocks. Field pictures, slice groups, slices of one picture with different picture parameter sets, arbitrary slice order, switching slices, data partitioning, lossless, and frames that list one that a gap in `frame_num` stands for are `Unavailable`, although a stream may do the last. **Not yet run on a device** | NV12 |
 
 The picture buffer is safe Rust in `src/bitstream/dpb.rs`, without platform types. Its
 reference lists, order counts, and output order were compared with FFmpeg's on the public
@@ -103,9 +103,23 @@ that compares every sample with FFmpeg on a machine that has one.
 Decoding starts at a random access point: an IRAP picture in HEVC, and in H.264 an IDR
 picture or a recovery point with a count of 0 and an exact match. After a seek, frames that
 need pictures from before that point are dropped. Anywhere else, a frame whose reference is
-missing fails with `Decode`, and no other picture takes the place of the missing one. If
-later frames can need the one that failed, packets are dropped up to the next random access
-point.
+known to be missing fails with `Decode`. If later frames can need the one that failed,
+packets are dropped up to the next random access point.
+
+**A lost picture is not always noticed in H.264.** Frames then decode with the wrong
+references, without an error, up to the next random access point that is intact. No check
+can tell these streams from healthy ones:
+
+- `frame_num` has as few as 4 bits. After a lost IDR picture, or where two streams were
+  joined, the next number can happen to be the one that was due.
+- A stream can allow gaps in `frame_num`. A lost picture is then one more gap, and the lists
+  of B slices leave it out, as H.264 says.
+
+**Some legal H.264 streams are refused.** Where a stream allows gaps, a P frame may list the
+frame that stands for one, as long as it does not predict from it. The headers do not say
+whether it does, or whether the frame was lost, so the frame is `Unavailable`, and with it
+all up to the next random access point if others can need it. The conformance streams `MR3`,
+`MR4`, and `MR5_TANDBERG` stop early for that reason. FFmpeg decodes them.
 
 ### GPU vendors — including NVIDIA
 
