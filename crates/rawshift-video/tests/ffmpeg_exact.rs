@@ -1442,21 +1442,207 @@ fn prores_with_unusual_headers_matches_the_command_line() {
     });
     check_prores(&capitals, (131, 101), 3, &ten);
 
-    // 4:2:2 with alpha. Its slices have none here, which FFmpeg takes for transparent in the
-    // first frame.
+    // 4:2:2 with alpha. The first slice is opaque, and each after it has less.
     for (code, depth, format) in [
         (b"ap4h", 12, FramePixelFormat::I212Alpha),
         (b"apch", 10, FramePixelFormat::I210Alpha),
     ] {
         let mov = prores("prores_422.mov", "131x101", 1, &PRORES_PROFILES[8], "prog");
+        let (mut source, track) = open(&mov);
+        let frame = packets(&mut source, track).remove(0).data;
+        let mut with_alpha = with_slices(&frame, |at, slice| add_alpha(slice, !(at as u16 * 999)));
+        with_alpha[8 + 17] = 2;
         let name = format!("prores_422_alpha_{depth}.mov");
         let path = patched(&mov, &name, |bytes| {
             replace_code(bytes, b"ap4h", code);
-            each_header(bytes, |header| header[17] = 2);
+            replace_only_frame(bytes, &frame, &with_alpha);
         });
         let frames = decode(&path);
         assert_eq!((frames[0].format(), frames[0].bit_depth()), (format, depth));
+        let alpha = &frames[0].planes()[3].data;
+        let largest = (1_u16 << depth) - 1;
+        assert_eq!(alpha[..2], largest.to_le_bytes());
+        assert_ne!(alpha[alpha.len() - 2..], largest.to_le_bytes());
         assert_exact(&path, &frames);
+    }
+}
+
+/// Rebuilds a ProRes frame from its slices, after `change` had each with its number in the
+/// frame (SMPTE RDD 36, 5.1 to 5.3).
+fn with_slices(frame: &[u8], mut change: impl FnMut(usize, &mut Vec<u8>)) -> Vec<u8> {
+    let number = |bytes: &[u8]| bytes.iter().fold(0, |n, &b| n << 8 | usize::from(b));
+    let first = 8 + number(&frame[8..10]);
+    let mut out = frame[..first].to_vec();
+    let mut rest = &frame[first..];
+    let mut at = 0;
+    while !rest.is_empty() {
+        let (picture, after) = rest.split_at(number(&rest[1..5]));
+        rest = after;
+        let (header, table) = picture.split_at(usize::from(picture[0] >> 3));
+        let (table, mut data) = table.split_at(2 * number(&header[5..7]));
+        let (mut sizes, mut slices) = (Vec::new(), Vec::new());
+        for size in table.as_chunks::<2>().0 {
+            let (slice, after) = data.split_at(number(size));
+            data = after;
+            let mut slice = slice.to_vec();
+            change(at, &mut slice);
+            at += 1;
+            sizes.extend((slice.len() as u16).to_be_bytes());
+            slices.extend(slice);
+        }
+        let length = (header.len() + sizes.len() + slices.len()) as u32;
+        let start = out.len();
+        out.extend([header, &sizes, &slices].concat());
+        out[start + 1..start + 5].copy_from_slice(&length.to_be_bytes());
+    }
+    let length = out.len() as u32;
+    out[..4].copy_from_slice(&length.to_be_bytes());
+    out
+}
+
+/// Where the alpha of a slice starts, after the header and the other planes.
+fn alpha_start(slice: &[u8]) -> usize {
+    let size = |at| usize::from(u16::from_be_bytes([slice[at], slice[at + 1]]));
+    usize::from(slice[0] >> 3) + size(2) + size(4) + size(6)
+}
+
+/// Gives a slice without alpha one that is `value` everywhere, at 16 bits.
+fn add_alpha(slice: &mut Vec<u8>, value: u16) {
+    assert_eq!(slice[0] >> 3, 6);
+    // The third plane had what was left. Now its size is in the header.
+    let size = |at| usize::from(u16::from_be_bytes([slice[at], slice[at + 1]]));
+    let third = (slice.len() - 6 - size(2) - size(4)) as u16;
+    slice.splice(6..6, third.to_be_bytes());
+    slice[0] = 8 << 3;
+    // One bit, the difference to -1, and a bit that ends the values without a run. Then the
+    // longest run there is, which FFmpeg cuts at the end of the slice: 4 zero bits, and 11
+    // for its length (RDD 36, 7.1.2).
+    let bits = 1_u64 << 32 | u64::from(value.wrapping_add(1)) << 16 | 0x7ff;
+    slice.extend(&(bits << 7).to_be_bytes()[3..]);
+}
+
+/// Replaces the frame of a MOV file that has only one, and that ends with its `moov` box.
+fn replace_only_frame(bytes: &mut Vec<u8>, from: &[u8], to: &[u8]) {
+    let find = |bytes: &[u8], what: &[u8]| {
+        let found = bytes.windows(what.len()).position(|bytes| bytes == what);
+        found.unwrap_or_else(|| panic!("no {}", what[..4].escape_ascii()))
+    };
+    let at = find(bytes, from);
+    bytes.splice(at..at + from.len(), to.iter().copied());
+    // The size of the box around it, and the only one in the table of sizes.
+    let mdat = find(bytes, b"mdat");
+    let size = (at - (mdat - 4) + to.len()) as u32;
+    bytes[mdat - 4..mdat].copy_from_slice(&size.to_be_bytes());
+    let stsz = find(bytes, b"stsz") + 8;
+    assert_eq!(bytes[stsz..stsz + 4], (from.len() as u32).to_be_bytes());
+    bytes[stsz..stsz + 4].copy_from_slice(&(to.len() as u32).to_be_bytes());
+}
+
+/// Alpha that takes the fewest bytes is still there, so a frame that has it is not taken
+/// for one that lacks it.
+#[test]
+fn prores_with_opaque_and_empty_alpha_matches_the_command_line() {
+    if !available() {
+        return;
+    }
+    let check = |index: usize, fields: &str| {
+        let profile = &PRORES_PROFILES[index];
+        // `prores_ks` takes odd widths, and has alpha at 8 bits too. But at a height of 1 or
+        // 33, two fields make it code memory that it never wrote for the last line.
+        // `prores_aw` pads 10 bits with zeros, and `ffmpeg` refuses its smallest interlaced
+        // frames of an odd height.
+        let is_ks = profile.encoder == "prores_ks";
+        let depths: &[&[&str]] = if is_ks {
+            &[&["-alpha_bits", "8"], &["-alpha_bits", "16"]]
+        } else {
+            &[&[]]
+        };
+        let sizes = if is_ks {
+            [(1, 2), (17, 35), (131, 101)]
+        } else {
+            [(2, 2), (18, 32), (130, 101)]
+        };
+        let opaque = if is_ks { 4095 } else { 4092 };
+        for (depth, bits) in depths.iter().enumerate() {
+            for (width, height) in sizes {
+                // Both in turn is the case where old samples would show.
+                for (kind, alpha, values) in [
+                    ("opaque", "1023", [opaque; 3]),
+                    ("empty", "0", [0; 3]),
+                    ("both", "1023*mod(N,2)", [0, opaque, 0]),
+                ] {
+                    let filter = format!(
+                        "format=yuva444p10le,scale={width}:{height}:flags=neighbor,\
+                         geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='{alpha}',\
+                         setfield={fields}"
+                    );
+                    let name = format!("prores_{kind}_{index}_{fields}_{depth}_{width}.mov");
+                    let args = [&["-vf", &filter], *bits].concat();
+                    let size = format!("{width}x{height}");
+                    let path = prores_with(&name, &size, 3, profile, fields, &args);
+                    let frames = decode(&path);
+                    assert_eq!(frames.len(), 3, "{name}");
+                    for (frame, value) in frames.iter().zip(values) {
+                        let alpha = &frame.planes()[3].data;
+                        let samples = alpha.as_chunks().0;
+                        let is_value = |&sample| u16::from_le_bytes(sample) == value;
+                        assert!(samples.iter().all(is_value), "{name}");
+                    }
+                    assert_exact(&path, &frames);
+                }
+            }
+        }
+    };
+    let check = &check;
+    std::thread::scope(|scope| {
+        for fields in FIELDS {
+            scope.spawn(move || [4, 6, 12].map(|index| check(index, fields)));
+        }
+    });
+}
+
+/// FFmpeg leaves what an earlier frame had in such a slice, and reports nothing.
+#[test]
+fn a_prores_slice_without_its_alpha_is_an_error() {
+    if !available() {
+        return;
+    }
+    for index in [4, 6, 12] {
+        for fields in FIELDS {
+            let name = format!("prores_slice_{index}_{fields}.mov");
+            let path = prores(&name, "130x101", 3, &PRORES_PROFILES[index], fields);
+            let expected: Vec<_> = decode(&path).iter().map(raw).collect();
+            let (mut file, track) = open(&path);
+            let whole = packets(&mut file, track);
+            let mut decoder = file.decoder(track).unwrap();
+            let mut count = 0;
+            let same = with_slices(&whole[1].data, |_, _| count += 1);
+            assert!(same == whole[1].data, "{name}");
+            assert!(count > 1, "{name}");
+            for dropped in 0..count {
+                decoder.reset();
+                let mut packets = whole.clone();
+                packets[1].data = with_slices(&whole[1].data, |at, slice| {
+                    if at == dropped {
+                        slice.truncate(alpha_start(slice));
+                    }
+                });
+                for (at, packet) in packets.iter().enumerate() {
+                    let mut frames = Vec::new();
+                    let sent = decoder.send_packet(packet);
+                    let result = sent.and_then(|()| drain(decoder.as_mut(), &mut frames));
+                    let what = format!("{name}, slice {dropped}, frame {at}");
+                    if at == 1 {
+                        let error = result.expect_err(&what).to_string();
+                        assert!(error.contains("lacks its alpha"), "{what}: {error}");
+                        assert!(frames.is_empty(), "{what}");
+                    } else {
+                        result.unwrap_or_else(|error| panic!("{what}: {error}"));
+                        assert!(raw(&frames[0]) == expected[at], "{what}");
+                    }
+                }
+            }
+        }
     }
 }
 

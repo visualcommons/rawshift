@@ -220,6 +220,9 @@ impl Decoder {
             if header.lacks_field {
                 return Err(self.failed("the second field of the frame is missing"));
             }
+            if header.lacks_alpha(data) {
+                return Err(self.failed("a slice of the frame lacks its alpha"));
+            }
         }
         let size = self.checked_len(data.len())?;
         // SAFETY: `packet` is live and blank. `av_new_packet` gives it a buffer of `size`

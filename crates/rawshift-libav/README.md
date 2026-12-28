@@ -38,8 +38,8 @@ feature. Applications normally do not depend on this crate directly.
   line does. In HEVC, FFmpeg does not notice a missing slice, whose area stays blank, and
   may not notice a slice that is cut short, whose area after the cut has arbitrary
   samples. In VP9 it notices little of the damage. In ProRes it notices a frame that is cut
-  short, except between two fields, which this crate checks. It does not notice changed
-  samples, nor a slice that lacks its alpha, whose area then has arbitrary samples.
+  short. It does not notice one that is cut between its two fields, nor a slice that lacks
+  its alpha, so this crate checks for both and refuses the frame. Changed samples can pass.
 - After an H.264 recovery point, a caller that has read the slice headers can let packets
   through that name pictures from before it (`Decoder::allow_unknown_pictures`).
 - Each decoder runs on the calling thread and changes no state of the process, the log
