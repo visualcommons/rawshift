@@ -108,8 +108,14 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
 - **Local creation time** — the time that Apple devices write as
   `com.apple.quicktime.creationdate`, with its UTC offset, is read from MOV and MP4 into
   `VideoMetadata::common.datetime`. The UTC time of the movie header stays in
-  `container.creation_time`. A file now opens where a metadata atom of the movie or a track is
-  repeated, or is damaged inside while its own size is right.
+  `container.creation_time`.
+- **Damaged MP4 and MOV files** — a file of a few hundred bytes could make the process abort,
+  through atoms that rawshift does not use: a false count in `sgpd`, `iloc`, or `trun`, or atoms
+  or `esds` descriptors nested thousands deep. The box layer no longer gets to see such atoms. So
+  a file now opens where they are damaged inside or repeated, but their own size is right. That
+  includes metadata, the sample entries of audio and text, and all sample entries after the first
+  one of a track. MOV files with AC-3 or E-AC-3 from FFmpeg, which failed for a missing `dac3` or
+  `dec3` atom, open too.
 - **Decode through FFmpeg** — with the `libav` feature, HEVC, H.264, AV1, and VP9
   streams decode completely through FFmpeg 7, 8, or 9, where it is installed on a
   64-bit linux-gnu system: 8 and 10 bits, 4:2:0 and 4:2:2, every frame in display

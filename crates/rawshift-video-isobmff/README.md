@@ -36,9 +36,7 @@ QuickTime metadata key `com.apple.quicktime.creationdate`, in MOV and MP4. It is
 as `+02:00`, and `subsec_time` as the digits of a fraction of a second. The last two are `None`
 where the file does not state them. The time of the `mvhd` atom, which is in UTC, stays in
 `VideoMetadata::container.creation_time`. A value that is malformed, zero, or impossible is no
-value. Only the metadata of the movie counts, not that of a track. Damage inside a metadata atom
-of the movie or a track does not keep a file from opening, if the size of that atom itself is
-right.
+value. Only the metadata of the movie counts, not that of a track.
 
 The frame rate is the average over the track, from the durations of its samples in `stts` and in
 the fragments. The last sample does not count, because no frame follows it and writers give it
@@ -69,6 +67,19 @@ interruption, and DASH or CMAF streams whose segments are joined to their
 initialization segment in one file. Opening one visits the header of every
 fragment. The duration and frame count are those of the fragments found, and a
 file cut short yields the samples that are complete.
+
+## Damaged files
+
+`mp4-atom` decodes every atom it knows, at any depth. With some of them, a file of a few hundred
+bytes can fill the memory or the stack, which aborts the process. So `mp4-atom` gets a copy of the
+`moov` with only the atoms listed in `src/allow.rs`: those rawshift uses, and `dref`, which
+`mp4-atom` requires. Each has to be where the format has it, and a table has to be as long as the
+number of its entries demands.
+
+Damage inside any other atom does not keep a file from opening, if the size of that atom itself is
+right. That includes metadata, sample entries of audio and text, of which only the type is read,
+and every sample entry after the first one of a track. A `moov` with an atom that does not fit into
+the one around it, or with a damaged table that rawshift uses, does not open.
 
 ## Not covered
 
