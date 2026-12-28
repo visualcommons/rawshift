@@ -300,3 +300,18 @@ fn a_truncated_file_fails_to_open_rather_than_panicking() {
         let _ = IsoBmffDemuxer::open(truncated);
     }
 }
+
+#[test]
+fn the_local_creation_time_is_read_as_ffmpeg_writes_it() {
+    for name in ["creation-date.mov", "creation-date.mp4"] {
+        let path = fixture!(common::creation_date(name), "creation date");
+        let demuxer = open(&path);
+        let date = &demuxer.metadata().common.datetime;
+        assert_eq!(
+            date.datetime_original.as_deref(),
+            Some("2023:07:14 21:03:11"),
+            "{name}"
+        );
+        assert_eq!(date.offset_time.as_deref(), Some("+02:00"), "{name}");
+    }
+}

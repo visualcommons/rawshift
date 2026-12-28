@@ -205,3 +205,25 @@ pub fn ffprobe(path: &Path, entries: &str, extra: &[&str]) -> Option<String> {
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
+
+/// A clip with Apple's key for the local creation time, and another one before it. The
+/// extension of `name` picks the container.
+pub fn creation_date(name: &str) -> Option<PathBuf> {
+    clip(
+        name,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96:duration=1:rate=25",
+            "-c:v",
+            "mpeg4",
+            "-movflags",
+            "use_metadata_tags",
+            "-metadata",
+            "com.apple.quicktime.make=Apple",
+            "-metadata",
+            "com.apple.quicktime.creationdate=2023-07-14T21:03:11+0200",
+        ],
+    )
+}

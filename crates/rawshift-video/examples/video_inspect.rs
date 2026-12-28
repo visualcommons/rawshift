@@ -27,6 +27,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(created) = &md.container.creation_time {
         println!("created   : {created}");
     }
+    if let Some(recorded) = &md.common.datetime.datetime_original {
+        let fraction = md.common.datetime.subsec_time.as_deref();
+        let fraction = fraction.map_or(String::new(), |digits| format!(".{digits}"));
+        let offset = md.common.datetime.offset_time.as_deref();
+        let offset = offset.unwrap_or("(no offset)");
+        println!("recorded  : {recorded}{fraction} {offset}");
+    }
 
     println!("\ntracks");
     for track in video.tracks() {

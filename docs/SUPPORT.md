@@ -218,6 +218,10 @@ media, demux like any other. That includes a DASH or CMAF stream joined with its
 initialization segment into one file. A media segment on its own does not open,
 because the `moov` that describes its tracks is in another file.
 
+MP4 and QuickTime files that hold Apple's `com.apple.quicktime.creationdate` give the local
+time of recording and its UTC offset in `VideoMetadata::common.datetime`. It was tested on
+files built in memory and written by `ffmpeg`, and not on a file from an Apple device.
+
 MP4 and QuickTime files list a video track even where rawshift has no decoder for
 its codec. `VideoTrack::fourcc` holds the four-character code of its sample entry,
 such as `mp4v` or `s263`, and opening a decoder for the track fails with

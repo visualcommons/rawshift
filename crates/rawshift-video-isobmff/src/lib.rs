@@ -35,6 +35,7 @@
 mod demux;
 mod index;
 mod movie;
+mod quicktime;
 mod sniff;
 
 pub use demux::IsoBmffDemuxer;
