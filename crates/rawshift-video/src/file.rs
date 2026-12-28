@@ -106,10 +106,11 @@ impl VideoFile {
     ///
     /// A picture past them fails with [`VideoError::LimitExceeded`], whether
     /// the size is stated at the start of the stream or changes later. FFmpeg
-    /// is held to them before it allocates the picture, and counts two bytes
-    /// for each sample. The hardware backends check the size the container
-    /// states before they open, and the size a picture has once it is decoded.
-    /// A decoder keeps several pictures at a time.
+    /// is held to them before it allocates the picture. The hardware backends check
+    /// the size the container states before they open, and the size a picture
+    /// has once it is decoded. All of them count two bytes for each sample
+    /// towards `max_image_bytes`, at every bit depth. A decoder keeps several
+    /// pictures at a time.
     #[must_use]
     pub fn with_decode_limits(mut self, limits: DecodeLimits) -> Self {
         self.limits = limits;
@@ -212,12 +213,14 @@ impl VideoFile {
     /// way. Call it on a file just opened for the first frame, or after a
     /// [`seek`](Self::seek) for a frame near that time.
     ///
-    /// `Ok(None)` when the file has no video track, or no keyframe from here
+    /// `Ok(None)` when the file has no video track, or no packet of it from here
     /// on.
     ///
     /// # Errors
     ///
     /// As [`decoder`](Self::decoder), plus decode failures.
+    /// [`VideoError::Decode`] too when there are packets from here on, but no
+    /// keyframe among them. A [`seek`](Self::seek) goes back to one.
     pub fn thumbnail(&mut self) -> VideoResult<Option<VideoFrame>> {
         let Some(track) = self.primary_video_track().map(|t| t.id) else {
             return Ok(None);
@@ -259,14 +262,21 @@ fn open_demuxer<R: VideoSource>(mut source: R) -> VideoResult<Box<dyn Demuxer>> 
     }
 }
 
-/// Decode the next keyframe of `track`, or `None` when the file has no more.
+/// Decode the next keyframe of `track`, or `None` at the end of the track.
+///
+/// Packets without a keyframe are an error, so that they do not look like that end.
 fn next_keyframe(
     demuxer: &mut dyn Demuxer,
     track: TrackId,
     decoder: &mut dyn VideoDecoder,
 ) -> VideoResult<Option<VideoFrame>> {
+    let mut passed = 0u64;
     while let Some(packet) = demuxer.next_packet()? {
-        if packet.track != track || !packet.is_keyframe {
+        if packet.track != track {
+            continue;
+        }
+        passed += 1;
+        if !packet.is_keyframe {
             continue;
         }
         decoder.send_packet(&packet)?;
@@ -280,7 +290,13 @@ fn next_keyframe(
             return Ok(Some(frame));
         }
     }
-    Ok(None)
+    if passed == 0 {
+        return Ok(None);
+    }
+    Err(VideoError::decode(
+        decoder.codec(),
+        format!("none of the last {passed} packets is a keyframe that gives a frame"),
+    ))
 }
 
 /// Read up to `buf.len()` bytes, then rewind.
@@ -713,11 +729,16 @@ mod tests {
                 TrackId::new(7),
                 &mut StubDecoder::default(),
             )
-            .expect("decodes")
-            .and_then(|frame| frame.pts())
+            .map(|frame| frame.and_then(|frame| frame.pts()))
         };
-        assert_eq!(next(), Some(0));
-        assert_eq!(next(), Some(600), "it reads on, past the inter frame");
-        assert_eq!(next(), None);
+        assert_eq!(next().expect("decodes"), Some(0));
+        assert_eq!(
+            next().expect("decodes"),
+            Some(600),
+            "it reads on, past the inter frame"
+        );
+        let error = next().expect_err("an inter frame is left, which is not the end");
+        assert!(matches!(error, VideoError::Decode { .. }), "{error}");
+        assert_eq!(next().expect("the end"), None);
     }
 }

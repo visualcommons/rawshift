@@ -76,7 +76,12 @@ pub trait VideoDecoder: Send {
     ///
     /// # Errors
     ///
-    /// As [`send_packet`](Self::send_packet).
+    /// As [`send_packet`](Self::send_packet). A decoder that a
+    /// [`DecoderRegistry`] opened also fails with [`VideoError::Decode`] when
+    /// it took packets since it was opened, [`reset`](Self::reset), or last
+    /// flushed, and has neither returned a frame for them nor failed. Without
+    /// that, packets that decoding could not start on would look like the end
+    /// of the stream.
     fn flush(&mut self) -> VideoResult<()>;
 
     /// Discard all state **without** emitting buffered frames — the seek path.
@@ -189,7 +194,13 @@ impl DecoderRegistry {
             }
             saw_codec = true;
             if factory.supports(track) {
-                return factory.open(track, limits);
+                let inner = factory.open(track, limits)?;
+                return Ok(Box::new(Accountable {
+                    inner,
+                    sent: 0,
+                    answered: false,
+                    first: None,
+                }));
             }
             reasons.extend(factory.unsupported_reason(track));
         }
@@ -208,6 +219,74 @@ impl DecoderRegistry {
                 fourcc: track.fourcc,
             })
         }
+    }
+}
+
+/// Holds a backend to what [`VideoDecoder::flush`] says about packets that nothing
+/// comes out of. Backends drop packets they cannot start on, and may hold back
+/// pictures they do not trust, without a word.
+struct Accountable {
+    inner: Box<dyn VideoDecoder>,
+    /// How many packets went in since the decoder was opened, reset, or flushed.
+    sent: u64,
+    /// Whether a frame or an error came out since the first of them.
+    answered: bool,
+    /// The frame that a flush took to see whether there is one.
+    first: Option<VideoFrame>,
+}
+
+impl Accountable {
+    fn take(&mut self) -> VideoResult<Option<VideoFrame>> {
+        let result = self.inner.receive_frame();
+        self.answered |= !matches!(result, Ok(None));
+        result
+    }
+}
+
+impl VideoDecoder for Accountable {
+    fn codec(&self) -> VideoCodecId {
+        self.inner.codec()
+    }
+
+    fn send_packet(&mut self, packet: &Packet) -> VideoResult<()> {
+        // An empty packet repeats the frame before it, and has none of its own.
+        if !packet.data.is_empty() {
+            // What came out until now belongs to the packets before.
+            self.answered &= self.sent > 0;
+            self.sent += 1;
+        }
+        let result = self.inner.send_packet(packet);
+        self.answered |= result.is_err();
+        result
+    }
+
+    fn receive_frame(&mut self) -> VideoResult<Option<VideoFrame>> {
+        match self.first.take() {
+            Some(frame) => Ok(Some(frame)),
+            None => self.take(),
+        }
+    }
+
+    fn flush(&mut self) -> VideoResult<()> {
+        let sent = std::mem::take(&mut self.sent);
+        self.inner.flush()?;
+        if sent == 0 || self.answered || self.first.is_some() {
+            return Ok(());
+        }
+        self.first = self.take()?;
+        if self.first.is_none() {
+            let reason = format!(
+                "none of the {sent} packets gave a frame, because decoding could not start on them"
+            );
+            return Err(VideoError::decode(self.codec(), reason));
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.sent = 0;
+        self.first = None;
     }
 }
 
@@ -480,6 +559,139 @@ mod tests {
             reg.open(&track(VideoCodecId::H264), DecodeLimits::new()),
             Err(VideoError::UnsupportedCodec { .. })
         ));
+    }
+
+    /// Starts on a packet that begins with 1, as a backend starts on a keyframe,
+    /// fails on a 9, and holds one frame back.
+    #[derive(Default)]
+    struct Starter {
+        started: bool,
+        held: Option<VideoFrame>,
+        ready: Option<VideoFrame>,
+    }
+
+    impl VideoDecoder for Starter {
+        fn codec(&self) -> VideoCodecId {
+            VideoCodecId::H264
+        }
+        fn send_packet(&mut self, packet: &Packet) -> VideoResult<()> {
+            use crate::frame::{FrameDesc, FramePixelFormat, Plane};
+            match packet.data.first() {
+                Some(9) => return Err(VideoError::decode(self.codec(), "damaged")),
+                Some(1) => self.started = true,
+                _ => {}
+            }
+            if self.started {
+                let plane = |len| Plane {
+                    data: vec![0; len],
+                    stride: 2,
+                };
+                let desc = FrameDesc::new(
+                    FramePixelFormat::Nv12,
+                    Dimensions::new(2, 2).unwrap(),
+                    8,
+                    gamut_color::ColorRange::Limited,
+                    gamut_color::MatrixCoefficients::Bt709,
+                )
+                .with_timing(packet.pts, 0);
+                let frame = VideoFrame::new(self.codec(), desc, vec![plane(4), plane(2)])?;
+                self.ready = self.held.replace(frame);
+            }
+            Ok(())
+        }
+        fn receive_frame(&mut self) -> VideoResult<Option<VideoFrame>> {
+            Ok(self.ready.take())
+        }
+        fn flush(&mut self) -> VideoResult<()> {
+            self.started = false;
+            self.ready = self.held.take();
+            Ok(())
+        }
+        fn reset(&mut self) {
+            *self = Self::default();
+        }
+    }
+
+    struct StarterFactory;
+
+    impl VideoDecoderFactory for StarterFactory {
+        fn id(&self) -> CodecId {
+            CodecId::new("h264/starter")
+        }
+        fn codec(&self) -> VideoCodecId {
+            VideoCodecId::H264
+        }
+        fn supports(&self, _t: &VideoTrack) -> bool {
+            true
+        }
+        fn open(&self, _t: &VideoTrack, _l: DecodeLimits) -> VideoResult<Box<dyn VideoDecoder>> {
+            Ok(Box::new(Starter::default()))
+        }
+    }
+
+    #[test]
+    fn packets_without_a_frame_are_not_a_quiet_end_of_the_stream() {
+        let registry = DecoderRegistry::new().with(Box::new(StarterFactory));
+        let mut decoder = registry
+            .open(&track(VideoCodecId::H264), DecodeLimits::new())
+            .unwrap_or_else(|error| panic!("{error}"));
+        let packet = |data: &[u8], pts| {
+            let mut packet = Packet::new(crate::id::TrackId::new(1), data.to_vec());
+            packet.pts = Some(pts);
+            packet
+        };
+        let next = |decoder: &mut Box<dyn VideoDecoder>| {
+            let frame = decoder.receive_frame().unwrap();
+            frame.map(|frame| frame.pts().unwrap())
+        };
+        let silent = |result: VideoResult<()>, packets: &str| {
+            let error = result.expect_err("nothing came out");
+            assert!(matches!(error, VideoError::Decode { .. }), "{error}");
+            assert!(error.to_string().contains(packets), "{error}");
+        };
+
+        // Nothing went in, so nothing is missing.
+        decoder.flush().unwrap();
+        decoder.send_packet(&packet(&[], 0)).unwrap();
+        decoder.flush().unwrap();
+
+        for pts in 0..3 {
+            decoder.send_packet(&packet(&[0], pts)).unwrap();
+            assert_eq!(next(&mut decoder), None);
+        }
+        silent(decoder.flush(), "3 packets");
+        // Reported once.
+        decoder.flush().unwrap();
+
+        // A frame that only the flush releases still comes out, first and once.
+        decoder.send_packet(&packet(&[1], 5)).unwrap();
+        decoder.flush().unwrap();
+        assert_eq!(next(&mut decoder), Some(5));
+        assert_eq!(next(&mut decoder), None);
+
+        // The frames of one stretch do not answer for the next.
+        decoder.send_packet(&packet(&[0], 6)).unwrap();
+        silent(decoder.flush(), "1 packets");
+
+        decoder.send_packet(&packet(&[1], 7)).unwrap();
+        decoder.send_packet(&packet(&[2], 8)).unwrap();
+        assert_eq!(next(&mut decoder), Some(7));
+        decoder.flush().unwrap();
+        assert_eq!(next(&mut decoder), Some(8));
+
+        // A reset forgets the packets, and a frame that waits.
+        decoder.send_packet(&packet(&[0], 9)).unwrap();
+        decoder.reset();
+        decoder.flush().unwrap();
+        decoder.send_packet(&packet(&[1], 10)).unwrap();
+        decoder.flush().unwrap();
+        decoder.reset();
+        assert_eq!(next(&mut decoder), None);
+
+        // The caller already knows.
+        assert!(decoder.send_packet(&packet(&[9], 11)).is_err());
+        decoder.send_packet(&packet(&[0], 12)).unwrap();
+        decoder.flush().unwrap();
     }
 
     #[test]
