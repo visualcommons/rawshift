@@ -164,8 +164,8 @@ fn decode(path: &Path) -> Vec<VideoFrame> {
 
 /// A frame as `ffmpeg -f rawvideo` writes it. The planes have no row padding.
 fn raw(frame: &VideoFrame) -> Vec<u8> {
-    let planes = frame.planes().iter();
-    planes.flat_map(|plane| &plane.data).copied().collect()
+    let planes: Vec<_> = frame.planes().iter().map(|p| p.data.as_slice()).collect();
+    planes.concat()
 }
 
 fn times(frames: &[VideoFrame]) -> Vec<i64> {
@@ -355,6 +355,7 @@ fn seek_to_every_frame(path: &Path) -> Vec<usize> {
     let expected = decode(path);
     assert_exact(path, &expected);
     let shown = times(&expected);
+    let expected: Vec<_> = expected.iter().map(raw).collect();
     let (mut file, track) = open(path);
     let mut decoder = file.decoder(track).unwrap();
     // Leaves the decoder in the middle of the stream.
@@ -376,12 +377,12 @@ fn seek_to_every_frame(path: &Path) -> Vec<usize> {
             .unwrap_or_else(|error| panic!("{path:?} at {target}: {error}"));
         // From the keyframe on, and nothing before it.
         assert_eq!(times(&frames), shown[start..], "{path:?} at {target}");
-        let same = frames.iter().map(raw).eq(expected[start..].iter().map(raw));
+        let same = frames.iter().map(raw).eq(expected[start..].iter().cloned());
         assert!(same, "{path:?}: frames after {target} differ");
 
         file.seek(track, at, SeekMode::Precise).unwrap();
         let thumbnail = file.thumbnail().unwrap().expect("a keyframe");
-        assert!(raw(&thumbnail) == raw(&expected[start]), "{path:?}");
+        assert!(raw(&thumbnail) == expected[start], "{path:?}");
     }
     landings.reverse();
     landings.dedup();
@@ -553,23 +554,32 @@ fn seeking_works_with_default_encoder_settings() {
         (&X264_DEFAULT, "-x264-params", &x264[..]),
         (&X265_DEFAULT, "-x265-params", &x265[..]),
     ];
-    for (encoder, option, settings) in encoders {
-        for (kind, params) in settings {
+    let check = |name: &str, args: &[&str], cuts, params: &str| {
+        let path = encode_motion(name, cuts, args);
+        let landings = seek_to_every_frame(&path);
+        let gaps = landings.windows(2).map(|pair| pair[1] - pair[0]);
+        let expected = if params.contains("keyint") { 4 } else { 1 };
+        assert!(landings.len() >= expected, "{path:?}: {landings:?}");
+        // Not every intra picture at a cut is a point to start on.
+        assert!(gaps.max().unwrap_or(0) <= 50, "{path:?}: {landings:?}");
+    };
+    // A hundred seeks in each of 56 files take a while.
+    std::thread::scope(|scope| {
+        for (encoder, option, settings) in encoders {
             for (source, cuts) in [("zoom", false), ("cuts", true)] {
-                for extension in ["mp4", "mkv"] {
-                    let name = format!("default_{}_{kind}_{source}.{extension}", encoder[1]);
-                    let args = [&encoder[..], &[option, params]].concat();
-                    let path = encode_motion(&name, cuts, &args);
-                    let landings = seek_to_every_frame(&path);
-                    let gaps = landings.windows(2).map(|pair| pair[1] - pair[0]);
-                    let expected = if params.contains("keyint") { 4 } else { 1 };
-                    assert!(landings.len() >= expected, "{path:?}: {landings:?}");
-                    // Not all intra pictures of a cut are a point to start on.
-                    assert!(gaps.max().unwrap_or(0) <= 50, "{path:?}: {landings:?}");
-                }
+                scope.spawn(move || {
+                    for (kind, params) in settings {
+                        for extension in ["mp4", "mkv"] {
+                            let name =
+                                format!("default_{}_{kind}_{source}.{extension}", encoder[1]);
+                            let args = [&encoder[..], &[option, params]].concat();
+                            check(&name, &args, cuts, params);
+                        }
+                    }
+                });
             }
         }
-    }
+    });
 }
 
 /// Like [`assert_exact`], for a file whose times go back where two parts meet.

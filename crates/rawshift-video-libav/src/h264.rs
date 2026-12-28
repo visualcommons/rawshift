@@ -596,9 +596,10 @@ mod tests {
         let cut = slice(P, 15, &forget(1))[..3].to_vec();
         for unit in [unknown, cut, vec![0x61]] {
             let mut stream = References::new(&config(true));
-            assert!(!stream.names_earlier(&packet(&[unit.clone()]), false));
+            let unit = packet(&[unit]);
+            assert!(!stream.names_earlier(&unit, false));
             assert!(!stream.names_earlier(&packet(&[slice(I, 14, &[])]), true));
-            assert!(stream.names_earlier(&packet(&[unit]), false));
+            assert!(stream.names_earlier(&unit, false));
         }
         // A damaged record is no reason to fail, and the packets can bring the same.
         for record in [vec![], vec![1; 6], vec![0xff; 40]] {
