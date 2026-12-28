@@ -135,6 +135,12 @@ impl Config {
         if self.encoding != 0 {
             return Err(unsupported(format!("encoding type {}", self.encoding)));
         }
+        if self.planes == 0 || self.bit_depth == 0 {
+            return Err(malformed(format!(
+                "Invalid image of {} planes with samples of {} bits",
+                self.planes, self.bit_depth
+            )));
+        }
         if usize::from(self.planes) != PLANES {
             return Err(unsupported(format!("data of {} planes", self.planes)));
         }
@@ -436,6 +442,10 @@ mod tests {
             (0x100, 24 + 8, 0x08),
             (0x200, 20 + 8, 0x02),
             (0x200, 32 + 8, 0x08),
+            // Fields of a tile that are the same in every file.
+            (0x100, 10, 0x40),
+            (0x200, 10, 0x40),
+            (0x200, 18, 0x01),
         ] {
             let (config, _, mut data) = encoded(Config::test(version, 3, 96, 96, 96));
             data[at] ^= bits;
@@ -444,9 +454,49 @@ mod tests {
         }
     }
 
+    /// Damage to the header or the data is not mistaken for a variant without a decoder.
+    #[test]
+    fn damaged_records_are_malformed() {
+        // The offsets are those of the test above.
+        for (version, at) in [
+            // The marker, the length, and the index of a tile, a plane, and a subband.
+            (0x100, 0),
+            (0x100, 3),
+            (0x100, 9),
+            (0x100, 12),
+            (0x100, 12 + 8),
+            (0x100, 24),
+            (0x100, 24 + 8),
+            (0x200, 9),
+            (0x200, 20 + 8),
+            (0x200, 32 + 8),
+            // The highest byte of the size of a tile.
+            (0x100, 4),
+            (0x200, 4),
+        ] {
+            let (config, _, mut data) = encoded(Config::test(version, 3, 96, 96, 96));
+            data[at] ^= 0x10;
+            let error = decode(&config, &data).unwrap_err();
+            assert!(
+                matches!(error, RawError::Format(_)) && !error.is_unsupported(),
+                "{version:#x} {at}: {error}"
+            );
+        }
+        for version in [0x100, 0x200] {
+            let (config, _, data) = encoded(Config::test(version, 3, 96, 96, 96));
+            for length in (0..data.len()).step_by(7) {
+                let error = decode(&config, &data[..length]).unwrap_err();
+                assert!(!error.is_unsupported(), "{version:#x} {length}: {error}");
+            }
+        }
+    }
+
     #[test]
     fn contradicting_sizes_are_errors() {
-        let edits: [fn(&mut Config); 8] = [
+        let edits: [fn(&mut Config); 11] = [
+            |config| config.planes = 0,
+            |config| config.bit_depth = 0,
+            |config| config.tile_height = 98,
             |config| config.width = 0,
             |config| config.width = 95,
             |config| config.tile_width = 0,

@@ -213,7 +213,8 @@ As of [rawshift#157], in `crates/rawshift-image-cr3/src/decoder.rs` and `src/crx
 - Returns `Unsupported` for what no file has confirmed: encoding types other than 0, which
   include RAW burst; other versions; samples of other than 14 bits; one plane;
   other numbers of wavelet levels; several rows of tiles; several tiles in version `0x200`;
-  dropped bits; and a quantiser for each row.
+  dropped bits; a quantiser for each row; and other values in the fields of a record that
+  are the same in every file. A record with the wrong marker, length, or index is malformed.
 - Does not apply the aspect ratio set in the camera.
 - Has no thumbnail.
 

@@ -154,6 +154,17 @@ fn take<'a>(data: &mut &'a [u8], size: usize) -> RawResult<&'a [u8]> {
     Ok(taken)
 }
 
+/// Fails if a record of `kind` is not the one that is due. That is damage, while a field
+/// with an unknown value may be a variant that no file has shown yet.
+fn check_index(kind: &str, stated: u32, due: u32) -> RawResult<()> {
+    if stated == due {
+        return Ok(());
+    }
+    Err(malformed(format!(
+        "Expected {kind} {due} in the sensor data, and found {stated}"
+    )))
+}
+
 /// Reads the `header` of an image that is one row of tiles. `data` is what follows it.
 pub(super) fn read<'a>(
     config: &Config,
@@ -179,15 +190,17 @@ pub(super) fn read<'a>(
         let mut tile_data = match version {
             Version::V1 => {
                 let (size, body) = records.next::<8>(1)?;
-                if be_u32(body, 4) != index << 16 {
-                    return Err(malformed("Invalid tile in the sensor data"));
+                check_index("tile", be_u16(body, 4).into(), index)?;
+                if be_u16(body, 6) != 0 {
+                    return Err(unsupported("sensor data with an unknown kind of tile"));
                 }
                 take(&mut data, size)?
             }
             Version::V2 => {
                 let (size, body) = records.next::<16>(1)?;
-                if be_u32(body, 4) != index << 16 | 0x4000 || be_u16(body, 14) != 0 {
-                    return Err(malformed("Invalid tile in the sensor data"));
+                check_index("tile", be_u16(body, 4).into(), index)?;
+                if be_u16(body, 6) != 0x4000 || be_u16(body, 14) != 0 {
+                    return Err(unsupported("sensor data with an unknown kind of tile"));
                 }
                 let mut tile_data = take(&mut data, size)?;
                 quantiser_map = Some(take(&mut tile_data, be_u32(body, 8) as usize)?);
@@ -202,9 +215,11 @@ pub(super) fn read<'a>(
         for plane in 0..PLANES {
             let (size, body) = records.next::<8>(2)?;
             let mut plane_data = take(&mut tile_data, size)?;
+            let fields = be_u32(body, 4);
+            check_index("plane", fields >> 28, plane as u32)?;
             // Bit 27 tells that the lowest subband is predicted from the row above. The two
             // below it would drop bits of the samples.
-            if be_u32(body, 4) != (plane as u32) << 28 | 1 << 27 {
+            if fields & 0xFFF_FFFF != 1 << 27 {
                 return Err(unsupported("sensor data with an unknown kind of plane"));
             }
             let count = subband_count(config.levels);
@@ -235,8 +250,9 @@ fn read_subband<'a>(
         Version::V1 => {
             let (size, body) = records.next::<8>(3)?;
             let fields = be_u32(body, 4);
+            check_index("subband", fields >> 28, index as u32)?;
             // Bit 27 would tell that the quantiser changes with each row.
-            if fields >> 27 != (index as u32) << 1 {
+            if fields & 1 << 27 != 0 {
                 return Err(unknown());
             }
             let quantiser = (fields >> 19) as u8;
@@ -244,7 +260,9 @@ fn read_subband<'a>(
         }
         Version::V2 => {
             let (size, body) = records.next::<16>(3)?;
-            if be_u16(body, 4) != (index as u16) << 12 || be_u16(body, 14) != 0 {
+            let fields = be_u16(body, 4);
+            check_index("subband", u32::from(fields >> 12), index as u32)?;
+            if fields & 0xFFF != 0 || be_u16(body, 14) != 0 {
                 return Err(unknown());
             }
             let scale = Scale::Map {
