@@ -1,0 +1,379 @@
+//! What the box layer gets to see of a `moov`: a copy with only the atoms that rawshift uses.
+//!
+//! `mp4-atom` decodes every atom it knows, wherever it is, before it drops those that do not
+//! belong there. Some grow in memory without using up bytes of the file, and others recurse as
+//! deep as the file nests them. A failed allocation or a full stack aborts the process, which no
+//! caller can catch. So this is a list of what may pass, and not of what may not: the box layer
+//! can learn new atoms.
+
+use mp4_atom::{Atom, DecodeMaybe, Error, FourCC, Header, Mdia, Minf, Moov, Result, Stbl, Stsd};
+
+use crate::index::children;
+
+/// The size of the fields of a video sample entry, which come before its atoms.
+const VISUAL_BYTES: usize = 78;
+
+/// Atoms that may pass, and what is checked in each. All others are left out.
+type Listed = &'static [(&'static [u8; 4], Rule)];
+
+/// How an atom passes.
+enum Rule {
+    /// As it is. For an atom that takes no more memory than a small multiple of its size.
+    Whole,
+    /// As it is, if it is as long as the number of its entries, of this many bytes, demands.
+    Table(u64),
+    /// As [`Rule::Table`], for an `elst`, whose entries depend on its version.
+    Edits,
+    /// As [`Rule::Table`], for an `stsz`, which has entries only without a common size.
+    Sizes,
+    /// With these children.
+    Holds(Listed),
+    /// An `stsd` with its first entry, the only one that counts, if it is one of these.
+    FirstEntry(Listed),
+    /// A video sample entry, with these children.
+    Visual(Listed),
+}
+
+use Rule::{Edits, FirstEntry, Holds, Sizes, Table, Visual, Whole};
+
+/// The children of the `moov`. The list has an end, so the depth of the copy has one too.
+///
+/// rawshift does not use `dref`, but the box layer requires it. No audio sample entry is here:
+/// rawshift uses only its type, which [`first_entry`] reads, and the descriptors in an `esds`
+/// can be nested without end.
+const MOOV: Listed = &[
+    (b"mvhd", Whole),
+    (b"mvex", Holds(&[(b"mehd", Whole), (b"trex", Whole)])),
+    (
+        b"trak",
+        Holds(&[
+            (b"tkhd", Whole),
+            (b"edts", Holds(&[(b"elst", Edits)])),
+            (
+                b"mdia",
+                Holds(&[
+                    (b"mdhd", Whole),
+                    (b"hdlr", Whole),
+                    (
+                        b"minf",
+                        Holds(&[
+                            (b"dinf", Holds(&[(b"dref", Table(12))])),
+                            (b"stbl", Holds(STBL)),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+    ),
+];
+
+const STBL: Listed = &[
+    (
+        b"stsd",
+        FirstEntry(&[
+            (b"avc1", Visual(&[(b"avcC", Whole), (b"colr", Whole)])),
+            (b"hvc1", Visual(&[(b"hvcC", Whole), (b"colr", Whole)])),
+            (b"hev1", Visual(&[(b"hvcC", Whole), (b"colr", Whole)])),
+            (b"av01", Visual(&[(b"av1C", Whole), (b"colr", Whole)])),
+            (b"vp09", Visual(&[(b"vpcC", Whole), (b"colr", Whole)])),
+        ]),
+    ),
+    (b"stts", Table(8)),
+    (b"ctts", Table(8)),
+    (b"stss", Table(4)),
+    (b"stsc", Table(12)),
+    (b"stsz", Sizes),
+    (b"stco", Table(4)),
+    (b"co64", Table(8)),
+];
+
+/// Copy what may pass of `moov`, the body of the atom.
+///
+/// # Errors
+///
+/// For an atom that does not fit into the one around it, and for a table that is too short for
+/// its entries. The errors are those that the box layer has for them. What is inside an atom
+/// that does not pass is not looked at.
+pub fn listed_atoms(moov: &[u8]) -> Result<Vec<u8>> {
+    // The copy is never longer.
+    let mut out = Vec::with_capacity(moov.len());
+    copy_atoms(moov, Moov::KIND, MOOV, &mut out)?;
+    Ok(out)
+}
+
+/// The type and the body of the first sample entry of `trak`, the body of the atom.
+pub fn first_entry(trak: &[u8]) -> Option<(FourCC, &[u8])> {
+    let mut body = trak;
+    for kind in [Mdia::KIND, Minf::KIND, Stbl::KIND, Stsd::KIND] {
+        body = children(body, kind).next()?;
+    }
+    entry_of(body).ok()?
+}
+
+/// The type and the body of the first entry of `stsd`, the body of the atom, or `None` when it
+/// says that it has none.
+fn entry_of(stsd: &[u8]) -> Result<Option<(FourCC, &[u8])>> {
+    // A version and flags, and the number of entries.
+    let (&[_, _, _, _, count @ ..], mut entries) = stsd
+        .split_first_chunk::<8>()
+        .ok_or(Error::OverDecode(Stsd::KIND))?;
+    if count == [0; 4] {
+        return Ok(None);
+    }
+    next_atom(&mut entries)?
+        .map(Some)
+        .ok_or(Error::OverDecode(Stsd::KIND))
+}
+
+/// Take the type and the body of the atom at the front of `atoms`, or `None` if there is no
+/// whole one.
+fn next_atom<'a>(atoms: &mut &'a [u8]) -> Result<Option<(FourCC, &'a [u8])>> {
+    let mut rest = *atoms;
+    let Some(header) = Header::decode_maybe(&mut rest)? else {
+        return Ok(None);
+    };
+    let Some((body, rest)) = rest.split_at_checked(header.size.unwrap_or(rest.len())) else {
+        return Ok(None);
+    };
+    *atoms = rest;
+    Ok(Some((header.kind, body)))
+}
+
+/// Copy those of `atoms`, the children of `parent`, that are `listed`.
+fn copy_atoms(mut atoms: &[u8], parent: FourCC, listed: Listed, out: &mut Vec<u8>) -> Result<()> {
+    while let Some((kind, body)) = next_atom(&mut atoms)? {
+        if let Some((_, rule)) = listed.iter().find(|(name, _)| *name == kind.as_ref()) {
+            copy_atom(kind, body, rule, out)?;
+        }
+    }
+    // Fewer bytes than a header are padding, which QuickTime writes.
+    if atoms.len() >= 8 {
+        return Err(Error::UnderDecode(parent));
+    }
+    Ok(())
+}
+
+fn copy_atom(kind: FourCC, body: &[u8], rule: &Rule, out: &mut Vec<u8>) -> Result<()> {
+    let start = out.len();
+    out.extend([0; 4]);
+    out.extend(kind.as_ref());
+
+    let entry_bytes = match rule {
+        Table(bytes) => Some((4, *bytes)),
+        Edits if body.first() == Some(&1) => Some((4, 20)),
+        Edits => Some((4, 12)),
+        Sizes if body.get(4..8) == Some(&[0; 4]) => Some((8, 4)),
+        _ => None,
+    };
+    if let Some((count_at, entry_bytes)) = entry_bytes {
+        let (_, table) = body
+            .split_at_checked(count_at)
+            .ok_or(Error::OverDecode(kind))?;
+        let (count, entries) = table.split_first_chunk().ok_or(Error::OverDecode(kind))?;
+        if u64::from(u32::from_be_bytes(*count)) * entry_bytes > entries.len() as u64 {
+            return Err(Error::OverDecode(kind));
+        }
+    }
+
+    match rule {
+        Whole | Table(_) | Edits | Sizes => out.extend(body),
+        Holds(listed) => copy_atoms(body, kind, listed, out)?,
+        FirstEntry(listed) => {
+            let entry = entry_of(body)?.and_then(|(kind, entry)| {
+                let (_, rule) = listed.iter().find(|(name, _)| *name == kind.as_ref())?;
+                Some((kind, entry, rule))
+            });
+            out.extend([0; 4]);
+            out.extend(u32::from(entry.is_some()).to_be_bytes());
+            if let Some((kind, entry, rule)) = entry {
+                copy_atom(kind, entry, rule, out)?;
+            }
+        }
+        Visual(listed) => {
+            let (fields, atoms) = body
+                .split_at_checked(VISUAL_BYTES)
+                .ok_or(Error::OverDecode(kind))?;
+            out.extend(fields);
+            copy_atoms(atoms, kind, listed, out)?;
+        }
+    }
+
+    let size = u32::try_from(out.len() - start).map_err(|_| Error::TooLarge(kind))?;
+    out[start..start + 4].copy_from_slice(&size.to_be_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(kind: &[u8; 4], parts: &[&[u8]]) -> Vec<u8> {
+        let body = parts.concat();
+        let size = body.len() as u32 + 8;
+        [&size.to_be_bytes()[..], kind, &body].concat()
+    }
+
+    /// An `stsd` that counts `count` entries.
+    fn stsd(count: u32, entries: &[&[u8]]) -> Vec<u8> {
+        atom(b"stsd", &[&[0; 4], &count.to_be_bytes(), &entries.concat()])
+    }
+
+    /// The body of a `moov` whose track holds `in_stbl`.
+    fn moov(in_stbl: &[u8]) -> Vec<u8> {
+        let minf = atom(b"minf", &[&atom(b"stbl", &[in_stbl])]);
+        atom(b"trak", &[&atom(b"mdia", &[&minf])])
+    }
+
+    #[test]
+    fn only_listed_atoms_pass_and_only_in_their_place() {
+        // `extra` holds atoms that are listed elsewhere, or nowhere.
+        let movie = |extra: &[u8]| {
+            let entry = atom(
+                b"avc1",
+                &[&[7; VISUAL_BYTES], extra, &atom(b"avcC", &[b"c"]), extra],
+            );
+            let stbl = atom(b"stbl", &[&stsd(1, &[&entry]), extra]);
+            let dref = atom(b"dref", &[&[0; 8]]);
+            let minf = atom(b"minf", &[extra, &atom(b"dinf", &[extra, &dref]), &stbl]);
+            let mdia = atom(b"mdia", &[&atom(b"mdhd", &[b"m"]), extra, &minf]);
+            let edts = atom(b"edts", &[extra, &atom(b"elst", &[&[0; 8]])]);
+            [
+                atom(b"mvhd", &[b"h"]),
+                extra.to_vec(),
+                atom(b"trak", &[&atom(b"tkhd", &[b"t"]), extra, &edts, &mdia]),
+                atom(b"mvex", &[&atom(b"trex", &[b"x"]), extra]),
+            ]
+            .concat()
+        };
+        let extra = [
+            atom(b"meta", &[&[0xff; 9]]),
+            atom(b"udta", &[&atom(b"mvhd", &[])]),
+            atom(b"free", &[]),
+            atom(b"sgpd", &[&[0xff; 32]]),
+            atom(b"moov", &[]),
+            // With a 64-bit size.
+            [&[0, 0, 0, 1], &b"iloc"[..], &18u64.to_be_bytes(), b"xy"].concat(),
+        ]
+        .concat();
+        assert_eq!(listed_atoms(&movie(&extra)).unwrap(), movie(b""));
+        assert_eq!(listed_atoms(&movie(b"")).unwrap(), movie(b""));
+    }
+
+    #[test]
+    fn an_atom_that_does_not_fit_is_refused_only_in_an_atom_that_passes() {
+        for (size, short) in [
+            (0x7fff_ffffu32, 0),
+            (17, 0),
+            (1, 0),
+            (2, 0),
+            (7, 0),
+            (16, 1),
+        ] {
+            let whole = [&size.to_be_bytes()[..], b"skip", &[0; 8]].concat();
+            let damaged = &whole[..whole.len() - short];
+            assert!(listed_atoms(damaged).is_err(), "{size}");
+            assert!(listed_atoms(&atom(b"trak", &[damaged])).is_err(), "{size}");
+            assert!(listed_atoms(&moov(damaged)).is_err(), "{size}");
+            assert_eq!(listed_atoms(&atom(b"udta", &[damaged])).unwrap(), b"");
+        }
+        // Padding, and an atom without a size, which takes the rest.
+        assert_eq!(listed_atoms(&[0xff; 7]).unwrap(), b"");
+        let open_ended = [&[0; 4], &b"mvhd"[..], b"rest"].concat();
+        assert_eq!(
+            listed_atoms(&open_ended).unwrap(),
+            atom(b"mvhd", &[b"rest"])
+        );
+    }
+
+    #[test]
+    fn a_table_passes_when_it_has_the_bytes_for_its_entries() {
+        let passes = |table: &[u8]| {
+            let kind = table[4..8].try_into().expect("a type");
+            let movie = match &kind {
+                b"elst" => atom(b"trak", &[&atom(b"edts", &[table])]),
+                b"dref" => {
+                    let minf = atom(b"minf", &[&atom(b"dinf", &[table])]);
+                    atom(b"trak", &[&atom(b"mdia", &[&minf])])
+                }
+                _ => moov(table),
+            };
+            match listed_atoms(&movie) {
+                Ok(copy) => {
+                    assert_eq!(copy, movie);
+                    true
+                }
+                Err(Error::OverDecode(refused)) => {
+                    assert_eq!(refused, FourCC::from(kind));
+                    false
+                }
+                Err(other) => panic!("{other}"),
+            }
+        };
+        for (kind, before, entry) in [
+            (b"stts", &[0; 4][..], 8),
+            (b"ctts", &[1, 0, 0, 0], 8),
+            (b"stsc", &[0; 4], 12),
+            (b"stss", &[0; 4], 4),
+            (b"stco", &[0; 4], 4),
+            (b"co64", &[0; 4], 8),
+            (b"stsz", &[0; 8], 4),
+            (b"elst", &[0; 4], 12),
+            (b"elst", &[1, 0, 0, 0], 20),
+            (b"dref", &[0; 4], 12),
+        ] {
+            let table =
+                |count: u32, bytes| atom(kind, &[before, &count.to_be_bytes(), &vec![0; bytes]]);
+            assert!(passes(&table(0, 0)));
+            assert!(passes(&table(3, 3 * entry)));
+            assert!(!passes(&table(3, 3 * entry - 1)));
+            assert!(!passes(&table(4, 3 * entry)));
+            assert!(!passes(&table(u32::MAX, 3 * entry)));
+            // Too short for a count.
+            assert!(!passes(&atom(kind, &[before, &[0; 3]])));
+        }
+        // With a common size, there are no entries.
+        let common = [1u32.to_be_bytes(), u32::MAX.to_be_bytes()].concat();
+        assert!(passes(&atom(b"stsz", &[&[0; 4], &common])));
+    }
+
+    #[test]
+    fn the_first_sample_entry_passes_only_if_it_is_video() {
+        let (sound, video) = (
+            atom(b"mp4a", &[b"sound"]),
+            atom(b"vp09", &[&[1; VISUAL_BYTES]]),
+        );
+        let first = |stsd: &[u8]| {
+            let movie = moov(stsd);
+            let trak = children(&movie, FourCC::new(b"trak")).next().unwrap();
+            first_entry(trak).map(|(kind, body)| (<[u8; 4]>::from(kind), body.to_vec()))
+        };
+
+        let entries = stsd(2, &[&video, &sound]);
+        assert_eq!(
+            listed_atoms(&moov(&entries)).unwrap(),
+            moov(&stsd(1, &[&video]))
+        );
+        assert_eq!(first(&entries), Some((*b"vp09", vec![1; VISUAL_BYTES])));
+
+        let entries = stsd(2, &[&sound, &video]);
+        assert_eq!(listed_atoms(&moov(&entries)).unwrap(), moov(&stsd(0, &[])));
+        assert_eq!(first(&entries), Some((*b"mp4a", b"sound".to_vec())));
+
+        let none = stsd(0, &[]);
+        assert_eq!(listed_atoms(&moov(&none)).unwrap(), moov(&none));
+        assert_eq!(first(&none), None);
+
+        // Cut short: the count, the entry, its header, and the fields of a video entry.
+        for damaged in [
+            atom(b"stsd", &[&[0; 7]]),
+            stsd(1, &[&video[..video.len() - 1]]),
+            stsd(1, &[&sound[..7]]),
+            stsd(1, &[]),
+        ] {
+            assert!(listed_atoms(&moov(&damaged)).is_err());
+            assert_eq!(first(&damaged), None);
+        }
+        let short = atom(b"vp09", &[&[1; VISUAL_BYTES - 1]]);
+        assert!(listed_atoms(&moov(&stsd(1, &[&short]))).is_err());
+    }
+}

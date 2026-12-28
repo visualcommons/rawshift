@@ -5,8 +5,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::time::Duration;
 
 use mp4_atom::{
-    Atom, Av01, Avc1, Codec, Colr, Decode, DecodeAtom, Encode, Ftyp, Header, Hev1, Hvc1, Mdia,
-    Minf, Moof, Moov, Mvex, ReadAtom, ReadFrom, Stbl, Stsd, Trak, Uncv, Visual, Vp08, Vp09,
+    Atom, Codec, Colr, Decode, DecodeAtom, Encode, FourCC, Ftyp, Header, Moof, Moov, Mvex,
+    ReadAtom, ReadFrom, Trak, Visual,
 };
 
 use rawshift_core::metadata::URational;
@@ -17,8 +17,9 @@ use rawshift_video_core::{
     VideoResult, VideoTrack,
 };
 
+use crate::allow::{first_entry, listed_atoms};
 use crate::index::{SampleIndex, child, children, index_fragment, presentation_shift};
-use crate::quicktime::{creation_date, hide_metadata};
+use crate::quicktime::creation_date;
 
 /// The name that appears in [`VideoError::Container`] messages.
 pub const CONTAINER_NAME: &str = "MP4";
@@ -26,6 +27,12 @@ pub const CONTAINER_NAME: &str = "MP4";
 /// The sample entry types of ProRes 422 HQ, 422, 422 LT, 422 Proxy, 4444, and
 /// 4444 XQ.
 const PRORES_ENTRIES: [&[u8; 4]; 6] = [b"apch", b"apcn", b"apcs", b"apco", b"ap4h", b"ap4x"];
+
+/// The sample entry types of uncompressed audio, AMR, and text.
+const OTHER_ENTRIES: [&[u8; 4]; 13] = [
+    b"ipcm", b"fpcm", b"sowt", b"twos", b"lpcm", b"in24", b"in32", b"fl32", b"fl64", b"s16l",
+    b"samr", b"tx3g", b"wvtt",
+];
 
 /// The movie header, and everything derived from it.
 pub struct Movie {
@@ -60,7 +67,8 @@ impl Movie {
 
         let mut ftyp: Option<Ftyp> = None;
         let mut moov: Option<Moov> = None;
-        let mut moov_at = 0..end;
+        let mut moov_end = end;
+        let mut tracks = Vec::new();
         let mut recorded = None;
 
         while let Some((header, next)) = next_atom(reader, end)? {
@@ -79,18 +87,21 @@ impl Movie {
                     ftyp = Ftyp::read_atom(&header, reader).ok();
                 }
                 Moov::KIND => {
-                    moov_at = reader.stream_position()?..next;
+                    moov_end = next;
                     let mut body = Vec::new();
-                    reader
-                        .by_ref()
-                        .take(next - moov_at.start)
-                        .read_to_end(&mut body)?;
+                    let size = next - reader.stream_position()?;
+                    reader.by_ref().take(size).read_to_end(&mut body)?;
+                    let read = read_listed_atoms(&body)
+                        .map_err(|e| VideoError::container(CONTAINER_NAME, e))?;
                     recorded = creation_date(&body);
-                    hide_metadata(&mut body);
-                    moov = Some(
-                        Moov::decode_atom(&header, &mut body.as_slice())
-                            .map_err(|e| VideoError::container(CONTAINER_NAME, e))?,
-                    );
+                    // Both hold every `trak`, in the same order.
+                    tracks = read
+                        .trak
+                        .iter()
+                        .zip(children(&body, Trak::KIND))
+                        .map(|(trak, body)| map_track(trak, body))
+                        .collect();
+                    moov = Some(read);
                 }
                 _ => {}
             }
@@ -109,7 +120,6 @@ impl Movie {
         };
 
         let container = container_of(ftyp.as_ref());
-        let mut tracks = Vec::with_capacity(moov.trak.len());
         let mut indices = Vec::with_capacity(moov.trak.len());
 
         // Shared by all tracks; see `SampleIndex::build`.
@@ -118,7 +128,6 @@ impl Movie {
             let mdia = &trak.mdia;
             let shift =
                 presentation_shift(trak.edts.as_ref(), moov.mvhd.timescale, mdia.mdhd.timescale);
-            tracks.push(map_track(trak));
             let audio_timescale =
                 (mdia.hdlr.handler.as_ref() == b"soun").then_some(mdia.mdhd.timescale);
             indices.push(SampleIndex::build(
@@ -130,25 +139,11 @@ impl Movie {
             ));
         }
 
-        if tracks.iter().any(is_prores) {
-            reader.seek(SeekFrom::Start(moov_at.start))?;
-            let mut body = Vec::new();
-            let size = moov_at.end - moov_at.start;
-            reader.by_ref().take(size).read_to_end(&mut body)?;
-            for (track, trak) in tracks.iter_mut().zip(children(&body, Trak::KIND)) {
-                if let Track::Video(video) = track
-                    && video.codec == VideoCodecId::ProRes
-                {
-                    read_prores_entry(video, trak);
-                }
-            }
-        }
-
         let mut metadata = build_metadata(&moov, ftyp.as_ref(), container);
         metadata.common.datetime = recorded.unwrap_or_default();
 
         if let Some(mvex) = &moov.mvex {
-            reader.seek(SeekFrom::Start(moov_at.end))?;
+            reader.seek(SeekFrom::Start(moov_end))?;
             read_fragments(reader, end, &moov, mvex, &mut indices, &mut budget)?;
             for (track, index) in tracks.iter_mut().zip(&indices) {
                 count_fragments(track, index);
@@ -172,6 +167,16 @@ impl Movie {
             metadata,
         })
     }
+}
+
+/// Decode what rawshift uses of `body`, the body of a `moov`. The copy it takes is gone before
+/// the sample indices are built, which need more memory.
+fn read_listed_atoms(body: &[u8]) -> mp4_atom::Result<Moov> {
+    let header = Header {
+        kind: Moov::KIND,
+        size: None,
+    };
+    Moov::decode_atom(&header, &mut listed_atoms(body)?.as_slice())
 }
 
 /// The header of the next top-level atom, and where the atom ends, which may be
@@ -280,7 +285,9 @@ fn container_of(ftyp: Option<&Ftyp>) -> ContainerId {
     }
 }
 
-fn map_track(trak: &Trak) -> Track {
+/// `body` is the body of the atom that `trak` was decoded from. What the box layer did not get
+/// to see comes from there.
+fn map_track(trak: &Trak, body: &[u8]) -> Track {
     let id = TrackId::new(trak.tkhd.track_id);
     let mdhd = &trak.mdia.mdhd;
     // The media timescale is the unit of this track's timestamps.
@@ -289,32 +296,28 @@ fn map_track(trak: &Trak) -> Track {
     let language = (!mdhd.language.is_empty()).then(|| mdhd.language.clone());
 
     let stbl = &trak.mdia.minf.stbl;
+    let entry = first_entry(body);
+    let kind = entry.map(|(kind, _)| kind);
     let codec = stbl.stsd.codecs.first();
     let video = codec
         .and_then(|codec| map_video_track(id, codec, time_base))
-        .or_else(|| map_unread_video_track(id, trak, codec?, time_base));
+        .or_else(|| map_unread_video_track(id, trak, entry?, time_base));
     if let Some(mut video) = video {
-        video.fourcc = codec.and_then(video_entry_type);
+        video.fourcc = kind.and_then(video_entry_type);
         video.duration = duration;
         video.frame_count = Some(stbl_sample_count(stbl));
         video.rotation = rotation_of(trak);
         return Track::Video(video);
     }
 
-    match codec {
-        Some(
-            codec @ (Codec::Mp4a(_)
-            | Codec::Opus(_)
-            | Codec::Flac(_)
-            | Codec::Ac3(_)
-            | Codec::Eac3(_)),
-        ) => {
-            let mut audio = AudioTrack::new(id, audio_codec_of(codec), time_base);
+    match kind.and_then(audio_codec_of) {
+        Some(codec) => {
+            let mut audio = AudioTrack::new(id, codec, time_base);
             audio.duration = duration;
             audio.language = language;
             Track::Audio(audio)
         }
-        _ => {
+        None => {
             let mut other = OtherTrack::new(id, TrackKind::Data, time_base);
             other.duration = duration;
             other.language = language;
@@ -376,25 +379,26 @@ fn map_video_track(id: TrackId, codec: &Codec, time_base: URational) -> Option<V
     Some(track)
 }
 
-/// A video track of a codec the box layer only names, or `None` when the track
-/// handler is not video.
+/// A video track whose sample entry, of this type and body, the box layer does
+/// not get, or `None` when the track handler is not video.
 ///
 /// It stays a video track so that asking for a decoder answers "unsupported
-/// codec" and not "no such track". The box layer drops the body of such a
-/// sample entry, so the size comes from the track header, which states the
-/// size the track is shown at.
+/// codec" and not "no such track". Except for ProRes, the size comes from the
+/// track header, which states the size the track is shown at.
 fn map_unread_video_track(
     id: TrackId,
     trak: &Trak,
-    codec: &Codec,
+    (kind, entry): (FourCC, &[u8]),
     time_base: URational,
 ) -> Option<VideoTrack> {
     if trak.mdia.hdlr.handler.as_ref() != b"vide" {
         return None;
     }
-    let codec = match codec {
-        Codec::Unknown(kind) if PRORES_ENTRIES.contains(&kind.as_ref()) => VideoCodecId::ProRes,
-        _ => VideoCodecId::Other,
+    let is_prores = PRORES_ENTRIES.contains(&kind.as_ref());
+    let codec = if is_prores {
+        VideoCodecId::ProRes
+    } else {
+        VideoCodecId::Other
     };
 
     let tkhd = &trak.tkhd;
@@ -406,7 +410,11 @@ fn map_unread_video_track(
             )
         })
         .and_then(Result::ok);
-    Some(VideoTrack::new(id, codec, size, time_base))
+    let mut video = VideoTrack::new(id, codec, size, time_base);
+    if is_prores {
+        read_prores_entry(&mut video, entry);
+    }
+    Some(video)
 }
 
 fn is_prores(track: &Track) -> bool {
@@ -415,21 +423,12 @@ fn is_prores(track: &Track) -> bool {
         .is_some_and(|video| video.codec == VideoCodecId::ProRes)
 }
 
-/// Take the size and the colour of a ProRes track from its sample entry, which the box
-/// layer drops. `trak` is the body of the atom. What cannot be read changes nothing.
+/// Take the size and the colour of a ProRes track from `entry`, the body of its sample entry,
+/// which the box layer does not read. What cannot be read changes nothing.
 ///
 /// The size there is the coded one. The one in the track header, which is all there is for
 /// other such codecs, can be cropped, or stretched to square pixels.
-fn read_prores_entry(video: &mut VideoTrack, trak: &[u8]) -> Option<()> {
-    let mut body = trak;
-    for kind in [Mdia::KIND, Minf::KIND, Stbl::KIND, Stsd::KIND] {
-        body = children(body, kind).next()?;
-    }
-    // A version, flags, and the number of entries. The first entry is the one that counts,
-    // as for the codec.
-    let mut entries = body.get(8..)?;
-    let size = Header::decode(&mut entries).ok()?.size?;
-    let mut entry = entries.get(..size)?;
+fn read_prores_entry(video: &mut VideoTrack, mut entry: &[u8]) -> Option<()> {
     let visual = Visual::decode(&mut entry).ok()?;
     if let Ok(size) = Dimensions::new(visual.width.into(), visual.height.into()) {
         video.dimensions = Some(size);
@@ -438,21 +437,11 @@ fn read_prores_entry(video: &mut VideoTrack, trak: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// The type of a video sample entry, or `None` for an entry the box layer reads
-/// as something other than video.
-fn video_entry_type(codec: &Codec) -> Option<FourCc> {
-    let kind = match codec {
-        Codec::Avc1(_) => Avc1::KIND,
-        Codec::Hvc1(_) => Hvc1::KIND,
-        Codec::Hev1(_) => Hev1::KIND,
-        Codec::Av01(_) => Av01::KIND,
-        Codec::Vp08(_) => Vp08::KIND,
-        Codec::Vp09(_) => Vp09::KIND,
-        Codec::Uncv(_) => Uncv::KIND,
-        Codec::Unknown(kind) => *kind,
-        _ => return None,
-    };
-    Some(FourCc::new(kind.into()))
+/// The type of a sample entry in a video track, or `None` for one that is known to be audio
+/// or text, which a damaged file can have there.
+fn video_entry_type(kind: FourCC) -> Option<FourCc> {
+    let is_other = audio_codec_of(kind).is_some() || OTHER_ENTRIES.contains(&kind.as_ref());
+    (!is_other).then(|| FourCc::new(kind.into()))
 }
 
 /// Re-encode a configuration atom back to its record body.
@@ -516,13 +505,14 @@ fn rotation_of(trak: &Trak) -> Rotation {
     Rotation::from_display_matrix(fixed(m.a), fixed(m.b), fixed(m.c), fixed(m.d))
 }
 
-fn audio_codec_of(codec: &Codec) -> AudioCodecId {
-    match codec {
-        Codec::Mp4a(_) => AudioCodecId::Aac,
-        Codec::Opus(_) => AudioCodecId::Opus,
-        Codec::Flac(_) => AudioCodecId::Flac,
-        Codec::Ac3(_) | Codec::Eac3(_) => AudioCodecId::Ac3,
-        _ => AudioCodecId::Other,
+/// The codec of an audio sample entry of type `kind`, or `None` for any other type.
+fn audio_codec_of(kind: FourCC) -> Option<AudioCodecId> {
+    match kind.as_ref() {
+        b"mp4a" => Some(AudioCodecId::Aac),
+        b"Opus" => Some(AudioCodecId::Opus),
+        b"fLaC" => Some(AudioCodecId::Flac),
+        b"ac-3" | b"ec-3" => Some(AudioCodecId::Ac3),
+        _ => None,
     }
 }
 
@@ -747,17 +737,17 @@ mod tests {
 
     #[test]
     fn a_video_entry_keeps_the_type_the_file_gives_it() {
-        let type_of = |codec| video_entry_type(&codec).map(FourCc::get);
-        for (codec, kind) in [
-            (Avc1::default().into(), b"avc1"),
-            (Hvc1::default().into(), b"hvc1"),
-            (Hev1::default().into(), b"hev1"),
-            (Av01::default().into(), b"av01"),
-            (Vp08::default().into(), b"vp08"),
-            (Vp09::default().into(), b"vp09"),
-            (Codec::Unknown(FourCC::new(b"s263")), b"s263"),
+        let type_of = |kind| video_entry_type(FourCC::new(kind)).map(FourCc::get);
+        for kind in [
+            b"avc1", b"hvc1", b"hev1", b"av01", b"vp08", b"vp09", b"uncv", b"s263",
         ] {
-            assert_eq!(type_of(codec), Some(*kind));
+            assert_eq!(type_of(kind), Some(*kind));
+        }
+        for kind in [b"mp4a", b"Opus", b"fLaC", b"ac-3", b"ec-3"] {
+            assert_eq!(type_of(kind), None);
+        }
+        for kind in OTHER_ENTRIES {
+            assert_eq!(type_of(kind), None);
         }
     }
 
