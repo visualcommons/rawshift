@@ -78,7 +78,8 @@ set 1:
 
 | First word | Size | Start | Sets, counted from 0 |
 | --- | --- | --- | --- |
-| 0 | 2048 bytes | 40 | Daylight 2, cloudy 3, tungsten 4, fluorescent 5, flash 7 |
+| 0 | 2048 bytes (G2, S30, S40) | 33 | Daylight 2, cloudy 3, tungsten 4, fluorescent 5, flash 7 |
+| 0 | 2048 bytes (G3, G5, S45, S50) | 40 | The same |
 | `0x0410` | 2048 bytes (Pro1) | 44 | The same |
 | `0x0410` | 3072 bytes | 48 | Daylight 2, cloudy 3, tungsten 4, fluorescent 5, daylight fluorescent 6, underwater 8, flash 10 |
 
