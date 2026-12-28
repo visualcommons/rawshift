@@ -23,6 +23,13 @@ FFmpeg that is already installed instead. Where no backend exists the
 decoders report `VideoError::HwDecoderUnavailable`, and container parsing,
 track enumeration and metadata keep working regardless.
 
+## Limits
+
+`DecodeLimits` hold for the size the container states, before a session opens, and for
+every decoded picture. `max_image_bytes` counts two bytes for each sample, as it does for
+FFmpeg. The hardware layer takes no limits for a sequence, so a picture larger than the
+container states is refused only after it is decoded.
+
 ## License
 
 Licensed under [MPL-2.0](../../LICENSE).
