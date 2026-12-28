@@ -17,7 +17,7 @@ upstream dependencies require — it is never raised independently.
 
 | Target | Tier | Hardware decode | Notes |
 | --- | --- | --- | --- |
-| `x86_64-unknown-linux-gnu` | 1 (CI build + test) | VAAPI (runtime dlopen) | primary development target; HEIC also decodes through the system's FFmpeg with `libav` |
+| `x86_64-unknown-linux-gnu` | 1 (CI build + test) | VAAPI (runtime dlopen) | primary development target; HEIC and video also decode through the system's FFmpeg with `libav` |
 | `aarch64-unknown-linux-gnu` | 1 (CI build + test) | VAAPI (runtime dlopen) | `libav` as above, but CI runs it on `x86_64` only |
 | `aarch64-apple-darwin` | 1 (CI build + test) | VideoToolbox | |
 | `aarch64-apple-ios` | 1 (CI build) | VideoToolbox | device tests are manual |
@@ -46,8 +46,8 @@ The API set is fixed:
 **Seam scope.** H.264 exists only on the sequence seam: `decoder(HwCodec::H264)`
 returns `None` and `available_codecs()` never lists it, because no rawshift
 still-image format uses H.264 and shipping an untested path would be dishonest.
-Conversely AV1 exists only on the still seam today; AV1 video sequences are a
-post-v1 follow-up over the same backend.
+Conversely AV1 exists only on the still seam today; hardware decode of AV1 video
+sequences is a post-v1 follow-up over the same backend.
 
 Only VAAPI implements the sequence seam so far, for HEVC random access points.
 Frames between them are
@@ -100,15 +100,15 @@ translation layer over NVDEC**.
 
 - **HEVC: never shipped.** No acceptable pure-Rust implementation exists, and the
   patent posture rules out shipping one. This covers video sequences as well as
-  still frames. For HEIC, rawshift can use the decoder of an
+  still frames. For both, rawshift can use the decoder of an
   [FFmpeg installed on the system](#ffmpeg-installed-on-the-system).
-- **H.264: never**, for the same reason. H.264 is patent-encumbered
+- **H.264: never shipped**, for the same reason, and with the same way out for video.
+  H.264 is patent-encumbered
   independently of any implementation's own license, and the Cisco OpenH264
   royalty grant covers Cisco's *prebuilt binary*, not a from-source build and
   not a clean-slate reimplementation. The pure-Rust `rusty_h264` and `rust_h265`
   crates were evaluated in August 2026 and rejected on this ground and on
-  maturity (both are months old and pre-1.0). Hardware decoders are the answer:
-  the device OEM already holds the licence.
+  maturity (both are months old and pre-1.0).
 - **ProRes: undecided.** Unlike H.264/HEVC the bitstream is publicly specified
   (SMPTE RDD 36) and intra-only, so a clean-slate safe-Rust decoder is
   technically open. Not scoped for v1.
@@ -120,18 +120,20 @@ translation layer over NVDEC**.
 
 ### FFmpeg installed on the system
 
-The `libav` feature decodes HEVC, for HEIC, with the FFmpeg that the user or the
+The `libav` feature decodes HEIC and video with the FFmpeg that the user or the
 distribution has installed. `rawshift-libav` opens `libavcodec` and `libavutil` at
 run time. The feature is off by default and part of `full`.
 
-This was decided in [#148](https://github.com/visualcommons/rawshift/issues/148),
+This was decided in [#148](https://github.com/visualcommons/rawshift/issues/148) for
+HEIC and in [#159](https://github.com/visualcommons/rawshift/issues/159) for video,
 for these reasons:
 
 - **Need.** Without it, a HEIC does not decode on a machine without a GPU, nor
   where the GPU does not take the stream. Many GPUs do not take 4:2:2, which the
-  `.HIF` files of Sony cameras use.
+  `.HIF` files of Sony cameras use. For video, the hardware path decodes HEVC
+  keyframes only.
 - **License and patents.** rawshift neither links nor distributes FFmpeg or any
-  HEVC decoder. Whoever installs FFmpeg chooses the build and its terms.
+  HEVC or H.264 decoder. Whoever installs FFmpeg chooses the build and its terms.
 - **Portability.** Nothing is needed at build time. A machine without FFmpeg gets
   an error that says so, as with libva.
 
@@ -141,10 +143,14 @@ What it covers:
 | --- | --- |
 | Targets | 64-bit linux-gnu. On others the feature compiles and reports that no decoder is available |
 | FFmpeg versions | 7, 8, and 9 (`libavcodec` 61, 62, and 63). The layout of FFmpeg's structures changes between major versions, so any other is refused. With several installed, the newest that has the codec is used |
-| Codecs | HEVC, for HEIC. Video does not use it yet |
-| Streams | 8 to 16 bits, monochrome, 4:2:0, 4:2:2, and 4:4:4, as far as the installed FFmpeg decodes them. An image with two different sequence parameter sets is refused |
+| Codecs | HEVC, for HEIC. HEVC, H.264, AV1, and VP9, for video. AV1 needs an FFmpeg built with libdav1d |
+| HEIC | 8 to 16 bits, monochrome, 4:2:0, 4:2:2, and 4:4:4, as far as the installed FFmpeg decodes them. An image with two different sequence parameter sets is refused |
+| Video | 8 and 10 bits, 4:2:0 and 4:2:2. HEVC and H.264 need a configuration record, which MP4, MOV, and Matroska files have, and AVI and MXF files do not |
 
-- **Order.** With `hw` too, the GPU is offered 8- and 10-bit 4:2:0 pictures without
+- **Order for video.** FFmpeg goes first for every stream, because it decodes every
+  frame, and because rawshift's tests never ran a hardware path on a device. The
+  hardware is offered a track only where FFmpeg cannot open it.
+- **Order for HEIC.** With `hw` too, the GPU is offered 8- and 10-bit 4:2:0 pictures without
   scaling lists first, and FFmpeg gets those that the GPU does not take or fails on.
   Every other kind goes to FFmpeg first, because rawshift has never run one on a real
   GPU. That includes the originals of many phones and cameras, which use scaling lists.
@@ -154,10 +160,17 @@ What it covers:
   unnoticed by FFmpeg. A picture with a whole slice missing decodes with that
   area blank. One with a slice cut short can decode with wrong pixels after the
   cut, unless the encoder wrote entry points for the rows of blocks (wavefront
-  parallel processing).
-- **Untrusted files.** The size is held to `DecodeLimits` before FFmpeg gets the
-  picture. That does not rule out a memory error inside FFmpeg, whose decoder is
-  written in C and assembly, so keep it up to date.
+  parallel processing). In a video, decoding goes on from the next random access
+  point after an error, and the pictures between are lost. In VP9, FFmpeg notices
+  little of the damage.
+- **Untrusted files.** The size is held to `DecodeLimits` before FFmpeg allocates the
+  picture, also where a video changes its size. There are two exceptions. For HEVC,
+  FFmpeg allocates tables of about a quarter of a byte per pixel first. For AV1, only
+  the number of pixels is checked before, and the width and height after decoding,
+  where the configuration record does not state them. A decoder can hold about 16
+  pictures at once, and the limits are for one. All that does not rule out a memory
+  error inside FFmpeg, whose decoders are written in C and assembly, so keep it up to
+  date.
 - **Distributions.** Some leave HEVC out of their FFmpeg package. On Fedora, the
   `ffmpeg` package of RPM Fusion has it.
 
@@ -173,10 +186,11 @@ either is there, and `heic_hw_decode_available()` / `avif_hw_decode_available()`
 report hardware alone.
 
 For video, container parsing, track enumeration, timeline, and metadata always
-work on every target, including `wasm32` and `musl` where no hardware decoder can
-exist. Only frame decode requires a backend, and its absence surfaces as the
-matchable `VideoError::HwDecoderUnavailable` with
-`rawshift_video::hw_decode_available()` reporting capability up front.
+work on every target, including `wasm32` and `musl` where nothing can decode. Only
+frame decode requires FFmpeg or a hardware decoder. Their absence surfaces as the
+matchable `VideoError::HwDecoderUnavailable`, whose reason says what each of them
+lacks. `rawshift_video::decode_available()` reports whether either is there, and
+`hw_decode_available()` reports hardware alone.
 
 Fragmented MP4 and QuickTime files, where each `moof` atom indexes a part of the
 media, demux like any other. That includes a DASH or CMAF stream joined with its
@@ -329,7 +343,8 @@ setting "Custom" without a number on those PowerShots, and are reported as absen
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. Pixels through FFmpeg 7, 8, and 9, equal to what its command line decodes: single images and grids, 8 and 10 bits, 4:2:0 and 4:2:2, with and without scaling lists, all encoded by libx265. No camera file. **Pixel decode on a GPU was not run** |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
 | Video containers | MP4, MOV, MKV, and WebM files that the tests build in memory. Further MP4 and MOV tests, fragmented files among them, generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
-| Video decode | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU |
+| Video decode through FFmpeg 7, 8, and 9 | Every sample and display time, compared with its command line. HEVC and H.264 at 8 and 10 bits, 4:2:0 and 4:2:2: intra only, and closed and open groups of pictures with B-frames, and interlaced H.264. AV1 and VP9 likewise, with one structure. Seeking to every frame, edit lists, changing sizes, and damaged packets, at 8-bit 4:2:0. Encoded by libx264, libx265, libaom, and libvpx. No camera file |
+| Video decode on a GPU | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU |
 | VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits, error kinds, and session handling changed since were **not run on a device** |
 | MediaCodec | Not implemented yet ([#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |
 | C2PA | Placeholder stores. No store from a real signer |

@@ -2,7 +2,7 @@
 
 - Stateless: The library should assume nothing about the state to support portability and parallelization.
 - Separation of IO and CPU: Writing good IO-heavy and CPU-heavy code can be tough in different ways so we separate it where possible to simplify benching.
-- Reinvent the wheel only when necessary: We should aim to use existing mature libraries for functionality; but often there are libraries that are either: lacking low-level features, non-performant for specific use cases, or insufficiently mature. For image primitives, codecs, containers, and metadata, the mature library is [gamut](https://github.com/visualcommons/gamut) — improve it upstream rather than reimplementing here (see the Upstream-First Policy in AGENTS.md). Accepted exceptions: GIF (`gif`), SVG (`resvg`), PPM (`zune-ppm`). For **video** containers and codecs there is no upstream to improve — gamut's charter excludes video (see "Video is outside gamut's charter" in AGENTS.md) — so this principle applies directly: `mp4-atom` backs MP4 and MOV demuxing, `symphonia` backs Matroska and WebM demuxing, rawshift owns AVI and MXF demuxing because no maintained crate reads either, and platform hardware decoders back frame decode.
+- Reinvent the wheel only when necessary: We should aim to use existing mature libraries for functionality; but often there are libraries that are either: lacking low-level features, non-performant for specific use cases, or insufficiently mature. For image primitives, codecs, containers, and metadata, the mature library is [gamut](https://github.com/visualcommons/gamut) — improve it upstream rather than reimplementing here (see the Upstream-First Policy in AGENTS.md). Accepted exceptions: GIF (`gif`), SVG (`resvg`), PPM (`zune-ppm`). For **video** containers and codecs there is no upstream to improve — gamut's charter excludes video (see "Video is outside gamut's charter" in AGENTS.md) — so this principle applies directly: `mp4-atom` backs MP4 and MOV demuxing, `symphonia` backs Matroska and WebM demuxing, rawshift owns AVI and MXF demuxing because no maintained crate reads either, and the FFmpeg installed on a Linux system and platform hardware decoders back frame decode.
 
 ## Safety Boundaries
 
@@ -17,7 +17,7 @@
 - `crates/rawshift-libav`: Unsafe FFmpeg FFI is permitted, and all of it lives here — `#![deny(unsafe_op_in_unsafe_fn)]`, every public item is a safe wrapper, every unsafe block documents its invariants. FFmpeg is opened at run time, never linked, and a major version whose structure layouts are not written down and tested here is refused.
 - `crates/rawshift-video-core`: `#![forbid(unsafe_code)]`.
 - `crates/rawshift-video-*`: Safe Rust is strictly required.
-- `crates/rawshift-video`: Safe Rust is strictly required. All platform FFI for video decode lives in `rawshift-hwdec`, never here.
+- `crates/rawshift-video`: Safe Rust is strictly required. All FFI for video decode lives in `rawshift-hwdec` (platform APIs) and `rawshift-libav` (FFmpeg), never here.
 - `**/**`: TBD
 
 ## Testing Strategy

@@ -33,15 +33,16 @@ A packet that FFmpeg finds an error in fails with `VideoError::Decode`. The `ffm
 command line conceals the damage instead. The frames decoded before it still come out,
 with two exceptions in H.264. The failing packet takes along the frame that was due at that
 moment, if there was one. And FFmpeg reports some damage, such as a missing slice, only
-when it outputs the picture, which also costs the frames that wait behind it. The decoder drops packets up to the next random access point, because the pictures
-before it can refer to the damaged one.
+when it outputs the picture, which also costs the frames that wait behind it. Decoding goes
+on from the next random access point, because the pictures before it can refer to the
+damaged one.
 
 FFmpeg does not notice all damage. `rawshift-libav` lists what it misses.
 
 ## Testing
 
-`crates/rawshift-video/tests/ffmpeg_exact.rs` makes files with the `ffmpeg` command line, and compares every
-decoded sample with what the same `ffmpeg` decodes. `mise run test:libav` runs it, and
+`crates/rawshift-video/tests/ffmpeg_exact.rs` makes files with the `ffmpeg` command line,
+and compares every decoded sample with what the same `ffmpeg` decodes. `mise run test:libav` runs it, and
 fails where FFmpeg is missing instead of skipping.
 
 ## License

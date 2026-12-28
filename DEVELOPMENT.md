@@ -38,9 +38,10 @@ Each gate is defined once, as a task in [`mise.toml`](mise.toml). The git hooks
   them, because the published gamut may lack what they use.
   A Release PR fails that check, and the release job publishes nothing, until the patch is
   removed.
-- `mise run test:libav` compares HEVC decode through the system's FFmpeg with the output
-  of the `ffmpeg` command line. It needs FFmpeg 7, 8, or 9 with an HEVC decoder and
-  libx265, and fails without them, where `mise run test` skips the same tests. CI runs it
+- `mise run test:libav` compares HEIC and video decode through the system's FFmpeg with the
+  output of the `ffmpeg` command line. It needs FFmpeg 7, 8, or 9 with decoders for HEVC,
+  H.264, VP9, and AV1 (libdav1d) and the encoders libx265, libx264, libvpx, and libaom,
+  and fails without them, where `mise run test` skips the same tests. CI runs it
   on each of the three versions. When a new FFmpeg major version comes out, add its layout
   to `crates/rawshift-libav/src/sys.rs` and a row to that job.
 - `mise run bench` shows that the benchmarks run. To compare two commits, follow
@@ -55,9 +56,9 @@ publishes to crates.io, tags the commit, and creates a GitHub release.
 
 ### Model
 
-- **One version, in lockstep.** The workspace has 33 publishable crates: the `rawshift`
+- **One version, in lockstep.** The workspace has 34 publishable crates: the `rawshift`
   facade, `rawshift-core`, `rawshift-hwdec`, `rawshift-libav`, `rawshift-image`,
-  21 `rawshift-image-*` crates, `rawshift-video`, and 6 `rawshift-video-*` crates. They share one version
+  21 `rawshift-image-*` crates, `rawshift-video`, and 7 `rawshift-video-*` crates. They share one version
   through `version.workspace = true` and are released together.
 - **One changelog.** A single root [`CHANGELOG.md`](CHANGELOG.md) aggregates every crate's
   changes. The facade owns it through `changelog_include` in

@@ -1,7 +1,8 @@
 # rawshift-video
 
 Video support for [rawshift](https://github.com/visualcommons/rawshift):
-containers, tracks, timelines, metadata, and hardware-backed frame decode.
+containers, tracks, timelines, metadata, and frame decode through an installed FFmpeg
+or a hardware decoder.
 
 The video counterpart to `rawshift-image` — a feature facade over the
 container and decoder crates, plus the entry points that tie them together.
@@ -25,13 +26,13 @@ if let Some(frame) = video.thumbnail()? {
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
-## What works without a hardware decoder
+## What works without a decoder
 
 Container parsing, track enumeration, timelines, packet access and metadata
 work on **every** target in `docs/SUPPORT.md`, including `wasm32` and `musl`
-where no hardware decode API can exist. Only frame decode needs a backend;
+where nothing can decode. Only frame decode needs a backend;
 without one it reports `VideoError::HwDecoderUnavailable`, and
-`hw_decode_available()` lets a caller check before committing.
+`decode_available()` lets a caller check before committing.
 
 ## Support
 
@@ -50,40 +51,49 @@ as `VideoCodecId::Other`. See the READMEs of
 [`rawshift-video-avi`](../rawshift-video-avi/README.md) and
 [`rawshift-video-mxf`](../rawshift-video-mxf/README.md) for the rest.
 
-| Codec | Decode | Notes |
-| --- | --- | --- |
-| HEVC / H.265 | ✅ random access points | via `rawshift-hwdec`; see below |
-| H.264 / AVC | seam ready, no backend path yet | the API is final; the VAAPI picture-parameter path is a follow-up |
-| ProRes | named, not implemented | MP4, MOV, AVI, and MXF list the track; Matroska lists it as a data track |
-| AV1, VP9 | named, not implemented | AV1 stills decode through `rawshift-image` |
-| Any other | not implemented | MP4, MOV, and AVI list the track as `VideoCodecId::Other`, with its code in `VideoTrack::fourcc`; MXF does so without a code; Matroska does so without a code for a codec its backend names, such as VP8, and lists the rest as data tracks |
+| Codec | With `libav` (FFmpeg 7, 8, or 9 installed) | With `hw` | Notes |
+| --- | --- | --- | --- |
+| HEVC / H.265 | ✅ every frame | random access points, VAAPI only | |
+| H.264 / AVC | ✅ every frame | seam ready, no backend path yet | the VAAPI picture-parameter path is a follow-up |
+| AV1 | ✅ every frame, where FFmpeg has libdav1d | no | AV1 stills decode through `rawshift-image` |
+| VP9 | ✅ every frame | no | |
+| ProRes | no | no | MP4, MOV, AVI, and MXF list the track; Matroska lists it as a data track |
+| Any other | no | no | MP4, MOV, and AVI list the track as `VideoCodecId::Other`, with its code in `VideoTrack::fourcc`; MXF does so without a code; Matroska does so without a code for a codec its backend names, such as VP8, and lists the rest as data tracks |
 
-**Decode scope.** Every HEVC random access point decodes, which covers keyframe
-extraction, poster frames, thumbnails and scrubbing, and decodes an All-Intra
-HEVC recording completely. Sony XAVC S-I is H.264, so it does not decode yet. A
-frame between keyframes reports `VideoError::HwDecoderUnavailable`, and the
-decoder stays usable for the next keyframe. Inter-frame decoding
-is a purely internal change behind the same public API — it adds a decoded
-picture buffer and reference handling — so it needs no second breaking
-release.
+**Through FFmpeg**, streams of 8 and 10 bits, 4:2:0 and 4:2:2, decode completely, in
+display order. HEVC and H.264 need a configuration record, so those in AVI and MXF files
+do not decode yet. The tests compare every sample with the `ffmpeg` command line, on files
+from libx264, libx265, libaom, and libvpx, and not on camera files. FFmpeg goes before the
+hardware. [`rawshift-video-libav`](../rawshift-video-libav/README.md) describes seeking
+and damaged streams.
 
-**No software decode**, deliberately. `docs/SUPPORT.md` rules out shipping
-software H.264 or HEVC: both are patent-encumbered independently of any
-implementation's own license. Hardware decoders carry the device OEM's
-licence.
+**Through hardware**, only HEVC random access points decode, which covers keyframe
+extraction, thumbnails and scrubbing, and an All-Intra HEVC recording completely. A
+frame between them reports `VideoError::HwDecoderUnavailable`, and the
+decoder stays usable for the next keyframe.
+
+**No software decoder ships with rawshift**, deliberately. `docs/SUPPORT.md` rules out
+H.264 and HEVC: both are patent-encumbered independently of any
+implementation's own license. FFmpeg is opened at run time where the user has it, and is
+neither linked nor bundled.
+
+**Limits.** `VideoFile::with_decode_limits` refuses pictures past a size or a memory
+budget, also where a stream changes its size.
 
 ## Feature Flags
 
-- **Bundles** — `video` (every container and codec), `full` (adds `hw`).
+- **Bundles** — `video` (every container and codec), `full` (adds `hw` and `libav`).
 - **Containers** — `mp4`, `mkv`, `avi`, `mxf`.
-- **Codecs** — `h264`, `hevc`.
-- **Decode** — `h264-decode`, `hevc-decode`. rawshift encodes nothing.
-- **Backends** — `hw` (portable), `hw-vaapi` / `hw-videotoolbox` /
+- **Codecs** — `h264`, `hevc`, `av1`, `vp9`. The last two decode only with `libav`.
+- **Decode** — `h264-decode`, `hevc-decode`, `av1-decode`, `vp9-decode`. rawshift encodes
+  nothing.
+- **Backends** — `libav` (the FFmpeg installed on a 64-bit linux-gnu system; a stub
+  elsewhere), `hw` (portable), `hw-vaapi` / `hw-videotoolbox` /
   `hw-mediacodec` (pinned; these fail to compile off-target by design).
 - **Device aliases** — `xavc-hs` (HEVC in MP4), `xavc-s` (H.264 in MP4).
 
 A container feature without a codec feature is a valid metadata-and-timeline
-build — the same shape as `heic`/`avif` without `hw` on the image side.
+build — the same shape as `heic` without `hw` or `libav` on the image side.
 
 ## License
 

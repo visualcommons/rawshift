@@ -80,9 +80,10 @@ an SDR screen is an explicit call; see
 ### Video
 
 With the `video` feature, rawshift reads the tracks, timeline, and metadata of
-MP4, M4V, QuickTime, Matroska, WebM, AVI, and MXF files on every target, and decodes
-HEVC keyframes where a VAAPI decoder is available. H.264, ProRes, and frames between
-keyframes do not decode yet. The full support table is in
+MP4, M4V, QuickTime, Matroska, WebM, AVI, and MXF files on every target. With `libav`
+too, HEVC, H.264, AV1, and VP9 streams decode completely where FFmpeg is installed on a
+Linux system. With `hw` alone, only HEVC keyframes decode, through VAAPI. ProRes does not
+decode yet. The full support table is in
 the [`rawshift-video` README](./crates/rawshift-video/README.md#support).
 
 ## Crates
@@ -95,9 +96,9 @@ rawshift is a Cargo workspace:
 | [`rawshift-image`](./crates/rawshift-image/README.md) | Still-image decoding and RAW processing. Carries the full per-format feature system.                  |
 | `rawshift-image-*` format crates                     | Independently usable format leaves (`jpeg`, `png`, `dng`, `arw`, and others) behind shared `rawshift-image-core` contracts. |
 | `rawshift-image-{metadata,ifd,ljpeg}`                 | Focused support crates shared by format leaves; applications normally use them transitively.                    |
-| [`rawshift-video`](./crates/rawshift-video/README.md) | Video containers, tracks, timelines, metadata, and hardware frame decode (see [Video](#video)).                  |
-| `rawshift-video-{core,isobmff,matroska,avi,mxf,hwdec}` | Focused crates behind `rawshift-video`; applications normally use them transitively.                          |
-| [`rawshift-libav`](./crates/rawshift-libav/README.md) | HEVC decode through the FFmpeg installed on a Linux system. `rawshift-image` uses it for HEIC with `libav`.      |
+| [`rawshift-video`](./crates/rawshift-video/README.md) | Video containers, tracks, timelines, metadata, and frame decode (see [Video](#video)).                           |
+| `rawshift-video-{core,isobmff,matroska,avi,mxf,hwdec,libav}` | Focused crates behind `rawshift-video`; applications normally use them transitively.                    |
+| [`rawshift-libav`](./crates/rawshift-libav/README.md) | Decode through the FFmpeg installed on a Linux system. HEIC and video use it with `libav`.                       |
 | [`rawshift-core`](./crates/rawshift-core/README.md)   | Shared types — geometry, codec descriptors, the metadata model. Charter is documented on the crate.              |
 
 ## Feature Flags
@@ -110,11 +111,11 @@ The `rawshift` facade deliberately exposes only coarse features:
 - `video` — video support (`rawshift-video` with every container and codec).
 - `serde` — `Serialize`/`Deserialize` for metadata and option types.
 - `hw`, `hw-videotoolbox`, `hw-vaapi`, `hw-mediacodec` — hardware decode
-  (required for video, and for HEIC without `libav`; tried before software for AVIF) via
+  (required for video and HEIC without `libav`; tried before software for AVIF) via
   `rawshift-hwdec`; `hw` picks the
   native backend for the compile target, the `hw-*` flags pin one explicitly
   and fail the compile elsewhere (see [docs/SUPPORT.md](./docs/SUPPORT.md)).
-- `libav` — HEIC decode without a GPU, through FFmpeg 7, 8, or 9 where it is installed on
+- `libav` — HEIC and video decode without a GPU, through FFmpeg 7, 8, or 9 where it is installed on
   a 64-bit linux-gnu system. FFmpeg is opened at run time, and neither linked nor bundled
   (see [docs/SUPPORT.md](./docs/SUPPORT.md#ffmpeg-installed-on-the-system)).
 - `full` — every image format, `video`, `serde`, `hw`, and `libav`.
