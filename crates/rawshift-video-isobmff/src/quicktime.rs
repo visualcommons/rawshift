@@ -106,8 +106,8 @@ fn for_each_child(mut atoms: &mut [u8], mut f: impl FnMut(FourCC, &mut [u8], usi
     }
 }
 
-/// Read `2023-07-14T21:03:11+0200`, where the seconds can have a fraction, and the offset can
-/// also be `+02:00`, `+02`, `Z`, or absent.
+/// Read `2023-07-14T21:03:11+0200`, where the seconds can have a fraction after a `.` or a `,`,
+/// and the offset can also be `+02:00`, `+02`, `Z`, or absent.
 ///
 /// `None` for anything else, for a date or time that does not exist, for an offset that no
 /// place uses, and for the zero of the QuickTime or the Unix clock, which means "not set".
