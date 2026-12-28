@@ -150,7 +150,7 @@ impl MediaSource for SharedSource {
 pub fn map_track(track: &SymTrack, found: &cues::Found) -> Track {
     let id = TrackId::new(track.id);
     let number = u64::from(track.id);
-    let codec_id = found.codec_ids.get(&number).map(|text| text.to_string());
+    let codec_id = found.codec_ids.get(&number).cloned();
     let time_base = map_time_base(track.time_base);
     let duration = track
         .duration
