@@ -529,17 +529,18 @@ pub fn index_fragment(
 
 /// The bodies of the atoms of one kind among `atoms`, up to the first atom that
 /// does not fit.
-pub fn children(mut atoms: &[u8], kind: FourCC) -> impl Iterator<Item = &[u8]> {
+pub fn children(atoms: &[u8], kind: FourCC) -> impl Iterator<Item = &[u8]> {
+    all_children(atoms).filter_map(move |(of, body)| (of == kind).then_some(body))
+}
+
+/// The kinds and bodies of `atoms`, up to the first atom that does not fit.
+pub fn all_children(mut atoms: &[u8]) -> impl Iterator<Item = (FourCC, &[u8])> {
     from_fn(move || {
-        loop {
-            let header = Header::decode_maybe(&mut atoms).ok()??;
-            let size = header.size.unwrap_or(atoms.len());
-            let (body, rest) = atoms.split_at_checked(size)?;
-            atoms = rest;
-            if header.kind == kind {
-                return Some(body);
-            }
-        }
+        let header = Header::decode_maybe(&mut atoms).ok()??;
+        let size = header.size.unwrap_or(atoms.len());
+        let (body, rest) = atoms.split_at_checked(size)?;
+        atoms = rest;
+        Some((header.kind, body))
     })
 }
 

@@ -40,7 +40,8 @@ value. Only the metadata of the movie counts, not that of a track.
 
 The identifier that the video of a Live Photo shares with its still comes from the key
 `com.apple.quicktime.content.identifier` in the same place. It is in
-`VideoMetadata::common.content_identifier`, the field that a still has too.
+`VideoMetadata::common.content_identifier`, the field that a still has too. Where a file states
+either key more than once, the first valid value counts.
 
 The frame rate is the average over the track, from the durations of its samples in `stts` and in
 the fragments. The last sample does not count, because no frame follows it and writers give it

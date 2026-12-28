@@ -1447,6 +1447,64 @@ fn a_live_photo_identifier_that_is_not_valid_is_no_value_and_no_error() {
     }
 }
 
+#[test]
+fn every_entry_of_a_repeated_key_is_tried_in_the_order_of_the_table() {
+    const OTHER: &str = "FEDCBA98-7654-4321-8FED-CBA987654321";
+    let first = (
+        Some(IDENTIFIER.to_owned()),
+        date("2023:07:14 21:03:11", "+00:00"),
+    );
+    let second = (
+        Some(OTHER.to_owned()),
+        date("2024:07:14 21:03:11", "+00:00"),
+    );
+    // Each key three times. Its items, in this order, hold no valid value, the first, and the
+    // second, and have the numbers of the entries that `places` names. There is no fourth one.
+    let read = |places: [u32; 3]| {
+        let mut meta = quicktime_meta(&[
+            (CONTENT_IDENTIFIER, ""),
+            (CREATION_DATE, "0000-00-00T00:00:00Z"),
+            (CONTENT_IDENTIFIER, IDENTIFIER),
+            (CREATION_DATE, "2023-07-14T21:03:11Z"),
+            (CONTENT_IDENTIFIER, OTHER),
+            (CREATION_DATE, "2024-07-14T21:03:11Z"),
+        ]);
+        let items: Vec<_> = (8..meta.len())
+            .filter(|&at| meta[at..].starts_with(b"data"))
+            .map(|at| at - 8)
+            .collect();
+        assert_eq!(items.len(), 6);
+        for (items, place) in items.chunks(2).zip(places) {
+            for (&at, number) in items.iter().zip(place * 2 - 1..) {
+                meta[at..at + 4].copy_from_slice(&number.to_be_bytes());
+            }
+        }
+        let bytes = file_with(&meta, b"");
+        (identifier(bytes.clone()), recorded(bytes))
+    };
+
+    // An entry with a value that is not valid, or without an item, does not hide the next one.
+    assert_eq!(read([1, 2, 3]), first);
+    assert_eq!(read([4, 2, 3]), first);
+    assert_eq!(read([1, 4, 3]), second);
+    // The order of the table goes before that of the items, which is for those of one entry.
+    assert_eq!(read([1, 3, 2]), second);
+    assert_eq!(read([2, 2, 2]), first);
+    assert_eq!(read([4, 4, 4]), (None, None));
+}
+
+#[test]
+fn a_key_repeated_many_times_is_read_in_one_walk() {
+    // A walk over the items for each key would take 10 billion steps.
+    let mut pairs = vec![(CONTENT_IDENTIFIER, ""); 100_000];
+    assert_eq!(identifier(file_with(&quicktime_meta(&pairs), b"")), None);
+    pairs.push((CONTENT_IDENTIFIER, IDENTIFIER));
+    assert_eq!(
+        identifier(file_with(&quicktime_meta(&pairs), b"")).as_deref(),
+        Some(IDENTIFIER)
+    );
+}
+
 /// A source that fails when the bytes in `closed` are read.
 struct Guarded {
     inner: Cursor<Vec<u8>>,
