@@ -1908,18 +1908,20 @@ mod tests {
             panic!("{:?}", sps.order_count);
         };
         let mut buffer = H264Buffer::new();
-        // 40 is closer to 20 than 40 - 64 is, but not to 0.
+        // 40 is closer to 20 than 40 - 64 is, but not to 0, where the frames of a gap leave the
+        // low part. After 40, in the upper half, they also raise the high part by 64.
         for (nal, frame_num, lsb, expected) in [
             (IDR, 0, 0, 0),
             (REFERENCE, 1, 20, 20),
             (REFERENCE, 3, 40, 40),
+            (REFERENCE, 5, 44, 44),
         ] {
             let picture = avc(&sps, nal, coded(I, frame_num, lsb, [0, 0]));
             let plan = send(&mut buffer, &picture, lsb).expect("decodes");
             assert_eq!(plan.expect("a plan").order_counts, [expected; 2]);
         }
         buffer.flush();
-        assert_eq!(names(&mut buffer), [0, 20, 40]);
+        assert_eq!(names(&mut buffer), [0, 20, 40, 44]);
     }
 
     /// However long a gap is, only as many frames are added as the stream keeps.
