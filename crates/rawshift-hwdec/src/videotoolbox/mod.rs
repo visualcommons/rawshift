@@ -547,7 +547,8 @@ impl HwStillDecoder for VideoToolboxStillDecoder {
         match request.config {
             CodecConfig::Hvcc(hvcc) => {
                 let format = format::hevc_format_description(hvcc, request)?;
-                self.decode(format, request.payload)
+                let frame = self.decode(format, request.payload)?;
+                Ok(frame.with_signal(crate::hevc_video_signal(hvcc, request.payload)))
             }
             CodecConfig::Av1c(av1c) => {
                 let format = format::av1_format_description(av1c, request)?;

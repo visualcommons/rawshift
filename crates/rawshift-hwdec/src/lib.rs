@@ -349,6 +349,7 @@ pub struct DecodedFrame {
     height: u32,
     bit_depth: u8,
     range: ColorRange,
+    signal: Option<VideoSignal>,
     planes: Vec<Plane>,
 }
 
@@ -424,8 +425,16 @@ impl DecodedFrame {
             height,
             bit_depth,
             range,
+            signal: None,
             planes,
         })
+    }
+
+    /// The same picture with what its stream states about the samples.
+    #[must_use]
+    pub fn with_signal(mut self, signal: Option<VideoSignal>) -> Self {
+        self.signal = signal;
+        self
     }
 
     /// The pixel layout of the planes.
@@ -456,6 +465,14 @@ impl DecodedFrame {
     #[must_use]
     pub fn range(&self) -> ColorRange {
         self.range
+    }
+
+    /// What the stream states about the samples, or `None` when it states
+    /// nothing or the backend does not report it. The backends report it for
+    /// HEVC only.
+    #[must_use]
+    pub fn signal(&self) -> Option<VideoSignal> {
+        self.signal
     }
 
     /// The planes, in format order (Y, then CbCr or Cb/Cr).
@@ -600,7 +617,6 @@ pub struct VideoFrame {
     frame: DecodedFrame,
     pts: Option<i64>,
     poc: i32,
-    signal: Option<VideoSignal>,
 }
 
 /// What a coded stream itself states about how its samples are to be read.
@@ -621,26 +637,21 @@ impl VideoFrame {
     /// Wrap a decoded picture with its timing.
     #[must_use]
     pub fn new(frame: DecodedFrame, pts: Option<i64>, poc: i32) -> Self {
-        Self {
-            frame,
-            pts,
-            poc,
-            signal: None,
-        }
+        Self { frame, pts, poc }
     }
 
     /// The same picture with what its stream states about the samples.
     #[must_use]
     pub fn with_signal(mut self, signal: Option<VideoSignal>) -> Self {
-        self.signal = signal;
+        self.frame = self.frame.with_signal(signal);
         self
     }
 
-    /// What the stream states about the samples, or `None` when it states
-    /// nothing or the backend does not report it.
+    /// What the stream states about the samples: the
+    /// [`signal`](DecodedFrame::signal) of the picture.
     #[must_use]
     pub fn signal(&self) -> Option<VideoSignal> {
-        self.signal
+        self.frame.signal()
     }
 
     /// The decoded picture.
@@ -891,6 +902,26 @@ pub fn hevc_uses_scaling_lists<'a>(nal_units: impl IntoIterator<Item = &'a [u8]>
     })
 }
 
+/// What the parameter sets of an HEVC picture state about its samples, for a
+/// backend whose platform parses them itself. `record` is the `hvcC` body and
+/// `payload` the coded picture.
+///
+/// The last sequence parameter set counts, so one in the payload wins over the
+/// record, as in the VAAPI backend. What cannot be read states nothing: refusing
+/// the stream is left to the platform.
+#[cfg(any(test, hwdec_backend = "videotoolbox"))]
+fn hevc_video_signal(record: &[u8], payload: &[u8]) -> Option<VideoSignal> {
+    use bitstream::hevc;
+
+    let record = hevc::parse_hvcc(record).ok()?;
+    let coded = hevc::split_length_prefixed(payload, record.nal_length_size).ok()?;
+    let configured = record.nal_units.iter().map(Vec::as_slice);
+    let sps = configured
+        .chain(coded)
+        .rfind(|nal| hevc::nal_type(nal) == Ok(hevc::NAL_SPS))?;
+    hevc::parse_sps(sps).ok()?.video_signal
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,6 +1035,82 @@ mod tests {
         .expect("valid NV12 frame");
         assert_eq!(frame.range(), ColorRange::Full);
         assert_eq!(frame.planes()[0].stride, 8);
+    }
+
+    // ── what the stream states ──────────────────────────────────────────────
+
+    // 64x64 pictures by x265, with `colormatrix=bt709` in 8 bits and
+    // `colormatrix=bt2020nc` in 10 bits.
+    const SPS_BT709: &[u8] = &[
+        0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9f, 0xa8, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0xea, 0x49, 0x32, 0xbc, 0x05, 0xa8, 0x08, 0x08,
+        0x08, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x03, 0x00, 0x21,
+    ];
+    const SPS_BT2020: &[u8] = &[
+        0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9d, 0xa8, 0x00, 0x00, 0x03, 0x00,
+        0x00, 0x1e, 0xa0, 0x20, 0x81, 0x04, 0xd9, 0x6e, 0xa4, 0x93, 0x2b, 0xc0, 0x5a, 0x84, 0x87,
+        0x04, 0x82, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x02, 0x10,
+    ];
+
+    /// An `hvcC` record with 4-byte prefixes that holds `sets`.
+    fn hvcc(sets: &[&[u8]]) -> Vec<u8> {
+        let mut record = vec![0u8; 23];
+        record[0] = 1;
+        record[21] = 3;
+        record[22] = sets.len() as u8;
+        for set in sets {
+            record.extend_from_slice(&[set[0] >> 1, 0, 1]);
+            record.extend_from_slice(&(set.len() as u16).to_be_bytes());
+            record.extend_from_slice(set);
+        }
+        record
+    }
+
+    fn length_prefixed(nals: &[&[u8]]) -> Vec<u8> {
+        nals.iter()
+            .flat_map(|nal| [&(nal.len() as u32).to_be_bytes()[..], nal].concat())
+            .collect()
+    }
+
+    #[test]
+    fn the_signal_of_a_picture_comes_from_its_last_sequence_parameter_set() {
+        const SLICE: &[u8] = &[19 << 1, 1, 0];
+        let signal =
+            |sets: &[&[u8]], nals: &[&[u8]]| hevc_video_signal(&hvcc(sets), &length_prefixed(nals));
+        let states = |matrix_coefficients| {
+            Some(VideoSignal {
+                full_range: false,
+                matrix_coefficients: Some(matrix_coefficients),
+            })
+        };
+        assert_eq!(signal(&[SPS_BT709], &[SLICE]), states(1));
+        assert_eq!(signal(&[SPS_BT2020], &[SLICE]), states(9));
+        assert_eq!(signal(&[], &[SPS_BT2020, SLICE]), states(9));
+        assert_eq!(signal(&[SPS_BT709], &[SPS_BT2020, SLICE]), states(9));
+        assert_eq!(signal(&[SPS_BT709, SPS_BT2020], &[SLICE]), states(9));
+
+        assert_eq!(signal(&[], &[SLICE]), None);
+        assert_eq!(signal(&[&SPS_BT709[..20]], &[SLICE]), None, "cut short");
+        assert_eq!(hevc_video_signal(&[], &[]), None);
+    }
+
+    #[test]
+    fn a_video_frame_reports_the_signal_of_its_picture() {
+        let signal = Some(VideoSignal {
+            full_range: true,
+            matrix_coefficients: Some(9),
+        });
+        let planes = vec![plane(4, 2), plane(2, 2)];
+        let still = DecodedFrame::new(PixelFormat::Nv12, 2, 2, 8, ColorRange::Full, planes)
+            .expect("valid NV12 frame");
+        assert_eq!(still.signal(), None);
+
+        let still = still.with_signal(signal);
+        assert_eq!(still.signal(), signal);
+        let video = VideoFrame::new(still, None, 0);
+        assert_eq!(video.signal(), signal);
+        let video = video.with_signal(None);
+        assert_eq!((video.signal(), video.into_frame().signal()), (None, None));
     }
 
     #[test]
