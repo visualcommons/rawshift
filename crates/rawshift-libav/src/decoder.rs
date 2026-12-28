@@ -4,7 +4,9 @@ use std::ffi::{CStr, c_int, c_void};
 use std::ptr;
 
 use crate::layout::{Layout, check_size, coded_limits, pixel_cap};
-use crate::sys::{self, AVCodecContext, AVFrame, AVPacket, Api, GetFormat, StreamParams};
+use crate::sys::{
+    self, AVCodecContext, AVFrame, AVPacket, Api, FrameColour, GetFormat, StreamParams,
+};
 use crate::{Cicp, Codec, DecodeLimits, Frame, LibavError, LibavVersion};
 
 /// The FFmpeg that would decode `codec`, or why none does.
@@ -291,10 +293,15 @@ impl Decoder {
         let frame = unsafe { &*self.frame };
         // SAFETY: as above, and both are plain integers at the places that the headers of the
         // loaded version, which was checked, give them.
-        let (flags, errors) = unsafe {
+        let (flags, errors, colour) = unsafe {
             let field = |offset| self.frame.byte_add(offset).cast::<c_int>().read();
             let layout = self.api.layout;
-            (field(layout.frame_flags), field(layout.frame_errors))
+            let colour = self.frame.byte_add(layout.frame_colour);
+            (
+                field(layout.frame_flags),
+                field(layout.frame_errors),
+                colour.cast::<FrameColour>().read(),
+            )
         };
         if flags & sys::FRAME_CORRUPT != 0 || errors != 0 {
             return Err(LibavError::Damaged {
@@ -340,9 +347,8 @@ impl Decoder {
             }
         }
 
-        // SAFETY: `context` is live.
-        let params = unsafe { stream_params(self.api, self.context) };
-        // FFmpeg numbers these as ITU-T H.273 does.
+        // Of the frame, because the context already describes the last packet. FFmpeg numbers
+        // these as ITU-T H.273 does.
         let code_point = |value| u16::try_from(value).unwrap_or(2);
         Ok(Frame {
             width,
@@ -350,10 +356,10 @@ impl Decoder {
             bit_depth: layout.bit_depth,
             chroma: layout.chroma,
             colour: Cicp {
-                color_primaries: code_point(params.color_primaries),
-                transfer_characteristics: code_point(params.color_trc),
-                matrix_coefficients: code_point(params.colorspace),
-                full_range: layout.full_range || params.color_range == sys::RANGE_FULL,
+                color_primaries: code_point(colour.color_primaries),
+                transfer_characteristics: code_point(colour.color_trc),
+                matrix_coefficients: code_point(colour.colorspace),
+                full_range: layout.full_range || colour.color_range == sys::RANGE_FULL,
             },
             pts: (frame.pts != sys::NO_PTS).then_some(frame.pts),
             planes,

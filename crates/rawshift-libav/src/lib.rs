@@ -199,6 +199,9 @@ impl<S> Frame<S> {
 
     /// What the stream states about its colours. A code point it does not state is
     /// 2, "unspecified", and a range it does not state is limited.
+    ///
+    /// Where a stream starts to state its colours in the middle, FFmpeg also gives them to
+    /// the pictures before that point that it still held back.
     #[must_use]
     pub fn colour(&self) -> Cicp {
         self.colour

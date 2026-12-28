@@ -103,6 +103,16 @@ pub struct AVFrame {
     pub pts: i64,
 }
 
+/// The consecutive fields of `AVFrame` from `color_range` to `colorspace`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameColour {
+    pub color_range: c_int,
+    pub color_primaries: c_int,
+    pub color_trc: c_int,
+    pub colorspace: c_int,
+}
+
 /// The leading fields of `AVPacket`.
 #[repr(C)]
 pub struct AVPacket {
@@ -124,6 +134,8 @@ pub struct Version {
     pub stream_params: usize,
     /// The byte offset of `AVFrame.flags`.
     pub frame_flags: usize,
+    /// The byte offset of [`FrameColour`] in `AVFrame`.
+    pub frame_colour: usize,
     /// The byte offset of `AVFrame.decode_error_flags`.
     pub frame_errors: usize,
 }
@@ -136,6 +148,7 @@ pub const VERSIONS: [Version; 3] = [
         avutil: 61,
         stream_params: 112,
         frame_flags: 276,
+        frame_colour: 280,
         frame_errors: 320,
     },
     // FFmpeg 8
@@ -144,6 +157,7 @@ pub const VERSIONS: [Version; 3] = [
         avutil: 60,
         stream_params: 112,
         frame_flags: 276,
+        frame_colour: 280,
         frame_errors: 320,
     },
     // FFmpeg 7, the last with `ticks_per_frame`, and with `interlaced_frame` and the like
@@ -152,6 +166,7 @@ pub const VERSIONS: [Version; 3] = [
         avutil: 59,
         stream_params: 116,
         frame_flags: 292,
+        frame_colour: 296,
         frame_errors: 344,
     },
 ];
@@ -402,6 +417,19 @@ mod tests {
         assert_eq!(places, [(63, 276, 320), (62, 276, 320), (61, 292, 344)]);
     }
 
+    /// The colour of a frame moved with them.
+    #[test]
+    fn frame_colour_matches_the_headers() {
+        for version in &VERSIONS {
+            let range = if version.avcodec == 61 { 296 } else { 280 };
+            let offset = |field| version.frame_colour + field;
+            assert_eq!(offset(offset_of!(FrameColour, color_range)), range);
+            assert_eq!(offset(offset_of!(FrameColour, color_primaries)), range + 4);
+            assert_eq!(offset(offset_of!(FrameColour, color_trc)), range + 8);
+            assert_eq!(offset(offset_of!(FrameColour, colorspace)), range + 12);
+        }
+    }
+
     /// Where an FFmpeg is installed, its own accessors find the fields where this crate
     /// does.
     #[test]
@@ -443,6 +471,14 @@ mod tests {
                     .read();
                 assert!(get_format.is_some());
                 (api.avcodec_free_context)(&mut context);
+
+                // A blank frame states nothing about its colour, which is 2 for all but the
+                // range, and the fields around those four are 0. So no other place reads so.
+                let mut frame = (api.av_frame_alloc)();
+                assert!(!frame.is_null());
+                let colour = frame.byte_add(version.frame_colour);
+                assert_eq!(colour.cast::<[c_int; 5]>().read(), [0, 2, 2, 2, 0]);
+                (api.av_frame_free)(&mut frame);
             }
         }
     }
@@ -460,6 +496,7 @@ mod tests {
             avutil: 9999,
             stream_params: 0,
             frame_flags: 0,
+            frame_colour: 0,
             frame_errors: 0,
         };
         let error = Api::load(&MISSING).err().expect("no such version");
