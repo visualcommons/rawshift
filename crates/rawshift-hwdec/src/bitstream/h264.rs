@@ -244,8 +244,10 @@ pub fn is_random_access_point(nals: &[&[u8]]) -> bool {
 fn recovers_at_once(nal: &[u8]) -> PResult<bool> {
     const RECOVERY_POINT: usize = 6;
     let rbsp = rbsp_of(nal);
+    // Once for the unit: a search for each message takes quadratic time where zeros follow.
+    let stop = stop_bit(&rbsp);
     let mut r = BitReader::new(&rbsp.data);
-    while more_rbsp_data(&r, &rbsp) {
+    while r.bit_pos() < stop {
         // A type or size is the sum of its bytes, the last of which is not 255 (§7.3.2.3.1).
         let mut sum = || -> PResult<usize> {
             let mut sum = 0;
@@ -281,14 +283,17 @@ fn header_rbsp_of(nal: &[u8]) -> Rbsp {
     rbsp_of(&nal[..nal.len().min(1 + LONGEST)])
 }
 
-/// `more_rbsp_data()` (§7.2): whether anything is left before the stop bit, the last bit that
-/// is set.
-fn more_rbsp_data(r: &BitReader<'_>, rbsp: &Rbsp) -> bool {
-    let stop = rbsp.data.iter().rposition(|&byte| byte != 0).map(|last| {
-        let zeros = rbsp.data[last].trailing_zeros() as usize;
-        last * 8 + 7 - zeros
-    });
-    stop.is_some_and(|stop| r.bit_pos() < stop)
+/// The position of the stop bit, the last bit that is set, or 0 without one. Data is left
+/// before it as long as `more_rbsp_data()` (§7.2) is true.
+///
+/// This reads the zeros at the end of the unit, so a loop must not call it for each step.
+fn stop_bit(rbsp: &Rbsp) -> usize {
+    #[cfg(test)]
+    tests::STOP_BIT_SEARCHES.with(|count| count.set(count.get() + 1));
+    let last = rbsp.data.iter().rposition(|&byte| byte != 0);
+    last.map_or(0, |last| {
+        last * 8 + 7 - rbsp.data[last].trailing_zeros() as usize
+    })
 }
 
 // ── Scaling lists ───────────────────────────────────────────────────────────
@@ -789,7 +794,7 @@ pub fn parse_pps(nal: &[u8], sps: &Sps) -> PResult<Pps> {
     pps.deblocking_control = r.flag()?;
     pps.constrained_intra_pred = r.flag()?;
     pps.redundant_pic_cnt = r.flag()?;
-    if more_rbsp_data(r, &rbsp) {
+    if r.bit_pos() < stop_bit(&rbsp) {
         pps.transform_8x8 = r.flag()?;
         if r.flag()? {
             let count_8x8 = match (pps.transform_8x8, sps.chroma_format_idc) {
@@ -1352,6 +1357,12 @@ pub fn build_slice_param(slice: &Slice<'_>) -> PResult<sys::VASliceParameterBuff
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    thread_local! {
+        /// How often [`stop_bit`] ran on this thread.
+        pub(super) static STOP_BIT_SEARCHES: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
 
     // All by x264, unless noted. The values that the tests expect are those of FFmpeg's
     // `trace_headers` for the same bytes.
@@ -1983,6 +1994,99 @@ pub(crate) mod tests {
         assert!(matches!(error, Err(OutOfScope(reason)) if reason.contains("field")));
     }
 
+    /// An SPS of the High profile, with `order_count` for the type of that and its fields.
+    fn plain_sps(level: u8, order_count: &str) -> Vec<u8> {
+        let start = format!("0110010000000000{level:08b}");
+        let format = ue(0) + &ue(1) + &ue(0) + &ue(0) + "00";
+        // 5 bits of frame_num, 2 references, and 32x32 samples of frames without a VUI.
+        let rest = ue(1) + order_count + &ue(2) + "0" + &ue(1) + &ue(1) + "1100";
+        nal(0x67, &(start + &format + &rest))
+    }
+
+    /// Type 0, with 7 bits.
+    fn by_lsb() -> String {
+        ue(0) + &ue(3)
+    }
+
+    /// CAVLC, implicit weights, deblocking control, constrained intra prediction, and a second
+    /// chroma offset.
+    fn plain_pps(id: u32) -> Vec<u8> {
+        let head = ue(id) + &ue(0) + "00" + &ue(0) + &ue(0) + &ue(0) + "010";
+        let rest = se(5) + &se(-7) + &se(4) + "110" + "00" + &se(-5);
+        nal(0x68, &(head + &rest))
+    }
+
+    /// The fields that a slice of `plain_sps` and `plain_pps` starts with.
+    fn slice_start(first_mb: u32, slice_type: u32, pps: u32, frame_num: u32) -> String {
+        ue(first_mb) + &ue(slice_type) + &ue(pps) + &format!("{frame_num:05b}")
+    }
+
+    /// A quantiser, `between` it and the deblocking filter, and that at the slice's own edges.
+    fn slice_end(between: &str) -> String {
+        se(3) + between + &ue(2) + &se(1) + &se(-2) + "1111"
+    }
+
+    /// An I slice of a picture that no other refers to, with an order count of 6.
+    fn plain_slice(first_mb: u32, pps: u32, frame_num: u32) -> Vec<u8> {
+        let start = slice_start(first_mb, 7, pps, frame_num);
+        nal(0x01, &(start + "0000110" + &slice_end("")))
+    }
+
+    #[test]
+    fn slices_that_do_not_make_one_picture_of_i_slices_are_refused() {
+        let sets = sets(&[&plain_sps(31, &by_lsb()), &plain_pps(0), &plain_pps(1)]);
+        let first = plain_slice(0, 0, 19);
+        let (same, other_pps) = (plain_slice(1, 0, 19), plain_slice(1, 1, 19));
+        let picture = sets.intra_picture(&[&first, &same]).expect("a picture");
+        assert_eq!(picture.slices.len(), 2);
+
+        let error = sets.intra_picture(&[&first, &other_pps]);
+        assert!(
+            matches!(error, Err(OutOfScope(reason)) if reason.contains("different PPSs")),
+            "{error:?}"
+        );
+
+        // SP, with a flag for its list and one for its changes, and SI.
+        let sp =
+            slice_start(0, 8, 0, 19) + "0000110" + "00" + &slice_end(&("0".to_owned() + &se(0)));
+        let si = slice_start(0, 9, 0, 19) + "0000110" + &slice_end(&se(0));
+        for (bits, kind) in [(sp, SliceKind::Sp), (si, SliceKind::Si)] {
+            let slice = nal(0x01, &bits);
+            let read = header(&plain_sps(31, &by_lsb()), &plain_pps(0), &slice);
+            assert_eq!(read.expect("reads").kind, kind);
+            let error = sets.intra_picture(&[&slice]);
+            assert!(
+                matches!(error, Err(OutOfScope(reason)) if reason.contains("switching")),
+                "{error:?}"
+            );
+        }
+
+        // Another frame_num, and an IDR slice with the same one.
+        let idr = slice_start(1, 7, 0, 19) + &ue(0) + "0000110" + "00" + &slice_end("");
+        for second in [plain_slice(1, 0, 20), nal(0x65, &idr)] {
+            assert!(header(&plain_sps(31, &by_lsb()), &plain_pps(0), &second).is_ok());
+            let error = sets.intra_picture(&[&first, &second]);
+            assert!(
+                matches!(error, Err(ParseError(reason)) if reason.contains("two pictures")),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_slice_of_field_macroblocks_starts_at_one_of_half_the_addresses() {
+        let slice = |first_mb| {
+            let start = ue(first_mb) + &ue(7) + &ue(0) + "0000" + "0" + &ue(0);
+            let rest = "0001".to_owned() + &se(-1) + "00" + &se(2) + &ue(0) + &se(0) + &se(0);
+            nal(0x65, &(start + &rest + "1111"))
+        };
+        // 9 by 8 macroblocks are 36 pairs.
+        let last = header(SPS_MBAFF, PPS_MBAFF, &slice(35)).expect("reads");
+        assert_eq!((last.first_mb, last.field), (35, None));
+        let error = header(SPS_MBAFF, PPS_MBAFF, &slice(36)).expect_err("outside");
+        assert!(matches!(error, ParseError(reason) if reason.contains("outside")));
+    }
+
     #[test]
     fn broken_streams_are_malformed() {
         let missing = [sets(&[]), sets(&[SPS_CQM]), sets(&[PPS_CQM])];
@@ -2049,6 +2153,19 @@ pub(crate) mod tests {
         }
         assert!(has_slice(&[RECOVERY, SLICE]));
         assert!(!has_slice(&[RECOVERY, SPS_GOP, &[]]));
+    }
+
+    /// Empty messages, and zeros after the stop bit, each of which a search for that bit reads.
+    #[test]
+    fn a_unit_of_many_messages_is_searched_once_for_its_end() {
+        let messages = [1, 0].repeat(1000);
+        let unit = [&[NAL_SEI][..], &messages, &[0x80], &[0; 2000]].concat();
+        let searches = STOP_BIT_SEARCHES.get();
+        assert_eq!(recovers_at_once(&unit), Ok(false));
+        assert_eq!(STOP_BIT_SEARCHES.get() - searches, 1);
+        // A message after all of them is still found.
+        let unit = [&[NAL_SEI][..], &messages, &[6, 1, 0xc4, 0x80]].concat();
+        assert_eq!(recovers_at_once(&unit), Ok(true));
     }
 
     #[test]
@@ -2151,6 +2268,7 @@ pub(crate) mod tests {
             (54, 18)
         );
         assert_eq!((slice.slice_type, slice.slice_qp_delta), (2, -18));
+        assert_eq!(slice.disable_deblocking_filter_idc, 0);
 
         let picture = sets.intra_picture(&[SLICE_ESCAPED]).expect("a picture");
         let pic = build_pic_param(&picture, 0).expect("fits");
@@ -2192,5 +2310,67 @@ pub(crate) mod tests {
         let matrices = build_iq_matrix(&picture.pps);
         assert_eq!(matrices.ScalingList4x4[3][..4], [12, 17, 22, 27]);
         assert_eq!(matrices.ScalingList8x8[1][..4], [200, 197, 194, 191]);
+    }
+
+    /// With values that differ from 0, from each other, and from those of the test above.
+    #[cfg(hwdec_backend = "vaapi")]
+    #[test]
+    fn buffers_hold_the_values_of_a_picture_that_is_no_reference() {
+        let slice = plain_slice(0, 0, 19);
+        let pic_param = |sps: &[u8], slice: &[u8]| {
+            let sets = sets(&[sps, &plain_pps(0)]);
+            let picture = sets.intra_picture(&[slice]).expect("a picture");
+            build_pic_param(&picture, 0).expect("fits")
+        };
+        // 4:2:0, frames only, direct_8x8_inference, 5 bits of frame_num, and type 0 with 7.
+        let common = 1 | 1 << 4 | 1 << 6 | 1 << 8;
+        for (level, small_blocks_barred) in [(30, 0), (31, 1 << 7)] {
+            let pic = pic_param(&plain_sps(level, &by_lsb()), &slice);
+            assert_eq!(pic.seq_fields, common | small_blocks_barred | 3 << 14);
+        }
+        // Type 1 without deltas, and without anything in the slice.
+        let no_deltas = ue(1) + "1" + &se(0) + &se(0) + &ue(0);
+        let short = nal(0x01, &(slice_start(0, 7, 0, 19) + &slice_end("")));
+        let pic = pic_param(&plain_sps(30, &no_deltas), &short);
+        assert_eq!(pic.seq_fields, common | 1 << 12 | 1 << 18);
+
+        let pic = pic_param(&plain_sps(31, &by_lsb()), &slice);
+        assert_eq!((pic.frame_num, pic.CurrPic.frame_idx), (19, 19));
+        assert_eq!(pic.CurrPic.flags, 0);
+        // Implicit weights, constrained intra prediction, and deblocking control.
+        assert_eq!(pic.pic_fields, 2 << 2 | 1 << 6 | 1 << 8);
+        assert_eq!((pic.pic_init_qp_minus26, pic.pic_init_qs_minus26), (5, -7));
+        assert_eq!(
+            (
+                pic.chroma_qp_index_offset,
+                pic.second_chroma_qp_index_offset
+            ),
+            (4, -5)
+        );
+        assert_eq!(pic.num_ref_frames, 2);
+        assert_eq!(
+            (pic.bit_depth_luma_minus8, pic.bit_depth_chroma_minus8),
+            (0, 0)
+        );
+
+        let sets = sets(&[&plain_sps(31, &by_lsb()), &plain_pps(0)]);
+        let picture = sets.intra_picture(&[&slice]).expect("a picture");
+        let param = build_slice_param(&picture.slices[0]).expect("fits");
+        assert_eq!(param.disable_deblocking_filter_idc, 2);
+        assert_eq!(
+            (
+                param.slice_alpha_c0_offset_div2,
+                param.slice_beta_offset_div2
+            ),
+            (1, -2)
+        );
+        assert_eq!(
+            (param.slice_data_offset, param.slice_data_flag),
+            (0, sys::VA_SLICE_DATA_FLAG_ALL)
+        );
+        for reference in param.RefPicList0.iter().chain(&param.RefPicList1) {
+            assert_eq!(reference.picture_id, sys::VA_INVALID_SURFACE);
+            assert_eq!(reference.flags, sys::VA_PICTURE_H264_INVALID);
+        }
     }
 }
