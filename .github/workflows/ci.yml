@@ -113,12 +113,12 @@ jobs:
           name: coverage-report
           path: coverage.json
 
-  # HEVC decode through the system's FFmpeg, on every major version that rawshift-libav
-  # knows, compared with the output of that FFmpeg's own command line. The tests skip on
+  # HEIC and video decode through the system's FFmpeg, on every major version that
+  # rawshift-libav knows, compared with the output of that FFmpeg's own command line. The tests skip on
   # other machines. Here they fail without an FFmpeg of the version named, because
   # RAWSHIFT_REQUIRE_LIBAV is set.
   libav:
-    name: FFmpeg ${{ matrix.ffmpeg }} (HEVC)
+    name: FFmpeg ${{ matrix.ffmpeg }} (HEIC, video)
     runs-on: ubuntu-latest
     container: ${{ matrix.image }}
     strategy:
