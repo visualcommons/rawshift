@@ -4,6 +4,7 @@
 //! codecs an installed ffmpeg may lack. Nothing here skips.
 
 use std::io::Cursor;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mp4_atom::{
@@ -393,6 +394,129 @@ fn a_seek_passes_over_sync_samples_that_decoding_cannot_start_on() {
             .iter()
             .all(|&(track, _, key)| track == 2 || !key)
     );
+}
+
+/// A source that counts what is read from it.
+struct Counting {
+    inner: Cursor<Vec<u8>>,
+    /// Calls that returned data, and the bytes they returned.
+    read: Arc<Mutex<(u64, u64)>>,
+}
+
+impl std::io::Read for Counting {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(out)?;
+        let mut read = self.read.lock().unwrap();
+        *read = (read.0 + 1, read.1 + count as u64);
+        Ok(count)
+    }
+}
+
+impl std::io::Seek for Counting {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
+}
+
+/// A few bytes of table can place any number of samples on the same bytes, and mark all of
+/// them. A seek reads no more than the file holds, or 4096 samples, for all tracks together.
+#[test]
+fn a_seek_among_overlapping_samples_reads_a_bounded_amount() {
+    // The size of every sample, how many there are, and the sample that is an IDR picture.
+    let landing = |size: u32, count: u32, tracks: usize, idr: Option<u32>| {
+        let avc1 = Avc1 {
+            visual: visual(),
+            avcc: Avcc {
+                configuration_version: 1,
+                length_size: 4,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // All at the same place, but for the IDR picture.
+        let place = |at| if Some(at) == idr { size } else { 0 };
+        let mut video = TestTrack::new(avc1, b"vide", 600);
+        video.offsets = (0..count).map(place).collect();
+        let traks = (1..=tracks as u32).map(|id| {
+            let mut trak = video.trak(id);
+            // One size for all would hold them to the length of the file.
+            let sizes = vec![size; count as usize];
+            trak.mdia.minf.stbl.stsz.samples = StszSamples::Different { sizes };
+            // The media follows the `moov` here.
+            let offsets = trak.mdia.minf.stbl.stco.as_mut().expect("is some");
+            for offset in &mut offsets.entries {
+                *offset -= MEDIA_START;
+            }
+            trak
+        });
+        let mut moov = Moov {
+            mvhd: Mvhd {
+                timescale: 1_000,
+                ..Default::default()
+            },
+            trak: traks.collect(),
+            ..Default::default()
+        };
+        let mut head = Vec::new();
+        moov.encode(&mut head).expect("moov");
+        let media = FTYP_BYTES + head.len() as u32 + 8;
+        for trak in &mut moov.trak {
+            let offsets = trak.mdia.minf.stbl.stco.as_mut().expect("is some");
+            for offset in &mut offsets.entries {
+                *offset += media;
+            }
+        }
+        let mut bytes = Vec::new();
+        Ftyp {
+            major_brand: FourCC::new(b"isom"),
+            minor_version: 0,
+            compatible_brands: vec![],
+        }
+        .encode(&mut bytes)
+        .expect("ftyp");
+        moov.encode(&mut bytes).expect("moov");
+        bytes.extend_from_slice(&(8 + 2 * size).to_be_bytes());
+        bytes.extend_from_slice(b"mdat");
+        assert_eq!(bytes.len(), media as usize);
+        for kind in [0x61, 0x65] {
+            let mut sample = (size - 4).to_be_bytes().to_vec();
+            sample.push(kind);
+            sample.resize(size as usize, 0x88);
+            bytes.extend(sample);
+        }
+
+        let length = bytes.len() as u64;
+        let read = Arc::new(Mutex::new((0, 0)));
+        let mut demuxer = IsoBmffDemuxer::open(Counting {
+            inner: Cursor::new(bytes),
+            read: read.clone(),
+        })
+        .expect("the file opens");
+        *read.lock().unwrap() = (0, 0);
+        let end = SeekTo::Timestamp(i64::from(count) - 1);
+        let landed = demuxer.seek(TrackId::new(1), end, SeekMode::Precise);
+        let (calls, total) = *read.lock().unwrap();
+        assert!(total <= length, "{total} bytes read of {length}");
+        assert!(calls <= 4096, "{calls} samples read");
+        let landed = landed.expect("seeks");
+        if landed == 0 {
+            let first = demuxer.next_packet().expect("reads").expect("a packet");
+            assert_eq!(first.pts, Some(0));
+        }
+        (landed, calls)
+    };
+
+    // 20 000 samples on the same 100 KB, which are 2 GB, and then two such tracks.
+    for tracks in [1, 2] {
+        let (landed, calls) = landing(100_000, 20_000, tracks, None);
+        assert_eq!((landed, calls), (0, calls), "{tracks} tracks");
+        assert!((1..10).contains(&calls), "{calls} samples read");
+    }
+    // Many small ones.
+    assert_eq!(landing(5, 60_000, 1, None), (0, 4096));
+    // A point to start on is found up to the last sample that is read, and not after that.
+    assert_eq!(landing(5, 60_000, 1, Some(60_000 - 4096)), (55_904, 4096));
+    assert_eq!(landing(5, 60_000, 1, Some(60_000 - 4097)), (0, 4096));
 }
 
 #[test]

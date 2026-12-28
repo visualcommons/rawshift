@@ -1,6 +1,6 @@
 //! [`VideoFile`]: opening a file and working with what is in it.
 
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, SeekFrom};
 
 use rawshift_video_core::{
     ContainerId, DecodeLimits, Demuxer, Packet, SeekMode, SeekTo, Track, TrackId, VideoDecoder,
@@ -63,6 +63,8 @@ pub struct VideoProbe {
 /// `Cursor<Vec<u8>>` all satisfy.
 pub struct VideoFile {
     demuxer: Box<dyn Demuxer>,
+    /// The length of the file in bytes.
+    len: u64,
     limits: DecodeLimits,
 }
 
@@ -95,8 +97,11 @@ impl VideoFile {
     /// difference between "rebuild with the feature" and "not a video file".
     /// [`VideoError::Container`] for a malformed file, and
     /// [`VideoError::Io`] for a reader failure.
-    pub fn open<R: VideoSource>(source: R) -> VideoResult<Self> {
+    pub fn open<R: VideoSource>(mut source: R) -> VideoResult<Self> {
+        let len = source.seek(SeekFrom::End(0))?;
+        source.rewind()?;
         Ok(Self {
+            len,
             demuxer: open_demuxer(source)?,
             limits: DecodeLimits::new(),
         })
@@ -220,13 +225,15 @@ impl VideoFile {
     ///
     /// As [`decoder`](Self::decoder), plus decode failures.
     /// [`VideoError::Decode`] too when there are packets from here on, but no
-    /// keyframe among them. A [`seek`](Self::seek) goes back to one.
+    /// keyframe among them, or none among as many bytes of packets as the file is
+    /// long. Packets only add up to more than that where they overlap, as in a crafted
+    /// file. A [`seek`](Self::seek) goes back to a keyframe.
     pub fn thumbnail(&mut self) -> VideoResult<Option<VideoFrame>> {
         let Some(track) = self.primary_video_track().map(|t| t.id) else {
             return Ok(None);
         };
         let mut decoder = self.decoder(track)?;
-        next_keyframe(self.demuxer.as_mut(), track, decoder.as_mut())
+        next_keyframe(self.demuxer.as_mut(), track, decoder.as_mut(), self.len)
     }
 }
 
@@ -264,14 +271,23 @@ fn open_demuxer<R: VideoSource>(mut source: R) -> VideoResult<Box<dyn Demuxer>> 
 
 /// Decode the next keyframe of `track`, or `None` at the end of the track.
 ///
-/// Packets without a keyframe are an error, so that they do not look like that end.
+/// Packets without a keyframe are an error, so that they do not look like that end. So are
+/// more than `limit` bytes of them, in all tracks together.
 fn next_keyframe(
     demuxer: &mut dyn Demuxer,
     track: TrackId,
     decoder: &mut dyn VideoDecoder,
+    limit: u64,
 ) -> VideoResult<Option<VideoFrame>> {
-    let mut passed = 0u64;
+    let (mut passed, mut bytes) = (0u64, 0u64);
     while let Some(packet) = demuxer.next_packet()? {
+        bytes = bytes.saturating_add(packet.data.len() as u64);
+        if bytes > limit {
+            return Err(VideoError::decode(
+                decoder.codec(),
+                format!("no keyframe in {limit} bytes of packets, which is all the file can hold"),
+            ));
+        }
         if packet.track != track {
             continue;
         }
@@ -305,8 +321,6 @@ fn next_keyframe(
 /// so this loops; a single call would misdetect a container on a reader that
 /// returns short reads.
 fn read_prefix<R: Read + Seek>(source: &mut R, buf: &mut [u8]) -> VideoResult<usize> {
-    use std::io::SeekFrom;
-
     let mut filled = 0;
     while filled < buf.len() {
         match source.read(&mut buf[filled..])? {
@@ -728,6 +742,7 @@ mod tests {
                 video.demuxer.as_mut(),
                 TrackId::new(7),
                 &mut StubDecoder::default(),
+                video.len,
             )
             .map(|frame| frame.and_then(|frame| frame.pts()))
         };
@@ -740,5 +755,46 @@ mod tests {
         let error = next().expect_err("an inter frame is left, which is not the end");
         assert!(matches!(error, VideoError::Decode { .. }), "{error}");
         assert_eq!(next().expect("the end"), None);
+    }
+
+    /// Samples can overlap, so a small file can state any amount of them.
+    #[cfg(feature = "mp4")]
+    #[test]
+    fn a_thumbnail_reads_no_more_than_the_file_can_hold() {
+        struct Endless {
+            tracks: Vec<Track>,
+            metadata: VideoMetadata,
+            read: u64,
+        }
+        impl Demuxer for Endless {
+            fn container(&self) -> ContainerId {
+                ContainerId::Mp4
+            }
+            fn tracks(&self) -> &[Track] {
+                &self.tracks
+            }
+            fn metadata(&self) -> &VideoMetadata {
+                &self.metadata
+            }
+            fn next_packet(&mut self) -> VideoResult<Option<Packet>> {
+                self.read += 10;
+                // Two tracks, by turns.
+                let track = TrackId::new((self.read / 10 % 2) as u32);
+                Ok(Some(Packet::new(track, vec![0; 10])))
+            }
+            fn seek(&mut self, _: TrackId, _: SeekTo, _: SeekMode) -> VideoResult<i64> {
+                Ok(0)
+            }
+        }
+        let mut endless = Endless {
+            tracks: Vec::new(),
+            metadata: VideoMetadata::default(),
+            read: 0,
+        };
+        let mut decoder = StubDecoder::default();
+        let error = next_keyframe(&mut endless, TrackId::new(1), &mut decoder, 1_000)
+            .expect_err("no keyframe in it");
+        assert!(matches!(error, VideoError::Decode { .. }), "{error}");
+        assert_eq!(endless.read, 1_010);
     }
 }

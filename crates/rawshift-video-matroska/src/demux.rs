@@ -26,6 +26,10 @@ const CONTAINER_NAME: &str = "Matroska";
 /// How far before the request a seek starts its second attempt. Every later one
 /// goes four times as far.
 const FIRST_STEP_BACK: Duration = Duration::from_secs(2);
+/// How many of these attempts a seek makes before it starts at the first packet. The last
+/// goes 36 hours back. A file can state times that are so far apart that there would be 30,
+/// and each can read the whole file.
+const STEPS_BACK: u32 = 9;
 
 /// A demuxer for Matroska and WebM files.
 pub struct MatroskaDemuxer {
@@ -210,7 +214,8 @@ impl Demuxer for MatroskaDemuxer {
     ///
     /// The file states its keyframes only in the packets themselves, so this
     /// reads from an earlier point up to the request, and starts further back
-    /// until it finds one. A seek that fails moves nothing.
+    /// until it finds one. A seek that fails moves nothing. One seek reads at most
+    /// 12 times the length of the file.
     fn seek(&mut self, track: TrackId, to: SeekTo, _mode: SeekMode) -> VideoResult<i64> {
         let Some(track) = self.track(track) else {
             return Err(VideoError::NoSuchTrack { id: track });
@@ -224,6 +229,7 @@ impl Demuxer for MatroskaDemuxer {
             .map_or(i64::MAX, |d| bridge::duration_to_ticks(d, time_base));
 
         let mut from = target;
+        let mut steps = 0;
         let mut step = bridge::duration_to_ticks(FIRST_STEP_BACK, time_base).max(1);
         loop {
             if let Some(mut reader) = self.reader_near(track.id(), from)?
@@ -246,7 +252,12 @@ impl Demuxer for MatroskaDemuxer {
                     "track has no packets to seek within",
                 ));
             }
-            from = target.min(end).saturating_sub(step);
+            from = if steps < STEPS_BACK {
+                target.min(end).saturating_sub(step)
+            } else {
+                0
+            };
+            steps += 1;
             step = step.saturating_mul(4);
         }
     }

@@ -10,6 +10,29 @@ use rawshift_video_core::{
 use crate::index::SampleIndex;
 use crate::movie::{CONTAINER_NAME, Movie};
 
+/// The most bytes one seek reads, unless the file is shorter. Then it is the file's length.
+const SEEK_BYTES: u64 = 256 << 20;
+/// The most samples one seek reads.
+const SEEK_SAMPLES: u32 = 4096;
+
+/// What a seek may still read, for all tracks together.
+///
+/// Samples may overlap, so a small file can state a large amount of them. A stream whose
+/// samples are all marked, and none is a random access point, is read back to its start.
+struct SeekBudget {
+    bytes: u64,
+    samples: u32,
+}
+
+impl SeekBudget {
+    /// Takes one sample of `size` bytes, or `None` when that is too much.
+    fn take(&mut self, size: u32) -> Option<()> {
+        self.samples = self.samples.checked_sub(1)?;
+        self.bytes = self.bytes.checked_sub(size.into())?;
+        Some(())
+    }
+}
+
 /// A demuxer for MP4, M4V and QuickTime files.
 ///
 /// Samples are read on demand from the source rather than held in memory, so
@@ -18,10 +41,18 @@ use crate::movie::{CONTAINER_NAME, Movie};
 /// A fragmented file, which spreads its headers over the media, is read to its
 /// end for them on opening. The media itself is still skipped.
 ///
+/// A seek of H.264 or HEVC reads the samples that the file marks as sync samples, from the
+/// requested time back, until one of them is a random access point. It reads at most
+/// 4096 of them, and 256 MiB or the length of the file, whichever is less. When that is used
+/// up, it lands on the first sample of the track, from which decoding is exact too, and
+/// only takes longer.
+///
 /// Uncompressed audio comes in packets of up to 4096 audio frames, and not in
 /// one packet per frame, which is how the file counts them.
 pub struct IsoBmffDemuxer<R> {
     source: R,
+    /// The length of the source.
+    len: u64,
     tracks: Vec<Track>,
     indices: Vec<SampleIndex>,
     /// Read cursor into each track's sample index, parallel to `tracks`.
@@ -39,10 +70,12 @@ impl<R: Read + Seek + Send> IsoBmffDemuxer<R> {
     /// and [`VideoError::Io`] for a reader failure.
     pub fn open(mut source: R) -> VideoResult<Self> {
         let movie = Movie::read(&mut source)?;
+        let len = source.seek(SeekFrom::End(0))?;
         let cursors = vec![0; movie.tracks.len()];
 
         Ok(Self {
             source,
+            len,
             tracks: movie.tracks,
             indices: movie.indices,
             cursors,
@@ -84,8 +117,14 @@ impl<R: Read + Seek + Send> IsoBmffDemuxer<R> {
     ///
     /// Encoders and muxers also mark pictures as sync samples that decoding cannot
     /// start on, such as the first of a gradual refresh. So for H.264 and HEVC the
-    /// coded picture has to confirm the mark, which reads the samples passed over.
-    fn landing(&mut self, slot: usize, timestamp: i64) -> VideoResult<Option<usize>> {
+    /// coded picture has to confirm the mark, which reads the samples passed over. The
+    /// first sample of the track is also the answer once `budget` is used up.
+    fn landing(
+        &mut self,
+        slot: usize,
+        timestamp: i64,
+        budget: &mut SeekBudget,
+    ) -> VideoResult<Option<usize>> {
         let Self {
             source,
             tracks,
@@ -101,6 +140,9 @@ impl<R: Read + Seek + Send> IsoBmffDemuxer<R> {
                 return Ok(Some(at));
             };
             let sample = index.samples()[at];
+            if budget.take(sample.size).is_none() {
+                break;
+            }
             let data = read_sample(source, sample.offset, sample.size)?;
             if nal::is_random_access_point(video.codec, &video.codec_config, &data) != Some(false) {
                 return Ok(Some(at));
@@ -189,7 +231,11 @@ impl<R: Read + Seek + Send> Demuxer for IsoBmffDemuxer<R> {
         // it will not decode forward to reach the exact frame, which changes
         // nothing about where the demuxer can put the cursor.
         let _ = mode;
-        let Some(landing) = self.landing(slot, timestamp)? else {
+        let mut budget = SeekBudget {
+            bytes: self.len.min(SEEK_BYTES),
+            samples: SEEK_SAMPLES,
+        };
+        let Some(landing) = self.landing(slot, timestamp, &mut budget)? else {
             return Err(VideoError::container(
                 CONTAINER_NAME,
                 "track has no samples to seek within",
@@ -212,7 +258,7 @@ impl<R: Read + Seek + Send> Demuxer for IsoBmffDemuxer<R> {
             cursors[other] = if other == slot {
                 landing
             } else {
-                self.landing(other, there)?.unwrap_or(0)
+                self.landing(other, there, &mut budget)?.unwrap_or(0)
             };
         }
         self.cursors = cursors;

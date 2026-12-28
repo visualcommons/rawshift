@@ -1,6 +1,8 @@
 //! Demuxing Matroska and WebM files built in memory, element by element.
 
 use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rawshift_video_core::{
@@ -481,4 +483,51 @@ fn a_malformed_file_is_a_container_error() {
                 .expect("the file is incomplete");
         assert!(!err.is_capability_gap(), "{err}");
     }
+}
+
+/// A source that counts the bytes read from it.
+struct Counting(Cursor<Vec<u8>>, Arc<AtomicU64>);
+
+impl std::io::Read for Counting {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.0.read(out)?;
+        self.1.fetch_add(count as u64, Ordering::Relaxed);
+        Ok(count)
+    }
+}
+
+impl std::io::Seek for Counting {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+/// However far apart a file states its times to be.
+#[test]
+fn a_seek_reads_a_bounded_amount() {
+    const LATE: u64 = 1 << 52;
+    let frame = [&av1(false, 0)[..], &[0; 1_000]].concat();
+    let blocks = (0..200).map(|at| block(VIDEO, at, &frame)).collect();
+    let mut bytes = file(
+        "matroska",
+        &[track(VIDEO, "V_AV1", Some((64, 64)), &[0x81, 0, 0x4c, 0])],
+        &[(0, vec![block(VIDEO, 0, &frame)]), (LATE, blocks)],
+    );
+    let duration = 4_000f64.to_be_bytes();
+    let at = bytes.windows(8).position(|w| w == duration);
+    let at = at.expect("a duration");
+    bytes[at..at + 8].copy_from_slice(&(LATE as f64 + 4_000.0).to_be_bytes());
+
+    let length = bytes.len() as u64;
+    let read = Arc::new(AtomicU64::new(0));
+    let source = Counting(Cursor::new(bytes), read.clone());
+    let mut demuxer = MatroskaDemuxer::open(source, ContainerId::Matroska).expect("opens");
+    read.store(0, Ordering::Relaxed);
+    let end = SeekTo::Timestamp(LATE as i64 + 199);
+    let landed = demuxer.seek(TrackId::new(1), end, SeekMode::Precise);
+    // There is no keyframe, so it goes to the start.
+    assert_eq!(landed.expect("seeks"), 0);
+    let read = read.load(Ordering::Relaxed);
+    eprintln!("MKV {:.1}", read as f64 / length as f64);
+    assert!(read <= 12 * length, "{read} bytes read of {length}");
 }
