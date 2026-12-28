@@ -161,14 +161,14 @@ python3 scripts/test_coverage_report.py
 [docs/SUPPORT.md](docs/SUPPORT.md#camera-raw) lists each supported storage variant and the
 sample that proves it. `raw_decode_fixtures` compares the decoded samples with the
 `decoded` block of `expected.json`: the size and the sha256 of the samples, from an
-independent decoder. A RAW format leaves the `raw-incomplete` feature once its samples pass.
+independent decoder. A RAW format joins the `raw-stabilizing` feature once its samples pass.
 
 | Family | Pinned devices |
 |--------|----------------|
 | ARW    | Sony ILCE-6700, ILCE-7M4 |
 | CR2    | Canon EOS 5D Mark II, EOS 80D |
 | CR3    | Canon EOS M50, EOS R6 |
-| CRW    | Canon EOS D30, EOS 10D, PowerShot G5, PowerShot G6 (detection and metadata) |
+| CRW    | Canon EOS D30, EOS 10D, PowerShot G5, PowerShot G6 |
 | DNG    | Apple iPhone 12 Pro, Samsung SM-S901E |
 | NEF    | Nikon D300, Z 6 |
 | RAF    | Fujifilm X-A1, X-T2, X-T4 |

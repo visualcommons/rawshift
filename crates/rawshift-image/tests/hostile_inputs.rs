@@ -11,16 +11,21 @@
     feature = "arw-decode",
     feature = "cr2-decode",
     feature = "cr3-decode",
+    feature = "crw-decode",
     feature = "nef-decode"
 ))]
 
-#[cfg(feature = "cr3-decode")]
+#[cfg(any(feature = "cr3-decode", feature = "crw-decode"))]
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+#[cfg(any(feature = "cr3-decode", feature = "crw-decode"))]
+use rawshift_image::core::image::RawImage;
 use rawshift_image::error::RawError;
+#[cfg(any(feature = "cr3-decode", feature = "crw-decode"))]
+use rawshift_image::error::RawResult;
 use rawshift_image::formats::DecodeLimits;
 
 const MIB: usize = 1 << 20;
@@ -96,6 +101,49 @@ fn within<T>(bound: usize, work: impl FnOnce() -> T) -> T {
         "held {peak} bytes, past the bound of {bound}"
     );
     result
+}
+
+/// Decodes the file that `open` gives at the smallest byte budget that is admitted, which the
+/// refusal of a smaller one states, and holds the decode to it.
+#[cfg(any(feature = "cr3-decode", feature = "crw-decode"))]
+#[track_caller]
+fn decode_at_the_smallest_budget<F>(
+    name: &str,
+    open: impl Fn(DecodeLimits) -> F + Sync,
+    decode_raw: fn(&mut F) -> RawResult<RawImage>,
+) -> RawImage {
+    let open = |bytes| open(DecodeLimits::new().with_max_image_bytes(bytes));
+    // The refusal by the samples alone does not state what the rest takes.
+    let samples = {
+        let image = decode_raw(&mut open(usize::MAX)).unwrap();
+        size_of_val(&image.data[..])
+    };
+    let refused = decode_raw(&mut open(samples)).unwrap_err();
+    let RawError::LimitExceeded { reason, .. } = &refused else {
+        panic!("{name}: {refused}");
+    };
+    let budget = reason
+        .split(' ')
+        .find_map(|word| word.parse::<usize>().ok())
+        .unwrap();
+    assert!(matches!(
+        decode_raw(&mut open(budget - 1)),
+        Err(RawError::LimitExceeded { .. })
+    ));
+
+    // In a pool of one thread, that thread allocates everything, and is counted. A caller
+    // outside the pool would also allocate blocks of its queue, 1.5 KB each, and not see
+    // that a worker frees them.
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1);
+    let (image, peak) = pool.build().unwrap().install(|| {
+        let mut file = open(budget);
+        peak_of(|| decode_raw(&mut file).unwrap())
+    });
+    assert!(peak <= budget, "{name}: held {peak} bytes of {budget}");
+    // A budget far above the need would refuse images for nothing.
+    assert!(budget - peak <= 8 << 10, "{name}: {peak} of {budget}");
+    println!("{name}: {peak} bytes of {budget}");
+    image
 }
 
 #[test]
@@ -939,7 +987,6 @@ mod tiff_raw {
 mod cr3 {
     use std::io::{Cursor, Read};
 
-    use rawshift_image::core::image::RawImage;
     use rawshift_image_core::ImageDecoder;
     use rawshift_image_cr3::{Cr3, Cr3File};
 
@@ -1063,43 +1110,14 @@ mod cr3 {
         }
     }
 
-    /// Decodes `data` at the smallest byte budget that is admitted, which the refusal of a
-    /// smaller one states, and holds the decode to it.
     #[track_caller]
     fn decode_at_the_smallest_budget(name: &str, data: &[u8]) -> RawImage {
-        let open = |bytes| {
+        let open = |limits| {
             Cr3File::parse(Cursor::new(data))
                 .unwrap()
-                .with_limits(DecodeLimits::new().with_max_image_bytes(bytes))
+                .with_limits(limits)
         };
-        let size = open(0).metadata().unwrap().sensor_size.unwrap();
-        let samples = size.width() as usize * size.height() as usize * 2;
-        let refused = open(samples).decode_raw().unwrap_err();
-        let RawError::LimitExceeded { reason, .. } = &refused else {
-            panic!("{name}: {refused}");
-        };
-        let budget = reason
-            .split(' ')
-            .find_map(|word| word.parse::<usize>().ok())
-            .unwrap();
-        assert!(matches!(
-            open(budget - 1).decode_raw(),
-            Err(RawError::LimitExceeded { .. })
-        ));
-
-        // In a pool of one thread, that thread allocates everything, and is counted. A caller
-        // outside the pool would also allocate blocks of its queue, 1.5 KB each, and not see
-        // that a worker frees them.
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1);
-        let (image, peak) = pool.build().unwrap().install(|| {
-            let mut file = open(budget);
-            peak_of(|| file.decode_raw().unwrap())
-        });
-        assert!(peak <= budget, "{name}: held {peak} bytes of {budget}");
-        // A budget far above the need would refuse images for nothing.
-        assert!(budget - peak <= 8 << 10, "{name}: {peak} of {budget}");
-        println!("{name}: {peak} bytes of {budget}");
-        image
+        super::decode_at_the_smallest_budget(name, open, Cr3File::decode_raw)
     }
 
     #[test]
@@ -1192,6 +1210,166 @@ mod cr3 {
             let mut data = Vec::new();
             file.read_to_end(&mut data).unwrap();
             decode_at_the_smallest_budget(path, &data);
+        }
+    }
+}
+
+#[cfg(feature = "crw-decode")]
+mod crw {
+    use std::io::{Cursor, Read};
+
+    use rawshift_image::formats::RawFile;
+    use rawshift_image_core::ImageDecoder;
+    use rawshift_image_crw::{Crw, CrwFile};
+
+    use super::*;
+
+    /// A CIFF block of values by tag.
+    fn block(values: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut data = Vec::new();
+        let mut entries = (values.len() as u16).to_le_bytes().to_vec();
+        for (tag, value) in values {
+            entries.extend(tag.to_le_bytes());
+            entries.extend((value.len() as u32).to_le_bytes());
+            entries.extend((data.len() as u32).to_le_bytes());
+            data.extend(*value);
+        }
+        let directory = data.len() as u32;
+        data.extend(entries);
+        data.extend(directory.to_le_bytes());
+        data
+    }
+
+    /// A CRW of `size` that states samples of `bits` and holds `raw`.
+    fn file(size: (u16, u16), bits: u16, raw: &[u8]) -> Vec<u8> {
+        let words = |values: &[u16]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let table: Vec<u8> = [0, 0, 514, raw.len() as u32]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let properties = block(&[
+            (0x1030, &words(&[118, 8, 8, 0, 0, bits])),
+            (0x1031, &words(&[34, size.0, size.1, 1, 1, 0, 0, 0, 0])),
+            (0x1835, &table),
+        ]);
+        let root = block(&[(0x2005, raw), (0x300B, &properties)]);
+        let header = [b"II\x1a\0\0\0HEAPCCDR", &[0; 12][..]].concat();
+        [header, root].concat()
+    }
+
+    /// Sensor data of the middle value for `pixels`, with the low bits set if it has any.
+    fn flat(pixels: usize, bits: u16) -> Vec<u8> {
+        // In table 0, the code of a first difference of 0 bits, and the one of a block that
+        // has no more values.
+        const BLOCK: (u32, u32) = (0b11110_111111011, 14);
+        let mut raw = vec![0xFF; if bits == 12 { pixels / 4 } else { 0 }];
+        raw.extend([0; 514]);
+        let (mut buffer, mut count) = (0, 0);
+        for _ in 0..pixels / 64 {
+            buffer = buffer << BLOCK.1 | u64::from(BLOCK.0);
+            count += BLOCK.1;
+            while count >= 8 {
+                count -= 8;
+                raw.push((buffer >> count) as u8);
+                if raw.last() == Some(&0xFF) {
+                    raw.push(0);
+                }
+            }
+        }
+        raw.push((buffer << (8 - count)) as u8);
+        raw
+    }
+
+    #[track_caller]
+    fn decode_at_the_smallest_budget(name: &str, data: &[u8]) -> RawImage {
+        let open = |limits| {
+            CrwFile::parse(Cursor::new(data))
+                .unwrap()
+                .with_limits(limits)
+        };
+        super::decode_at_the_smallest_budget(name, open, CrwFile::decode_raw)
+    }
+
+    #[test]
+    fn the_image_size_does_not_size_the_output() {
+        let limits = DecodeLimits::new();
+        let raw = flat(1 << 16, 10);
+        let huge = file((65_472, 65_472), 10, &raw);
+        let error = within(MIB, || Crw::decode(&huge, &limits)).unwrap_err();
+        assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+
+        // Within the budget, but the data cannot hold it. The image would take 512 MiB.
+        for bits in [10, 12] {
+            let large = file((16_384, 16_384), bits, &raw);
+            let error = within(MIB, || Crw::decode(&large, &limits)).unwrap_err();
+            assert!(matches!(error, RawError::Format(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn data_that_expands_is_held_to_the_budget() {
+        let data = file((2048, 1024), 10, &flat(2048 * 1024, 10));
+        for limits in [
+            DecodeLimits::new().with_max_pixels(1_000_000),
+            DecodeLimits::new().with_max_image_bytes(4 * MIB),
+        ] {
+            let error = within(MIB, || Crw::decode(&data, &limits)).unwrap_err();
+            assert!(matches!(error, RawError::LimitExceeded { .. }), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_decode_stays_within_the_smallest_budget_that_admits_it() {
+        for size in [(64, 1), (8, 8), (32_768, 2), (2, 32_768), (4096, 3072)] {
+            for (bits, value) in [(10, 512), (12, 512 * 4 + 3)] {
+                let pixels = usize::from(size.0) * usize::from(size.1);
+                let name = format!("{size:?} of {bits} bits");
+                let data = file(size, bits, &flat(pixels, bits));
+                let image = decode_at_the_smallest_budget(&name, &data);
+                assert_eq!(image.data.len(), pixels, "{name}");
+                assert!(image.data.iter().all(|sample| *sample == value), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn camera_files_stay_within_the_smallest_budget_that_admits_them() {
+        for path in [
+            "Canon/Canon_EOS_D30/EOS_D30.CRW",
+            "Canon/Canon_EOS_10D/EOS_10D_table2.CRW",
+            "Canon/Canon_PowerShot_G5/PowerShot_G5.CRW",
+            "Canon/Canon_PowerShot_G6/PowerShot_G6.CRW",
+        ] {
+            let Some(mut file) = common::open_fixture(path) else {
+                return;
+            };
+            let mut data = Vec::new();
+            file.read_to_end(&mut data).unwrap();
+            decode_at_the_smallest_budget(path, &data);
+        }
+    }
+
+    /// The raw dump of CHDK has samples from the first byte on. These are the first of one
+    /// with 10 bits and one with 12.
+    #[test]
+    fn chdk_dumps_are_refused_by_name() {
+        for start in [
+            [0x01, 0x08, 0x84, 0xF0, 0x08, 0x1E, 0xE0, 0x01],
+            [0x00, 0x08, 0x08, 0x80, 0x80, 0x00, 0x00, 0x08],
+        ] {
+            let dump = start.repeat(1000);
+            let error = CrwFile::parse(Cursor::new(&dump)).unwrap_err();
+            assert!(error.to_string().contains("CHDK"), "{error}");
+            let Err(error) = RawFile::open(Cursor::new(&dump)) else {
+                panic!("opened a file without a signature");
+            };
+            assert!(error.is_unsupported(), "{error}");
+            assert!(error.to_string().contains("CHDK"), "{error}");
         }
     }
 }

@@ -9,7 +9,7 @@ whose `README.md` stands on its own.
 | [Sony ARW](sony-arw/README.md) | ARW 1.0 to 6.0, SR2, SRF | Lossless compressed, uncompressed, and ARW 2 lossy |
 | [Canon CR2](canon-cr2/README.md) | CR2, sRaw/mRaw, Dual Pixel RAW | Lossless compressed; not sRaw or mRaw |
 | [Canon CR3](canon-cr3/README.md) | CR3, the CRX codec, C-RAW | RAW and C-RAW; not RAW burst |
-| [Canon CRW](canon-crw/README.md) | CRW (CIFF) | None, metadata only |
+| [Canon CRW](canon-crw/README.md) | CRW (CIFF) | 12 and 10 bits; not the complementary colours of the PowerShot Pro90 IS and G1 |
 | [Fujifilm RAF](fujifilm-raf/README.md) | RAF, compressed and uncompressed | Uncompressed 16-bit, packed 12-bit on the X-A1, and compressed X-Trans |
 | [Nikon NEF](nikon-nef/README.md) | NEF, sNEF, High Efficiency | Uncompressed, lossless compressed, and lossy with one Huffman table |
 
@@ -17,8 +17,9 @@ The last column was read from the source at commit `cf33081`, for Sony ARW with
 [rawshift#63](https://github.com/visualcommons/rawshift/issues/63), and for CR2, CRW,
 RAF, and NEF with [rawshift#95](https://github.com/visualcommons/rawshift/issues/95).
 Camera files confirm the rows for ARW, CR2, RAF, and NEF, with
-[rawshift#88](https://github.com/visualcommons/rawshift/issues/88), and the row for CR3, with
-[rawshift#157](https://github.com/visualcommons/rawshift/issues/157). [SUPPORT.md] lists each
+[rawshift#88](https://github.com/visualcommons/rawshift/issues/88), the row for CR3, with
+[rawshift#157](https://github.com/visualcommons/rawshift/issues/157), and the row for CRW, with
+[rawshift#158](https://github.com/visualcommons/rawshift/issues/158). [SUPPORT.md] lists each
 variant and its file.
 
 [SUPPORT.md]: ../docs/SUPPORT.md#camera-raw
