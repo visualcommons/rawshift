@@ -2041,7 +2041,9 @@ pub(crate) mod tests {
 
     #[test]
     fn what_is_not_decoded_is_out_of_scope_not_malformed() {
-        // The withdrawn High 4:4:4 profile, as in SPS_S444 and with order count type 2.
+        // The withdrawn High 4:4:4 profile, twice. If its chroma format were not read, SPS_S444
+        // would be misread and refused only for its profile, and the other SPS would run out of
+        // bits and fail as a ParseError.
         let mut withdrawn = SPS_S444.to_vec();
         withdrawn[1] = 144;
         let format = ue(3) + "0" + &ue(0) + &ue(0) + "00";
