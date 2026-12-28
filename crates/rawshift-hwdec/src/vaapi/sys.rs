@@ -90,6 +90,10 @@ pub const VA_SLICE_DATA_FLAG_ALL: u32 = 0x00;
 // VAPictureHEVC flags (va.h).
 pub const VA_PICTURE_HEVC_INVALID: u32 = 0x0000_0001;
 
+// VAPictureH264 flags (va.h).
+pub const VA_PICTURE_H264_INVALID: u32 = 0x0000_0001;
+pub const VA_PICTURE_H264_SHORT_TERM_REFERENCE: u32 = 0x0000_0008;
+
 /// `VA_PADDING_LOW` (va.h).
 pub const VA_PADDING_LOW: usize = 4;
 /// `VA_PADDING_MEDIUM` (va.h).
@@ -185,6 +189,134 @@ impl VAImage {
             va_reserved: [0; VA_PADDING_LOW],
         }
     }
+}
+
+// ── H.264 decode parameter buffers (va.h) ───────────────────────────────────
+
+/// `VAPictureH264` (va.h).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VAPictureH264 {
+    pub picture_id: VASurfaceID,
+    pub frame_idx: u32,
+    pub flags: u32,
+    pub TopFieldOrderCnt: i32,
+    pub BottomFieldOrderCnt: i32,
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+impl VAPictureH264 {
+    /// The canonical "no picture" entry.
+    pub fn invalid() -> Self {
+        VAPictureH264 {
+            picture_id: VA_INVALID_SURFACE,
+            frame_idx: 0,
+            flags: VA_PICTURE_H264_INVALID,
+            TopFieldOrderCnt: 0,
+            BottomFieldOrderCnt: 0,
+            va_reserved: [0; VA_PADDING_LOW],
+        }
+    }
+}
+
+/// `VAPictureParameterBufferH264` (va.h). Bit-field unions are the plain words
+/// `seq_fields` / `pic_fields`; the H.264 module packs them.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VAPictureParameterBufferH264 {
+    pub CurrPic: VAPictureH264,
+    pub ReferenceFrames: [VAPictureH264; 16],
+    pub picture_width_in_mbs_minus1: u16,
+    pub picture_height_in_mbs_minus1: u16,
+    pub bit_depth_luma_minus8: u8,
+    pub bit_depth_chroma_minus8: u8,
+    pub num_ref_frames: u8,
+    /// Padding of the C structure, named so that no byte is uninitialised.
+    pub padding: u8,
+    pub seq_fields: u32,
+    pub num_slice_groups_minus1: u8,
+    pub slice_group_map_type: u8,
+    pub slice_group_change_rate_minus1: u16,
+    pub pic_init_qp_minus26: i8,
+    pub pic_init_qs_minus26: i8,
+    pub chroma_qp_index_offset: i8,
+    pub second_chroma_qp_index_offset: i8,
+    pub pic_fields: u32,
+    pub frame_num: u16,
+    /// Padding of the C structure.
+    pub padding_end: [u8; 2],
+    pub va_reserved: [u32; VA_PADDING_MEDIUM],
+}
+
+/// `VAIQMatrixBufferH264` (va.h). Each list is in raster order.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VAIQMatrixBufferH264 {
+    pub ScalingList4x4: [[u8; 16]; 6],
+    pub ScalingList8x8: [[u8; 64]; 2],
+    pub va_reserved: [u32; VA_PADDING_LOW],
+}
+
+/// The six fields of `VASliceParameterBufferH264` (va.h) that hold the weights of one
+/// reference list. They stand one after another there, once for each list.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VAWeightsH264 {
+    pub luma_weight_flag: u8,
+    /// Padding of the C structure.
+    pub padding_luma: u8,
+    pub luma_weight: [i16; 32],
+    pub luma_offset: [i16; 32],
+    pub chroma_weight_flag: u8,
+    /// Padding of the C structure.
+    pub padding_chroma: u8,
+    pub chroma_weight: [[i16; 2]; 32],
+    pub chroma_offset: [[i16; 2]; 32],
+}
+
+impl VAWeightsH264 {
+    /// Of a slice that has no weights.
+    pub const NONE: Self = VAWeightsH264 {
+        luma_weight_flag: 0,
+        padding_luma: 0,
+        luma_weight: [0; 32],
+        luma_offset: [0; 32],
+        chroma_weight_flag: 0,
+        padding_chroma: 0,
+        chroma_weight: [[0; 2]; 32],
+        chroma_offset: [[0; 2]; 32],
+    };
+}
+
+/// `VASliceParameterBufferH264` (va.h).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VASliceParameterBufferH264 {
+    pub slice_data_size: u32,
+    pub slice_data_offset: u32,
+    pub slice_data_flag: u32,
+    pub slice_data_bit_offset: u16,
+    pub first_mb_in_slice: u16,
+    pub slice_type: u8,
+    pub direct_spatial_mv_pred_flag: u8,
+    pub num_ref_idx_l0_active_minus1: u8,
+    pub num_ref_idx_l1_active_minus1: u8,
+    pub cabac_init_idc: u8,
+    pub slice_qp_delta: i8,
+    pub disable_deblocking_filter_idc: u8,
+    pub slice_alpha_c0_offset_div2: i8,
+    pub slice_beta_offset_div2: i8,
+    /// Padding of the C structure.
+    pub padding: [u8; 3],
+    pub RefPicList0: [VAPictureH264; 32],
+    pub RefPicList1: [VAPictureH264; 32],
+    pub luma_log2_weight_denom: u8,
+    pub chroma_log2_weight_denom: u8,
+    pub weights_l0: VAWeightsH264,
+    pub weights_l1: VAWeightsH264,
+    /// Padding of the C structure.
+    pub padding_end: [u8; 2],
+    pub va_reserved: [u32; VA_PADDING_LOW],
 }
 
 // ── HEVC decode parameter buffers (va_dec_hevc.h) ───────────────────────────
@@ -746,6 +878,52 @@ mod tests {
         assert_eq!(offset_of!(VAImage, buf), 52);
         assert_eq!(offset_of!(VAImage, pitches), 68);
         assert_eq!(offset_of!(VAImage, offsets), 80);
+    }
+
+    #[test]
+    fn h264_struct_layouts_match_va_abi() {
+        assert_eq!(size_of::<VAPictureH264>(), 36);
+        assert_eq!(offset_of!(VAPictureH264, flags), 8);
+        assert_eq!(offset_of!(VAPictureH264, va_reserved), 20);
+
+        type Pic = VAPictureParameterBufferH264;
+        assert_eq!(size_of::<Pic>(), 672);
+        assert_eq!(offset_of!(Pic, ReferenceFrames), 36);
+        assert_eq!(offset_of!(Pic, picture_width_in_mbs_minus1), 612);
+        assert_eq!(offset_of!(Pic, num_ref_frames), 618);
+        assert_eq!(offset_of!(Pic, seq_fields), 620);
+        assert_eq!(offset_of!(Pic, num_slice_groups_minus1), 624);
+        assert_eq!(offset_of!(Pic, pic_init_qp_minus26), 628);
+        assert_eq!(offset_of!(Pic, second_chroma_qp_index_offset), 631);
+        assert_eq!(offset_of!(Pic, pic_fields), 632);
+        assert_eq!(offset_of!(Pic, frame_num), 636);
+        assert_eq!(offset_of!(Pic, va_reserved), 640);
+
+        assert_eq!(size_of::<VAIQMatrixBufferH264>(), 240);
+        assert_eq!(offset_of!(VAIQMatrixBufferH264, ScalingList8x8), 96);
+        assert_eq!(offset_of!(VAIQMatrixBufferH264, va_reserved), 224);
+
+        type Slice = VASliceParameterBufferH264;
+        assert_eq!(size_of::<Slice>(), 3128);
+        assert_eq!(offset_of!(Slice, slice_data_bit_offset), 12);
+        assert_eq!(offset_of!(Slice, first_mb_in_slice), 14);
+        assert_eq!(offset_of!(Slice, slice_type), 16);
+        assert_eq!(offset_of!(Slice, num_ref_idx_l0_active_minus1), 18);
+        assert_eq!(offset_of!(Slice, cabac_init_idc), 20);
+        assert_eq!(offset_of!(Slice, slice_beta_offset_div2), 24);
+        assert_eq!(offset_of!(Slice, RefPicList0), 28);
+        assert_eq!(offset_of!(Slice, RefPicList1), 1180);
+        assert_eq!(offset_of!(Slice, luma_log2_weight_denom), 2332);
+        // `luma_weight_l0_flag`, `luma_weight_l1_flag`, and those after each.
+        assert_eq!(offset_of!(Slice, weights_l0), 2334);
+        assert_eq!(offset_of!(Slice, weights_l1), 2722);
+        type Weights = VAWeightsH264;
+        assert_eq!(offset_of!(Weights, luma_weight), 2336 - 2334);
+        assert_eq!(offset_of!(Weights, luma_offset), 2400 - 2334);
+        assert_eq!(offset_of!(Weights, chroma_weight_flag), 2464 - 2334);
+        assert_eq!(offset_of!(Weights, chroma_weight), 2466 - 2334);
+        assert_eq!(offset_of!(Weights, chroma_offset), 2594 - 2334);
+        assert_eq!(offset_of!(Slice, va_reserved), 3112);
     }
 
     #[test]

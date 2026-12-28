@@ -205,7 +205,7 @@ impl VideoFile {
             .find(|t| t.id() == track)
             .and_then(Track::as_video)
             .ok_or(VideoError::NoSuchTrack { id: track })?;
-        crate::registry().open(video, self.limits)
+        crate::decoder::open(crate::registry(), video, self.limits)
     }
 
     /// Decode the next keyframe of the primary video track.

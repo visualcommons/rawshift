@@ -65,6 +65,8 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 - HEIC pixel decode on a GPU, and the VAAPI decoder: no GPU was available. The
   containers, metadata, and the code around the decoders are tested. MediaCodec has no
   implementation yet.
+- H.264 decode through VAAPI, which no device has run. What it reads from a stream and
+  gives a driver was compared with FFmpeg's.
 - HEIC and video decode through FFmpeg on camera files, and on `aarch64`. It is tested on
   `x86_64`, on images made with libx265 and videos made with libx264, libx265, libaom,
   SVT-AV1, and libvpx.
@@ -111,9 +113,11 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   entry, and in MXF such a track has the four-character code of its profile. ProRes RAW is
   listed and refused, and ProRes in MKV is a data track that no decoder opens. The tests use
   files from FFmpeg's own encoders. No file from a camera or an Apple encoder was tested.
-- **Decode through hardware** — HEVC random access points through `rawshift-hwdec`,
-  which covers keyframe extraction, thumbnails, scrubbing, and All-Intra HEVC
-  recordings. H.264's seam is final and its backend path is a follow-up.
+- **Decode through hardware** — random access points of HEVC and H.264 through
+  `rawshift-hwdec`, with VAAPI only, which covers keyframe extraction, thumbnails,
+  scrubbing, and recordings of nothing else. For H.264 those are IDR pictures and exact
+  recovery points, at 8 bits and 4:2:0, and coded as frames. No device has decoded an
+  H.264 frame through it yet.
 - **Limits** — `VideoFile::with_decode_limits` holds pictures to `DecodeLimits`, also
   where a stream changes its size. One past them fails with
   `VideoError::LimitExceeded`.

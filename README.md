@@ -82,8 +82,8 @@ an SDR screen is an explicit call; see
 With the `video` feature, rawshift reads the tracks, timeline, and metadata of
 MP4, M4V, QuickTime, Matroska, WebM, AVI, and MXF files on every target. With `libav`
 too, HEVC, H.264, AV1, VP9, and ProRes streams decode completely where FFmpeg is installed
-on a Linux system. With `hw` alone, only HEVC keyframes decode, through VAAPI. The full
-support table is in the [`rawshift-video` README](./crates/rawshift-video/README.md#support).
+on a Linux system. With `hw` alone, only keyframes of HEVC and H.264 decode, through
+VAAPI, and the H.264 path has not been run on a device. The full support table is in the [`rawshift-video` README](./crates/rawshift-video/README.md#support).
 
 ## Crates
 

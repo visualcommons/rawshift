@@ -87,6 +87,14 @@ Still-picture scope:
 | HEVC (HEIC) | Main 4:2:2 10, where the driver has it — as above, with range extensions; 8-bit 4:2:2 is `Unavailable`. **Not yet run on a device** | P210 (10-bit), split from the driver's packed Y210 |
 | AV1 (AVIF) | Profile 0 (Main) — one intra frame, any tiling, film grain OK; profiles 1/2 and large-scale tile are `Unavailable` | NV12 (8-bit), P010 (10-bit) |
 
+Sequence scope, through `video_decoder()`. Only random access points decode; a frame that
+refers to others is `Unavailable`:
+
+| Codec | Random access points | Output |
+| --- | --- | --- |
+| HEVC | IRAP pictures, with the scope above | as above |
+| H.264 | IDR pictures, and recovery points with a count of 0 and an exact match. Baseline, Main, and High at 8-bit 4:2:0, all scaling lists, frames with or without field macroblocks. Field pictures, slice groups, slices of one picture with different picture parameter sets, arbitrary slice order, switching slices, data partitioning, and lossless are `Unavailable`. **Not yet run on a device** | NV12 |
+
 ### GPU vendors — including NVIDIA
 
 VAAPI covers **Intel** (media-driver / i965) and **AMD** (Mesa radeonsi)
@@ -115,3 +123,12 @@ codec, so CI stays green without ever exercising hardware. That means CI does
 **not** cover decode correctness: run `mise run test:hw` locally, which is the
 documented pre-release gate (see "Pre-release hardware verification" in
 `DEVELOPMENT.md`).
+
+No device has run the H.264 path. This command compares it with FFmpeg's software
+decoder, sample by sample, and fails where it cannot. It needs a GPU that decodes H.264
+and an `ffmpeg` with libx264:
+
+```sh
+RAWSHIFT_REQUIRE_VAAPI_H264=1 cargo test -p rawshift-hwdec --features hw \
+    --test vaapi_video_device -- --nocapture h264
+```

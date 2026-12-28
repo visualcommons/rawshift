@@ -54,7 +54,7 @@ as `VideoCodecId::Other`. See the READMEs of
 | Codec | With `libav` (FFmpeg 7, 8, or 9 installed) | With `hw` | Notes |
 | --- | --- | --- | --- |
 | HEVC / H.265 | ✅ every frame | random access points, VAAPI only | |
-| H.264 / AVC | ✅ every frame | seam ready, no backend path yet | the VAAPI picture-parameter path is a follow-up |
+| H.264 / AVC | ✅ every frame | random access points of 8-bit 4:2:0, VAAPI only | the VAAPI path has not been run on a device |
 | AV1 | ✅ every frame, where FFmpeg has libdav1d | no | AV1 stills decode through `rawshift-image` |
 | VP9 | ✅ every frame | no | |
 | ProRes 422 and 4444 | ✅ every frame, with alpha | no | in MOV, AVI, and MXF; Matroska lists it as a data track |
@@ -69,8 +69,10 @@ camera file was tested, and no ProRes file from an Apple encoder. FFmpeg goes be
 hardware. [`rawshift-video-libav`](../rawshift-video-libav/README.md) describes seeking
 and damaged streams.
 
-**Through hardware**, only HEVC random access points decode, which covers keyframe
-extraction, thumbnails and scrubbing, and an All-Intra HEVC recording completely. A
+**Through hardware**, only random access points of HEVC and H.264 decode, which covers
+keyframe extraction, thumbnails and scrubbing, and completely a recording in which every
+frame is one. For H.264 those are IDR pictures and exact recovery points, at 8 bits and
+4:2:0, and no device has decoded one yet. A
 frame between them reports `VideoError::HwDecoderUnavailable`, and the
 decoder stays usable for the next keyframe.
 

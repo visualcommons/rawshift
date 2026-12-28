@@ -83,6 +83,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod decoder;
 mod file;
 
 pub mod prelude;
@@ -116,8 +117,8 @@ fn registry() -> &'static DecoderRegistry {
         // `dep:` optional dependencies create no implicit feature, so this
         // keys off the direction features that pull the crate in.
         // FFmpeg goes first: it decodes every frame and is compared with a
-        // reference, where the hardware paths decode keyframes only and have
-        // not been run on a device.
+        // reference, where the hardware paths decode keyframes only. The
+        // H.264 one has not been run on a device.
         #[cfg(feature = "libav")]
         rawshift_video_libav::register(&mut registry);
         #[cfg(any(feature = "h264-decode", feature = "hevc-decode"))]
@@ -187,4 +188,29 @@ fn probe_track(codec: VideoCodecId) -> VideoTrack {
     // function actually means: "is there a backend for this codec".
     track.codec_config = CodecConfig::new(vec![0u8; 32]);
     track
+}
+
+#[cfg(all(
+    test,
+    feature = "libav",
+    feature = "h264-decode",
+    feature = "hevc-decode"
+))]
+mod tests {
+    use super::*;
+
+    /// The registry opens the first factory that supports a track. The hardware must not
+    /// come before a decoder that takes every frame.
+    #[test]
+    fn ffmpeg_is_offered_a_track_before_the_hardware() {
+        let decoders = available_decoders();
+        let position = |id: &str| {
+            decoders
+                .iter()
+                .position(|decoder| decoder.id.id == id)
+                .unwrap_or_else(|| panic!("{id} is compiled in"))
+        };
+        assert!(position("h264/libav") < position("h264/hwdec"));
+        assert!(position("hevc/libav") < position("hevc/hwdec"));
+    }
 }

@@ -469,7 +469,7 @@ impl DecodedFrame {
 
     /// What the stream states about the samples, or `None` when it states
     /// nothing or the backend does not report it. The backends report it for
-    /// HEVC only.
+    /// HEVC and H.264 only.
     #[must_use]
     pub fn signal(&self) -> Option<VideoSignal> {
         self.signal
@@ -807,9 +807,9 @@ pub fn decoder(codec: HwCodec) -> Option<Box<dyn HwStillDecoder>> {
 /// # Errors
 ///
 /// [`HwDecodeError::Unavailable`] when no backend with a sequence path is
-/// compiled in (only VAAPI has one so far) or the driver cannot decode the
-/// stream's profile, and [`HwDecodeError::Decode`] when the
-/// configuration record is malformed or out of scope.
+/// compiled in (only VAAPI has one so far), or when the driver or the backend
+/// does not decode the stream, and [`HwDecodeError::Decode`] when the
+/// configuration record is malformed.
 pub fn video_decoder(config: VideoConfig<'_>) -> Result<Box<dyn HwVideoDecoder>, HwDecodeError> {
     #[cfg(hwdec_backend = "vaapi")]
     {
@@ -949,7 +949,10 @@ mod tests {
     #[test]
     fn discovery_entry_points_are_consistent() {
         let codecs = available_codecs();
-        assert_eq!(backend().is_some(), !codecs.is_empty());
+        assert_eq!(
+            backend().is_some(),
+            !(codecs.is_empty() && available_video_codecs().is_empty())
+        );
         for codec in [HwCodec::Hevc, HwCodec::Av1, HwCodec::H264] {
             assert_eq!(
                 decoder(codec).is_some(),
