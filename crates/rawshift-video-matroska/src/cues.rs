@@ -210,26 +210,41 @@ impl<R: Read + Seek> Walk<R> {
         Ok(())
     }
 
-    /// Move over `size` bytes if a child of the segment or a `VOID` comes after them, and tell
-    /// whether one does.
+    /// Move over `size` bytes if a child of the segment comes after them, directly or after one
+    /// `VOID`, and tell whether one does.
     ///
     /// After a `CueRelativePosition` it does when that is a damaged `VOID`, or the last one of
     /// cues whose size is too small, so the backend can go on if it sees a `VOID` there. When
-    /// it does not, this can be the data of a packet, which has to stay as it is.
+    /// it does not, this can be the data of a packet, which has to stay as it is. A `VOID`
+    /// alone does not tell the two apart, because its id is a single byte, too.
     ///
     /// A `CRC-32` does not count: it comes first in its parent, so never after either of them.
     fn child_follows(&mut self, size: u64) -> Result<bool> {
         let body = self.position;
-        let header = self.skip(size).and_then(|()| self.header());
-        let follows = match header {
+        let follows = match self.skip(size).and_then(|()| self.child_is_next()) {
             Err(e) if past_the_end(&e) => false,
-            header => {
-                header?.is_some_and(|h| h.id == u32::from(VOID) || SEGMENT_CHILDREN.contains(&h.id))
-            }
+            follows => follows?,
         };
         self.position = if follows { body + size } else { body };
         self.reader.seek(SeekFrom::Start(self.position))?;
         Ok(follows)
+    }
+
+    /// Whether a child of the segment comes next, directly or after one `VOID` of known size.
+    /// The place this stops at means nothing.
+    fn child_is_next(&mut self) -> Result<bool> {
+        let mut header = self.header()?;
+        if let Some(Header {
+            id,
+            size: Some(size),
+            ..
+        }) = header
+            && id == u32::from(VOID)
+        {
+            self.skip(size)?;
+            header = self.header()?;
+        }
+        Ok(header.is_some_and(|h| SEGMENT_CHILDREN.contains(&h.id)))
     }
 
     /// Read the body of a child of the segment, whatever the depth of the elements in it. It
@@ -502,9 +517,11 @@ mod tests {
     fn damaged_tracks_of_known_size_do_not_hide_the_cues() {
         let entry = element(&[0xae], &[&NUMBER[..], &DURATION].concat());
         let stated = HashMap::from([(1, 40)]);
+        let both = HashMap::from([(1, 40), (2, 50)]);
         let within = |child: &[u8]| {
             let body = [&NUMBER[..], &DURATION, child].concat();
-            [element(&[0xae], &body), element(&[0xae], &[0xd7, 0x81, 2])].concat()
+            let second = [0xd7, 0x81, 2, 0x23, 0xe3, 0x83, 0x81, 50];
+            [element(&[0xae], &body), element(&[0xae], &second)].concat()
         };
         for (what, body, durations) in [
             (
@@ -521,16 +538,16 @@ mod tests {
             (
                 "an open child of an entry",
                 within(&[0xe0, 0xff, 0xb0, 0x81, 9]),
-                &stated,
+                &both,
             ),
-            ("a child past its entry", within(&[0x86, 0xc0]), &stated),
+            ("a child past its entry", within(&[0x86, 0xc0]), &both),
             (
                 "a child past the file",
                 within(&[0x86, 0x10, 0xff, 0xff, 0xff]),
-                &stated,
+                &both,
             ),
-            ("no element in an entry", within(&[0, 0, 0]), &stated),
-            ("half an element in an entry", within(&[0x53]), &stated),
+            ("no element in an entry", within(&[0, 0, 0]), &both),
+            ("half an element in an entry", within(&[0x53]), &both),
             (
                 "a number past its entry",
                 vec![0xae, 0x82, 0xd7, 0x84],
@@ -833,6 +850,47 @@ mod tests {
     fn a_damaged_void_between_children_of_the_segment_is_a_void_again() {
         let (found, at) = with_cues_after(&[0xf0, 0x82, 0xf0, 0x80]);
         assert_eq!(found.relative_positions, [10, at]);
+    }
+
+    /// Otherwise the two can be the data of a packet.
+    #[test]
+    fn a_void_after_a_relative_position_counts_only_before_a_child_of_the_segment() {
+        const POSITION: [u8; 3] = [CUE_RELATIVE_POSITION as u8, 0x81, 0];
+        let tags = element(&TAGS_ID, &[]);
+        let void = element(&[VOID], &[0; 3]);
+        // The last one leads past the end of the file, and for some readers too far.
+        let past = [&[VOID], &DAMAGED[..]].concat();
+        for (what, after, is_hidden) in [
+            ("a child", tags.clone(), true),
+            ("a void and a child", [&void[..], &tags].concat(), true),
+            (
+                "a void and no child",
+                [&void[..], &POSITION].concat(),
+                false,
+            ),
+            (
+                "a void and no element",
+                [&void[..], &[0; 9]].concat(),
+                false,
+            ),
+            ("a void and the end", void.clone(), false),
+            ("two voids", [&void[..], &void, &tags].concat(), false),
+            (
+                "an open void",
+                [&open(&[VOID], &[])[..], &tags].concat(),
+                false,
+            ),
+            ("a void past the end", [&past[..], &tags].concat(), false),
+        ] {
+            let file = [&FILE[..10], &POSITION, &after].concat();
+            let expected: &[u64] = if is_hidden { &[10] } else { &[] };
+            for found in [
+                find(Cursor::new(file.clone())),
+                find(Limited(Cursor::new(file))),
+            ] {
+                assert_eq!(found.expect(what).relative_positions, expected, "{what}");
+            }
+        }
     }
 
     #[test]
