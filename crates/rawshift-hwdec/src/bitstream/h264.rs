@@ -579,9 +579,10 @@ pub fn parse_sps(nal: &[u8]) -> PResult<Sps> {
         video_signal: None,
         reordering: None,
     };
+    // 144 is a High 4:4:4 profile that was withdrawn.
     if matches!(
         profile_idc,
-        44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 244
+        44 | 83 | 86 | 100 | 110 | 118 | 122 | 128 | 134 | 135 | 138 | 139 | 144 | 244
     ) {
         sps.chroma_format_idc = r.ue_max(3, "H.264 chroma_format_idc out of range")?;
         sps.separate_colour_planes = sps.chroma_format_idc == 3 && r.flag()?;
@@ -2040,12 +2041,23 @@ pub(crate) mod tests {
 
     #[test]
     fn what_is_not_decoded_is_out_of_scope_not_malformed() {
+        // The withdrawn High 4:4:4 profile, twice. If its chroma format were not read, SPS_S444
+        // would be misread and refused only for its profile, and the other SPS would run out of
+        // bits and fail as a ParseError.
+        let mut withdrawn = SPS_S444.to_vec();
+        withdrawn[1] = 144;
+        let format = ue(3) + "0" + &ue(0) + &ue(0) + "00";
+        let rest = ue(1) + &ue(2) + &ue(2) + "0" + &ue(1) + &ue(1) + "1100";
+        let start = format!("{:08b}{:08b}{:08b}", 144, 0, 10) + &ue(0);
+        let withdrawn_by_frame_num = nal(0x67, &(start + &format + &rest));
         for (sps, expected) in [
             (SPS_TEN, "8 bits"),
             (SPS_S422, "4:2:0"),
             (SPS_S444, "4:2:0"),
             (SPS_GRAY, "4:2:0"),
             (SPS_LOSSLESS, "lossless"),
+            (&withdrawn, "4:2:0"),
+            (&withdrawn_by_frame_num, "4:2:0"),
         ] {
             let error = sets(&[sps, PPS_PLAIN]).picture(&[SLICE_CQM]);
             let error = error.expect_err("not decoded");
