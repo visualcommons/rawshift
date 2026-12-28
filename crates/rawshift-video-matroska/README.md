@@ -16,6 +16,11 @@ The frame rate of a track comes from its `DefaultDuration`, which counts whole n
 less than a nanosecond off a whole rate, or off 1000/1001 of one, is read as that rate, so
 33366667 is 30000/1001. A track that states none, as is common with a variable rate, reports none.
 
+Every track has its `CodecID` in `codec_id`, as the file has it, such as `V_VP9`. That includes
+the tracks of codecs that the backend does not name, which are listed as data tracks. A
+terminating NUL and what follows it are left out. One that is empty, not UTF-8, or in more than 128
+bytes is reported as none.
+
 A seek lands on the last random access point at or before the request. The file
 index does not name it reliably, so rawshift reads the packets before the request
 to find it, a few times over when keyframes are far apart. After nine such steps, 36 hours

@@ -109,6 +109,7 @@ mod tests {
         Track::Other(OtherTrack {
             id: TrackId::new(id),
             kind: TrackKind::Data,
+            codec_id: None,
             time_base: URational::new(1, 1000),
             duration: None,
             language: None,

@@ -232,7 +232,7 @@ one its track header states, which is the size it is shown at.
 Matroska and WebM files do so only for a codec that `symphonia-format-mkv` names,
 such as VP8, and without a four-character code. A video track of any other codec,
 such as ProRes, is listed as a data track, and opening a decoder for it fails with
-`VideoError::NoSuchTrack`.
+`VideoError::NoSuchTrack`. `Track::codec_id()` gives the `CodecID` of the file for both.
 
 AVI files list every video track with the code of its format, like MP4. OpenDML files
 over 2 GB read to their end, and a recording that was cut short reads up to its last

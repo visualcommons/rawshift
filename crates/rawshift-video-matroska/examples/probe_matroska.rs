@@ -48,6 +48,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Track::Other(o) => println!("other  #{} {:?}", o.id, o.kind),
             other => println!("other  #{}", other.id()),
         }
+        println!("       codec id {:?}", track.codec_id());
     }
 
     let (mut packets, mut keyframes, mut first_pts) = (0usize, 0usize, None);

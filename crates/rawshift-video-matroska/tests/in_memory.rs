@@ -307,6 +307,51 @@ fn the_frame_rate_is_that_of_the_default_duration() {
     assert_eq!(rates, [Some((30_000, 1_001)), None, Some((25, 1))]);
 }
 
+#[test]
+fn every_track_has_the_codec_id_of_the_file() {
+    let long = "V_".repeat(65);
+    // The codec id in the file and the one reported, and whether the track is a video track.
+    let video = [
+        // Named by rawshift.
+        ("V_MPEG4/ISO/AVC", Some("V_MPEG4/ISO/AVC"), true),
+        ("V_VP9", Some("V_VP9"), true),
+        ("V_AV1\0\0\0", Some("V_AV1"), true),
+        // Named by the backend alone.
+        ("V_VP8", Some("V_VP8"), true),
+        ("V_MPEG4/ISO/ASP", Some("V_MPEG4/ISO/ASP"), true),
+        // Named by neither.
+        ("V_PRORES", Some("V_PRORES"), false),
+        ("V_Unknown / 1 ", Some("V_Unknown / 1 "), false),
+        // Not usable, which is no error.
+        ("", None, false),
+        (&long, None, false),
+    ];
+    let mut tracks: Vec<_> = (1..)
+        .zip(video)
+        .map(|(number, (id, ..))| track(number, id, Some((64, 64)), &[]))
+        .collect();
+    tracks.push(track(20, "A_OPUS", None, &[]));
+    tracks.push(track(21, "A_UNKNOWN", None, &[]));
+    tracks.push(track(22, "S_TEXT/UTF8", None, &[]));
+    let demuxer = open(file("matroska", &tracks, &[(0, vec![block(1, 0, &[0])])]));
+
+    let found = demuxer.tracks();
+    assert_eq!(found.len(), tracks.len());
+    for (track, (id, expected, is_video)) in found.iter().zip(video) {
+        assert_eq!(track.codec_id(), expected, "{id:?}");
+        assert_eq!(track.as_video().is_some(), is_video, "{id:?}");
+    }
+    let rest: Vec<_> = found[video.len()..].iter().map(|t| t.codec_id()).collect();
+    assert_eq!(
+        rest,
+        [Some("A_OPUS"), Some("A_UNKNOWN"), Some("S_TEXT/UTF8")]
+    );
+    assert_eq!(
+        found[video.len()].as_audio().unwrap().codec_id.as_deref(),
+        Some("A_OPUS")
+    );
+}
+
 /// Neither many tracks nor many durations make the other slower. Looking through all the
 /// durations for every track would take 60 billion steps here.
 #[test]

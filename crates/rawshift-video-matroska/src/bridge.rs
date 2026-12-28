@@ -5,7 +5,6 @@
 //! rawshift ones, and this module is private, so no symphonia type leaves the
 //! crate.
 
-use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -66,19 +65,19 @@ pub struct SharedSource {
 
 impl SharedSource {
     /// A view of `source` that starts at its first byte, and hides from its
-    /// index what the backend misreads, with the default durations of its tracks;
-    /// see [`cues`].
+    /// index what the backend misreads, with the rest of what [`cues`] finds. The
+    /// positions in that are gone.
     ///
     /// # Errors
     ///
     /// Any failure of `source`, except that it ends too soon or refuses an offset.
     pub fn new<R: Read + Seek + Send + Sync + 'static>(
         source: R,
-    ) -> std::io::Result<(Self, HashMap<u64, u64>)> {
+    ) -> std::io::Result<(Self, cues::Found)> {
         let mut view = Self::unchanged(source);
-        let found = cues::find(view.clone())?;
-        view.hidden = found.relative_positions.into();
-        Ok((view, found.default_durations))
+        let mut found = cues::find(view.clone())?;
+        view.hidden = std::mem::take(&mut found.relative_positions).into();
+        Ok((view, found))
     }
 
     fn unchanged<R: Read + Seek + Send + Sync + 'static>(source: R) -> Self {
@@ -143,14 +142,15 @@ impl MediaSource for SharedSource {
     }
 }
 
-/// Translate a symphonia track. `default_durations` are those of
-/// [`cues::Found`].
+/// Translate a symphonia track, with what the walk `found` of it.
 ///
 /// A video track keeps the default rotation and colour, because the backend
 /// surfaces neither; see the crate documentation.
 #[must_use]
-pub fn map_track(track: &SymTrack, default_durations: &HashMap<u64, u64>) -> Track {
+pub fn map_track(track: &SymTrack, found: &cues::Found) -> Track {
     let id = TrackId::new(track.id);
+    let number = u64::from(track.id);
+    let codec_id = found.codec_ids.get(&number).map(|text| text.to_string());
     let time_base = map_time_base(track.time_base);
     let duration = track
         .duration
@@ -159,15 +159,18 @@ pub fn map_track(track: &SymTrack, default_durations: &HashMap<u64, u64>) -> Tra
     match &track.codec_params {
         Some(CodecParameters::Video(v)) => {
             let mut out = map_video_track(id, v, time_base);
+            out.codec_id = codec_id;
             out.duration = duration;
             out.frame_count = track.num_frames;
-            out.frame_rate = default_durations
-                .get(&u64::from(track.id))
+            out.frame_rate = found
+                .default_durations
+                .get(&number)
                 .and_then(|&duration| frame_rate(duration));
             Track::Video(out)
         }
         Some(CodecParameters::Audio(a)) => {
             let mut out = AudioTrack::new(id, AudioCodecId::Other, time_base);
+            out.codec_id = codec_id;
             out.sample_rate = a.sample_rate;
             out.channels = a.channels.as_ref().map(|c| c.count() as u16);
             out.duration = duration;
@@ -176,6 +179,7 @@ pub fn map_track(track: &SymTrack, default_durations: &HashMap<u64, u64>) -> Tra
         }
         _ => {
             let mut out = OtherTrack::new(id, TrackKind::Data, time_base);
+            out.codec_id = codec_id;
             out.duration = duration;
             out.language = track.language.clone();
             Track::Other(out)

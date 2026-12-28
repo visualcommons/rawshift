@@ -31,7 +31,7 @@
 //! the bitstream where it states them.
 //!
 //! The backend does not name ProRes either, so such a track is listed as a data
-//! track.
+//! track. Its [`codec_id`](rawshift_video_core::OtherTrack::codec_id) tells what it is.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
