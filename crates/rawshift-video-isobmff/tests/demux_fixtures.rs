@@ -275,6 +275,38 @@ fn every_packet_of_a_fragmented_file_agrees_with_ffprobe() {
 }
 
 #[test]
+fn the_average_frame_rate_agrees_with_ffprobe() {
+    for rate in [
+        "24",
+        "25",
+        "30",
+        "60",
+        "24000/1001",
+        "30000/1001",
+        "60000/1001",
+    ] {
+        let source = format!("testsrc2=size=128x96:duration=1:rate={rate}");
+        let name = format!("rate-{}.mp4", rate.replace('/', "-"));
+        let args = ["-f", "lavfi", "-i", &source, "-c:v", "mpeg4"];
+        let path = fixture!(common::clip(&name, &args), "constant frame rate");
+        let demuxer = open(&path);
+        let found = only_video_track(&demuxer).frame_rate.expect("a rate");
+        let found = format!("{}/{}", found.numerator, found.denominator);
+        let stated = if rate.contains('/') {
+            rate.to_owned()
+        } else {
+            format!("{rate}/1")
+        };
+        assert_eq!(found, stated);
+        let Some(expected) = common::ffprobe(&path, "stream=avg_frame_rate", &[]) else {
+            eprintln!("skipping the ffprobe comparison: ffprobe is unavailable");
+            return;
+        };
+        assert_eq!(found, expected);
+    }
+}
+
+#[test]
 fn a_non_isobmff_file_is_rejected_rather_than_half_read() {
     use std::io::Cursor;
 

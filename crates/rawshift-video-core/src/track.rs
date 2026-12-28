@@ -248,10 +248,25 @@ pub struct VideoTrack {
     pub bit_depth: Option<BitDepth>,
     /// Chroma subsampling, when the container states it.
     pub chroma: Option<ChromaSubsampling>,
-    /// Average frame rate, when the container states or implies one.
+    /// Average number of frames per second, as far as the headers of the file tell.
     ///
-    /// Absent for variable-frame-rate recordings that state no average. Not a
-    /// substitute for per-packet timestamps, which remain authoritative.
+    /// A constant frame rate is exact, such as 30000/1001. A variable one is not marked as
+    /// such, so take the time of a frame from its packet, never from this.
+    ///
+    /// - MP4 and QuickTime state how long each frame lasts, and this is the average over the
+    ///   track. It leaves out the last frame, whose duration is often another one, unless it
+    ///   is the only frame, and frames that last no time. Edit lists and gaps between
+    ///   fragments change nothing. Where the unit of the durations is too coarse for the
+    ///   rate, the average is close to it and not equal.
+    /// - Matroska, WebM, AVI, and MXF state one rate or frame duration for the track, and this
+    ///   is that rate. In a file with a variable rate it is the one the writer chose. An AVI
+    ///   or MXF track that states none has 25, which its timestamps count by as well.
+    ///
+    /// A track that stores each field of an interlaced picture as a frame of its own, as HEVC
+    /// does, counts those: 25 interlaced pictures per second are 50/1 here.
+    ///
+    /// `None` when the file does not tell, as in many Matroska and WebM files with a variable
+    /// rate. Finding it out would mean reading every frame.
     pub frame_rate: Option<URational>,
     /// The unit of this track's timestamps, in seconds.
     ///

@@ -12,6 +12,10 @@ Random access points are read from the bitstream, for H.264, HEVC, AV1, and VP9,
 because the backend drops the container's keyframe mark. No symphonia type
 appears in the public API.
 
+The frame rate of a track comes from its `DefaultDuration`, which counts whole nanoseconds. One
+less than a nanosecond off a whole rate, or off 1000/1001 of one, is read as that rate, so
+33366667 is 30000/1001. A track that states none, as is common with a variable rate, reports none.
+
 A seek lands on the last random access point at or before the request. The file
 index does not name it reliably, so rawshift reads the packets before the request
 to find it, a few times over when keyframes are far apart. After nine such steps, 36 hours

@@ -3,7 +3,7 @@
 use std::io::Cursor;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rawshift_video_core::{
     ChromaSubsampling, CicpColor, ContainerId, Demuxer, Rotation, SeekMode, SeekTo, TrackId,
@@ -239,6 +239,54 @@ fn opening_reads_the_container_and_its_tracks() {
     // The backend surfaces neither of these.
     assert_eq!(video.rotation, Rotation::None);
     assert_eq!(video.color, CicpColor::UNSPECIFIED);
+}
+
+#[test]
+fn the_frame_rate_is_that_of_the_default_duration() {
+    // The entries of two video tracks, of which one states a duration.
+    let stated = |number, nanos| {
+        let entry = track(number, "V_VP9", Some((64, 64)), &[]);
+        let body = [&entry[5..], &uint(&[0x23, 0xe3, 0x83], nanos)].concat();
+        element(&[0xae], &body)
+    };
+    let bytes = file(
+        "webm",
+        &[
+            stated(1, 33_366_667),
+            track(2, "V_VP9", Some((64, 64)), &[]),
+            track(3, "A_OPUS", None, &[]),
+            stated(4, 40_000_000),
+        ],
+        &[(0, vec![block(1, 0, &vp9(true, 0))])],
+    );
+    let rates: Vec<_> = open(bytes)
+        .tracks()
+        .iter()
+        .filter_map(|track| track.as_video())
+        .map(|video| video.frame_rate.map(|r| (r.numerator, r.denominator)))
+        .collect();
+    assert_eq!(rates, [Some((30_000, 1_001)), None, Some((25, 1))]);
+}
+
+/// Neither many tracks nor many durations make the other slower. Looking through all the
+/// durations for every track would take 60 billion steps here.
+#[test]
+fn many_tracks_and_repeated_durations_open_fast() {
+    let entry = track(1, "V_VP9", Some((64, 64)), &[]);
+    let duration = [0x23, 0xe3, 0x83, 0x84, 0x02, 0x62, 0x5a, 0x00]; // 40 ms
+    let repeated = [&entry[5..], &duration.repeat(1_000_000)].concat();
+    let mut tracks = vec![track(2, "V_VP9", Some((64, 64)), &[]); 60_000];
+    tracks.push(element(&[0xae], &repeated));
+    let bytes = file("webm", &tracks, &[(0, vec![block(1, 0, &vp9(true, 0))])]);
+
+    let start = Instant::now();
+    let demuxer = open(bytes);
+    let took = start.elapsed();
+    let last = demuxer.tracks().last().and_then(|t| t.as_video());
+    let rate = last.and_then(|video| video.frame_rate).expect("a rate");
+    assert_eq!((rate.numerator, rate.denominator), (25, 1));
+    eprintln!("opened in {took:?}");
+    assert!(took < Duration::from_secs(5), "{took:?}");
 }
 
 #[test]

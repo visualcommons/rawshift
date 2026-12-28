@@ -5,6 +5,7 @@
 //! rawshift ones, and this module is private, so no symphonia type leaves the
 //! crate.
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -65,15 +66,19 @@ pub struct SharedSource {
 
 impl SharedSource {
     /// A view of `source` that starts at its first byte, and hides from its
-    /// index what the backend misreads; see [`cues`].
+    /// index what the backend misreads, with the default durations of its tracks;
+    /// see [`cues`].
     ///
     /// # Errors
     ///
     /// Any failure of `source`, except that it ends too soon.
-    pub fn new<R: Read + Seek + Send + Sync + 'static>(source: R) -> std::io::Result<Self> {
+    pub fn new<R: Read + Seek + Send + Sync + 'static>(
+        source: R,
+    ) -> std::io::Result<(Self, HashMap<u64, u64>)> {
         let mut view = Self::unchanged(source);
-        view.hidden = cues::relative_positions(view.clone())?.into();
-        Ok(view)
+        let found = cues::find(view.clone())?;
+        view.hidden = found.relative_positions.into();
+        Ok((view, found.default_durations))
     }
 
     fn unchanged<R: Read + Seek + Send + Sync + 'static>(source: R) -> Self {
@@ -138,12 +143,13 @@ impl MediaSource for SharedSource {
     }
 }
 
-/// Translate a symphonia track.
+/// Translate a symphonia track. `default_durations` are those of
+/// [`cues::Found`].
 ///
 /// A video track keeps the default rotation and colour, because the backend
 /// surfaces neither; see the crate documentation.
 #[must_use]
-pub fn map_track(track: &SymTrack) -> Track {
+pub fn map_track(track: &SymTrack, default_durations: &HashMap<u64, u64>) -> Track {
     let id = TrackId::new(track.id);
     let time_base = map_time_base(track.time_base);
     let duration = track
@@ -155,6 +161,9 @@ pub fn map_track(track: &SymTrack) -> Track {
             let mut out = map_video_track(id, v, time_base);
             out.duration = duration;
             out.frame_count = track.num_frames;
+            out.frame_rate = default_durations
+                .get(&u64::from(track.id))
+                .and_then(|&duration| frame_rate(duration));
             Track::Video(out)
         }
         Some(CodecParameters::Audio(a)) => {
@@ -184,6 +193,39 @@ fn map_video_track(id: TrackId, params: &VideoCodecParameters, time_base: URatio
 
     VideoTrack::new(id, codec, dimensions, time_base)
         .with_codec_config(CodecConfig::new(config_record(codec, &params.extra_data)))
+}
+
+/// The rate of frames that last `duration` nanoseconds each, or `None` for zero and for a
+/// rate no [`URational`] holds.
+///
+/// Matroska rounds the duration to a nanosecond, some writers down and others to the
+/// nearest. So a duration less than one off that of a whole rate, or of 1000/1001 of one,
+/// as in 30000/1001, stands for that rate.
+fn frame_rate(duration: u64) -> Option<URational> {
+    const SECOND: u64 = 1_000_000_000;
+
+    if duration == 0 {
+        return None;
+    }
+    for (second, numerator, denominator) in [(SECOND, 1, 1), (SECOND / 1000 * 1001, 1000, 1001)] {
+        let rate = (second + duration / 2) / duration;
+        if second.abs_diff(rate * duration) < rate {
+            return reduced(rate * numerator, denominator);
+        }
+    }
+    reduced(SECOND, duration)
+}
+
+/// A fraction in lowest terms, if those fit. Neither part is zero.
+fn reduced(numerator: u64, denominator: u64) -> Option<URational> {
+    let (mut a, mut b) = (numerator, denominator);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    Some(URational::new(
+        u32::try_from(numerator / a).ok()?,
+        u32::try_from(denominator / a).ok()?,
+    ))
 }
 
 /// Pick the decoder configuration record matching `codec`.
@@ -342,6 +384,49 @@ mod tests {
     #[test]
     fn a_zero_denominator_does_not_divide_by_zero() {
         assert_eq!(ticks_to_duration(1_000, URational::new(1, 0)), None);
+    }
+
+    #[test]
+    fn a_default_duration_rounded_to_nanoseconds_is_the_rate_it_stands_for() {
+        for (numerator, denominator) in [
+            (24_000, 1001),
+            (24, 1),
+            (25, 1),
+            (30_000, 1001),
+            (30, 1),
+            (50, 1),
+            (60_000, 1001),
+            (60, 1),
+            (120_000, 1001),
+            (120, 1),
+            (240, 1),
+        ] {
+            let rate = Some(URational::new(numerator, denominator));
+            let nanos = u64::from(denominator) * 1_000_000_000;
+            let numerator = u64::from(numerator);
+            assert_eq!(frame_rate(nanos / numerator), rate);
+            assert_eq!(frame_rate(nanos.div_ceil(numerator)), rate);
+        }
+        assert_eq!(frame_rate(33_366_667), Some(URational::new(30_000, 1001)));
+    }
+
+    #[test]
+    fn a_default_duration_of_another_rate_is_taken_as_it_is() {
+        assert_eq!(frame_rate(80_000_000), Some(URational::new(25, 2)));
+        assert_eq!(frame_rate(33_000_000), Some(URational::new(1_000, 33)));
+        // More than a nanosecond off 30000/1001.
+        assert_eq!(
+            frame_rate(33_366_668),
+            Some(URational::new(250_000_000, 8_341_667))
+        );
+        assert_eq!(frame_rate(5_000_000_000), Some(URational::new(1, 5)));
+        assert_eq!(frame_rate(0), None);
+        assert_eq!(frame_rate(u64::MAX), None);
+        assert_eq!(frame_rate(1), Some(URational::new(1_000_000_000, 1)));
+        for duration in (1..200_000).chain((0..64).map(|bit| 1 << bit)) {
+            let rate = frame_rate(duration);
+            assert!(rate.is_none_or(|r| r.numerator != 0 && r.denominator != 0));
+        }
     }
 
     #[test]

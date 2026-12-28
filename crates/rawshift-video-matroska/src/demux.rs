@@ -56,10 +56,14 @@ impl MatroskaDemuxer {
     where
         R: Read + Seek + Send + Sync + 'static,
     {
-        let source = SharedSource::new(source)?;
+        let (source, default_durations) = SharedSource::new(source)?;
         let reader = open_reader(&source)?;
 
-        let tracks = reader.tracks().iter().map(bridge::map_track).collect();
+        let tracks = reader
+            .tracks()
+            .iter()
+            .map(|track| bridge::map_track(track, &default_durations))
+            .collect();
 
         let mut metadata = VideoMetadata::default();
         metadata.container.container = Some(container);

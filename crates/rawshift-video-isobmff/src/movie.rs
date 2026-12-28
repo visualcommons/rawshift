@@ -156,9 +156,12 @@ impl Movie {
             metadata.container.duration = fragmented_duration(&moov, mvex, &tracks);
         }
 
-        for (track, index) in tracks.iter().zip(&mut indices) {
+        for (track, index) in tracks.iter_mut().zip(&mut indices) {
             if is_prores(track) {
                 index.mark_all_sync();
+            }
+            if let Track::Video(video) = track {
+                video.frame_rate = index.frame_rate(video.time_base);
             }
         }
 
