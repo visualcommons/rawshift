@@ -348,6 +348,14 @@ impl SampleIndex {
         &self.samples
     }
 
+    /// Mark every sample as a sync sample, for a codec whose frames all stand alone,
+    /// whatever the file says.
+    pub fn mark_all_sync(&mut self) {
+        for sample in &mut self.samples {
+            sample.is_sync = true;
+        }
+    }
+
     /// The indices of the sync samples at or before `timestamp` in presentation
     /// order, the last one first.
     ///
@@ -458,7 +466,7 @@ pub fn index_fragment(
 
 /// The bodies of the atoms of one kind among `atoms`, up to the first atom that
 /// does not fit.
-fn children(mut atoms: &[u8], kind: FourCC) -> impl Iterator<Item = &[u8]> {
+pub fn children(mut atoms: &[u8], kind: FourCC) -> impl Iterator<Item = &[u8]> {
     from_fn(move || {
         loop {
             let header = Header::decode_maybe(&mut atoms).ok()??;
@@ -473,7 +481,7 @@ fn children(mut atoms: &[u8], kind: FourCC) -> impl Iterator<Item = &[u8]> {
 }
 
 /// The first `A` among `atoms`, if it is readable.
-fn child<A: Atom>(atoms: &[u8]) -> Option<A> {
+pub fn child<A: Atom>(atoms: &[u8]) -> Option<A> {
     let mut body = children(atoms, A::KIND).next()?;
     A::decode_body(&mut body).ok()
 }

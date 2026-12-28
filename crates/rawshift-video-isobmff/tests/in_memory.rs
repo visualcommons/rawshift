@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mp4_atom::{
-    Atom, Audio, Av01, Av1c, Avc1, Avcc, Codec, Dops, Edts, Elst, ElstEntry, Encode, FourCC, Ftyp,
-    Hdlr, Hvc1, Hvcc, Matrix, Mdhd, Mdia, Mehd, Minf, Moof, Moov, Mvex, Mvhd, Opus, Sowt, Stbl,
-    Stco, Stsc, StscEntry, Stsd, Stss, Stsz, StszSamples, Stts, SttsEntry, Tfdt, Tfhd, Tkhd, Traf,
-    Trak, Trex, Trun, TrunEntry, Visual,
+    Atom, Audio, Av01, Av1c, Avc1, Avcc, Codec, Colr, Dops, Edts, Elst, ElstEntry, Encode, FourCC,
+    Ftyp, Hdlr, Hvc1, Hvcc, Matrix, Mdhd, Mdia, Mehd, Minf, Moof, Moov, Mvex, Mvhd, Opus, Sowt,
+    Stbl, Stco, Stsc, StscEntry, Stsd, Stss, Stsz, StszSamples, Stts, SttsEntry, Tfdt, Tfhd, Tkhd,
+    Traf, Trak, Trex, Trun, TrunEntry, Visual,
 };
 use rawshift_video_core::{
     ChromaSubsampling, Demuxer, FourCc, Rotation, SeekMode, SeekTo, Track, TrackId, VideoCodecId,
@@ -611,6 +611,9 @@ fn a_video_track_of_an_unread_codec_is_still_a_video_track() {
         (b"apco", VideoCodecId::ProRes),
         (b"ap4h", VideoCodecId::ProRes),
         (b"ap4x", VideoCodecId::ProRes),
+        // ProRes RAW is another codec.
+        (b"aprn", VideoCodecId::Other),
+        (b"aprh", VideoCodecId::Other),
         (b"mp4v", VideoCodecId::Other),
         (b"s263", VideoCodecId::Other),
     ] {
@@ -624,7 +627,7 @@ fn a_video_track_of_an_unread_codec_is_still_a_video_track() {
             video.dimensions.map(|d| (d.width(), d.height())),
             Some((64, 48))
         );
-        // The sample entry is not read, so these are unknown and not guessed.
+        // The sample entry does not state these, or is not read.
         assert_eq!((video.bit_depth, video.chroma), (None, None));
     }
     assert!(matches!(read(b"tmcd", b"tmcd"), Track::Other(_)));
@@ -633,6 +636,66 @@ fn a_video_track_of_an_unread_codec_is_still_a_video_track() {
     let demuxer = open(file(&[TestTrack::new(opus(), b"vide", 600)]));
     let video = demuxer.tracks()[0].as_video().expect("a video handler");
     assert_eq!((video.codec, video.fourcc), (VideoCodecId::Other, None));
+}
+
+/// A ProRes track whose sample entry states `colr`, after a track of another kind.
+fn prores(colr: Option<Colr>, sync: Option<Vec<u32>>) -> Vec<u8> {
+    let entry = Avc1 {
+        visual: Visual {
+            width: 72,
+            height: 50,
+            ..Default::default()
+        },
+        colr,
+        avcc: Avcc {
+            length_size: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut track = TestTrack::new(entry, b"vide", 600);
+    track.offsets = vec![0, 4, 8, 12];
+    track.sync = sync;
+    let sound = TestTrack::new(opus(), b"soun", 48_000);
+    retag(file(&[sound, track]), Avc1::KIND, b"ap4h")
+}
+
+#[test]
+fn a_prores_entry_states_the_coded_size_and_the_colour() {
+    let nclc = Colr::Nclc {
+        colour_primaries: 9,
+        transfer_characteristics: 16,
+        matrix_coefficients: 9,
+    };
+    for (colr, expected) in [(Some(nclc), (9, 16, 9)), (None, (2, 2, 2))] {
+        let demuxer = open(prores(colr, None));
+        let video = demuxer.tracks()[1].as_video().expect("a video track");
+        assert_eq!(video.codec, VideoCodecId::ProRes);
+        // Not that of the track header.
+        let size = video.dimensions.map(|d| (d.width(), d.height()));
+        assert_eq!(size, Some((72, 50)));
+        let colour = video.color;
+        assert_eq!((colour.primaries, colour.transfer, colour.matrix), expected);
+        assert!(!colour.full_range);
+    }
+}
+
+/// Every ProRes frame stands alone, also where the sync table leaves some out.
+#[test]
+fn every_prores_frame_is_a_keyframe() {
+    for sync in [None, Some(vec![1]), Some(vec![])] {
+        let mut demuxer = open(prores(None, sync));
+        let track = demuxer.tracks()[1].id();
+        for target in (0..4).rev() {
+            let at = SeekTo::Timestamp(target);
+            let landed = demuxer.seek(track, at, SeekMode::Precise).unwrap();
+            assert_eq!(landed, target);
+            let packets = std::iter::from_fn(|| demuxer.next_packet().unwrap());
+            let packets: Vec<_> = packets.filter(|packet| packet.track == track).collect();
+            assert_eq!(packets.len() as i64, 4 - target);
+            assert!(packets.iter().all(|packet| packet.is_keyframe));
+        }
+    }
 }
 
 #[test]

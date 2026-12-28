@@ -295,6 +295,7 @@ impl Sets {
                 let mut video = VideoTrack::new(TrackId::new(id), codec, None, seconds(edit_rate));
                 video.frame_rate = Some(URational::new(edit_rate.0, edit_rate.1));
                 video.frame_count = duration;
+                video.fourcc = labels::prores_code(coding);
                 if let Some(set) = descriptor {
                     picture(&mut video, set);
                 }

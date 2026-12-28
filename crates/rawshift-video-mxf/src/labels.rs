@@ -1,6 +1,6 @@
 //! What the registered labels in a descriptor mean.
 
-use rawshift_video_core::{AudioCodecId, CicpColor, VideoCodecId};
+use rawshift_video_core::{AudioCodecId, CicpColor, FourCc, VideoCodecId};
 
 use crate::klv::Label;
 
@@ -86,6 +86,24 @@ pub fn video_codec(coding: Option<Label>, mapping: Option<Mapping>) -> VideoCode
         (_, Some(Mapping::PRORES)) => VideoCodecId::ProRes,
         _ => VideoCodecId::Other,
     }
+}
+
+/// The four-character code of a ProRes profile, which QuickTime files store and the label
+/// of the coding names. `None` for any other label.
+pub fn prores_code(coding: Option<Label>) -> Option<FourCc> {
+    let [0x04, 0x01, 0x02, 0x02, 0x03, 0x06, profile, _] = name(coding) else {
+        return None;
+    };
+    let code = match profile {
+        1 => b"apco",
+        2 => b"apcs",
+        3 => b"apcn",
+        4 => b"apch",
+        5 => b"ap4h",
+        6 => b"ap4x",
+        _ => return None,
+    };
+    Some(FourCc::new(*code))
 }
 
 /// Whether every picture of a track stands on its own, by its labels.
@@ -209,6 +227,11 @@ mod tests {
         assert_eq!(codec(label([4, 1, 2, 2, 3, 6, 3, 0]), None), ProRes);
         assert_eq!(codec(label([0x0e, 4, 2, 1, 2, 0x11, 0, 0]), None), ProRes);
         assert_eq!(codec(None, mapping(0x1c, 1, 0)), ProRes);
+        for (profile, code) in [(1, Some(b"apco")), (6, Some(b"ap4x")), (0, None), (7, None)] {
+            let coding = label([4, 1, 2, 2, 3, 6, profile, 0]);
+            assert_eq!(prores_code(coding).map(FourCc::get), code.copied());
+        }
+        assert_eq!(prores_code(label([4, 1, 2, 2, 3, 2, 1, 0])), None);
         // MPEG-2, whatever the mapping says.
         assert_eq!(codec(label([4, 1, 2, 2, 1, 4, 3, 0]), avc), Other);
         assert_eq!(codec(None, None), Other);

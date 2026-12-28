@@ -21,7 +21,8 @@
 //!   packets come out as they are stored, and the track has an empty
 //!   [`CodecConfig`](rawshift_video_core::CodecConfig).
 //! - Codecs are named by registered labels and not by a four-character code, so
-//!   [`VideoTrack::fourcc`](rawshift_video_core::VideoTrack::fourcc) is `None`.
+//!   [`VideoTrack::fourcc`](rawshift_video_core::VideoTrack::fourcc) is `None`,
+//!   except that the label of a ProRes track gives the code of its profile.
 //! - Edits. The material package can present the essence from another point than
 //!   its start, or join essence of several files.
 //! - Timecode tracks, which have no packets, and encrypted essence.
