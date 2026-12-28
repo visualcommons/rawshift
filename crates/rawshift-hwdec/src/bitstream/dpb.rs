@@ -12,10 +12,20 @@
 //!
 //! # Pictures that cannot be decoded
 //!
-//! A picture that refers to one that is not there fails. It is never decoded with another one
-//! in place of that. After a picture is lost that others can refer to, everything up to the
-//! next random access point is dropped, as [`HwVideoDecoder`](crate::HwVideoDecoder) says.
-//! Frames that wait for output still come out.
+//! A picture that refers to one that is known to be missing fails. After a picture is lost that
+//! others can refer to, everything up to the next random access point is dropped, as
+//! [`HwVideoDecoder`](crate::HwVideoDecoder) says. Frames that wait for output still come out.
+//!
+//! H.264 does not always tell that a picture is missing, and then others decode with the wrong
+//! references and without an error:
+//!
+//! - `frame_num` is a small number that starts again. After a lost IDR picture, or where two
+//!   streams were joined, the next one can be the number that was due. Its order count then
+//!   fits too, as only the low bits of that are coded.
+//! - A stream can allow gaps in `frame_num`. A lost picture is one more of them, and the lists
+//!   of B slices leave it out (§8.2.4.2.3), as they do for a frame that was never sent.
+//!
+//! A healthy stream can have the same headers, so neither can be refused.
 //!
 //! Section numbers are those of ITU-T H.264 (V14, 08/2021) and H.265 (V9, 09/2023).
 
@@ -342,6 +352,17 @@ fn reordered_frames(sps: &h264::Sps) -> usize {
     }
 }
 
+/// The numbers from `next` up to `frame_num` that a gap leaves out: the last ones, as many as
+/// the stream keeps. Those before them would only leave the buffer again.
+fn numbers_left_out(sps: &h264::Sps, next: u32, frame_num: u32) -> impl Iterator<Item = u32> {
+    let max = 1 << sps.frame_num_bits;
+    let missing = (frame_num + max - next) % max;
+    let kept = missing.min(sps.max_num_ref_frames.max(1).into());
+    (1..=kept)
+        .rev()
+        .map(move |back| (frame_num + max - back) % max)
+}
+
 /// What is known of a picture between `begin` and `finish`.
 #[derive(Debug)]
 struct H264Current {
@@ -550,12 +571,9 @@ impl<F> H264Buffer<F> {
 
     /// Adds the "non-existing" frames from the number `next` up to `frame_num` (§8.2.5.2).
     fn fill_gap(&mut self, sps: &h264::Sps, next: u32, frame_num: u32) -> PResult<()> {
-        let max = 1 << sps.frame_num_bits;
-        let missing = (frame_num + max - next) % max;
-        // The ones before those would leave the buffer again.
-        let kept = missing.min(sps.max_num_ref_frames.max(1).into());
-        for back in (1..=kept).rev() {
-            let header = h264::SliceHeader::of_frame_left_out((frame_num + max - back) % max);
+        let (msb, lsb) = (self.counters.msb, self.counters.lsb);
+        for number in numbers_left_out(sps, next, frame_num) {
+            let header = h264::SliceHeader::of_frame_left_out(number);
             let order_counts = self.counters.advance(sps, &header, true);
             let left_out = H264Current {
                 samples: Samples::LeftOut,
@@ -566,6 +584,8 @@ impl<F> H264Buffer<F> {
             };
             self.store(left_out, None)?;
         }
+        // Order counts of type 0 go on from the last picture that is there (§8.2.1.1).
+        (self.counters.msb, self.counters.lsb) = (msb, lsb);
         Ok(())
     }
 
@@ -659,6 +679,8 @@ impl<F> H264Buffer<F> {
                 ))?;
                 match entries[position].samples {
                     Samples::Surface(_) => {}
+                    // The stream is legal if it does not predict from that frame (§8.2.5.2), but
+                    // this cannot tell, nor whether the frame was lost.
                     Samples::LeftOut => {
                         return Err(OutOfScope(
                             "an H.264 picture that lists a frame that the stream left out",
@@ -1872,6 +1894,55 @@ mod tests {
             .expect("a plan");
         buffer.flush();
         assert_eq!(names(&mut buffer), [0, 1, 2]);
+    }
+
+    /// A frame of a gap has no order count of type 0, so the count of the picture after it goes
+    /// on from the one before it.
+    #[test]
+    fn order_counts_go_on_after_a_gap() {
+        let sps = h264::Sps {
+            gaps_in_frame_num_allowed: true,
+            ..avc_sps(3)
+        };
+        let OrderCountCoding::Lsb { bits: 6 } = sps.order_count else {
+            panic!("{:?}", sps.order_count);
+        };
+        let mut buffer = H264Buffer::new();
+        // 40 is closer to 20 than 40 - 64 is, but not to 0.
+        for (nal, frame_num, lsb, expected) in [
+            (IDR, 0, 0, 0),
+            (REFERENCE, 1, 20, 20),
+            (REFERENCE, 3, 40, 40),
+        ] {
+            let picture = avc(&sps, nal, coded(I, frame_num, lsb, [0, 0]));
+            let plan = send(&mut buffer, &picture, lsb).expect("decodes");
+            assert_eq!(plan.expect("a plan").order_counts, [expected; 2]);
+        }
+        buffer.flush();
+        assert_eq!(names(&mut buffer), [0, 20, 40]);
+    }
+
+    /// However long a gap is, only as many frames are added as the stream keeps.
+    #[test]
+    fn a_long_gap_adds_no_more_frames_than_the_stream_keeps() {
+        let sps = h264::Sps {
+            frame_num_bits: 16,
+            ..avc_sps(3)
+        };
+        let left_out = |next, frame_num| -> Vec<_> {
+            // One more than what is right is enough to fail.
+            numbers_left_out(&sps, next, frame_num).take(4).collect()
+        };
+        assert_eq!(left_out(2, 4), [2, 3]);
+        assert_eq!(left_out(2, 65_535), [65_532, 65_533, 65_534]);
+        // Past the highest number.
+        assert_eq!(left_out(3, 1), [65_534, 65_535, 0]);
+        // A stream that keeps none has one all the same.
+        let none = h264::Sps {
+            max_num_ref_frames: 0,
+            ..sps.clone()
+        };
+        assert_eq!(numbers_left_out(&none, 2, 9).collect::<Vec<_>>(), [8]);
     }
 
     #[test]
