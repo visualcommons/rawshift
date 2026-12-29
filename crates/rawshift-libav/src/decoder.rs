@@ -55,6 +55,8 @@ pub struct Decoder {
     extradata: Vec<u8>,
     /// Whether FFmpeg fails on every error now.
     strict: bool,
+    /// Whether FFmpeg may output an H.264 picture before it knows that none goes before it.
+    in_decoding_order: bool,
     /// Why the stream was refused, until the next reset.
     refused: Option<LibavError>,
     /// Never null. Shared with `context`, which passes it to [`choose_format`].
@@ -119,6 +121,7 @@ impl Decoder {
                 limits,
                 extradata: extradata.to_vec(),
                 strict: true,
+                in_decoding_order: false,
                 refused: None,
                 guard,
                 context: (api.avcodec_alloc_context3)(av_codec),
@@ -137,6 +140,9 @@ impl Decoder {
         if codec == Codec::Av1 {
             // libdav1d allocates without asking `choose_format`, but keeps to this.
             this.set_option(c"max_pixels", pixel_cap(limits))?;
+        }
+        if codec == Codec::H264 {
+            this.set_compliance(false)?;
         }
         this.set_flags(c"flags", c"+unaligned")?;
         this.set_flags(c"err_detect", c"+explode")?;
@@ -271,6 +277,29 @@ impl Decoder {
         Ok(())
     }
 
+    /// Whether an H.264 stream shows its pictures in the order they are stored in, where it does
+    /// not state how far it reorders them. A new decoder assumes that it does not. Other codecs
+    /// are not affected.
+    ///
+    /// With `false`, FFmpeg then holds back as many pictures as the level of the stream lets it
+    /// reorder, up to 15. With `true`, it outputs a picture at once. If the stream reorders
+    /// pictures all the same, FFmpeg drops each one that comes too late, without an error, and
+    /// holds back more from there on. It never goes back to holding back fewer.
+    ///
+    /// Call it before the packet that it is to apply to. It stays so until it is called again,
+    /// also over a [`reset`](Self::reset).
+    ///
+    /// # Errors
+    ///
+    /// [`LibavError::Decode`] when FFmpeg does not take the setting.
+    pub fn output_in_decoding_order(&mut self, keeps: bool) -> Result<(), LibavError> {
+        if self.codec == Codec::H264 && self.in_decoding_order != keeps {
+            self.set_compliance(keeps)?;
+            self.in_decoding_order = keeps;
+        }
+        Ok(())
+    }
+
     /// Signals the end of the stream, which releases every frame still held back.
     ///
     /// # Errors
@@ -340,7 +369,10 @@ impl Decoder {
         // FFmpeg has taken over the refused size, and can use it later without asking again.
         // Where a new decoder cannot be opened, this one goes on refusing.
         if self.refused.is_some() {
-            if let Ok(new) = Self::open(self.codec, &self.extradata, self.limits) {
+            let new = Self::open(self.codec, &self.extradata, self.limits);
+            if let Ok(mut new) = new
+                && new.output_in_decoding_order(self.in_decoding_order).is_ok()
+            {
                 *self = new;
             }
             return;
@@ -435,6 +467,12 @@ impl Decoder {
             planes: [luma, cb, cr],
             alpha: layout.alpha.then_some(alpha),
         })
+    }
+
+    /// FFmpeg derives the delay from the level only at `strict` compliance, which is 1. Its H.264
+    /// decoder uses the setting for nothing else.
+    fn set_compliance(&mut self, in_decoding_order: bool) -> Result<(), LibavError> {
+        self.set_option(c"strict", i64::from(!in_decoding_order))
     }
 
     fn set_option(&mut self, name: &CStr, value: i64) -> Result<(), LibavError> {

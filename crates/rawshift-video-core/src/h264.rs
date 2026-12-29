@@ -15,6 +15,10 @@ pub struct Headers {
     /// By their numbers, of which there are 32 and 256 (§7.4.2).
     sequences: HashMap<u32, Sequence>,
     pictures: HashMap<u32, Picture>,
+    /// Whether a sequence parameter set was read, and whether any so far lets pictures be
+    /// shown in another order, or could not be read.
+    has_sequence: bool,
+    may_reorder: bool,
 }
 
 /// What a sequence parameter set says about slice headers, and about the samples.
@@ -31,6 +35,8 @@ pub(crate) struct Sequence {
     order_bits: u32,
     order_deltas: bool,
     frames_only: bool,
+    /// Whether every picture is an intra picture by the profile, which rules reordering out.
+    is_intra: bool,
 }
 
 /// What a picture parameter set says about them.
@@ -96,7 +102,13 @@ impl Headers {
     pub fn read_parameters(&mut self, unit: &[u8]) {
         match unit.first().map(|header| header & 0x1f) {
             Some(7) => {
-                if let Some((id, sequence)) = Sequence::read(unit) {
+                let sequence = Sequence::read(unit);
+                self.has_sequence = true;
+                self.may_reorder |= !sequence.as_ref().is_some_and(|(_, sequence)| {
+                    // Type 2 is the order of storage (§8.2.1.3).
+                    sequence.order_type == 2 || sequence.is_intra
+                });
+                if let Some((id, sequence)) = sequence {
                     self.sequences.insert(id, sequence);
                 }
             }
@@ -107,6 +119,17 @@ impl Headers {
             }
             _ => {}
         }
+    }
+
+    /// Whether the stream is sure to show its pictures in the order they are stored in, by
+    /// every sequence parameter set so far. `false` where one could not be read, or there was
+    /// none.
+    ///
+    /// The Baseline profile alone is no such sign, although it has no B pictures: P pictures
+    /// can be reordered too.
+    #[must_use]
+    pub fn keeps_storage_order(&self) -> bool {
+        self.has_sequence && !self.may_reorder
     }
 
     /// Reads a slice header (§7.3.3) up to the pictures it names. `None` where it is cut
@@ -239,7 +262,8 @@ impl Sequence {
     pub(crate) fn read(unit: &[u8]) -> Option<(u32, Self)> {
         let bits = &mut Bits::new(unit);
         let profile = bits.take(8)?;
-        bits.take(16)?;
+        let constraints = bits.take(8)?;
+        bits.take(8)?;
         let id = bits.unsigned().filter(|&id| id < 32)?;
         let (mut chroma, mut separate_planes, mut format) = (1, false, None);
         // 144 is a High 4:4:4 profile that was withdrawn, and that FFmpeg decodes.
@@ -285,6 +309,9 @@ impl Sequence {
             order_bits,
             order_deltas,
             frames_only: bits.flag()?,
+            // The profiles and the flag, `constraint_set3_flag`, for which §E.2.1 infers that
+            // no picture is reordered.
+            is_intra: matches!(profile, 44 | 86 | 100 | 110 | 122 | 244) && constraints & 0x10 != 0,
         };
         Some((id, sequence))
     }
@@ -399,6 +426,48 @@ mod tests {
         for end in 0..unit.len() - 1 {
             assert_eq!(headers.slice(&unit[..end]), None, "{end}");
         }
+    }
+
+    #[test]
+    fn only_a_stream_that_rules_reordering_out_keeps_the_order_of_storage() {
+        // A set of a profile with its constraint flags, and a type of order count.
+        let set = |id, profile: u32, constraints: u32, kind| {
+            let mut set = Writer::default().put(24, profile << 16 | constraints << 8 | 30);
+            set = set.codes(&[id]);
+            if profile >= 100 || profile == 44 || profile == 86 {
+                set = set.codes(&[1, 0, 0]).put(2, 0);
+            }
+            let set = set.codes(&[0, kind]);
+            let set = if kind == 0 { set.codes(&[2]) } else { set };
+            set.codes(&[4])
+                .put(1, 0)
+                .codes(&[7, 3])
+                .put(1, 1)
+                .unit(0x67)
+        };
+        let keeps = |units: &[Vec<u8>]| headers(units).keeps_storage_order();
+        assert!(!keeps(&[]));
+        assert!(!keeps(&[picture(0, false)]));
+        for profile in [66, 77, 88, 100] {
+            assert!(keeps(&[set(0, profile, 0, 2)]), "{profile}");
+            assert!(!keeps(&[set(0, profile, 0, 0)]), "{profile}");
+        }
+        for profile in [44, 86, 100, 110, 122, 244] {
+            assert!(keeps(&[set(0, profile, 0x10, 0)]), "{profile}");
+            assert!(!keeps(&[set(0, profile, 0xec, 0)]), "{profile}");
+        }
+        // In the older profiles, the same flag has to do with the level.
+        for profile in [66, 77, 88] {
+            assert!(!keeps(&[set(0, profile, 0x10, 0)]), "{profile}");
+        }
+        // One set that does not rule it out is enough, even once it is replaced.
+        let (stored, coded) = (set(0, 66, 0, 2), set(1, 66, 0, 0));
+        assert!(keeps(&[stored.clone(), stored.clone()]));
+        assert!(!keeps(&[stored.clone(), coded.clone()]));
+        assert!(!keeps(&[coded, set(1, 66, 0, 2)]));
+        // So is one that cannot be read.
+        assert!(!keeps(&[stored.clone(), stored[..5].to_vec()]));
+        assert!(!keeps(&[stored[..5].to_vec(), stored]));
     }
 
     #[test]

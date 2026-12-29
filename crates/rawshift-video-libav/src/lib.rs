@@ -361,8 +361,12 @@ impl LibavDecoder {
         self.last = packet.pts;
         if let Some(references) = &mut self.references {
             let earlier = references.names_earlier(&packet.data, starts);
+            // Where the stream does not say how far it reorders pictures, FFmpeg has to hold back
+            // as many as it could, or it drops those that come late.
+            let in_order = references.keeps_storage_order();
             self.inner
                 .allow_unknown_pictures(earlier)
+                .and_then(|()| self.inner.output_in_decoding_order(in_order))
                 .map_err(|error| video_error(codec, error))?;
         }
         match self.inner.send_packet(&packet.data, packet.pts) {

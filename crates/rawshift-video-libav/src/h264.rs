@@ -77,6 +77,12 @@ impl References {
         earlier
     }
 
+    /// Whether every picture is shown in the order it is stored in, by the parameter sets up to
+    /// the packet that [`names_earlier`](Self::names_earlier) read last.
+    pub fn keeps_storage_order(&self) -> bool {
+        self.headers.keeps_storage_order()
+    }
+
     /// Goes on to a slice, and tells whether it names an earlier picture than the recovery
     /// point.
     fn follow(&mut self, slice: &Slice, starts: bool) -> bool {

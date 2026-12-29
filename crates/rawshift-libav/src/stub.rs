@@ -52,6 +52,15 @@ impl Decoder {
         match self.0 {}
     }
 
+    /// Whether an H.264 stream shows its pictures in the order they are stored in.
+    ///
+    /// # Errors
+    ///
+    /// Never called on this target.
+    pub fn output_in_decoding_order(&mut self, _: bool) -> Result<(), LibavError> {
+        match self.0 {}
+    }
+
     /// Signals the end of the stream.
     ///
     /// # Errors
