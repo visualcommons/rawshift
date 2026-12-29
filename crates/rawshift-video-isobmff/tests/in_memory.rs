@@ -1719,7 +1719,7 @@ fn the_clean_aperture_is_a_part_of_the_picture_before_rotation() {
     let atoms = [
         atom(b"pasp", &[&[0, 0, 0, 4, 0, 0, 0, 3]]),
         atom(b"abcd", &[b"any"]),
-        small.clone(),
+        small,
     ]
     .concat();
     assert_eq!(aperture(b"avc1", VISUAL, &atoms), Some((0, 7, 48, 40)));
@@ -1729,9 +1729,27 @@ fn the_clean_aperture_is_a_part_of_the_picture_before_rotation() {
     assert_eq!(aperture(b"avc1", VISUAL, &whole), Some((0, 0, 64, 48)));
 
     // The size of a track of an unread codec is that of its header. The aperture counts only
-    // if it is for a picture of that size.
-    assert_eq!(aperture(b"mp4v", VISUAL, &small), Some((0, 7, 48, 40)));
-    assert_eq!(aperture(b"mp4v", (1920, 1080), &full_hd), None);
+    // if it is for a picture of that size, even where it fits into both.
+    let middle = clap([48, 1, 40, 1, 0, 1, 0, 1]);
+    assert_eq!(aperture(b"mp4v", VISUAL, &middle), Some((8, 4, 48, 40)));
+    for size in [(60, 44), (60, VISUAL.1), (VISUAL.0, 44)] {
+        assert_eq!(aperture(b"mp4v", size, &middle), None, "{size:?}");
+    }
+}
+
+/// The formats allow one `clap` atom in a sample entry. FFmpeg takes the last of more.
+#[test]
+fn the_first_clean_aperture_of_a_sample_entry_counts() {
+    let first = clap([48, 1, 40, 1, 0, 1, 0, 1]);
+    let second = clap([32, 1, 20, 1, 0, 1, 0, 1]);
+    let damaged = clap([0; 8]);
+    for kind in [b"avc1", b"ap4h"] {
+        let read = |atoms: [&[u8]; 2]| aperture(kind, VISUAL, &atoms.concat());
+        assert_eq!(read([&first, &second]), Some((8, 4, 48, 40)));
+        assert_eq!(read([&second, &first]), Some((16, 14, 32, 20)));
+        // Also where only the second is valid.
+        assert_eq!(read([&damaged, &second]), None);
+    }
 }
 
 #[test]

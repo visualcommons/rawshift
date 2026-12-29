@@ -13,6 +13,8 @@ use crate::index::child;
 ///
 /// `None` without a readable one, where the entry is for a picture of another size, where an
 /// edge is not between two pixels, and where the aperture is empty or not inside the picture.
+///
+/// An entry has one `clap` atom at most. Of more, the first counts, where FFmpeg takes the last.
 pub fn clean_aperture(mut entry: &[u8], picture: Dimensions) -> Option<Rect> {
     let visual = Visual::decode(&mut entry).ok()?;
     if (visual.width.into(), visual.height.into()) != (picture.width(), picture.height()) {

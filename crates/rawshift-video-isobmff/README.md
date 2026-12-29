@@ -51,7 +51,8 @@ the `ffmpeg` command line does. An edge at an odd position falls inside a sample
 chroma, so an exact crop needs RGB, or upsampled chroma. An aperture that covers the whole picture
 is reported too. One that is damaged, not in whole pixels, or not inside the picture is none, and
 so is one for a picture of another size than the track reports. FFmpeg rounds one that is not in
-whole pixels. The `clef` atom of QuickTime's `tapt`, which states a size only, is not read.
+whole pixels. A sample entry has one `clap` atom at most. Of more, the first counts, where FFmpeg
+takes the last. The `clef` atom of QuickTime's `tapt`, which states a size only, is not read.
 
 The frame rate is the average over the track, from the durations of its samples in `stts` and in
 the fragments. The last sample does not count, because no frame follows it and writers give it
