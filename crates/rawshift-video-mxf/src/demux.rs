@@ -49,6 +49,9 @@ struct Container {
     slots: Vec<usize>,
     spans: Vec<Span>,
     index: IndexTable,
+    /// How many frames the first track has, if it says so and has no fewer than the index has
+    /// entries.
+    duration: Option<u64>,
     /// Content packages per second, as a fraction.
     rate: Option<(u32, u32)>,
     /// The next item to read, and the span it is in.
@@ -196,6 +199,7 @@ fn containers(
             slots: vec![slot],
             spans: Vec::new(),
             index: IndexTable::default(),
+            duration: None,
             rate: None,
             position: 0,
             span: 0,
@@ -234,6 +238,9 @@ fn containers(
             }),
         };
         container.index = IndexTable::new(segments);
+        let least = container.index.len().unwrap_or(1);
+        let duration = essence[container.slots[0]].duration;
+        container.duration = duration.filter(|&frames| frames >= least);
     }
     out.into_iter().map(|(_, container)| container).collect()
 }
@@ -345,6 +352,14 @@ impl Container {
             .map(Some)
     }
 
+    /// How many frames there are at least by both the index and the track, for a track in one
+    /// piece. `None` if the track does not say. The index alone can state too many, and no
+    /// frame may be left out for that.
+    fn promised(&self) -> Option<u64> {
+        self.duration
+            .map(|frames| frames.min(self.index.promised()))
+    }
+
     /// Where frame `unit` starts and ends in a clip, by the index. `None` for one that is not
     /// in the clip, or not whole, or whose end is not known.
     fn frame_in(&self, clip: Clip, unit: u64) -> Option<(u64, u64)> {
@@ -352,12 +367,12 @@ impl Container {
         let start = self.index.offset(unit)?.checked_sub(clip.stream)?;
         let next = unit.checked_add(1)?;
         let end = match self.index.offset(next) {
-            Some(end) => end.saturating_sub(clip.stream),
+            Some(end) if end >= clip.stream => end - clip.stream,
             // The last frame goes on to the end of the clip. Behind the last one that a
             // damaged index has, there are more.
-            None if next < self.index.promised() => return None,
-            None if clip.is_cut_off => return None,
-            None => len,
+            None if self.promised().is_some_and(|frames| next < frames) => return None,
+            _ if clip.is_cut_off => return None,
+            _ => len,
         };
         if clip.is_cut_off && end > len {
             return None;
@@ -367,9 +382,10 @@ impl Container {
     }
 
     /// Whether frames are missing when `unit` is the first that is not in `clip`, and no other
-    /// clip has it.
+    /// clip has it. If the track does not say how many it has, this goes by the index alone:
+    /// every frame has come out by then, and the last may have others behind it.
     fn misses(&self, clip: Clip, unit: u64) -> bool {
-        let promised = self.index.promised();
+        let promised = self.promised().unwrap_or(self.index.promised());
         if promised == 0 {
             // Units of one size, whose number only the length of the clip says.
             return clip.is_cut_off;
@@ -403,11 +419,12 @@ impl Container {
         self.rewind();
         let mut clip = None;
         if let Some((slot, klv)) = self.next_element(source, essence)? {
-            // Whatever the label says, the only element has all the frames. A damaged index can
-            // be too short to tell by the size of the first.
+            // Whatever the label says, the only element has all the frames, if the track has
+            // several by its own duration too. A damaged index can be too short to tell by the
+            // size of the first.
             if self.in_parts.is_none()
                 && self.slots.len() == 1
-                && self.index.promised() > 1
+                && self.promised().is_some_and(|frames| frames > 1)
                 && self.index.offset(1).is_none()
             {
                 let (mut span, mut position) = (self.span, self.position);
@@ -989,6 +1006,7 @@ mod tests {
             slots: vec![0],
             spans: Vec::new(),
             index: IndexTable::default(),
+            duration: None,
             rate: Some(rate),
             position: 0,
             span: 0,

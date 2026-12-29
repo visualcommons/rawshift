@@ -1030,6 +1030,90 @@ fn a_track_in_two_pieces_is_read_on_and_only_the_last_can_be_short() {
     }
 }
 
+/// The key of an index segment, around its items.
+fn segment(set: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    klv([2, 0x53, 1, 1, 0x0d, 1, 2, 1, 1, 0x10, 1, 0], &items(set))
+}
+
+/// The index has an entry for each of 8 frames, and states 9 or more.
+#[test]
+fn an_index_that_states_too_many_frames_loses_none() {
+    // The first half and the second, each with the duration of the whole.
+    let half = |start: u64| {
+        let mut entries = [word(4), word(11)].concat();
+        for at in start..start + 4 {
+            entries.extend([0; 3]);
+            entries.extend((at * 3).to_be_bytes());
+        }
+        segment(&[
+            (0x3f07, word(1)),
+            (0x3f0c, long(start as i64)),
+            (0x3f0d, long(8)),
+            (0x3f0a, entries),
+        ])
+    };
+    let indexes = [
+        long_index(9, 8, 8, |size| size),
+        [half(0), half(4)].concat(),
+        // The number of entries is wrong, and no duration corrects it.
+        long_index(0, 8, 9, |size| size),
+    ];
+    for index in indexes {
+        for container in [CLIP_VC3, FRAME_VC3] {
+            // The track has 8 by its own duration, or does not say, or is wrong as well. All
+            // frames come out, and only the first of these can tell that none is missing.
+            for (duration, is_short) in [(8, false), (0, true), (-1, true), (3, true)] {
+                let spec = video(DNXHD, container, duration);
+                let clip = element(PICTURE, &tiny_frames(8));
+                let mut demuxer = open(clip_file(spec, index.clone(), clip)).unwrap();
+                assert_tiny_frames(&mut demuxer, 0, 8, is_short);
+                let to = SeekTo::Timestamp(7);
+                assert_eq!(demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap(), 7);
+                assert_tiny_frames(&mut demuxer, 7, 8, is_short);
+            }
+        }
+    }
+}
+
+/// A label that says one frame per element holds, unless the track has several frames by its own
+/// duration.
+#[test]
+fn an_only_frame_is_read_where_the_index_states_two() {
+    // By its duration, and by the number of its entries.
+    for index in [
+        long_index(2, 1, 1, |size| size),
+        long_index(0, 1, 2, |size| size),
+    ] {
+        for duration in [1, 0, -1] {
+            let spec = video(DNXHD, FRAME_VC3, duration);
+            let frame = element(PICTURE, &tiny_frames(1));
+            let mut demuxer = open(clip_file(spec, index.clone(), frame)).unwrap();
+            assert_tiny_frames(&mut demuxer, 0, 1, false);
+        }
+    }
+}
+
+/// The items behind entries of no length, or of a wrong number, say whose index it is and how
+/// large its units are.
+#[test]
+fn an_index_is_read_on_after_damaged_entries() {
+    let empty = segment(&[
+        (0x3f0a, vec![]),
+        (0x3f05, word(3)),
+        (0x3f06, word(11)),
+        (0x3f07, word(1)),
+    ]);
+    let miscounted = long_index(8, 8, 9, |size| size);
+    for index in [empty, miscounted] {
+        for container in [CLIP_VC3, FRAME_VC3] {
+            let spec = video(DNXHD, container, 8);
+            let clip = element(PICTURE, &tiny_frames(8));
+            let mut demuxer = open(clip_file(spec, index.clone(), clip)).unwrap();
+            assert_tiny_frames(&mut demuxer, 0, 8, false);
+        }
+    }
+}
+
 /// An entry for the end of the track is not a frame, also where no duration says so.
 #[test]
 fn an_entry_for_the_end_is_not_a_missing_frame() {

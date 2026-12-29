@@ -72,8 +72,9 @@ impl Segment {
         // Avid adds an entry for the end, and may write two per frame.
         let duration = usize::try_from(out.duration).unwrap_or(usize::MAX);
         if duration > 0 {
-            // Not the number of entries that are there, which damage can change.
-            if u64::from(out.declared) == out.duration.saturating_mul(2).saturating_add(1) {
+            // Damage can change the number that is declared, and the number that is there.
+            let doubled = out.duration.saturating_mul(2).saturating_add(1);
+            if [out.declared.into(), out.entries.len() as u64].contains(&doubled) {
                 let mut at = 0;
                 out.entries.retain_mut(|entry| {
                     at += 1;
@@ -204,8 +205,9 @@ impl IndexTable {
         self.has_entries().then_some(self.entries.len() as u64)
     }
 
-    /// The number of edit units that there have to be. It is more than [`Self::len`] when the
-    /// index is damaged, and 0 when all units have one size, which says nothing about it.
+    /// The number of edit units that there have to be, by the index alone. It is more than
+    /// [`Self::len`] when entries are missing or this number is wrong, and 0 when all units have
+    /// one size, which says nothing about it.
     pub fn promised(&self) -> u64 {
         match self.unit_size {
             Some(_) => 0,
@@ -407,13 +409,15 @@ mod tests {
     }
 
     #[test]
-    fn two_entries_per_frame_are_known_by_the_number_that_is_declared() {
+    fn two_entries_per_frame_are_known_by_the_number_that_is_declared_or_there() {
         // 4 frames in 9 entries, of which 5 are left: frames 0, 1, and 2.
         let segment = damaged(0, 4, 9, 5);
         let offsets: Vec<_> = segment.entries.iter().map(|entry| entry.offset).collect();
         assert_eq!(offsets, [0, 200, 400]);
         assert_eq!(segment.promised(), 4);
-        // 5 entries that are left of 6 are not the two each, and one, of 2 frames.
-        assert_eq!(damaged(0, 2, 6, 5).entries[1].offset, 100);
+        // 2 frames in 5 entries, whose number is given as 6.
+        assert_eq!(damaged(0, 2, 6, 5).entries[1].offset, 200);
+        // Neither number is the two each, and one, of 2 frames.
+        assert_eq!(damaged(0, 2, 6, 4).entries[1].offset, 100);
     }
 }
