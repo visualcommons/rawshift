@@ -5,7 +5,8 @@ Canon CRW (CIFF) support for
 
 `CrwFile` reads the metadata of a CRW and decodes its sensor data. The size, image area, and
 bit depth come from the file, and so do the black levels and the white balance of the picture
-where it states them. A PowerShot states no black level, and it and the EOS D30 state no
+where it states them. A PowerShot states no black level, and `decode_raw` measures it from the
+masked pixels. It stays 0 where these are missing or uneven. PowerShots and the EOS D30 state no
 white balance if that was automatic. `with_limits` holds a decode to a memory budget.
 
 The complementary colours of the PowerShot Pro90 IS and G1 return `RawError::Unsupported`. Raw

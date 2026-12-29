@@ -36,7 +36,7 @@ Tags needed to decode an image:
 | Tag | Content |
 | --- | --- |
 | `0x080a` | Make and model, two consecutive strings |
-| `0x1031` | SensorInfo: width at index 1, height at 2, borders (left, top, right, bottom) at 5 to 8 |
+| `0x1031` | SensorInfo: width at index 1, height at 2, borders (left, top, right, bottom) at 5 to 8, and those of the [masked area](#black-levels) at 9 to 12. All borders are inside their area, as in [CR2](../canon-cr2/README.md#container) |
 | `0x1835` | DecoderTable: u32 table number, then the offset and length of the compressed data at 2 and 3 ([ExifTool]). See [Sensor data](#sensor-data) |
 | `0x2005` | Sensor data |
 | `0x2007` / `0x2008` | JPEG preview / thumbnail |
@@ -135,8 +135,27 @@ files fit it at the same place in the G5 and G6.
 - **EOS D30:** four values at index 55 of WhiteSample ([ExifTool], which also names the D60, whose
   file has no WhiteSample). In the D30 file they are 127, 128, 128, and 128, and the mean of
   the masked area that SensorInfo states is 128.2.
-- **PowerShots:** zeros at that place in the G5 and G6 files, whose masked areas have a mean of
-  129.6 and 129.5. LibRaw measures the masked area.
+- **PowerShots:** zeros at that place in the G5 and G6 files. The level has to be measured from the
+  masked pixels.
+
+SensorInfo states a masked area in all four files of the fixtures. The numbers are the first and last
+column and row, and the means of the samples there ([rawshift#255]):
+
+| File | Columns | Rows | Mean | Level in the file | LibRaw 0.22.3 |
+| --- | --- | --- | --- | --- | --- |
+| `EOS_D30.CRW` | 8 to 40 | 220 to 1244 | 128.3 | 127 and 128 | 128 |
+| `EOS_10D_table2.CRW` | 24 to 40 | 224 to 1856 | 125.2 | 124 and 125 | 124 and 125 |
+| `PowerShot_G5.CRW` | 2640 to 2643, right of the picture | 14 to 1957 | 129.53 | None | 129 |
+| `PowerShot_G6.CRW` | 36 to 39 | 24 to 2327 | 129.46 | None | 129 |
+
+The two EOS files show that this area is at the level that the file states. LibRaw does not measure
+there. It takes regions on both sides of the picture, which follow from its own table of margins,
+and its level is the mean with the fraction cut off. The regions are columns 2 to 9 and 2630 to 2671
+in the G5 file, and 2 to 41 and 3158 to 3159 in the G6 file.
+
+Not every column outside of the picture is as good. In the G5 file, columns 0 to 11 rise from 123
+to 131, columns 12 to 23 are lit, and the last 15 columns are exactly 130. In the G6 file, columns
+44 to 63 are lit.
 
 No tag is known for the white level. LibRaw has a table of models.
 
@@ -196,8 +215,13 @@ As of [rawshift#158], in `crates/rawshift-image-crw/src`:
 - Walks the root block and those nested in it, and refuses a file without SensorInfo.
 - Decodes the sensor data with the three tables, with low bits and without.
 - Reports make and model, the sensor size and image area from SensorInfo, the bit depth, and
-  the [black levels](#black-levels) that the file states, or 0. White is the highest value of the bit
+  the [black levels](#black-levels) that the file states. White is the highest value of the bit
   depth.
+- Measures black while decoding if the file states none ([rawshift#255]), in the same way as for
+  [CR2](../canon-cr2/README.md#rawshift-today). It is the rounded mean of the masked area of
+  SensorInfo, or else of the outer half of the columns left of the picture, for all four colours. A
+  region of less than 2 columns or 256 rows, or one whose columns and rows are not at one level, is not
+  used. Without a region, black is 0. The G5 file gets 130, and the G6 file 129.
 - Reports the [white balance](#white-balance) of the picture where the file states it: always
   on the PowerShot G2, S30, and S40, for the settings that have a set on the EOS D60, 10D, and 300D,
   and for presets and custom settings on the others.
@@ -208,7 +232,8 @@ As of [rawshift#158], in `crates/rawshift-image-crw/src`:
 
 The sensor values of `EOS_D30.CRW`, `EOS_10D_table2.CRW`, `PowerShot_G5.CRW`, and
 `PowerShot_G6.CRW` in the fixtures ([rawshift#88]) are tested against [LibRaw] 0.22.3. So are their image
-areas, and the levels of the D30 and 10D.
+areas, and the levels of the D30 and 10D. The measured levels of the G5 and G6 are tested too, and are
+within 1 of LibRaw's.
 
 Seven more files were compared once with LibRaw 0.22.3, and are not tested, because they are not
 published as fixtures. All sensor values are equal. So are the black levels and the white balance
@@ -228,8 +253,10 @@ entries 1267, 1271, 1981, 2026, 2889, 4729, and 4811. The first four and 4729 ar
 a bzip2 archive, and 4811 is a TIFF file.
 
 Not compared, for want of a CC0 file: PowerShot Pro90 IS, G2, G3, S30, S40, S45, S50, S60, S70,
-and Pro1. The white balance of the G2, S30, and S40, the presets and custom settings of all PowerShots
-and the D30, and files in big-endian order are tested only on values that the tests write themselves.
+and Pro1. The [list of raw.pixls.us][pixls-list], as archived on 4 June 2026, has files of all of these
+but the Pro90 IS, but under a non-commercial license. Black is therefore measured in no other CIFF file
+than those of the G5 and G6. The white balance of the G2, S30, and S40, the presets and custom
+settings of all PowerShots and the D30, and files in big-endian order are tested only on values that the tests write themselves.
 
 ## Open questions
 
@@ -242,6 +269,7 @@ and the D30, and files in big-endian order are tested only on values that the te
 | CRW-5 | Why are values below 512 too low by 2 on sensors 2672 pixels wide? | Open | [LibRaw] and [rawspeed] both correct it. Files of these bodies with a flat dark area may show the reason. |
 | CRW-6 | Where is an automatic white balance in files of the EOS D30 and the PowerShots from the G3 on? | Open | Not in the known tables. [See above](#white-balance). Two files of the same body under different light would show which values change. |
 | CRW-7 | What states the white balance of a PowerShot from the G3 on for setting 6, and which settings do the unnamed sets belong to? | Open | [See above](#white-balance). A file with setting 6, 14, or 15 would show whether the WhiteSample or a set fits its preview. |
+| CRW-8 | Which pixels of a 2x2 block do the four black levels of `0x10a9` belong to? | Open | [ExifTool] and [LibRaw] take them as RGGB. In `EOS_10D_table2.CRW` they are 125, 124, 125, and 124, and the masked pixels have means of 124.7, 125.7, 124.7, and 125.8 in that order ([rawshift#255]), so the higher ones are where the file states the lower. The difference is 1 of 4095, and one file is not enough to tell. |
 
 ## Sources
 
@@ -255,6 +283,7 @@ and the D30, and files in big-endian order are tested only on values that the te
   `CrwDecompressor.cpp`, and `data/cameras.xml`, at `e45d109`.
 - [rawshift#158], Justin Chung: what the files listed under
   [rawshift today](#rawshift-today) hold.
+- [rawshift#255], Justin Chung: the levels of the masked pixels in the fixtures.
 
 [canon-raw]: https://exiftool.org/canon_raw.html
 [ExifTool]: https://github.com/exiftool/exiftool/blob/e326221318b6a720bc2009e9594a32975968f3da/lib/Image/ExifTool/CanonRaw.pm
@@ -264,4 +293,6 @@ and the D30, and files in big-endian order are tested only on values that the te
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
 [rawshift#88]: https://github.com/visualcommons/rawshift/issues/88
 [rawshift#158]: https://github.com/visualcommons/rawshift/issues/158
+[rawshift#255]: https://github.com/visualcommons/rawshift/issues/255
 [pixls]: https://raw.pixls.us/
+[pixls-list]: https://web.archive.org/web/20260604095431/https://raw.pixls.us/json/getrepository.php?set=all&_=1680899935014

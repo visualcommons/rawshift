@@ -1,8 +1,9 @@
 //! What the MakerNote of a Canon file says about the sensor data, for the CR2 and CR3
-//! decoders, and the part of it that CRW files share.
+//! decoders, and the part of it that CRW files share. Also measures the black level of CR2
+//! and CRW files that state none.
 //!
-//! See `references/canon-cr2/README.md` and `references/canon-cr3/README.md` for the
-//! sources.
+//! See `references/canon-cr2/README.md`, `references/canon-cr3/README.md`, and
+//! `references/canon-crw/README.md` for the sources.
 
 use gamut_ifd::{IfdReader, Value};
 
