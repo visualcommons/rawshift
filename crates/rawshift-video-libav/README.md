@@ -25,6 +25,22 @@ Applications normally use it through `rawshift-video` with its `libav` feature.
   another recovery point, pictures can come that are shown before it and cannot be decoded,
   and only the time tells which those are.
 
+## Delay
+
+A decoder holds frames back until it is sure that no other goes before them. An H.264 stream
+can state how far it reorders its pictures, and most encoders do. Then that is the delay.
+
+Where it is not stated, the decoder holds back as many frames as the level of the stream has
+room for, and at most 15. In 1080p that is 4 frames at level 4, and 15 at level 5.1. So the
+first frame comes out after that many more packets, also after each seek, and that many frames
+are in memory. A thumbnail reads as many more packets. `flush` gives the rest, so no frame is
+missing at the end. Without this delay, FFmpeg drops the frames that turn out to be late, and
+reports nothing.
+
+Streams that cannot reorder pictures have no such delay: those with a picture order count of
+type 2, as x264 writes without B-frames, and those of the intra-only profiles. A stream of the
+Baseline profile can reorder pictures.
+
 ## ProRes
 
 - The container's code gives the bit depth: 12 for `ap4h` and `ap4x`, and 10 for any other, as
@@ -98,8 +114,15 @@ misses in each codec.
 ## Testing
 
 `crates/rawshift-video/tests/ffmpeg_exact.rs` makes files with the `ffmpeg` command line,
-and compares every decoded sample with what the same `ffmpeg` decodes. `mise run test:libav` runs it, and
-fails where FFmpeg is missing instead of skipping.
+and compares every decoded sample with what the same `ffmpeg` decodes. `h264_conformance.rs`
+beside it does so for H.264 streams that do not state their reordering. `mise run test:libav` runs
+both, and fails where FFmpeg is missing instead of skipping.
+
+`h264_conformance.rs` can also read the public H.264 conformance streams, which are not part of
+this repository. Unpack each archive from the
+[ITU](https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/) into a directory of its own,
+and name the directory above them in `RAWSHIFT_H264_CONFORMANCE`. FFmpeg does not decode the
+streams of the Extended profile, nor flexible macroblock ordering, so leave those out.
 
 ## License
 

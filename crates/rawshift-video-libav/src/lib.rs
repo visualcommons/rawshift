@@ -10,6 +10,10 @@
 //! a supported FFmpeg, or on a target other than 64-bit linux-gnu, a factory
 //! supports no track, and says why.
 //!
+//! An H.264 stream that reorders pictures, and does not state by how many, comes out later
+//! than others: after as many frames as its level has room for, up to 15. That holds after
+//! each seek too. FFmpeg would otherwise drop the frames that come late.
+//!
 //! # Damaged streams
 //!
 //! A packet FFmpeg finds an error in fails. The frames decoded before it still

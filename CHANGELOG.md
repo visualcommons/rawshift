@@ -140,6 +140,11 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   64-bit linux-gnu system: 8 and 10 bits, 4:2:0 and 4:2:2, every frame in display
   order. FFmpeg goes before the hardware. A damaged packet fails, and decoding goes on
   from the next random access point, where the `ffmpeg` command line conceals the damage.
+- **Early frames of H.264 streams** — earlier commits on `master` lost frames near the start of
+  an H.264 stream that reorders its pictures and does not state how far, without an error. All
+  frames now come out. Such a stream comes out later than before: after as many frames as its
+  level has room for, at most 15, after each seek too. That is 4 at 1080p and level 4. Streams
+  that state it, as those from x264 do, and streams that cannot reorder, come out as before.
 - **ProRes through FFmpeg** — with `libav`, all six profiles from 422 Proxy to 4444 XQ decode
   from MOV, AVI, and MXF, progressive and interlaced, behind the new `prores` feature,
   which `video` includes. 422 comes out at 10 bits and 4444 at 12. `FramePixelFormat` has
