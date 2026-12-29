@@ -146,8 +146,13 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
 - **Decode through FFmpeg** — with the `libav` feature, HEVC, H.264, AV1, and VP9
   streams decode completely through FFmpeg 7, 8, or 9, where it is installed on a
   64-bit linux-gnu system: 8 and 10 bits, 4:2:0 and 4:2:2, every frame in display
-  order. FFmpeg goes before the hardware. A damaged packet fails, and decoding goes on
-  from the next random access point, where the `ffmpeg` command line conceals the damage.
+  order, with the exception in the next entry. FFmpeg goes before the hardware. A packet
+  that FFmpeg finds an error in fails, and decoding goes on from the next random access point,
+  where the `ffmpeg` command line conceals the damage. An H.264 packet that names a picture
+  from before the last recovery point is an exception: it decodes with FFmpeg's concealment.
+  The damage that FFmpeg finds in a slice is still an error there, but a missing reference
+  picture can go unnoticed. In any H.264 packet, so can a slice that is cut short or whose data
+  was changed.
 - **Early frames of H.264 streams** — earlier commits on `master` lost frames near the start of
   an H.264 stream that reorders its pictures and does not state how far, without an error. All
   frames now come out, unless the stream's level is too low for its size or reordering, which
@@ -578,10 +583,10 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   and of some XAVC HS video, where the driver has the Main 4:2:2 10 profile
   ([#147](https://github.com/visualcommons/rawshift/issues/147)). It was `Unavailable`, and
   still is on other drivers. This has not been run on a GPU, nor on a camera file, so with
-  `libav` too, such a HEIC goes to FFmpeg first. Video has no FFmpeg path, so it uses the
-  GPU. `PixelFormat` and `FramePixelFormat` have the new variant `P210` for these frames,
-  and `chroma_subsampling()`. A 4:2:0 picture whose SPS turns on range extensions, which
-  its profile does not have, is now `Unavailable`. The extensions used to be ignored.
+  `libav` too, such a HEIC goes to FFmpeg first, as every video does. `PixelFormat`
+  and `FramePixelFormat` have the new variant `P210` for these frames, and `chroma_subsampling()`.
+  A 4:2:0 picture whose SPS turns on range extensions, which its profile does not have, is now
+  `Unavailable`. The extensions used to be ignored.
 - *(hwdec)* The VAAPI backend decodes HEVC with scaling lists, which the original HEIC
   files of many phones and cameras use
   ([#146](https://github.com/visualcommons/rawshift/issues/146)). They were `Unavailable`.

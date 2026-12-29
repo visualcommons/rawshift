@@ -5,14 +5,16 @@
 //! type appears in this crate's public API.
 //!
 //! HEVC, H.264, AV1, VP9, and ProRes decode completely: every frame, in display
-//! order. ProRes comes out at 10 or 12 bits, in 4:2:2 or 4:4:4, with its alpha
-//! where it has any, and the others at 8 or 10 bits, in 4:2:0 or 4:2:2. Without
-//! a supported FFmpeg, or on a target other than 64-bit linux-gnu, a factory
-//! supports no track, and says why.
+//! order, with one exception in H.264, below. ProRes comes out at 10 or 12 bits,
+//! in 4:2:2 or 4:4:4, with its alpha where it has any, and the others at 8 or 10
+//! bits, in 4:2:0 or 4:2:2. Without a supported FFmpeg, or on a target other than
+//! 64-bit linux-gnu, a factory supports no track, and says why.
 //!
 //! An H.264 stream that reorders pictures, and does not state by how many, comes out later
 //! than others: after as many frames as its level has room for, up to 15. That holds after
-//! each seek too. FFmpeg would otherwise drop the frames that come late.
+//! each seek too. FFmpeg would otherwise drop the frames that come late. It still does, without
+//! an error, where the level is too low for the stream's size or reordering, which the standard
+//! forbids. The [README][delay] says more.
 //!
 //! Of an H.264 stream with more views or layers than one (MVC, SVC), the base view comes out.
 //! A packet with nothing of it is taken without an error, and gives no frame.
@@ -24,6 +26,15 @@
 //! decoding goes on from the next random access point. The packets up to there
 //! are dropped without an error, because their pictures can refer to the damaged
 //! one.
+//!
+//! An H.264 packet that names a picture from before the last recovery point decodes with
+//! FFmpeg's concealment instead, because a healthy stream can do that too. The damage that
+//! FFmpeg finds in a slice is still an error there, but a missing reference picture can go
+//! unnoticed. In any H.264 packet, so can a slice that is cut short or whose data was changed.
+//! The [README][damaged] has the details.
+//!
+//! [delay]: https://github.com/visualcommons/rawshift/blob/master/crates/rawshift-video-libav/README.md#delay
+//! [damaged]: https://github.com/visualcommons/rawshift/blob/master/crates/rawshift-video-libav/README.md#damaged-streams
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
