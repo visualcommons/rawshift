@@ -19,8 +19,8 @@ use symphonia_core::io::MediaSource;
 use symphonia_core::packet::Packet as SymPacket;
 use symphonia_core::units::TimeBase;
 
-use rawshift_core::Dimensions;
 use rawshift_core::metadata::URational;
+use rawshift_core::{Dimensions, Rect};
 use rawshift_video_core::{
     AudioCodecId, AudioTrack, CodecConfig, OtherTrack, Packet, SeekTo, Track, TrackId, TrackKind,
     VideoCodecId, VideoError, VideoResult, VideoTrack, nal,
@@ -166,6 +166,11 @@ pub fn map_track(track: &SymTrack, found: &cues::Found) -> Track {
                 .default_durations
                 .get(&number)
                 .and_then(|&duration| frame_rate(duration));
+            out.clean_aperture = found
+                .pixel_crops
+                .get(&number)
+                .zip(out.dimensions)
+                .and_then(|(&crop, picture)| clean_aperture(crop, picture));
             Track::Video(out)
         }
         Some(CodecParameters::Audio(a)) => {
@@ -197,6 +202,24 @@ fn map_video_track(id: TrackId, params: &VideoCodecParameters, time_base: URatio
 
     VideoTrack::new(id, codec, dimensions, time_base)
         .with_codec_config(CodecConfig::new(config_record(codec, &params.extra_data)))
+}
+
+/// What `crop` leaves of a picture of the size `picture`, or `None` when it cuts off nothing
+/// or leaves nothing.
+fn clean_aperture(crop: cues::PixelCrop, picture: Dimensions) -> Option<Rect> {
+    if crop == cues::PixelCrop::default() {
+        return None;
+    }
+    // Where the rest starts on one axis, and its length.
+    let extent = |length: u32, before: u64, after: u64| {
+        let start = u32::try_from(before).ok()?;
+        let end = length.checked_sub(u32::try_from(after).ok()?)?;
+        Some((start, end.checked_sub(start)?))
+    };
+    let (x, width) = extent(picture.width(), crop.left, crop.right)?;
+    let (y, height) = extent(picture.height(), crop.top, crop.bottom)?;
+    // This refuses an empty one.
+    Rect::from_coords(x, y, width, height)
 }
 
 /// The rate of frames that last `duration` nanoseconds each, or `None` for zero and for a

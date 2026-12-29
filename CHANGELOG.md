@@ -133,8 +133,9 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   `com.apple.quicktime.content.identifier` is read from MOV and MP4 into
   `VideoMetadata::common.content_identifier`, the field that has the one of the still.
 - **Clean aperture** — the part of the picture that an MP4 or MOV file asks to show, from its `clap`
-  atom, is in `VideoTrack::clean_aperture`. Decoded frames keep the whole picture, as before, where
-  the `ffmpeg` command line crops them. The other containers report none.
+  atom, is in `VideoTrack::clean_aperture`. So is the one of a Matroska or WebM track, from its
+  `PixelCrop` elements. Decoded frames keep the whole picture, as before, where the `ffmpeg` command
+  line crops them. The other containers report none.
 - **Damaged MP4 and MOV files** — a file of a few hundred bytes could make the process abort,
   through atoms that rawshift does not use: a false count in `sgpd`, `iloc`, or `trun`, or atoms
   or `esds` descriptors nested thousands deep. The box layer no longer gets to see such atoms. So

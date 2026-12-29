@@ -307,6 +307,128 @@ fn the_frame_rate_is_that_of_the_default_duration() {
     assert_eq!(rates, [Some((30_000, 1_001)), None, Some((25, 1))]);
 }
 
+/// The `Video` element of a picture of 128x96 with more children.
+fn video(children: &[Vec<u8>]) -> Vec<u8> {
+    let size = [uint(&[0xb0], 128), uint(&[0xba], 96)].concat();
+    element(&[0xe0], &[size, children.concat()].concat())
+}
+
+/// The `PixelCrop` elements for the left, right, top, and bottom edge.
+fn crop(edges: [u64; 4]) -> Vec<Vec<u8>> {
+    let ids = [[0x54, 0xcc], [0x54, 0xdd], [0x54, 0xbb], [0x54, 0xaa]];
+    ids.iter().zip(edges).map(|(id, n)| uint(id, n)).collect()
+}
+
+/// The clean aperture of a track with these `Video` elements, as its position and size.
+///
+/// The rest of the file has to be read as it is without them.
+fn clean_aperture(videos: &[Vec<u8>]) -> Option<(u32, u32, u32, u32)> {
+    let entry = track(VIDEO, "V_VP9", None, &[]);
+    // Without its `Audio` element.
+    let audio = element(&[0xb5], &[0; 8]).len() + uint(&[0x9f], 2).len() + 5;
+    let body = [&entry[5..entry.len() - audio], &videos.concat()].concat();
+    let mut demuxer = open(file(
+        "webm",
+        &[element(&[0xae], &body), track(AUDIO, "A_OPUS", None, &[])],
+        &[(
+            0,
+            vec![block(VIDEO, 0, &vp9(true, 0)), block(AUDIO, 5, &[1])],
+        )],
+    ));
+    assert_eq!(demuxer.tracks().len(), 2);
+    let video = demuxer.tracks()[0].as_video().expect("a video track");
+    let size = video.dimensions.map(|d| (d.width(), d.height()));
+    assert_eq!(size, Some((128, 96)));
+    let clean = video
+        .clean_aperture
+        .map(|r| (r.origin.x, r.origin.y, r.size.width(), r.size.height()));
+    let packets = [(VIDEO, 0, 0, true), (AUDIO, 5, 1, false)];
+    assert_eq!(drain(&mut demuxer), packets);
+    clean
+}
+
+#[test]
+fn the_cropping_of_a_track_is_its_clean_aperture() {
+    for (edges, expected) in [
+        // The values that FFmpeg writes for an MP4 file with a clean aperture.
+        ([8, 20, 12, 4], (8, 12, 100, 80)),
+        ([1, 0, 0, 0], (1, 0, 127, 96)),
+        ([0, 1, 0, 0], (0, 0, 127, 96)),
+        ([0, 0, 1, 0], (0, 1, 128, 95)),
+        ([0, 0, 0, 1], (0, 0, 128, 95)),
+        // A single pixel is left.
+        ([127, 0, 0, 95], (127, 0, 1, 1)),
+    ] {
+        let mut crop = crop(edges);
+        assert_eq!(clean_aperture(&[video(&crop)]), Some(expected));
+        // In another order, and next to a stretched size.
+        crop.reverse();
+        crop.extend([uint(&[0x54, 0xb0], 300), uint(&[0x54, 0xba], 96)]);
+        assert_eq!(clean_aperture(&[video(&crop)]), Some(expected));
+    }
+    // An edge that the file does not state has nothing to cut off.
+    let left = clean_aperture(&[video(&crop([8, 0, 0, 0])[..1])]);
+    assert_eq!(left, Some((8, 0, 120, 96)));
+}
+
+#[test]
+fn cropping_that_is_absent_or_excessive_changes_nothing() {
+    assert_eq!(clean_aperture(&[video(&[])]), None);
+    for edges in [
+        [0, 0, 0, 0],
+        // Nothing is left, or less.
+        [128, 0, 0, 0],
+        [64, 64, 0, 0],
+        [0, 0, 48, 48],
+        [64, 65, 0, 0],
+        [0, 0, 0, 97],
+        // Too much on one axis, where the other one is good.
+        [200, 0, 12, 4],
+        [8, 20, 0, 200],
+        // Nothing wraps around.
+        [u64::MAX, 1, 0, 0],
+        [u64::MAX, u64::MAX, 0, 0],
+        [u64::from(u32::MAX), 1, 0, 0],
+        [1 << 32, 0, 0, 0],
+        [0, 0, 0, 1 << 32 | 4],
+    ] {
+        assert_eq!(clean_aperture(&[video(&crop(edges))]), None, "{edges:?}");
+    }
+}
+
+#[test]
+fn damaged_cropping_changes_nothing() {
+    let good = crop([8, 20, 12, 4]);
+    for (what, child) in [
+        ("nine bytes", element(&[0x54, 0xcc], &[0; 9])),
+        ("past its parent", vec![0x54, 0xcc, 0x84, 0]),
+        ("an open size", vec![0x54, 0xcc, 0xff]),
+    ] {
+        let damaged = video(&[good.concat(), child]);
+        assert_eq!(clean_aperture(&[damaged]), None, "{what}");
+    }
+    // The whole element has an open size.
+    let open = [&[0xe0, 0xff], &video(&good)[5..]].concat();
+    assert_eq!(clean_aperture(&[open]), None);
+}
+
+#[test]
+fn the_cropping_is_that_of_the_last_video_element() {
+    let good = crop([8, 20, 12, 4]);
+    // The backend takes the size of the last one, too.
+    let other = |children: &[Vec<u8>]| {
+        let size = [uint(&[0xb0], 64), uint(&[0xba], 48)].concat();
+        element(&[0xe0], &[size, children.concat()].concat())
+    };
+    let expected = Some((8, 12, 100, 80));
+    assert_eq!(clean_aperture(&[other(&[]), video(&good)]), expected);
+    assert_eq!(
+        clean_aperture(&[other(&crop([1, 1, 1, 1])), video(&good)]),
+        expected
+    );
+    assert_eq!(clean_aperture(&[other(&good), video(&[])]), None);
+}
+
 #[test]
 fn every_track_has_the_codec_id_of_the_file() {
     let long = "V_".repeat(65);
