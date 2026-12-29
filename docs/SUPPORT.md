@@ -356,19 +356,22 @@ states. No model table fills in for a file that states none:
 | --- | --- | --- | --- |
 | CR2 | Stated | Stated, or measured (PowerShot G9) | Stated, or the highest value of the bit depth (EOS 40D, PowerShot G9, and older) |
 | CR3 | Stated | Stated | Stated |
-| CRW | Stated | Stated by the EOS bodies, or 0 (PowerShots) | Highest value of the bit depth |
+| CRW | Stated | Stated by the EOS bodies, or measured (PowerShots) | Highest value of the bit depth |
 | NEF | Stated by the Z 6, or the full sensor without a masked strip on the right (D300) | Stated by the Z 6, or 0 | Highest value of the bit depth |
 | RAF | Stated | Stated | Highest value of the bit depth |
 
 `raw_decode_fixtures` compares the areas, and the CR2, CR3, and CRW levels, with ExifTool and LibRaw
 0.22.3 on CR2, CR3, CRW, NEF, and RAF files above. For X-Trans, LibRaw starts the area at the next
-multiple of 6, and rawshift keeps the stated start. Measuring the black of CRW files is [#255].
+multiple of 6, and rawshift keeps the stated start. The black that LibRaw measures in the CRW files of
+the PowerShot G5 and G6 is 129. rawshift measures other columns and rounds, and has 130 and 129.
 
 Two values are found while the sensor data decodes, so the metadata has them only after that:
 
-- **CR2 black** is the mean of the masked pixels, if the file states no known level. It stays 0
-  if no masked region is large and even enough. The G9 file is not in `fixtures.json`, so the
-  tests use made samples.
+- **CR2 and CRW black** is the mean of the masked pixels, if the file states no known level: those
+  in the area that the file names for it, or else the outer half of the columns left of the picture.
+  It stays 0 if no masked region is large and even enough. Of the CR2 files, only that of the
+  PowerShot G9 needed it. That file is not in `fixtures.json`, so the CR2 tests use made samples.
+  The CRW tests use the G5 and G6 files too. No other PowerShot was tested.
 - **The masked strip of a NEF** is left out of the area only if the file states neither an area
   nor a black level, and the samples at the right edge show one clearly: columns at one low,
   even level for every colour and over the full height, next to a step from one column to the
@@ -390,7 +393,6 @@ setting "Custom" without a number on those PowerShots, and are reported as absen
 
 [rawshift-test-fixtures]: https://github.com/visualcommons/rawshift-test-fixtures
 [#177]: https://github.com/visualcommons/rawshift/issues/177
-[#255]: https://github.com/visualcommons/rawshift/issues/255
 
 ## What v0.2.0 was tested on
 

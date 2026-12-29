@@ -34,7 +34,7 @@ use gamut_ifd::{Ifd, IfdReader, Value};
 use rawshift_image_core::image::{CfaPattern, Dimensions, Point, RawImage, Rect};
 use rawshift_image_core::{FormatError, ParseError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
-use rawshift_image_ifd::canon::{MakerNote, image_area, note_tags};
+use rawshift_image_ifd::canon::{MakerNote, masked_area, measure_black, note_tags};
 use rawshift_image_ifd::tags;
 use rawshift_image_ljpeg::{FrameInfo, LjpegDecoder};
 
@@ -131,93 +131,15 @@ fn maker_note(data: &[u8]) -> Option<(MakerNote, Option<Rect>)> {
     // The note is a directory whose offsets count from the start of the file.
     let offset = reader.value_offset(exif.entry(tags::MAKER_NOTE)?)?;
     let note = MakerNote::read(&mut reader, offset);
-    let mut masked_area = || {
+    let mut stated_mask = || {
         let directory = reader.read_ifd(offset).ok()?;
         let info = reader
             .value(directory.entry(note_tags::SENSOR_INFO)?)
             .ok()?;
-        // These borders follow those of the picture, and are stated the same way.
-        image_area(info.as_u32_vec()?.get(4..)?)
+        masked_area(&info.as_u32_vec()?)
     };
-    let masked_area = masked_area();
-    Some((note, masked_area))
-}
-
-/// Measures the black level of a sensor whose file states none, from the `stated` masked
-/// area, or else from the masked columns left of the `picture`. `None` if neither is masked
-/// beyond doubt.
-fn measure_black(
-    samples: &[u16],
-    sensor: Dimensions,
-    stated: Option<Rect>,
-    picture: Rect,
-    white_level: u16,
-) -> Option<u16> {
-    let stated = stated.filter(|area| {
-        let beside = area.right() <= picture.origin.x || area.origin.x >= picture.right();
-        let above_or_below = area.bottom() <= picture.origin.y || area.origin.y >= picture.bottom();
-        area.right() <= sensor.width()
-            && area.bottom() <= sensor.height()
-            && (beside || above_or_below)
-    });
-    // Light can reach the columns next to the picture, so take the outer half.
-    let left = Rect::from_coords(
-        0,
-        picture.origin.y,
-        picture.origin.x / 2,
-        picture.size.height(),
-    );
-    [stated, left]
-        .into_iter()
-        .flatten()
-        .find_map(|area| masked_level(samples, sensor.width() as usize, area, white_level))
-}
-
-/// The mean of the samples in `area`, or `None` if it is too small, or not as even as masked
-/// pixels are.
-fn masked_level(samples: &[u16], stride: usize, area: Rect, white_level: u16) -> Option<u16> {
-    const MIN_COLUMNS: usize = 2;
-    const BANDS: usize = 8;
-    const MIN_ROWS: usize = 32 * BANDS;
-
-    let (width, height) = (area.size.width() as usize, area.size.height() as usize);
-    if width < MIN_COLUMNS || height < MIN_ROWS {
-        return None;
-    }
-    let left = area.origin.x as usize;
-    let rows = samples
-        .chunks_exact(stride)
-        .skip(area.origin.y as usize)
-        .take(height)
-        .map(|row| &row[left..left + width]);
-
-    // Sums of the columns, and of bands of rows.
-    let mut columns = vec![0u64; width];
-    let mut bands = [(0u64, 0u64); BANDS];
-    let mut squares = 0;
-    for (y, row) in rows.enumerate() {
-        let (sum, count) = &mut bands[y * BANDS / height];
-        for (column, &sample) in columns.iter_mut().zip(row) {
-            let sample = u64::from(sample);
-            *column += sample;
-            *sum += sample;
-            squares += sample * sample;
-        }
-        *count += width as u64;
-    }
-
-    let count = (width * height) as f64;
-    let mean = columns.iter().sum::<u64>() as f64 / count;
-    let variance = squares as f64 / count - mean * mean;
-    // Every known level is at most an eighth of the range. One that noise cuts off at 0 would
-    // have a wrong mean.
-    let plausible = mean <= f64::from(white_level) / 4.0 && variance <= (mean / 2.0) * (mean / 2.0);
-    // The colours of light differ, and so do its columns.
-    let columns = columns.iter().map(|&sum| (sum, height as u64));
-    let even = columns
-        .chain(bands)
-        .all(|(sum, count)| (sum as f64 / count as f64 - mean).abs() <= mean / 32.0);
-    (plausible && even).then(|| mean.round() as u16)
+    let stated_mask = stated_mask();
+    Some((note, stated_mask))
 }
 
 /// Refuses an `ifd` that states another compression than JPEG.

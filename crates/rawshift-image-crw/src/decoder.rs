@@ -29,7 +29,7 @@ use rawshift_image_core::image::{
 };
 use rawshift_image_core::{FormatError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
-use rawshift_image_ifd::canon::image_area;
+use rawshift_image_ifd::canon::{image_area, masked_area, measure_black};
 
 use crate::compressed;
 use crate::levels::{Properties, Words};
@@ -54,7 +54,8 @@ const TAG_SHOT_INFO: u16 = 0x102A;
 const TAG_COLOR_INFO_2: u16 = 0x102C;
 /// WhiteSample, a u16 array on a sample of a white area, with the bit depth.
 const TAG_WHITE_SAMPLE: u16 = 0x1030;
-/// SensorInfo, a u16 array of the sensor size and the borders of the image area.
+/// SensorInfo, a u16 array of the sensor size and the borders of the image area and of the
+/// masked area for measuring black.
 const TAG_SENSOR_INFO: u16 = 0x1031;
 /// White balance presets and black levels.
 const TAG_COLOR_BALANCE: u16 = 0x10A9;
@@ -184,16 +185,18 @@ impl<'a> CiffReader<'a> {
     }
 }
 
-/// The sensor size and the image area from SensorInfo.
-fn sensor_area(info: Words) -> Option<(Dimensions, Rect)> {
+/// The sensor size, the image area, and the part of the sensor that is stated for measuring
+/// black, from SensorInfo. A short one has no such part.
+fn sensor_area(info: Words) -> Option<(Dimensions, Rect, Option<Rect>)> {
     let size = Dimensions::new(info.get(1)?.into(), info.get(2)?.into()).ok()?;
-    let mut borders = [0; 9];
-    for (index, value) in borders.iter_mut().enumerate() {
-        *value = info.get(index)?.into();
+    let values: Vec<u32> = (0..13).map_while(|i| info.get(i)).map(u32::from).collect();
+    if values.len() < 9 {
+        return None;
     }
-    let area = image_area(&borders)
-        .filter(|area| area.right() <= size.width() && area.bottom() <= size.height());
-    Some((size, area.unwrap_or(Rect::new(Point::ORIGIN, size))))
+    let area = image_area(&values)
+        .filter(|area| area.right() <= size.width() && area.bottom() <= size.height())
+        .unwrap_or(Rect::new(Point::ORIGIN, size));
+    Some((size, area, masked_area(&values)))
 }
 
 /// Splits the make and model strings of tag `0x080a`.
@@ -225,8 +228,9 @@ pub struct CrwMetadata {
     /// Pro90 IS and G1 have complementary colours, which this cannot tell, and their sensor
     /// data does not decode.
     pub cfa_pattern: CfaPattern,
-    /// Black level for each position of a 2x2 block, or 0 if the file states none, as those
-    /// of PowerShots do not.
+    /// Black level for each position of a 2x2 block. If the file states none, as those of
+    /// PowerShots do not, this is 0 until [`CrwFile::decode_raw`] has measured it from the
+    /// masked pixels.
     pub black_levels: [u16; 4],
     /// The highest value of `bit_depth`. The file states no white level.
     pub white_level: u16,
@@ -247,6 +251,8 @@ pub struct CrwFile<R> {
     data: Vec<u8>,
     /// Extracted metadata (populated by [`CrwFile::parse`]).
     metadata: Option<CrwMetadata>,
+    /// The part of the sensor that the file states for measuring black.
+    masked_area: Option<Rect>,
     compression: Option<Compression>,
     /// Whether the sensor has filters in complementary colours.
     complementary_filters: bool,
@@ -295,7 +301,7 @@ impl<R: Read + Seek> CrwFile<R> {
             .and_then(|start| ciff.read_block(start, data.len(), 0))
             .ok_or_else(|| crw_error("malformed root block"))?;
 
-        let (sensor_size, active_area) = ciff
+        let (sensor_size, active_area, masked_area) = ciff
             .values
             .sensor_info
             .and_then(sensor_area)
@@ -328,6 +334,7 @@ impl<R: Read + Seek> CrwFile<R> {
         Ok(CrwFile {
             data,
             metadata: Some(metadata),
+            masked_area,
             compression,
             complementary_filters,
             limits: DecodeLimits::new(),
@@ -360,6 +367,10 @@ impl<R: Read + Seek> CrwFile<R> {
 
     /// Decode the raw image data into a [`RawImage`], masked borders included.
     ///
+    /// If the file states no black level, this measures it from the masked pixels, and
+    /// [`metadata`](Self::metadata) has it from then on. It stays 0 if no masked region is
+    /// large and even enough.
+    ///
     /// # Errors
     /// [`RawError::Unsupported`] for the complementary colours of the PowerShot Pro90 IS and
     /// G1, [`RawError::LimitExceeded`] for an image past the [limits](Self::with_limits), and
@@ -367,7 +378,7 @@ impl<R: Read + Seek> CrwFile<R> {
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
         let metadata = self
             .metadata
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| crw_error("metadata not extracted"))?;
         if self.complementary_filters {
             return Err(RawError::Unsupported(
@@ -396,6 +407,19 @@ impl<R: Read + Seek> CrwFile<R> {
             .ok_or_else(|| crw_error("the sensor data is too short for the sensor"))?;
         let low_bits = (low_size > 0).then_some(low_bits);
         let samples = compressed::decode(size, compression.table, stream, low_bits)?;
+
+        // PowerShots write zeros, which stand for nothing.
+        if metadata.black_levels == [0; 4]
+            && let Some(level) = measure_black(
+                &samples,
+                size,
+                self.masked_area,
+                metadata.active_area,
+                metadata.white_level,
+            )
+        {
+            metadata.black_levels = [level; 4];
+        }
 
         Ok(RawImage::builder(
             size,
@@ -762,6 +786,21 @@ mod tests {
         height: u16,
         bits: u16,
     ) -> (Vec<u8>, Vec<u16>) {
+        let values = compressed::tests::picture(usize::from(width) * usize::from(height));
+        let info = [34, width, height, 1, 1, 8, 2, width - 1, height - 1];
+        let white_sample = [118, 8, 8, 0, 0, bits];
+        let data = make_sensor(little_endian, &info, &white_sample, &values);
+        (data, values)
+    }
+
+    /// A CRW with SensorInfo and WhiteSample as given, and with `values` as the upper 10 bits
+    /// of the samples. All low bits are set.
+    fn make_sensor(
+        little_endian: bool,
+        info: &[u16],
+        white_sample: &[u16],
+        values: &[u16],
+    ) -> Vec<u8> {
         let block = |values: &[_]| block(little_endian, values);
         let words = |values: &[u16]| -> Vec<u8> {
             let bytes = values.iter().map(|&value| u16_bytes(little_endian, value));
@@ -771,24 +810,110 @@ mod tests {
             let bytes = values.iter().map(|&value| u32_bytes(little_endian, value));
             bytes.flatten().collect()
         };
-        let pixels = usize::from(width) * usize::from(height);
-        let values = compressed::tests::picture(pixels);
-        let mut raw = vec![0xFF; if bits == 12 { pixels / 4 } else { 0 }];
+        let low_size = match white_sample[5] {
+            12 => values.len() / 4,
+            _ => 0,
+        };
+        let mut raw = vec![0xFF; low_size];
         raw.extend([0; 514]);
-        raw.extend(compressed::tests::encode(1, width.into(), &values));
+        raw.extend(compressed::tests::encode(1, info[1].into(), values));
 
-        let info = sensor_info_in(
-            little_endian,
-            [34, width, height, 1, 1, 8, 2, width - 1, height - 1],
-        );
         let properties = block(&[
-            (TAG_SENSOR_INFO, info),
-            (TAG_WHITE_SAMPLE, words(&[118, 8, 8, 0, 0, bits])),
+            (TAG_SENSOR_INFO, words(info)),
+            (TAG_WHITE_SAMPLE, words(white_sample)),
             (TAG_DECODER_TABLE, long([1, 0, 514, raw.len()])),
         ]);
         let mut data = make_crw_magic(little_endian);
         data.extend(block(&[(TAG_RAW_DATA, raw), (0x300B, properties)]));
-        (data, values)
+        data
+    }
+
+    /// Decodes a sensor of 64x300 whose samples have `value` as their upper 10 bits, and
+    /// returns its black levels. The picture starts at `left` and row 8, SensorInfo ends with
+    /// `mask`, the borders of the masked area, and WhiteSample states `black` for 12 `bits`.
+    fn black(
+        value: impl Fn(usize, usize) -> u16,
+        left: u16,
+        mask: &[u16],
+        bits: u16,
+        black: [u16; 4],
+    ) -> [u16; 4] {
+        let values: Vec<u16> = (0..64 * 300).map(|i| value(i % 64, i / 64)).collect();
+        let mut info = vec![34, 64, 300, 1, 1, left, 8, 63, 299];
+        info.extend(mask);
+        let mut white_sample = vec![0; 59];
+        white_sample[5] = bits;
+        white_sample[55..].copy_from_slice(&black);
+        let mut file = parse(make_sensor(true, &info, &white_sample, &values)).unwrap();
+
+        assert_eq!(file.metadata().unwrap().black_levels, black);
+        let image = file.decode_raw().unwrap();
+        let samples = values.iter().map(|&value| match bits {
+            12 => value << 2 | 3,
+            _ => value,
+        });
+        assert!(samples.eq(image.data.iter().copied()));
+        let area = Rect::from_coords(left.into(), 8, 64 - u32::from(left), 292).unwrap();
+        assert_eq!(image.active_area(), area);
+        // The metadata has the level from then on, and a second decode gives the same.
+        let levels = *image.black_levels();
+        assert_eq!(file.metadata().unwrap().black_levels, levels);
+        assert_eq!(file.decode_raw().unwrap().black_levels(), &levels);
+        levels
+    }
+
+    /// Noise of up to 2 around `level`.
+    fn dark(level: u16, x: usize, y: usize) -> u16 {
+        level - 2 + ((x * 31 + y * 17) % 5) as u16
+    }
+
+    /// A sensor with masked columns on both sides of a lit one, left of a picture that starts
+    /// at column 24.
+    fn masked_sensor(x: usize, y: usize) -> u16 {
+        match x {
+            0..12 => dark(32, x, y),
+            16..20 => dark(40, x, y),
+            _ => 200 + (x * 5 + y) as u16,
+        }
+    }
+
+    #[test]
+    fn black_that_is_not_stated_is_measured() {
+        let mask = [16, 8, 19, 299];
+        // Four times the value, and the low bits.
+        assert_eq!(black(masked_sensor, 24, &mask, 12, [0; 4]), [163; 4]);
+        assert_eq!(black(masked_sensor, 24, &mask, 10, [0; 4]), [40; 4]);
+        // Without a stated area that is usable, the outer half of the left border.
+        for mask in [&[][..], &[16, 8, 19], &[0; 4], &[16, 8, 19, 300]] {
+            let levels = black(masked_sensor, 24, mask, 12, [0; 4]);
+            assert_eq!(levels, [131; 4], "{mask:?}");
+        }
+    }
+
+    #[test]
+    fn black_that_is_stated_stays() {
+        let stated = [127, 128, 129, 128];
+        let mask = [16, 8, 19, 299];
+        assert_eq!(black(masked_sensor, 24, &mask, 12, stated), stated);
+    }
+
+    #[test]
+    fn black_stays_0_without_an_even_mask() {
+        let mask = [16, 8, 19, 299];
+        let none = [0; 4];
+        let lit = |x: usize, y: usize| 200 + (x * 5 + y) as u16;
+        assert_eq!(black(lit, 24, &mask, 12, none), none, "lit");
+        let uneven = |x: usize, y: usize| dark(32, x, y) + 4 * x as u16;
+        assert_eq!(black(uneven, 24, &mask, 12, none), none, "uneven columns");
+        let uneven = |x: usize, y: usize| dark(32, x, y) + y as u16 / 16;
+        assert_eq!(black(uneven, 24, &mask, 12, none), none, "uneven rows");
+
+        let cap = |x, y| dark(32, x, y);
+        assert_eq!(black(cap, 24, &mask, 12, none), [131; 4]);
+        // No border, and one of a single usable column.
+        for left in [0, 2] {
+            assert_eq!(black(cap, left, &[], 12, none), none, "{left} columns");
+        }
     }
 
     #[test]

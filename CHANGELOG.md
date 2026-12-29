@@ -75,8 +75,8 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 - The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
   on an M3 Pro; the size limits, error kinds, and session handling changed since were not
   run on a Mac.
-- CRW pictures of PowerShots, such as the G5 and G6, which state no black level. They keep a
-  level of 0.
+- The black level of CRW files from PowerShots other than the G5 and G6. It is measured from the
+  masked pixels, and no other file that needs it was available.
 - The white balance of CRW files from the PowerShot G2, S30, and S40, and of those from other
   PowerShots and the EOS D30 with a preset or a custom setting. No such file was found. With an
   automatic white balance, the D30 and the PowerShots from the G3 on state none.
@@ -397,8 +397,11 @@ rawshift decodes. It no longer writes any format, and needs no C++ toolchain.
   Pro90 IS and G1 are `RawError::Unsupported`, which every CRW used to be.
 - `CrwMetadata` has the black levels and the bit depth of the file, which were 0 and 12, and
   the new field `as_shot_neutral`, so developed pictures of an EOS D60, 10D, or 300D have the
-  white balance of the camera. What a file does not state, such as the black level of a
-  PowerShot, is still 0 or `None`.
+  white balance of the camera. A white balance that the file does not state is `None`.
+- `CrwFile::decode_raw` measures the black level from the masked pixels if the file states
+  none, as on PowerShots, whose developed pictures had grey shadows. The metadata has a level
+  of 0 until then, and afterwards the measured one. It stays 0 if no masked region is large and
+  even enough.
 - `CrwFile::with_limits` holds a decode to `DecodeLimits`, which are now the
   `ImageDecoder` options of `Crw` instead of `()`.
 - The errors for a file without a known signature name the raw dumps of CHDK.

@@ -389,10 +389,18 @@ fn canon_levels() {
             [125, 124, 125, 124],
             4095,
         ),
-        // PowerShots write zeros, which stand for nothing.
+        // PowerShots write zeros, which stand for nothing. These are measured from the four
+        // columns that SensorInfo states, right of the picture in the G5 and left of it in the
+        // G6, whose means are 129.53 and 129.46. LibRaw measures wider regions, cuts the
+        // fraction off, and reports 129 for both.
         (
             "Canon/Canon_PowerShot_G5/PowerShot_G5.CRW",
-            [0, 0, 0, 0],
+            [130, 130, 130, 130],
+            4095,
+        ),
+        (
+            "Canon/Canon_PowerShot_G6/PowerShot_G6.CRW",
+            [129, 129, 129, 129],
             4095,
         ),
     ] {
@@ -400,10 +408,22 @@ fn canon_levels() {
         let Some((mut raw, _)) = open_camera_file(path, format) else {
             return;
         };
+        let stated = if path.contains("PowerShot") {
+            [0; 4]
+        } else {
+            black_levels
+        };
+        assert_eq!(metadata_black(&raw), stated.map(u32::from), "{path}");
         let image = raw.decode_raw().unwrap();
         assert_eq!(image.black_levels(), &black_levels, "{path}");
         assert_eq!(image.white_level(), white_level, "{path}");
+        let decoded = metadata_black(&raw);
+        assert_eq!(decoded, black_levels.map(u32::from), "{path}");
     }
+}
+
+fn metadata_black(raw: &RawFile<BufReader<File>>) -> Vec<u32> {
+    raw.metadata().image.black_levels
 }
 
 /// The area is the one that ExifTool reads from the file, as x, y, width, and height. The
