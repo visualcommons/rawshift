@@ -27,11 +27,11 @@
 //! are dropped without an error, because their pictures can refer to the damaged
 //! one.
 //!
-//! An H.264 packet that names a picture from before the last recovery point decodes with
-//! FFmpeg's concealment instead, because a healthy stream can do that too. The damage that
-//! FFmpeg finds in a slice is still an error there, but a missing reference picture can go
-//! unnoticed. In any H.264 packet, so can a slice that is cut short or whose data was changed.
-//! The [README][damaged] has the details.
+//! An H.264 packet that tells the decoder to forget a picture from before the last recovery
+//! point decodes with FFmpeg's concealment instead, because a healthy stream can do that too.
+//! The damage that FFmpeg finds in a slice is still an error there, but a missing reference
+//! picture can go unnoticed. In any H.264 packet, so can a slice that is cut short or whose
+//! data was changed. The [README][damaged] has the details.
 //!
 //! [delay]: https://github.com/visualcommons/rawshift/blob/master/crates/rawshift-video-libav/README.md#delay
 //! [damaged]: https://github.com/visualcommons/rawshift/blob/master/crates/rawshift-video-libav/README.md#damaged-streams

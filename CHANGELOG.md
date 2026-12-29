@@ -148,11 +148,11 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   64-bit linux-gnu system: 8 and 10 bits, 4:2:0 and 4:2:2, every frame in display
   order, with the exception in the next entry. FFmpeg goes before the hardware. A packet
   that FFmpeg finds an error in fails, and decoding goes on from the next random access point,
-  where the `ffmpeg` command line conceals the damage. An H.264 packet that names a picture
-  from before the last recovery point is an exception: it decodes with FFmpeg's concealment.
-  The damage that FFmpeg finds in a slice is still an error there, but a missing reference
-  picture can go unnoticed. In any H.264 packet, so can a slice that is cut short or whose data
-  was changed.
+  where the `ffmpeg` command line conceals the damage. An H.264 packet that tells the decoder
+  to forget a picture from before the last recovery point is an exception: it decodes with
+  FFmpeg's concealment. The damage that FFmpeg finds in a slice is still an error there, but a
+  missing reference picture can go unnoticed. In any H.264 packet, so can a slice that is cut
+  short or whose data was changed.
 - **Early frames of H.264 streams** — earlier commits on `master` lost frames near the start of
   an H.264 stream that reorders its pictures and does not state how far, without an error. All
   frames now come out, unless the stream's level is too low for its size or reordering, which
@@ -570,8 +570,6 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
 - `--all-features` is no longer a valid build invocation by design: the
   hardware backend pins (`hw-videotoolbox`/`hw-vaapi`/`hw-mediacodec`) are
   mutually exclusive verified feature flags. Use `--features full`.
-- `rawshift-video` is parked as an unpublished placeholder: no `video`
-  feature on the facade until video has an implementation.
 - `build.rs` shrinks to cfg-alias machinery and feature/target verification
   only (no more bindgen/cc/cmake/pkg-config build-dependency slice).
 

@@ -185,9 +185,9 @@ What it covers:
   point after an error, and the pictures between are lost. In VP9, FFmpeg notices
   little of the damage. In H.264, a slice that is cut short, or whose data was changed, can
   give a wrong frame without an error. There is one exception to the refusal: an H.264 packet
-  that names a picture from before the last recovery point decodes with FFmpeg's concealment,
-  because a healthy stream can do that too. The damage that FFmpeg finds in a slice is still
-  an error there, but a missing reference picture can go unnoticed. The
+  that tells the decoder to forget a picture from before the last recovery point decodes with
+  FFmpeg's concealment, because a healthy stream can do that too. The damage that FFmpeg finds
+  in a slice is still an error there, but a missing reference picture can go unnoticed. The
   [README of `rawshift-video-libav`](../crates/rawshift-video-libav/README.md#damaged-streams)
   has the details.
 - **Untrusted files.** The size is held to `DecodeLimits` before FFmpeg allocates the
