@@ -44,10 +44,10 @@ without one it reports `VideoError::HwDecoderUnavailable`, and
 | AVI | ✅ OpenDML and unfinished files included | `rawshift-video-avi`, written for rawshift |
 | MXF | ✅ one element per frame (OP1a) or per track (OP-Atom) | `rawshift-video-mxf`, written for rawshift |
 
-AVI has no display times, so a packet of a codec that reorders frames has a `dts`
-and no `pts` there. H.264 comes out of AVI and MXF, and HEVC out of AVI, with start
-codes and without a configuration record, as they are stored. HEVC in MXF is listed
-as `VideoCodecId::Other`. See the READMEs of
+AVI and MXF store H.264 and HEVC with start codes, without a configuration record, and
+often without display times. rawshift reads all of that from the bitstream, so the packets
+and tracks look like those of MP4. Another codec that reorders frames, such as MPEG-4, has
+a `dts` and no `pts` in AVI. See the READMEs of
 [`rawshift-video-avi`](../rawshift-video-avi/README.md) and
 [`rawshift-video-mxf`](../rawshift-video-mxf/README.md) for the rest.
 
@@ -62,8 +62,9 @@ as `VideoCodecId::Other`. See the READMEs of
 | Any other | no | no | MP4, MOV, and AVI list the track as `VideoCodecId::Other`, with its code in `VideoTrack::fourcc`; MXF does so without a code; Matroska does so for a codec its backend names, such as VP8, and lists the rest as data tracks, both with the file's `CodecID` in `codec_id` |
 
 **Through FFmpeg**, streams of 8 and 10 bits, 4:2:0 and 4:2:2, decode completely, in
-display order. So does ProRes at 10 and 12 bits, 4:2:2 and 4:4:4. HEVC and H.264 need a configuration record, so those in AVI and MXF files
-do not decode yet. The tests compare every sample with the `ffmpeg` command line, on files
+display order. So does ProRes at 10 and 12 bits, 4:2:2 and 4:4:4. H.264 and HEVC decode from
+AVI and MXF as from the other containers, unless the file has no parameter sets, as with some
+AVC-Intra cameras. The tests compare every sample with the `ffmpeg` command line, on files
 from libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's own ProRes encoders. No
 camera file was tested, and no ProRes file from an Apple encoder. FFmpeg goes before the
 hardware. [`rawshift-video-libav`](../rawshift-video-libav/README.md) describes seeking

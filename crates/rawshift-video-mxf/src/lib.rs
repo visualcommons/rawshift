@@ -12,14 +12,22 @@
 //! # Times
 //!
 //! Times count from the first frame that is stored. The index table says in what
-//! order frames are shown. Where a stream may reorder them and there is no index,
-//! `pts` is `None`. PCM sound counts samples, and every other track counts frames.
+//! order frames are shown. Where it does not, the bitstream of H.264 and HEVC does.
+//! For another stream that may reorder them, `pts` is `None`. PCM sound counts
+//! samples, and every other track counts frames.
+//!
+//! # H.264 and HEVC
+//!
+//! Both are stored with start codes and without a configuration record.
+//! [`NalStream`](rawshift_video_core::NalStream) gives the packets lengths, and
+//! builds the record from the first parameter sets. The frames themselves, and not
+//! the index, tell which are keyframes.
 //!
 //! # Not covered
 //!
-//! - H.264 is stored with start codes and without a configuration record. The
-//!   packets come out as they are stored, and the track has an empty
-//!   [`CodecConfig`](rawshift_video_core::CodecConfig).
+//! - H.264 without parameter sets, as some AVC-Intra cameras record it, has an empty
+//!   [`CodecConfig`](rawshift_video_core::CodecConfig). Its packets come out as they
+//!   are stored, and decoders refuse the track.
 //! - Codecs are named by registered labels and not by a four-character code, so
 //!   [`VideoTrack::fourcc`](rawshift_video_core::VideoTrack::fourcc) is `None`,
 //!   except that the label of a ProRes track gives the code of its profile.

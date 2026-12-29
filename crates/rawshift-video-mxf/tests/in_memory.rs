@@ -643,6 +643,207 @@ fn pictures_in_one_piece_are_split_by_the_index() {
     }
 }
 
+/// A NAL unit of the bits in `text`, and ones up to a whole byte.
+fn unit(header: u8, text: &str) -> Vec<u8> {
+    let bits: Vec<_> = text.bytes().filter(|&bit| bit != b' ').collect();
+    let byte =
+        |bits: &[u8]| (0..8).fold(0, |byte, at| byte << 1 | bits.get(at).map_or(1, |b| b & 1));
+    let mut out = vec![header];
+    out.extend(bits.chunks(8).map(byte));
+    out
+}
+
+/// H.264 pictures I P B B, and an open group I B B P, as they are stored: whether decoding can
+/// start there, the header, the type of the slice, and the number in the order of display.
+const AVC_PICTURES: [(bool, u8, &str, u8); 8] = [
+    (true, 0x65, "0001000", 0),
+    (false, 0x61, "1", 6),
+    (false, 0x01, "010", 2),
+    (false, 0x01, "010", 4),
+    (true, 0x61, "0001000", 12),
+    (false, 0x01, "010", 8),
+    (false, 0x01, "010", 10),
+    (false, 0x61, "1", 18),
+];
+/// When each is shown.
+const AVC_SHOWN: [i64; 8] = [0, 3, 1, 2, 6, 4, 5, 7];
+const AVC: [u8; 8] = [4, 1, 2, 2, 1, 0x31, 0x20, 0];
+const FRAME_AVC: [u8; 8] = [0x0d, 1, 3, 1, 2, 0x10, 0x60, 1];
+const CLIP_AVC: [u8; 8] = [0x0d, 1, 3, 1, 2, 0x10, 0x60, 2];
+
+/// The units of the pictures in [`AVC_PICTURES`]. The first has parameter sets, and that of the
+/// open group a recovery point.
+fn avc_units() -> Vec<Vec<Vec<u8>>> {
+    let profile = "01001101 00000000 00011110";
+    let sequence = format!("{profile} 1 1 1 011 00101 0 0001000 00100 1 1");
+    let sets = [
+        unit(0x67, &sequence),
+        unit(0x68, "1 1 00 1 1 1 000 1 1 1 100 1"),
+    ];
+    let mut out: Vec<_> = AVC_PICTURES
+        .iter()
+        .map(|(_, header, kind, order)| {
+            let id = if *header == 0x65 { "1" } else { "" };
+            let slice = format!("1 {kind} 1 0000 {id} {order:06b} 000000 11111111");
+            vec![unit(*header, &slice)]
+        })
+        .collect();
+    out[0].splice(0..0, sets);
+    out[4].insert(0, vec![6, 6, 1, 0xc4, 0x80]);
+    out
+}
+
+fn with_start_codes(units: &[Vec<u8>]) -> Vec<u8> {
+    let units = units.iter().map(|unit| [&[0, 0, 1], &unit[..]].concat());
+    [vec![0], units.collect::<Vec<_>>().concat()].concat()
+}
+
+fn with_lengths(units: &[Vec<u8>]) -> Vec<u8> {
+    let units = units.iter();
+    let units = units.map(|unit| [&(unit.len() as u32).to_be_bytes(), &unit[..]].concat());
+    units.collect::<Vec<_>>().concat()
+}
+
+/// H.264 in elements of one frame, or in one piece, with an index that has the temporal
+/// offsets of the pictures or not, and marks the pictures in `marked`.
+fn avc_file(in_one_piece: bool, has_order: bool, marked: Option<&[usize]>) -> Vec<u8> {
+    let (mut essence, mut entries) = (Vec::new(), Vec::new());
+    for (at, units) in avc_units().iter().enumerate() {
+        let data = with_start_codes(units);
+        let flags = match marked {
+            Some(marked) if marked.contains(&at) => 0x80,
+            _ => 0x30,
+        };
+        // Which stored picture is shown at this place.
+        let stored = AVC_SHOWN.iter().position(|&shown| shown == at as i64);
+        let temporal = stored.unwrap() as i64 - at as i64;
+        let temporal = if has_order { temporal as i8 } else { 0 };
+        entries.push((temporal, flags, essence.len() as u64));
+        essence.extend(if in_one_piece {
+            data
+        } else {
+            element(PICTURE, &data)
+        });
+    }
+    let container = if in_one_piece { CLIP_AVC } else { FRAME_AVC };
+    let mut spec = video(AVC, container, 8);
+    // The bitstream has to tell the format.
+    spec.descriptor
+        .1
+        .retain(|(tag, _)| !matches!(tag, 0x3301 | 0x3302));
+    let essence = if in_one_piece {
+        element(PICTURE, &essence)
+    } else {
+        essence
+    };
+    let index = marked.map(|_| index(0, 0, &entries)).unwrap_or_default();
+    clip_file(spec, index, essence)
+}
+
+#[test]
+fn h264_with_start_codes_gets_a_record_lengths_and_display_times() {
+    let units = avc_units();
+    for (in_one_piece, has_order, marked) in [
+        (false, false, Some(&[0, 4][..])),
+        (false, true, Some(&[0, 4])),
+        // The index marks a picture too many.
+        (false, false, Some(&[0, 1, 4, 6])),
+        (false, true, Some(&[0, 1, 4, 6])),
+        (false, false, None),
+        (true, false, Some(&[0, 4])),
+        (true, true, Some(&[0, 1, 4])),
+    ] {
+        let what = format!("in one piece {in_one_piece}, order {has_order}, marks {marked:?}");
+        let mut demuxer = open(avc_file(in_one_piece, has_order, marked)).unwrap();
+        let track = demuxer.tracks()[0].as_video().unwrap();
+        assert_eq!(track.codec, VideoCodecId::H264);
+        let record = track.codec_config.as_bytes();
+        assert_eq!(record[..6], [1, 77, 0, 30, 0xff, 0xe1]);
+        assert_eq!(track.bit_depth, Some(BitDepth::Eight));
+
+        let packets: Vec<_> = std::iter::from_fn(|| demuxer.next_packet().unwrap()).collect();
+        assert_eq!(packets.len(), 8, "{what}");
+        for (at, packet) in packets.iter().enumerate() {
+            assert_eq!(packet.data, with_lengths(&units[at]), "{what}");
+            assert_eq!(packet.pts, Some(AVC_SHOWN[at]), "{what}, packet {at}");
+            assert_eq!(
+                packet.is_keyframe, AVC_PICTURES[at].0,
+                "{what}, packet {at}"
+            );
+        }
+
+        for (target, open_group) in [(7, true), (6, true), (5, false), (0, false), (99, true)] {
+            let to = SeekTo::Timestamp(target);
+            let landed = demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap();
+            let left: Vec<_> = std::iter::from_fn(|| demuxer.next_packet().unwrap()).collect();
+            // Without an index, only the first picture is known to be a start.
+            let from = if open_group && marked.is_some() { 4 } else { 0 };
+            assert_eq!(landed, AVC_SHOWN[from], "{what}, seek to {target}");
+            assert!(left == packets[from..], "{what}, seek to {target}");
+        }
+    }
+}
+
+/// The index marks every picture, and only two are a start. A seek asks 4096 of them.
+#[test]
+fn a_seek_that_asks_too_many_frames_lands_on_the_first() {
+    let last = 10 + 4096;
+    let (mut essence, mut entries) = (Vec::new(), Vec::new());
+    for at in 0..=last {
+        let units = match at {
+            0 => avc_units().remove(0),
+            10 => avc_units()[0][2..].to_vec(),
+            _ => {
+                let order = at % 32 * 2;
+                vec![unit(
+                    0x61,
+                    &format!("1 1 1 0000 {order:06b} 000000 11111111"),
+                )]
+            }
+        };
+        entries.push((0, 0x80, essence.len() as u64));
+        essence.extend(element(PICTURE, &with_start_codes(&units)));
+    }
+    let segments = entries.chunks(200).enumerate();
+    let segments: Vec<_> = segments
+        .map(|(at, entries)| index(at as i64 * 200, 0, entries))
+        .collect();
+    let spec = video(AVC, FRAME_AVC, last + 1);
+    let mut demuxer = open(clip_file(spec, segments.concat(), essence)).unwrap();
+    for (target, expected) in [(last - 1, 10), (last, 0)] {
+        let to = SeekTo::Timestamp(target);
+        let landed = demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap();
+        assert_eq!(landed, expected, "seek to {target}");
+        let packet = demuxer.next_packet().unwrap().unwrap();
+        assert_eq!((packet.pts, packet.is_keyframe), (Some(expected), true));
+    }
+}
+
+/// AVC-Intra of some cameras has no parameter sets, and the label says that every picture
+/// stands on its own. It is listed and read, and a decoder refuses it for lack of a record.
+#[test]
+fn avc_intra_without_parameter_sets_is_read_as_it_is_stored() {
+    const AVC_INTRA: [u8; 8] = [4, 1, 2, 2, 1, 0x32, 0x21, 1];
+    let pictures: Vec<_> = (0..3)
+        .map(|_| with_start_codes(&avc_units()[0][2..]))
+        .collect();
+    let essence: Vec<_> = pictures.iter().map(|data| element(PICTURE, data)).collect();
+    let spec = video(AVC_INTRA, FRAME_AVC, 3);
+    let mut demuxer = open(clip_file(spec, vec![], essence.concat())).unwrap();
+    let track = demuxer.tracks()[0].as_video().unwrap();
+    assert_eq!(track.codec, VideoCodecId::H264);
+    assert!(track.codec_config.is_empty());
+    // What the file states stays.
+    assert_eq!(track.bit_depth, Some(BitDepth::Ten));
+    for at in 0..3 {
+        let packet = demuxer.next_packet().unwrap().unwrap();
+        assert_eq!((packet.data, packet.pts), (pictures[0].clone(), Some(at)));
+        assert!(packet.is_keyframe);
+    }
+    let landed = demuxer.seek(VIDEO, SeekTo::Timestamp(2), SeekMode::Precise);
+    assert_eq!(landed.unwrap(), 2);
+}
+
 #[test]
 fn pictures_in_one_piece_without_an_index_are_an_error() {
     let spec = video(DNXHD, CLIP_VC3, 4);
@@ -829,6 +1030,8 @@ fn damaged_files_end_cleanly() {
             index(0, 50, &[]),
             element(PICTURE, &clip),
         ),
+        avc_file(false, false, Some(&[0, 4])),
+        avc_file(true, true, Some(&[0, 4])),
     ];
     for file in files {
         let check = |damaged: Vec<u8>| {

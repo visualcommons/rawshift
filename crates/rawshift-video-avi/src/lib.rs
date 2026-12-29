@@ -8,21 +8,28 @@
 //! # Times
 //!
 //! An AVI has no timestamps. Every chunk of a stream follows the one before it,
-//! in the order of storage. That gives each packet its `dts`. For a codec that
-//! can store frames in another order than it shows them, such as H.264 or
-//! MPEG-4, nothing in the file says when a frame is shown, so its `pts` is `None`.
-//! [`Demuxer::seek`](rawshift_video_core::Demuxer::seek) counts in the order of
-//! storage as well.
+//! in the order of storage. That gives each packet its `dts`. The bitstream of
+//! H.264 and HEVC says in what order the frames are shown, which gives the `pts`.
+//! It starts at 0, so a `dts` can be later than the `pts`. For another codec that
+//! can store frames in another order than it shows them, such as MPEG-4, the `pts`
+//! is `None`, and [`Demuxer::seek`](rawshift_video_core::Demuxer::seek) counts in
+//! the order of storage.
+//!
+//! # H.264 and HEVC
+//!
+//! Both are normally stored with start codes and without a configuration record.
+//! [`NalStream`](rawshift_video_core::NalStream) gives the packets lengths, and
+//! builds the record from the first parameter sets. The frames themselves, and not
+//! the index, tell which are keyframes.
 //!
 //! # Not covered
 //!
-//! - H.264 and HEVC are normally stored with start codes and without a
-//!   configuration record. The packets come out as they are stored, and the
-//!   track has an empty
-//!   [`CodecConfig`](rawshift_video_core::CodecConfig).
+//! - H.264 and HEVC streams without parameter sets have an empty
+//!   [`CodecConfig`](rawshift_video_core::CodecConfig). Their packets come out as
+//!   they are stored, and decoders refuse the track.
 //! - A file without a usable index does not say which frames are keyframes. For
-//!   a codec whose frames depend on each other, only the first frame counts as
-//!   one then.
+//!   another codec whose frames depend on each other, only the first frame counts
+//!   as one then.
 //! - Palette changes in the middle of a stream are skipped, and the audio inside
 //!   a type 1 DV stream is not split off. Such a stream is listed as a data track.
 

@@ -152,6 +152,32 @@ impl IndexTable {
         !self.entries.is_empty()
     }
 
+    /// Whether the index says of any picture that it is shown in another place than it is
+    /// stored in. If not, some writers just do not tell.
+    pub fn states_order(&self) -> bool {
+        !self.display.is_empty()
+    }
+
+    /// The stored units that decoding may be able to start on and that are shown at `time` or
+    /// before, the last one first. `bytes` is the size of the container. Where the order of
+    /// display is not known, a unit counts from its place in the order of storage, which is
+    /// never after the one it is shown in.
+    pub fn starts_back_from(&self, time: i64, bytes: u64) -> impl Iterator<Item = u64> + '_ {
+        let count = match self.unit_size {
+            Some(size) => bytes.div_ceil(size.max(1).into()),
+            None => self.entries.len() as u64,
+        };
+        let last = if self.states_order() {
+            count
+        } else {
+            count.min(u64::try_from(time).map_or(0, |time| time.saturating_add(1)))
+        };
+        (0..last).rev().filter(move |&at| {
+            self.is_sync(at) == Some(true)
+                && (!self.states_order() || self.display_time(at).is_some_and(|at| at <= time))
+        })
+    }
+
     /// The number of edit units, when the index states it.
     pub fn len(&self) -> Option<u64> {
         self.has_entries().then_some(self.entries.len() as u64)

@@ -6,8 +6,8 @@ use std::time::Duration;
 use rawshift_core::metadata::URational;
 use rawshift_core::{MetadataNamespace, MetadataValue};
 use rawshift_video_core::{
-    ContainerId, Demuxer, Packet, SeekMode, SeekTo, Track, TrackId, VideoError, VideoMetadata,
-    VideoResult, nal,
+    ContainerId, Demuxer, NalStream, Packet, SeekMode, SeekTo, Track, TrackId, VideoError,
+    VideoMetadata, VideoResult, VideoTrack,
 };
 
 use crate::header::{self, Stream};
@@ -23,14 +23,22 @@ const MAX_STREAMS: usize = 100;
 /// No text or header chunk comes near this size.
 const MAX_HEADER: u32 = 1 << 20;
 
+/// How many frames of a track one seek looks at to find one that decoding can start on.
+const SEEK_FRAMES: usize = 4096;
+/// How many bytes of frames one seek reads for that, in all tracks together.
+const SEEK_BYTES: u64 = 256 << 20;
+
 /// A demuxer for AVI files, OpenDML ones over 2 GB included.
 ///
-/// Opening reads the headers and an index. Frames are read on demand.
+/// Opening reads the headers and an index, and of an H.264 or HEVC stream the first frame,
+/// or a few more until one has parameter sets. Frames are read on demand.
 pub struct AviDemuxer<R> {
     source: Source<R>,
     tracks: Vec<Track>,
     streams: Vec<Stream>,
     indices: Vec<StreamIndex>,
+    /// What describes each H.264 or HEVC stream in place of the file.
+    coded: Vec<Option<NalStream>>,
     /// The next sample of each track.
     cursors: Vec<usize>,
     metadata: VideoMetadata,
@@ -67,12 +75,17 @@ impl<R: Read + Seek + Send> AviDemuxer<R> {
         }
 
         let indices = index::build(&mut source, &headers.streams, &headers.layout)?;
-        let tracks: Vec<_> = headers
-            .streams
-            .iter()
-            .zip(&indices)
-            .map(|(stream, index)| finish_track(stream, index))
-            .collect();
+        let mut tracks = Vec::with_capacity(headers.streams.len());
+        let mut coded = Vec::with_capacity(headers.streams.len());
+        for (stream, index) in headers.streams.iter().zip(&indices) {
+            let mut track = finish_track(stream, index);
+            let described = match &mut track {
+                Track::Video(video) => describe(&mut source, stream, index, video)?,
+                _ => None,
+            };
+            tracks.push(track);
+            coded.push(described);
+        }
         Ok(Self {
             source,
             cursors: vec![0; tracks.len()],
@@ -80,8 +93,43 @@ impl<R: Read + Seek + Send> AviDemuxer<R> {
             tracks,
             streams: headers.streams,
             indices,
+            coded,
         })
     }
+}
+
+/// Reads what the headers do not say about an H.264 or HEVC stream out of its frames, and
+/// adds it to `track`. `None` for any other codec.
+fn describe<R: Read + Seek>(
+    source: &mut Source<R>,
+    stream: &Stream,
+    index: &StreamIndex,
+    track: &mut VideoTrack,
+) -> VideoResult<Option<NalStream>> {
+    let coded = NalStream::open(track.codec, &stream.extra, |at, most| {
+        read_start(source, index, at, most)
+    })?;
+    if let Some(coded) = &coded {
+        *track = track.clone().with_codec_config(coded.config().clone());
+    }
+    Ok(coded)
+}
+
+/// At most `most` bytes of sample `at`, or `None` past the last one.
+fn read_start<R: Read + Seek>(
+    source: &mut Source<R>,
+    index: &StreamIndex,
+    at: u64,
+    most: usize,
+) -> VideoResult<Option<Vec<u8>>> {
+    let sample = usize::try_from(at)
+        .ok()
+        .and_then(|at| index.samples.get(at));
+    let Some(sample) = sample else {
+        return Ok(None);
+    };
+    let size = u32::try_from(most).map_or(sample.size, |most| sample.size.min(most));
+    source.read(sample.offset, size).map(Some)
 }
 
 fn malformed(message: &str) -> VideoError {
@@ -281,6 +329,48 @@ fn rescale(ticks: i64, from: URational, to: URational) -> i64 {
     i64::try_from(there).unwrap_or(i64::MAX)
 }
 
+impl<R: Read + Seek + Send> AviDemuxer<R> {
+    /// The sample of the track in `slot` that a seek to `time` lands on, and its time: the
+    /// last one that decoding can start on, or the first.
+    ///
+    /// For H.264 and HEVC a frame that the index marks has to say so itself, and is asked when
+    /// it is shown. `left` is how many bytes may be read for that.
+    fn landing(
+        &mut self,
+        slot: usize,
+        time: i64,
+        left: &mut u64,
+    ) -> VideoResult<(usize, Option<i64>)> {
+        let index = &self.indices[slot];
+        let shown = |at: usize| index.samples.get(at).map(|sample| sample.time);
+        let Some(coded) = &mut self.coded[slot] else {
+            let at = index.sync_at_or_before(time);
+            return Ok((at, shown(at)));
+        };
+        let mut read = |at, most| read_start(&mut self.source, index, at, most);
+        for at in index.starts_back_from(time).take(SEEK_FRAMES) {
+            coded.restart(at as u64);
+            let Some(place) = coded.place_start(left, &mut read)? else {
+                continue;
+            };
+            let time_shown = place.shown.map_or(shown(at), |at| shown(at as usize));
+            if time_shown.is_some_and(|shown| shown <= time) {
+                return Ok((at, time_shown));
+            }
+        }
+        coded.restart(0);
+        let place = coded.place(&mut read)?;
+        Ok((0, shown(place.shown.unwrap_or(0) as usize)))
+    }
+
+    fn go_to(&mut self, slot: usize, at: usize) {
+        self.cursors[slot] = at;
+        if let Some(coded) = &mut self.coded[slot] {
+            coded.restart(at as u64);
+        }
+    }
+}
+
 impl<R: Read + Seek + Send> Demuxer for AviDemuxer<R> {
     fn container(&self) -> ContainerId {
         ContainerId::Avi
@@ -309,25 +399,32 @@ impl<R: Read + Seek + Send> Demuxer for AviDemuxer<R> {
         self.cursors[slot] += 1;
 
         let data = self.source.read(sample.offset, sample.size)?;
-        let track = &self.tracks[slot];
-        // With a configuration record the frame itself can tell. Without one
-        // H.264 is stored with start codes, and the index has to do.
-        let is_keyframe = track
-            .as_video()
-            .and_then(|video| nal::is_random_access_point(video.codec, &video.codec_config, &data))
-            .unwrap_or(sample.is_sync);
-
-        let mut packet = Packet::new(track.id(), data);
+        let id = self.tracks[slot].id();
+        let mut packet = if let Some(coded) = &mut self.coded[slot] {
+            let index = &self.indices[slot];
+            let place = coded.place(|at, most| read_start(&mut self.source, index, at, most));
+            // Also after an error, so that the next packet gets its own time.
+            coded.advance();
+            let place = place?;
+            let shown = place.shown.and_then(|at| usize::try_from(at).ok());
+            let mut packet = Packet::new(id, coded.into_packet(data));
+            packet.pts = shown.and_then(|at| Some(index.samples.get(at)?.time));
+            packet.is_keyframe = place.is_start;
+            packet
+        } else {
+            let mut packet = Packet::new(id, data);
+            packet.pts = self.streams[slot].display_order.then_some(sample.time);
+            packet.is_keyframe = sample.is_sync;
+            packet
+        };
         packet.dts = Some(sample.time);
-        packet.pts = self.streams[slot].display_order.then_some(sample.time);
         packet.duration = Some(sample.ticks.into());
-        packet.is_keyframe = is_keyframe;
         Ok(Some(packet))
     }
 
     /// Both modes land on the same packet: a decoder cannot resume anywhere
-    /// else. The time counts in the order of storage, which is the only order
-    /// that an AVI states.
+    /// else. The time counts in the order of display for H.264, HEVC, and codecs that
+    /// never reorder frames, and in the order of storage for the rest.
     fn seek(&mut self, track: TrackId, to: SeekTo, _mode: SeekMode) -> VideoResult<i64> {
         let Some(slot) = self.tracks.iter().position(|t| t.id() == track) else {
             return Err(VideoError::NoSuchTrack { id: track });
@@ -343,18 +440,22 @@ impl<R: Read + Seek + Send> Demuxer for AviDemuxer<R> {
                 ));
             }
         };
-        let landing = self.indices[slot].sync_at_or_before(target);
-        let Some(sample) = self.indices[slot].samples.get(landing) else {
+        let mut left = SEEK_BYTES;
+        let (landing, landed) = self.landing(slot, target, &mut left)?;
+        let Some(landed) = landed else {
             return Err(malformed("track has no packets to seek within"));
         };
 
         // The other tracks go to the same moment.
-        let landed = sample.time;
-        for (other, index) in self.indices.iter().enumerate() {
+        for other in 0..self.tracks.len() {
             let there = rescale(landed, time_base, self.tracks[other].time_base());
-            self.cursors[other] = index.sync_at_or_before(there);
+            let at = if other == slot {
+                landing
+            } else {
+                self.landing(other, there, &mut left)?.0
+            };
+            self.go_to(other, at);
         }
-        self.cursors[slot] = landing;
         Ok(landed)
     }
 }

@@ -2,6 +2,8 @@
 //! offset is known.
 
 use std::io::Cursor;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Duration;
 
 use rawshift_core::{MetadataNamespace, MetadataValue};
@@ -339,6 +341,277 @@ fn a_configuration_record_lets_the_frames_tell_which_are_keyframes() {
     }
 }
 
+/// A NAL unit of the bits in `text`, and ones up to a whole byte.
+fn unit(header: u8, text: &str) -> Vec<u8> {
+    let bits: Vec<_> = text.bytes().filter(|&bit| bit != b' ').collect();
+    let byte =
+        |bits: &[u8]| (0..8).fold(0, |byte, at| byte << 1 | bits.get(at).map_or(1, |b| b & 1));
+    let mut out = vec![header];
+    out.extend(bits.chunks(8).map(byte));
+    out
+}
+
+/// Main profile at level 3, with a count of pictures that has 6 bits, and one reference to it.
+fn parameter_sets() -> [Vec<u8>; 2] {
+    let profile = "01001101 00000000 00011110";
+    let sequence = format!("{profile} 1 1 1 011 00101 0 0001000 00100 1 1");
+    let picture = "1 1 00 1 1 1 000 1 1 1 100 1";
+    [unit(0x67, &sequence), unit(0x68, picture)]
+}
+
+/// The picture at `order`, by the letter of its type. `R` is one with a recovery point.
+fn picture(kind: char, order: u8) -> Vec<Vec<u8>> {
+    let (header, kind, id) = match kind {
+        'K' => (0x65, "0001000", "1"),
+        'R' => (0x61, "0001000", ""),
+        'P' => (0x61, "1", ""),
+        _ => (0x01, "010", ""),
+    };
+    let slice = unit(
+        header,
+        &format!("1 {kind} 1 0000 {id} {order:06b} 000000 11111111"),
+    );
+    if header == 0x61 && kind == "0001000" {
+        vec![vec![6, 6, 1, 0xc4, 0x80], slice]
+    } else {
+        vec![slice]
+    }
+}
+
+fn with_start_codes(units: &[Vec<u8>]) -> Vec<u8> {
+    let units = units.iter().map(|unit| [&[0, 0, 1], &unit[..]].concat());
+    [vec![0], units.collect::<Vec<_>>().concat()].concat()
+}
+
+fn with_lengths(units: &[Vec<u8>]) -> Vec<u8> {
+    let units = units.iter();
+    let units = units.map(|unit| [&(unit.len() as u32).to_be_bytes(), &unit[..]].concat());
+    units.collect::<Vec<_>>().concat()
+}
+
+/// An IDR picture and an open group, as they are stored.
+const PICTURES: [(char, u8); 8] = [
+    ('K', 0),
+    ('P', 6),
+    ('B', 2),
+    ('B', 4),
+    ('R', 12),
+    ('B', 8),
+    ('B', 10),
+    ('P', 18),
+];
+/// When each is shown.
+const SHOWN: [i64; 8] = [0, 3, 1, 2, 6, 4, 5, 7];
+
+/// The access units of [`PICTURES`], the first with the parameter sets.
+fn h264() -> Vec<Vec<Vec<u8>>> {
+    let mut out: Vec<_> = PICTURES.map(|(kind, order)| picture(kind, order)).into();
+    out[0].splice(0..0, parameter_sets());
+    out
+}
+
+/// A file with a frame for each of `chunks`, whose index marks the frames in `marked`, or which
+/// has no index.
+fn h264_file(chunks: &[Vec<u8>], marked: Option<&[usize]>) -> Vec<u8> {
+    let count = chunks.len() as u32;
+    let hdrl = list(b"hdrl", &[video(b"H264", count, vec![])]);
+    let (mut media, mut index) = (Vec::new(), Vec::new());
+    for (at, data) in chunks.iter().enumerate() {
+        let is_marked = marked.is_some_and(|marked| marked.contains(&at));
+        index.extend_from_slice(b"00dc");
+        let offset = 4 + media.len() as u32;
+        index.extend(words(&[
+            if is_marked { KEYFRAME } else { 0 },
+            offset,
+            data.len() as u32,
+        ]));
+        media.extend(chunk(b"00dc", data));
+    }
+    let mut children = vec![hdrl, list(b"movi", &[media])];
+    if marked.is_some() {
+        children.push(chunk(b"idx1", &index));
+    }
+    riff(b"AVI ", &children)
+}
+
+#[test]
+fn h264_with_start_codes_gets_a_record_lengths_and_display_times() {
+    let units = h264();
+    let chunks: Vec<_> = units.iter().map(|units| with_start_codes(units)).collect();
+    // The marks of the index are right, wrong, or missing, and the frames tell anyway.
+    for marked in [Some(&[0, 4][..]), Some(&[0, 1, 4, 6]), Some(&[]), None] {
+        let mut demuxer = open(h264_file(&chunks, marked)).unwrap();
+        let track = demuxer.tracks()[0].as_video().unwrap();
+        let record = track.codec_config.as_bytes();
+        assert_eq!(record[..6], [1, 77, 0, 30, 0xff, 0xe1]);
+        assert_eq!(track.bit_depth.map(|depth| depth.bits()), Some(8));
+
+        let packets: Vec<_> = std::iter::from_fn(|| demuxer.next_packet().unwrap()).collect();
+        for (at, packet) in packets.iter().enumerate() {
+            assert_eq!(packet.data, with_lengths(&units[at]));
+            assert_eq!(packet.pts, Some(SHOWN[at]), "{marked:?}, packet {at}");
+            assert_eq!(packet.dts, Some(at as i64));
+            assert_eq!(packet.is_keyframe, [0, 4].contains(&at), "packet {at}");
+        }
+        assert_eq!(packets.len(), 8);
+
+        // The open group starts with picture 6, so what is shown before is not in it.
+        for (target, landed) in [(7, 6), (6, 6), (5, 0), (4, 0), (0, 0), (-1, 0), (99, 6)] {
+            let to = SeekTo::Timestamp(target);
+            let time = demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap();
+            assert_eq!(time, landed, "{marked:?}, seek to {target}");
+            let left: Vec<_> = std::iter::from_fn(|| demuxer.next_packet().unwrap()).collect();
+            let from = if landed == 6 { 4 } else { 0 };
+            assert!(left == packets[from..], "{marked:?}, seek to {target}");
+        }
+    }
+}
+
+/// The index marks every frame, and only two are a start. A seek asks 4096 of them.
+#[test]
+fn a_seek_that_asks_too_many_frames_lands_on_the_first() {
+    let frame = |at: usize| match at {
+        0 => h264().remove(0),
+        10 => picture('K', 0),
+        _ => picture('P', (at % 32 * 2) as u8),
+    };
+    let last = 10 + 4096;
+    let chunks: Vec<_> = (0..=last).map(|at| with_start_codes(&frame(at))).collect();
+    let marked: Vec<_> = (0..=last).collect();
+    let mut demuxer = open(h264_file(&chunks, Some(&marked))).unwrap();
+    for (target, expected) in [(last - 1, 10), (last, 0)] {
+        let to = SeekTo::Timestamp(target as i64);
+        let landed = demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap();
+        assert_eq!(landed, expected, "seek to {target}");
+        let packet = demuxer.next_packet().unwrap().unwrap();
+        assert_eq!((packet.pts, packet.is_keyframe), (Some(expected), true));
+    }
+}
+
+/// Frames that hide their first slice behind 256 KiB cost a seek that much each, up to 256 MiB.
+#[test]
+fn a_seek_that_reads_too_much_lands_on_the_first_frame() {
+    let hidden = [&[0, 0, 1, 6, 5][..], &[0xff; 256 << 10]].concat();
+    let chunks = [
+        with_start_codes(&h264()[0]),
+        with_start_codes(&picture('K', 0)),
+        hidden,
+    ];
+    let mut file = h264_file(&chunks, Some(&[0, 1, 2]));
+    // The index names the last frame 1100 times.
+    let index = file.len() - 3 * 16;
+    let entry = file[index + 2 * 16..].to_vec();
+    file.extend(entry.repeat(1099));
+    let size = (file.len() - index) as u32;
+    file[index - 4..index].copy_from_slice(&size.to_le_bytes());
+    let size = file.len() as u32 - 8;
+    file[4..8].copy_from_slice(&size.to_le_bytes());
+
+    let mut demuxer = open(file).unwrap();
+    for (target, expected) in [(700, 1), (1100, 0)] {
+        let to = SeekTo::Timestamp(target);
+        let landed = demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap();
+        assert_eq!(landed, expected, "seek to {target}");
+    }
+}
+
+#[test]
+fn a_dropped_h264_frame_keeps_the_times_of_the_others() {
+    let mut units = h264();
+    units.insert(2, Vec::new());
+    let mut chunks: Vec<_> = units.iter().map(|units| with_start_codes(units)).collect();
+    chunks[2].clear();
+    let mut demuxer = open(h264_file(&chunks, Some(&[0, 5]))).unwrap();
+    let times: Vec<_> = std::iter::from_fn(|| demuxer.next_packet().unwrap())
+        .map(|packet| (packet.dts.unwrap(), packet.pts.unwrap()))
+        .collect();
+    // Tick 2 has no frame, and the one before it is shown for longer.
+    let expected = [
+        (0, 0),
+        (1, 4),
+        (3, 1),
+        (4, 3),
+        (5, 7),
+        (6, 5),
+        (7, 6),
+        (8, 8),
+    ];
+    assert_eq!(times, expected);
+}
+
+/// Fails once, when it is read past `fails_at`.
+struct Unreliable {
+    file: Cursor<Vec<u8>>,
+    fails_at: Arc<AtomicU64>,
+}
+
+impl std::io::Read for Unreliable {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let end = self.file.position() + out.len() as u64;
+        if self.fails_at.load(Relaxed) < end {
+            self.fails_at.store(u64::MAX, Relaxed);
+            return Err(std::io::Error::other("a bad sector"));
+        }
+        self.file.read(out)
+    }
+}
+
+impl std::io::Seek for Unreliable {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// Reading ahead can fail for a frame that is there. The ones after it keep their times.
+#[test]
+fn an_error_while_reading_ahead_does_not_shift_the_times() {
+    // Larger than what is buffered, so that each is read on its own.
+    let mut units = h264();
+    for units in &mut units {
+        units.last_mut().unwrap().resize(20_000, 0xaa);
+    }
+    let chunks: Vec<_> = units.iter().map(|units| with_start_codes(units)).collect();
+    let file = h264_file(&chunks, Some(&[0, 4]));
+    let third = file
+        .windows(9)
+        .rposition(|at| at == &chunks[3][..9])
+        .unwrap();
+    let fails_at = Arc::new(AtomicU64::new(u64::MAX));
+    let file = Unreliable {
+        file: Cursor::new(file),
+        fails_at: fails_at.clone(),
+    };
+    let mut demuxer = AviDemuxer::open(file).unwrap();
+    let mut results = Vec::new();
+    fails_at.store(third as u64, Relaxed);
+    for _ in 0..8 {
+        let packet = demuxer.next_packet().map(|packet| packet.unwrap().pts);
+        results.push(packet.ok().flatten());
+    }
+    assert!(results.contains(&None), "{results:?}");
+    for (result, shown) in results.iter().zip(SHOWN) {
+        assert!(result.is_none_or(|time| time == shown), "{results:?}");
+    }
+}
+
+#[test]
+fn h264_without_parameter_sets_is_listed_and_read_as_it_is_stored() {
+    let chunks: Vec<_> = h264().iter().map(|units| with_start_codes(units)).collect();
+    let mut demuxer = open(h264_file(&chunks[1..4], Some(&[0]))).unwrap();
+    assert!(
+        demuxer.tracks()[0]
+            .as_video()
+            .unwrap()
+            .codec_config
+            .is_empty()
+    );
+    for chunk in &chunks[1..4] {
+        let packet = demuxer.next_packet().unwrap().unwrap();
+        assert_eq!((&packet.data, packet.pts), (chunk, None));
+        assert!(!packet.is_keyframe);
+    }
+}
+
 #[test]
 fn a_seek_lands_on_a_keyframe_and_takes_the_audio_along() {
     let mut demuxer = open(plain(b"XVID")).unwrap();
@@ -412,7 +685,12 @@ fn a_file_without_headers_or_media_is_refused() {
 /// data than they hold.
 #[test]
 fn damaged_files_end_cleanly() {
-    let files = [plain(b"XVID"), open_dml(|_| {}, true)];
+    let coded: Vec<_> = h264().iter().map(|units| with_start_codes(units)).collect();
+    let files = [
+        plain(b"XVID"),
+        open_dml(|_| {}, true),
+        h264_file(&coded, Some(&[0, 4])),
+    ];
     for file in files {
         let check = |damaged: Vec<u8>| {
             let limit = damaged.len();
