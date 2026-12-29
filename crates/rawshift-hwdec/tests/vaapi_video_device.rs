@@ -15,6 +15,9 @@
 //!     -p rawshift-hwdec --features hw --test vaapi_video_device -- --nocapture
 //! ```
 //!
+//! A driver can open and still lack a codec: Fedora's own Mesa has neither. "VAAPI on
+//! Fedora" in `DEVELOPMENT.md` has the driver that does.
+//!
 //! Each variable makes the tests of its codec fail where they would skip. With
 //! `h264` or `hevc_streams` at the end, the command runs one codec.
 
@@ -27,14 +30,23 @@ use rawshift_hwdec::{HwCodec, VideoConfig, VideoPacket, available_video_codecs, 
 
 // ── gating helpers ──────────────────────────────────────────────────────────
 
+/// What to check where no driver decodes a codec.
+fn driver_hint() -> &'static str {
+    if has_render_node() {
+        "there is a render node, so the driver may be built without this codec, as Fedora's \
+         Mesa is: see \"VAAPI on Fedora\" in DEVELOPMENT.md"
+    } else {
+        "there is no render node in /dev/dri"
+    }
+}
+
 /// Open a sequence decoder, or skip when the driver cannot provide one.
 macro_rules! decoder_or_skip {
     ($config:expr) => {
         match video_decoder($config) {
             Ok(decoder) => decoder,
             Err(e) => {
-                let node = has_render_node();
-                return skip(HwCodec::Hevc, &format!("{e} (render node present: {node})"));
+                return skip(HwCodec::Hevc, &format!("{e} ({})", driver_hint()));
             }
         }
     };
@@ -562,10 +574,9 @@ fn compare(
 /// middle of it, and with a packet missing.
 fn compare_all(codec: HwCodec, streams: &[Stream]) {
     if !available_video_codecs().contains(&codec) {
-        let node = has_render_node();
         return skip(
             codec,
-            &format!("no VAAPI driver decodes it (render node present: {node})"),
+            &format!("no VAAPI driver decodes it ({})", driver_hint()),
         );
     }
     for stream in streams {
@@ -750,7 +761,10 @@ fn hevc_streams_match_ffmpegs_software_decoder() {
 #[test]
 fn h264_streams_out_of_scope_do_not_open() {
     if !available_video_codecs().contains(&HwCodec::H264) {
-        return skip(HwCodec::H264, "no VAAPI driver decodes it");
+        return skip(
+            HwCodec::H264,
+            &format!("no VAAPI driver decodes it ({})", driver_hint()),
+        );
     }
     for (pixel_format, params) in [
         ("yuv420p10le", "keyint=1"),
