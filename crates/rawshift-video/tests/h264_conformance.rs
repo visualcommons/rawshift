@@ -233,6 +233,37 @@ fn frames_come_out_at_once_where_the_stream_rules_reordering_out() {
     }
 }
 
+/// The delay is off up to the join, and has to come back with the parameter sets after it.
+#[test]
+fn no_frame_is_lost_where_the_reordering_begins_at_a_join() {
+    if !available() {
+        return;
+    }
+    let (first, mut expected) = unstated("join_forward", "keyint=12:bframes=0");
+    let (second, reordered) = unstated("join_reordered", REORDERED);
+    let join = expected.len();
+    expected.extend(reordered);
+    let list = file("join.txt");
+    let lines = [&first[0], &second[0]].map(|path| format!("file '{}'\n", text(path)));
+    std::fs::write(&list, lines.concat()).unwrap();
+    for extension in ["mp4", "mkv", "avi", "mxf"] {
+        let path = file(&format!("join.{extension}"));
+        let input = ["-f", "concat", "-safe", "0", "-i", text(&list)];
+        ffmpeg(&[&input[..], &["-c", "copy", text(&path)]].concat());
+
+        let (mut opened, track) = open(&path);
+        let packets = packets(&mut opened, track);
+        let before = decode(opened.decoder(track).unwrap().as_mut(), &packets[..join]);
+        assert_eq!((before.frames.len(), before.held), (join, 0), "{path:?}");
+
+        let out = decode_file(&path);
+        assert_eq!(out.frames.len(), expected.len(), "{path:?}");
+        assert!(out.frames.iter().map(raw).eq(expected.iter().cloned()));
+        assert!(times(&out.frames).is_sorted_by(|a, b| a < b), "{path:?}");
+        assert_eq!(out.held, 12, "{path:?}");
+    }
+}
+
 #[test]
 fn seeks_and_thumbnails_work_with_the_longest_delay() {
     if !available() {
