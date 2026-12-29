@@ -119,10 +119,11 @@ beside it does so for H.264 streams that do not state their reordering. `mise ru
 both, and fails where FFmpeg is missing instead of skipping.
 
 `h264_conformance.rs` can also read the public H.264 conformance streams, which are not part of
-this repository. Unpack each archive from the
+this repository. Unpack an archive from the
 [ITU](https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/) into a directory of its own,
-and name the directory above them in `RAWSHIFT_H264_CONFORMANCE`. FFmpeg does not decode the
-streams of the Extended profile, nor flexible macroblock ordering, so leave those out.
+with one stream and one `.yuv` file in it, and name the directory above it in
+`RAWSHIFT_H264_CONFORMANCE`. Take only streams that FFmpeg decodes: not those of the Extended
+profile, with flexible macroblock ordering, or in 4:0:0 or 4:4:4.
 
 ## License
 
