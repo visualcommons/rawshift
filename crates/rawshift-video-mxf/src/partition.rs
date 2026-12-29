@@ -70,19 +70,18 @@ pub fn read<R: Read + Seek>(source: &mut Source<R>) -> VideoResult<Parts> {
     let Some(header) = Pack::read(source, 0)? else {
         return Ok(out);
     };
-    let packs = if let Some(packs) = random_index(source)? {
-        packs
+    // With where the last one ends.
+    let (packs, end_of_last) = if let Some(found) = random_index(source)? {
+        found
     } else if let Some(packs) = chain(source, header)? {
-        packs
+        (packs, source.len())
     } else {
-        walk(source, header)?
+        (walk(source, header)?, source.len())
     };
 
     let last = packs.len() - 1;
     for (at, pack) in packs.iter().enumerate() {
-        let end = packs
-            .get(at + 1)
-            .map_or(source.len(), |next| next.klv.start);
+        let end = packs.get(at + 1).map_or(end_of_last, |next| next.klv.start);
         // The metadata of a body partition is one more copy.
         let mut sets = [0, last].contains(&at).then(Sets::default);
         out.partition(source, pack, end, sets.as_mut())?;
@@ -141,8 +140,8 @@ impl Parts {
     }
 }
 
-/// The partitions that the random index pack at the end lists.
-fn random_index<R: Read + Seek>(source: &mut Source<R>) -> VideoResult<Option<Vec<Pack>>> {
+/// The partitions that the random index pack at the end lists, and where that pack starts.
+fn random_index<R: Read + Seek>(source: &mut Source<R>) -> VideoResult<Option<(Vec<Pack>, u64)>> {
     /// A key, a length, and the length of the whole pack.
     const SHORTEST: u64 = 16 + 1 + 4;
     const ENTRY: usize = 12;
@@ -175,7 +174,7 @@ fn random_index<R: Read + Seek>(source: &mut Source<R>) -> VideoResult<Option<Ve
             _ => return Ok(None),
         }
     }
-    Ok((!packs.is_empty()).then_some(packs))
+    Ok((!packs.is_empty()).then_some((packs, start)))
 }
 
 /// The partitions from the footer back, each of which names the one before.

@@ -678,11 +678,13 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
     ///
     /// This looks at the start of each container, and not at the packets that came out, so it is
     /// the same after a seek. A track that states a duration of 0 has lost nothing. A track can
-    /// also be declared and never written. A footer tells that apart, and so does an element of
-    /// another track that comes again: by then, each track had its turn. Without either, only
-    /// pictures and sound count as lost, because not every recorder that declares a data track
-    /// writes it. An element that is there and cut off counts for every track.
+    /// also be declared and never written. The end of a finished file tells that apart, and so
+    /// does an element of another track that comes again, whole or not: by then, each track had
+    /// its turn. Without either, only pictures and sound count as lost, because not every
+    /// recorder that declares a data track writes it. A first element that is cut off counts for
+    /// every track.
     fn has_lost_track(&mut self) -> VideoResult<bool> {
+        let mut is_complete = false;
         'containers: for container in &self.containers {
             let mut missing = container.slots.clone();
             let mut cut_off = None;
@@ -694,13 +696,15 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
                 if klv.len() == 0 {
                     continue;
                 }
+                let Some(at) = missing.iter().position(|&other| other == slot) else {
+                    continue 'containers;
+                };
                 if !container.is_readable(&klv, &self.essence[slot], self.source.len()) {
                     cut_off = Some(slot);
                     break;
                 }
-                let before = missing.len();
-                missing.retain(|&other| other != slot);
-                if missing.is_empty() || missing.len() == before {
+                missing.swap_remove(at);
+                if missing.is_empty() {
                     continue 'containers;
                 }
             }
@@ -712,10 +716,17 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             if missing.is_empty() {
                 continue;
             }
-            let spans = self.containers.iter().flat_map(|other| &other.spans);
-            let end = spans.map(|span| span.end).max().unwrap_or(0);
-            if cut_off.is_some() || !is_finished(&mut self.source, end)? {
+            if cut_off.is_some() {
                 return Ok(true);
+            }
+            // The same for all containers, so the file is asked once.
+            if !is_complete {
+                let spans = self.containers.iter().flat_map(|other| &other.spans);
+                let end = spans.map(|span| span.end).max().unwrap_or(0);
+                is_complete = is_finished(&mut self.source, end)?;
+                if !is_complete {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
