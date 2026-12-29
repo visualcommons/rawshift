@@ -75,9 +75,8 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 - The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
   on an M3 Pro; the size limits, error kinds, and session handling changed since were not
   run on a Mac.
-- CR2, CRW, and NEF pictures of cameras that state no black level or image area, such as the
-  PowerShot G5, G6, and G9 and the D300. They keep a black level of 0 or the full sensor
-  ([#191](https://github.com/visualcommons/rawshift/issues/191)).
+- CRW pictures of PowerShots, such as the G5 and G6, which state no black level. They keep a
+  level of 0.
 - The white balance of CRW files from the PowerShot G2, S30, and S40, and of those from other
   PowerShots and the EOS D30 with a preset or a custom setting. No such file was found. With an
   automatic white balance, the D30 and the PowerShots from the G3 on state none.
@@ -409,9 +408,15 @@ rawshift decodes. It no longer writes any format, and needs no C++ toolchain.
   highest value of the bit depth, which a file that does not state them still gets. White
   is the end of the linear range (ExifTool's `SpecularWhiteLevel`), so samples above it
   are clipped.
+- `Cr2File::decode_raw` measures the black level from the masked pixels if the file states
+  none, as on the PowerShot G9. The metadata has a level of 0 until then, and afterwards the
+  measured one.
 - The `active_area` of CR2, NEF, and RAF files is the image area that the file states, and
   developed pictures have that size. They had the size of the sensor, with its masked
   borders. The samples of `decode_raw` still cover the sensor.
+- `NefFile::decode_raw` leaves a masked strip at the right edge out of the `active_area` if
+  the file states neither an area nor a black level and the samples clearly show one, as on
+  the D300. The metadata has the full sensor until then.
 - `ImageInfo::default_crop_origin` and `default_crop_size` are set for RAF files.
 - A CRW without SensorInfo and a RAF that states no sensor size are refused, where
   both used to report a fixed size.

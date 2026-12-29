@@ -7,11 +7,11 @@ NEF. Uncompressed data and lossless and lossy compressed data decode. sNEF and H
 Efficiency do not. [`docs/SUPPORT.md`](../../docs/SUPPORT.md#camera-raw) lists the
 exact variants. `with_limits` holds a decode to a memory budget.
 
-The image area comes from the MakerNote. A file that states none, such as one of the D300,
-keeps the full sensor, masked columns included.
+The image area comes from the MakerNote. If a file states neither an area nor a black level,
+as on the D300, `decode_raw` looks for a strip of masked columns at the right edge and leaves
+it out. Until then, or without clear evidence of one, the area is the full sensor.
 
-The decoded samples match LibRaw on files from a Nikon D300 and Z 6, and the image area on
-those from the Z 6.
+The decoded samples and the image area match LibRaw on files from a Nikon D300 and Z 6.
 
 What is known about the format, with sources, is in
 [`references/nikon-nef`](../../references/nikon-nef/README.md). Most applications
