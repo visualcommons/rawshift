@@ -17,6 +17,11 @@ from 2017. It covers:
   frames whose ends are known come out, and then an error. The last frame with an entry is not
   one of them. If the track does not state its duration, the last packet has all that is left,
   and the error follows it.
+- Recordings that were cut off. With one element per frame, all whole elements come out, and
+  the end is no error. If a picture or sound track has no whole frame before the cut, the
+  packets of the others come out, and then one error. That is also how an OP-Atom file with
+  pictures ends that lost its index with its end. A track that states a duration of 0, or that a
+  finished file declares and never uses, is no error.
 - Picture size, frame rate, bit depth, chroma subsampling, and colour, from the
   descriptors.
 - The writing application, as `mxf.*` entries, and the creation and modification

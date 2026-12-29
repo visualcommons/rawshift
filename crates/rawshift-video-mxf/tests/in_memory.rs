@@ -1,7 +1,9 @@
 //! Demuxing of files built here item by item, so that every offset, flag, and
 //! time is known.
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use rawshift_core::metadata::URational;
@@ -1002,6 +1004,288 @@ fn a_track_in_one_piece_that_is_cut_off_ends_with_an_error() {
             let mut demuxer = open(file(OPEN, &parts, Finish::Nothing)).unwrap();
             assert_tiny_frames(&mut demuxer, 0, whole, true);
         }
+    }
+}
+
+/// The start of a file with `specs`: its header, and one partition with the first `kept` bytes
+/// of `essence`.
+fn cut_file(specs: &[Spec], essence: &[u8], kept: usize) -> Vec<u8> {
+    let parts = [
+        Part {
+            head: metadata(specs),
+            ..Part::default()
+        },
+        Part {
+            body_sid: 1,
+            essence: essence[..kept].to_vec(),
+            ..Part::default()
+        },
+    ];
+    without_footer(&parts, Finish::Nothing)
+}
+
+/// A file whose last part is a body partition, where [`file`] makes it the footer.
+fn without_footer(parts: &[Part], finish: Finish) -> Vec<u8> {
+    let mut file = file(OPEN, parts, finish);
+    let last: usize = parts[..parts.len() - 1]
+        .iter()
+        .map(|part| 108 + part.head.len() + part.essence.len())
+        .sum();
+    file[last + 13] = 3;
+    file
+}
+
+/// Checks that `count` packets come, then one error if a track is lost, and then the end.
+fn assert_lost(demuxer: &mut impl Demuxer, count: usize, is_lost: bool, case: &str) {
+    for _ in 0..count {
+        assert!(demuxer.next_packet().unwrap().is_some(), "{case}");
+    }
+    if is_lost {
+        let error = demuxer.next_packet().expect_err(case).to_string();
+        assert!(error.contains("no whole frame"), "{case}: {error}");
+    }
+    for _ in 0..2 {
+        assert!(demuxer.next_packet().unwrap().is_none(), "{case}");
+    }
+}
+
+/// An OP-Atom file has its index at the end, and its label can say one frame per element.
+#[test]
+fn a_track_that_lost_its_index_and_its_end_is_an_error() {
+    let essence = element(PICTURE, &[1; 1_200]);
+    for duration in [30, -1] {
+        // In the element, right behind its key and length, in those, and before them.
+        for kept in [800, 20, 10, 0] {
+            let case = format!("duration {duration}, {kept} bytes");
+            let specs = [video(DNXHD, FRAME_VC3, duration)];
+            let mut demuxer = open(cut_file(&specs, &essence, kept)).unwrap();
+            assert_lost(&mut demuxer, 0, true, &case);
+            // Again after a seek, where there is anything to seek in.
+            for target in [0, 29] {
+                let landed = demuxer.seek(VIDEO, SeekTo::Timestamp(target), SeekMode::Precise);
+                assert_eq!(landed.is_ok(), kept >= 20, "{case}");
+                assert_lost(&mut demuxer, 0, kept >= 20, &case);
+            }
+        }
+    }
+    // The file can also end in its header.
+    let specs = [video(DNXHD, FRAME_VC3, 30)];
+    let mut file = cut_file(&specs, &essence, 0);
+    file.truncate(file.len() - 108);
+    assert_lost(&mut open(file).unwrap(), 0, true, "header");
+}
+
+#[test]
+fn a_recording_that_is_cut_off_in_its_first_frame_is_an_error() {
+    let essence = [element(PICTURE, &[1; 40]), element(PICTURE, &[2; 40])].concat();
+    let specs = [video(DNXHD, FRAME_VC3, 2)];
+    let whole = essence.len() / 2;
+    // Behind a whole frame, the end is as quiet as that of any unfinished recording.
+    for (kept, count) in [(whole - 1, 0), (whole, 1), (whole + 30, 1), (2 * whole, 2)] {
+        let mut demuxer = open(cut_file(&specs, &essence, kept)).unwrap();
+        assert_lost(&mut demuxer, count, count == 0, &format!("{kept} bytes"));
+    }
+}
+
+#[test]
+fn a_track_that_is_cut_off_before_its_first_element_ends_is_an_error() {
+    let picture = element(PICTURE, &[1; 40]);
+    let sound = element(SOUND, &[2; 3_200]);
+    let package = [picture.clone(), sound.clone()].concat();
+    let essence = [package.clone(), package.clone()].concat();
+    let specs = |sound: i64| {
+        [
+            video(DNXHD, FRAME_VC3, 2),
+            audio(FRAME_WAVE, (30_000, 1001), sound),
+        ]
+    };
+    let (one, two) = (picture.len(), package.len());
+    for (kept, count, is_lost) in [
+        (one - 1, 0, true),
+        (one, 1, true),
+        (two - 1, 1, true),
+        (two, 2, false),
+        (two + one - 1, 2, false),
+        (two + one, 3, false),
+        (2 * two, 4, false),
+    ] {
+        let mut demuxer = open(cut_file(&specs(2), &essence, kept)).unwrap();
+        assert_lost(&mut demuxer, count, is_lost, &format!("{kept} bytes"));
+    }
+    // Sound that states a duration of 0 is not missing.
+    let mut demuxer = open(cut_file(&specs(0), &essence, one)).unwrap();
+    assert_lost(&mut demuxer, 1, false, "no sound");
+
+    // Sound that was never written: the second picture tells, without a footer.
+    let pictures = [picture.clone(), picture.clone()].concat();
+    // It does not have to be whole.
+    for (kept, count) in [(2 * one, 2), (2 * one - 1, 1)] {
+        let mut demuxer = open(cut_file(&specs(2), &pictures, kept)).unwrap();
+        assert_lost(&mut demuxer, count, false, "two pictures");
+    }
+    // An empty element gives no packet, so its track has nothing yet.
+    let empty = [picture.clone(), element(SOUND, &[])].concat();
+    let mut demuxer = open(cut_file(&specs(2), &empty, empty.len())).unwrap();
+    assert_lost(&mut demuxer, 1, true, "empty sound");
+    // With one picture, the footer tells.
+    let parts = [
+        Part {
+            head: metadata(&specs(2)),
+            ..Part::default()
+        },
+        Part {
+            body_sid: 1,
+            essence: picture,
+            ..Part::default()
+        },
+        Part::default(),
+    ];
+    for finish in [Finish::RandomIndex, Finish::Footer, Finish::Nothing] {
+        let mut demuxer = open(file(CLOSED, &parts, finish)).unwrap();
+        assert_lost(&mut demuxer, 1, false, "footer");
+    }
+    // So does a random index pack, right behind the essence or behind one more partition.
+    for parts in [&parts[..2], &parts] {
+        let mut demuxer = open(without_footer(parts, Finish::RandomIndex)).unwrap();
+        assert_lost(&mut demuxer, 1, false, "random index pack");
+    }
+    // A picture whose length runs past the end of the file is lost, footer or not.
+    let mut parts = parts;
+    parts[1].essence[17] = 1;
+    let mut demuxer = open(file(CLOSED, &parts, Finish::Footer)).unwrap();
+    assert_lost(&mut demuxer, 0, true, "damaged length");
+}
+
+/// A file that counts the bytes read from it.
+struct Counted(Cursor<Vec<u8>>, Arc<AtomicUsize>);
+
+impl Read for Counted {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let size = self.0.read(out)?;
+        self.1.fetch_add(size, Ordering::Relaxed);
+        Ok(size)
+    }
+}
+
+impl Seek for Counted {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
+#[test]
+fn the_end_of_the_file_is_read_once_for_all_containers_without_essence() {
+    let mut specs = vec![video(DNXHD, FRAME_VC3, 1)];
+    for body_sid in 2..=4 {
+        let mut sound = audio(FRAME_WAVE, (30_000, 1001), 1);
+        sound.body_sid = body_sid;
+        specs.push(sound);
+    }
+    let end = fill(0).repeat(20_000);
+    let size = end.len();
+    let parts = [
+        Part {
+            head: metadata(&specs),
+            ..Part::default()
+        },
+        Part {
+            body_sid: 1,
+            essence: element(PICTURE, &[1; 40]),
+            ..Part::default()
+        },
+        Part {
+            essence: end,
+            ..Part::default()
+        },
+    ];
+    let count = Arc::new(AtomicUsize::new(0));
+    let file = without_footer(&parts, Finish::RandomIndex);
+    let mut demuxer = MxfDemuxer::open(Counted(Cursor::new(file), count.clone())).unwrap();
+    let before = count.load(Ordering::Relaxed);
+    assert_lost(&mut demuxer, 1, false, "finished");
+    let read = count.load(Ordering::Relaxed) - before;
+    // Opening has left the first few in the buffer.
+    assert!((size / 2..size * 3 / 2).contains(&read), "{read} of {size}");
+}
+
+/// Many recorders declare a data track that they do not write.
+#[test]
+fn a_data_track_is_lost_only_where_its_element_is_cut_off() {
+    const DATA: [u8; 4] = [0x17, 1, 2, 1];
+
+    let specs = || {
+        let mut data = audio(FRAME_WAVE, (30_000, 1001), 2);
+        data.number = DATA;
+        data.definition = 3;
+        data.descriptor = (0x43, Vec::new());
+        [video(DNXHD, FRAME_VC3, 2), data]
+    };
+    let picture = element(PICTURE, &[1; 40]);
+    let essence = [picture.clone(), element(DATA, &[2; 90])].concat();
+    let (one, all) = (picture.len(), essence.len());
+    for (kept, count, is_lost) in [(one, 1, false), (all - 1, 1, true), (all, 2, false)] {
+        let mut demuxer = open(cut_file(&specs(), &essence, kept)).unwrap();
+        assert!(matches!(demuxer.tracks()[1], Track::Other(_)));
+        assert_lost(&mut demuxer, count, is_lost, &format!("{kept} bytes"));
+    }
+}
+
+#[test]
+fn a_track_without_essence_that_states_no_duration_is_empty() {
+    let specs = [video(DNXHD, FRAME_VC3, 0)];
+    let mut demuxer = open(cut_file(&specs, &[], 0)).unwrap();
+    assert_lost(&mut demuxer, 0, false, "cut off");
+    let mut demuxer = open(clip_file(video(DNXHD, FRAME_VC3, 0), vec![], vec![])).unwrap();
+    assert_lost(&mut demuxer, 0, false, "finished");
+}
+
+#[test]
+fn a_container_that_the_file_ends_before_is_lost_and_told_once() {
+    // Whole pictures, and pictures in one piece that have an error of their own.
+    // The last ones are cut off in their second frame, and have their index in front.
+    let two_frames = index(0, 0, &[(0, 0, 0), (0, 0, 30)]);
+    for (label, head, kept, count, error) in [
+        (FRAME_VC3, vec![], 60, 1, "no whole frame"),
+        (CLIP_VC3, vec![], 60, 0, "no index table"),
+        (CLIP_VC3, two_frames, 50, 1, "frames are missing at the end"),
+    ] {
+        let mut sound = audio(CLIP_WAVE, (48_000, 1), 1_600);
+        sound.body_sid = 2;
+        let essence = element(PICTURE, &[1; 60]);
+        let parts = [
+            Part {
+                head: metadata(&[video(DNXHD, label, 2), sound]),
+                ..Part::default()
+            },
+            Part {
+                head,
+                body_sid: 1,
+                essence: essence[..essence.len() - 60 + kept].to_vec(),
+                ..Part::default()
+            },
+        ];
+        let mut demuxer = open(without_footer(&parts, Finish::Nothing)).unwrap();
+        for _ in 0..count {
+            assert!(demuxer.next_packet().unwrap().is_some());
+        }
+        let told = demuxer.next_packet().unwrap_err().to_string();
+        assert!(told.contains(error), "{told}");
+        assert_lost(&mut demuxer, 0, false, "told");
+    }
+}
+
+#[test]
+fn sound_in_one_piece_is_lost_only_without_a_whole_sample() {
+    let essence = element(SOUND, &[1; 20_000]);
+    let specs = [audio(CLIP_WAVE, (48_000, 1), 10_000)];
+    let start = essence.len() - 20_000;
+    for (kept, count) in [(0, 0), (1, 0), (2, 1), (10_000, 2)] {
+        let mut demuxer = open(cut_file(&specs, &essence, start + kept)).unwrap();
+        assert_lost(&mut demuxer, count, count == 0, &format!("{kept} bytes"));
+        // A seek behind what is left gives no packet, and is no loss.
+        let to = SeekTo::Timestamp(9_999);
+        demuxer.seek(AUDIO, to, SeekMode::Precise).unwrap();
+        assert_lost(&mut demuxer, 0, count == 0, &format!("{kept} bytes, seek"));
     }
 }
 
