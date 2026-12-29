@@ -6,9 +6,9 @@
 //! driver these exercise the real path: an ffmpeg-generated bitstream through
 //! `video_decoder()` to `VideoFrame` pixels.
 //!
-//! No device has run the H.264 tests or decoded an inter frame yet. On a machine
-//! with a GPU and an ffmpeg with libx264 and libx265, this proves both paths or
-//! shows where they fail:
+//! An AMD GPU with Mesa has passed all of this, and no Intel or NVIDIA one was tried. On
+//! a machine with a GPU and an ffmpeg with libx264 and libx265, this proves both paths
+//! or shows where they fail:
 //!
 //! ```text
 //! RAWSHIFT_REQUIRE_VAAPI_H264=1 RAWSHIFT_REQUIRE_VAAPI_HEVC=1 cargo test \

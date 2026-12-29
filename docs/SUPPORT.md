@@ -39,7 +39,7 @@ The API set is fixed:
 | API | Status | Platforms | HEVC | AV1 | H.264 | Linking |
 | --- | --- | --- | --- | --- | --- | --- |
 | VideoToolbox | ✅ in | macOS 11+, iOS 14+ | ✅ | ✅ runtime-probed (M3+ / A17 Pro+ hardware) | still: n/a · sequence: pending | system framework |
-| VAAPI (libva) | ✅ in | Linux (gnu) | ✅ Main / Main10, and Main 4:2:2 10 where the driver has it (**not yet run on a device**) | ✅ AV1 Main (driver-dependent) | still: n/a · sequence: ✅ Baseline, Main, and High at 8-bit 4:2:0 (driver-dependent, **not yet run on a device**) | dlopen at runtime — absence degrades to "no decoder", never a link failure |
+| VAAPI (libva) | ✅ in | Linux (gnu) | ✅ Main / Main10, and Main 4:2:2 10 where the driver has it (**not yet run on a device**) | ✅ AV1 Main (driver-dependent) | still: n/a · sequence: ✅ Baseline, Main, and High at 8-bit 4:2:0 (driver-dependent; run on [one AMD GPU](#what-v020-was-tested-on)) | dlopen at runtime — absence degrades to "no decoder", never a link failure |
 | MediaCodec (NDK) | ✅ in | Android | ✅ | ✅ (device codec; mandated on newer API levels) | still: n/a · sequence: pending | NDK |
 
 **Seam scope.** H.264 exists only on the sequence seam: `decoder(HwCodec::H264)`
@@ -49,8 +49,8 @@ Conversely AV1 exists only on the still seam today; hardware decode of AV1 video
 sequences is a post-v1 follow-up over the same backend.
 
 Only VAAPI implements the sequence seam so far. It decodes I, P, and B pictures of HEVC
-and H.264, but **no inter frame of either codec, and no H.264 frame at all, was decoded on
-a device yet**. `rawshift-video` therefore takes FFmpeg first where it is available. In
+and H.264. **Only [one AMD GPU](#what-v020-was-tested-on) has run that**, and none of Intel or
+NVIDIA. `rawshift-video` therefore takes FFmpeg first where it is available. In
 H.264, frames decode with or without field macroblocks (MBAFF). Field pictures, slice
 groups, slices of one picture with different picture parameter sets, arbitrary slice order,
 switching slices, data partitioning, lossless, more than 8 bits, chroma formats other than
@@ -140,7 +140,7 @@ for these reasons:
 - **Need.** Without it, a HEIC does not decode on a machine without a GPU, nor
   where the GPU does not take the stream. Many GPUs do not take 4:2:2, which the
   `.HIF` files of Sony cameras use. For video, the hardware path decoded HEVC
-  keyframes only at the time. It decodes complete streams now, but no device has
+  keyframes only at the time. It decodes complete streams now, but only one GPU has
   run that.
 - **License and patents.** rawshift neither links nor distributes FFmpeg or any
   HEVC or H.264 decoder. Whoever installs FFmpeg chooses the build and its terms.
@@ -169,7 +169,7 @@ What it covers:
   `VideoError::UnsupportedCodec`.
 - **Order for video.** FFmpeg goes first for every stream, because it decodes every
   frame, except for early ones of an H.264 stream whose level is too low, as above, and
-  because rawshift's tests never ran a hardware path on a device. The
+  because the hardware path has run on one AMD GPU only. The
   hardware is offered a track only where FFmpeg cannot open it.
 - **Order for HEIC.** With `hw` too, the GPU is offered 8- and 10-bit 4:2:0 pictures without
   scaling lists first, and FFmpeg gets those that the GPU does not take or fails on.
@@ -420,10 +420,10 @@ setting "Custom" without a number on those PowerShots, and are reported as absen
 | ARW, CR2, CR3, CRW, DNG, NEF, RAF | Camera files, compared with an independent decoder. [Camera RAW](#camera-raw) lists each one |
 | JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with gamut's encoders. No corpus from other encoders |
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. Pixels through FFmpeg 7, 8, and 9, equal to what its command line decodes: single images and grids, 8 and 10 bits, 4:2:0 and 4:2:2, with and without scaling lists, all encoded by libx265. No camera file. **Pixel decode on a GPU was not run** |
-| VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
+| VAAPI stills | Unit tests, and a stand-in decoder behind AVIF and HEIC. On an AMD Radeon RX 7900 XT with Mesa 26.2.3, one 64x64 picture each of HEVC Main, HEVC Main 10, and AV1 decodes to a picture that is not blank. That GPU has no HEVC Main 4:2:2 10 and reports it as unavailable. **4:2:2 was not run on a device**, nor any still on Intel or NVIDIA |
 | Video containers | MP4, MOV, MKV, WebM, AVI, and MXF files that the tests build in memory. Further MP4 and MOV tests, fragmented files among them, generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
 | Video decode through FFmpeg 7, 8, and 9 | Every sample and display time, compared with its command line. HEVC and H.264 at 8 and 10 bits, 4:2:0 and 4:2:2: intra only, and closed and open groups of pictures with B-frames, and interlaced H.264. The same in AVI, and H.264 in MXF, with AVC-Intra 100. `ffmpeg` cannot write HEVC into MXF, so the test puts such a stream behind the header of an H.264 file, and compares it with the same stream in Matroska. AV1 and VP9 likewise, with one structure. Seeking to every frame, also with the default settings of x264 and x265, past scene cuts, gradual refreshes, and AV1 intra-only and switch frames, a stream that changes its colour, edit lists, files cut and joined at H.264 recovery points, changing sizes, and damaged packets, at 8-bit 4:2:0. H.264 streams that do not state their reordering, with seeks and damage, and the base view of H.264 streams with the units of a second view added. ProRes in all six profiles, progressive and in both field orders, with and without alpha, at odd sizes, with cut and changed frames, and slices without their alpha. Encoded by libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's `prores_ks` and `prores_aw`. No camera file, and no ProRes file from an Apple encoder |
-| Video decode on a GPU | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU. **Inter frames of HEVC, and H.264 as a whole, were not run on a device.** The parameter buffers, reference lists, and output order were compared with those of FFmpeg, which gave the same streams to a stand-in driver that decodes nothing: the public conformance streams of both codecs that are within scope, and streams from libx264 and libx265. HEIC stills go through the same code. Since then, `collocated_from_l0_flag`, `collocated_ref_idx`, and `num_ref_idx_l0/l1_active_minus1` of their I slices are those that FFmpeg gives. HEVC gives them no meaning there, but Intel's drivers pass `collocated_from_l0_flag` on to the hardware, as with FFmpeg's same value. **That was not run on a device either** |
+| Video decode on a GPU | An AMD Radeon RX 7900 XT with Mesa 26.2.3 (radeonsi), in December 2026. Every sample equals that of FFmpeg's software decoder, for 22 kinds of H.264 streams from libx264 and 14 of HEVC from libx265, whole, after a seek, and with a packet missing, and for one short clip of each codec from a camera and a phone. **No Intel or NVIDIA GPU was tried, nor a long recording.** No CI run covers it, because it needs a GPU. The parameter buffers, reference lists, and output order were compared with those of FFmpeg, which gave the same streams to a stand-in driver that decodes nothing: the public conformance streams of both codecs that are within scope, and streams from libx264 and libx265. HEIC stills go through the same code. Since then, `collocated_from_l0_flag`, `collocated_ref_idx`, and `num_ref_idx_l0/l1_active_minus1` of their I slices are those that FFmpeg gives. HEVC gives them no meaning there, but Intel's drivers pass `collocated_from_l0_flag` on to the hardware, as with FFmpeg's same value. **That was not run on an Intel GPU** |
 | VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits, error kinds, and session handling changed since were **not run on a device** |
 | MediaCodec | Not implemented yet ([#30](https://github.com/visualcommons/rawshift/issues/30)): `decoder()` returns `None` |
 | C2PA | Placeholder stores. No store from a real signer |

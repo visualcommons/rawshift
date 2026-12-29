@@ -116,9 +116,8 @@ fn registry() -> &'static DecoderRegistry {
         let mut registry = DecoderRegistry::new();
         // `dep:` optional dependencies create no implicit feature, so this
         // keys off the direction features that pull the crate in.
-        // FFmpeg goes first: every sample is compared with a reference, where
-        // the hardware paths have never decoded an inter frame, or any H.264
-        // one, on a device.
+        // FFmpeg goes first: CI compares every sample with a reference, where
+        // the hardware paths have only been run by hand, on one AMD GPU.
         #[cfg(feature = "libav")]
         rawshift_video_libav::register(&mut registry);
         #[cfg(any(feature = "h264-decode", feature = "hevc-decode"))]
