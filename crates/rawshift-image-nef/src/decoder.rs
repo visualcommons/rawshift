@@ -60,6 +60,11 @@ impl MakerNote {
         Self::try_read(ifd0).unwrap_or_default()
     }
 
+    /// Whether the masked borders of the sensor have to be found in the samples.
+    fn states_nothing_about_borders(&self) -> bool {
+        self.image_area.is_none() && self.black_levels.is_none()
+    }
+
     fn try_read(ifd0: &Ifd) -> Option<Self> {
         use maker_tags as tag;
 
@@ -113,7 +118,8 @@ pub struct NefMetadata {
     /// Full sensor dimensions
     pub sensor_size: Dimensions,
     /// The picture without the borders of the sensor, or the full sensor if the file
-    /// states no area that fits it
+    /// states no area that fits it. If it states neither an area nor a black level,
+    /// [`NefFile::decode_raw`] leaves out the masked columns at the right edge that it finds.
     pub active_area: Rect,
     /// Bits per sample (typically 12 or 14)
     pub bit_depth: u8,
@@ -378,7 +384,9 @@ impl<R: Read + Seek> NefFile<R> {
     /// Decode the raw image data into a RawImage.
     ///
     /// Reads samples of 16 bits, packed samples of 12 and 14 bits, and lossless and
-    /// lossy compressed data.
+    /// lossy compressed data. If the file states neither a picture area nor a black level,
+    /// this looks for masked columns at the right edge, and [`metadata`](Self::metadata) has
+    /// the area without them from then on.
     ///
     /// # Errors
     /// [`RawError::Unsupported`] for every other storage variant, such as sNEF and High
@@ -414,17 +422,120 @@ impl<R: Read + Seek> NefFile<R> {
             }
         };
 
-        Ok(RawImage::builder(
+        let mut active_area = metadata.active_area;
+        if self.maker.states_nothing_about_borders()
+            && let Some(width) = width_without_masked_strip(&pixels, size, metadata.white_level)
+            && let Some(area) = Rect::from_coords(0, 0, width, size.height())
+        {
+            active_area = area;
+        }
+
+        let image = RawImage::builder(
             metadata.sensor_size,
-            metadata.active_area,
+            active_area,
             metadata.bit_depth,
             metadata.cfa_pattern,
         )
         .black_levels(metadata.black_levels)
         .white_level(metadata.white_level)
         .data(pixels)
-        .build())
+        .build();
+        if let Some(metadata) = &mut self.metadata {
+            metadata.active_area = active_area;
+        }
+        Ok(image)
     }
+}
+
+/// Finds the masked columns at the right edge of a sensor whose file states no picture area
+/// and no black level, and returns the width that is left of them.
+///
+/// Such a body subtracts black from the picture, which is then near 0 where it is dark, but
+/// leaves the masked columns at a level far above that. No picture has all of what this
+/// asks for: a strip of columns at one level, the same for every colour and over the full
+/// height, that starts between two neighbouring columns. Optics blur an edge in the scene,
+/// and the colours of a sensor respond differently to light. When in doubt, this is `None`.
+fn width_without_masked_strip(
+    samples: &[u16],
+    sensor: Dimensions,
+    white_level: u16,
+) -> Option<u32> {
+    /// The widest strip looked for, with the unused columns next to it.
+    const MAX_STRIP: usize = 128;
+    const MIN_STRIP: usize = 8;
+    /// The columns of the picture that the strip is compared with.
+    const PICTURE: usize = 4;
+    const EDGE: usize = MAX_STRIP + PICTURE;
+    /// Bands of rows, each of which has to show the strip.
+    const BANDS: usize = 16;
+
+    let (width, height) = (sensor.width() as usize, sensor.height() as usize);
+    // An even width, so that blocks of the colour pattern start at even columns of the edge.
+    if width < 4 * EDGE || !width.is_multiple_of(2) || height < 16 * BANDS {
+        return None;
+    }
+    let edges = || samples.chunks_exact(width).map(|row| &row[width - EDGE..]);
+
+    let mut sums = [0u64; EDGE];
+    for row in edges() {
+        for (sum, &sample) in sums.iter_mut().zip(row) {
+            *sum += u64::from(sample);
+        }
+    }
+    let means = sums.map(|sum| sum as f32 / height as f32);
+
+    // Some sensors have unused columns of zeros after the strip.
+    let end = means.iter().rposition(|&mean| mean > 0.0)? + 1;
+    let last = means[..end].last_chunk::<MIN_STRIP>()?;
+    let level = last.iter().sum::<f32>() / MIN_STRIP as f32;
+    let range = f32::from(white_level);
+    if !(range / 64.0..=range / 8.0).contains(&level) {
+        return None;
+    }
+    let near = |value: f32, part: f32| (value - level).abs() <= level / part;
+    let start = means[..end]
+        .iter()
+        .rposition(|&mean| !near(mean, 64.0))
+        .map_or(0, |column| column + 1)
+        // A single colour of the picture can have the same mean by chance. The strip starts
+        // with a whole block of the colour pattern, so the check below then refuses it.
+        .next_multiple_of(2);
+    if start < PICTURE || end < start + MIN_STRIP {
+        return None;
+    }
+
+    // How far the samples of the last columns of the picture are from the level, by band.
+    let mut steps = [[0f32; PICTURE]; BANDS];
+    // The sums of the strip, by band.
+    let mut bands = [(0u64, 0u32); BANDS];
+    let mut outliers = 0;
+    for (y, row) in edges().enumerate() {
+        let band = y * BANDS / height;
+        for (step, &sample) in steps[band].iter_mut().zip(&row[start - PICTURE..start]) {
+            *step += (f32::from(sample) - level).abs();
+        }
+        let (sum, count) = &mut bands[band];
+        for &sample in &row[start..end] {
+            *sum += u64::from(sample);
+            outliers += usize::from(!near(f32::from(sample), 4.0));
+        }
+        *count += (end - start) as u32;
+    }
+
+    // Low noise, but for a few hot pixels.
+    let quiet = outliers * 1000 <= (end - start) * height;
+    let even = bands
+        .iter()
+        .all(|&(sum, count)| near(sum as f32 / count as f32, 64.0));
+    // In every band, one of the last two columns, which have all the colours, is off the level.
+    let full_height = steps.iter().zip(&bands).all(|(step, &(_, count))| {
+        let rows = count as f32 / (end - start) as f32;
+        step[2].max(step[3]) > rows * level / 8.0
+    });
+    // The picture does not come nearer to the level in its last two columns.
+    let total = |column: usize| steps.iter().map(|step| step[column]).sum::<f32>();
+    let sharp = (0..2).all(|column| total(column + 2) >= 0.75 * total(column));
+    (quiet && even && full_height && sharp).then_some((width - EDGE + start) as u32)
 }
 
 /// The one range that strips lying back to back cover.
@@ -872,6 +983,233 @@ mod tests {
         for bad in [&[2, 1, 5, 3][..], &[2, 1, 4, 4], &[2, 1, 0, 3], &[2, 1, 4]] {
             assert_eq!(area(Some(bad)), sensor, "{bad:?}");
         }
+    }
+
+    /// The size of the made pictures, and the first masked column in those that have some.
+    const MADE: (usize, usize) = (640, 320);
+    const MASKED: usize = 608;
+    /// The sample at a column and a row.
+    type Sample<'a> = &'a dyn Fn(usize, usize) -> f32;
+
+    /// Noise around 0 of standard deviation `deviation`, the same for the same position.
+    fn noise(x: usize, y: usize, deviation: f32) -> f32 {
+        let mut state = (y * 65537 + x + 1) as u64;
+        let sum: f32 = (0..12)
+            .map(|_| {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                ((z ^ (z >> 31)) >> 40) as f32 / (1u64 << 24) as f32
+            })
+            .sum();
+        (sum - 6.0) * deviation
+    }
+
+    /// A lit scene, whose colours differ, with the noise of light.
+    fn scene(x: usize, y: usize) -> f32 {
+        let light = 3000.0 + 2000.0 * ((x as f32 / 90.0).sin() * (y as f32 / 70.0).cos());
+        let light = light * [[0.5, 1.0], [1.0, 0.6]][y % 2][x % 2];
+        light + noise(x, y, light.sqrt() / 1.4)
+    }
+
+    /// The masked columns of a D300.
+    fn masked(x: usize, y: usize) -> f32 {
+        1019.0 + (x % 2) as f32 + noise(x, y, 4.7)
+    }
+
+    /// Decodes an uncompressed NEF of `sample` at every position, whose MakerNote holds
+    /// `fields`, and returns the width of its picture area.
+    fn picture_width(sample: impl Fn(usize, usize) -> f32, fields: &[(u16, Value)]) -> u32 {
+        let (width, height) = MADE;
+        let samples: Vec<u16> = (0..width * height)
+            .map(|i| sample(i % width, i / width).round().clamp(0.0, 16383.0) as u16)
+            .collect();
+        let bytes: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let size = (width as u32, height as u32);
+        let order = ByteOrder::LittleEndian;
+        let data = build_file(order, size, 14, COMPRESSION_NONE, &[&bytes], 0, fields);
+        let mut nef = NefFile::parse(Cursor::new(data)).unwrap();
+        assert_eq!(nef.metadata().unwrap().active_area.size, nef.sensor());
+        let image = nef.decode_raw().unwrap();
+        assert_eq!(image.data, samples, "the strip stays in the samples");
+        let area = image.active_area();
+        assert_eq!(nef.metadata().unwrap().active_area, area);
+        assert_eq!((area.origin, area.size.height()), (Point::ORIGIN, size.1));
+        area.size.width()
+    }
+
+    impl<R: Read + Seek> NefFile<R> {
+        fn sensor(&self) -> Dimensions {
+            self.metadata().unwrap().sensor_size
+        }
+    }
+
+    #[test]
+    fn a_masked_strip_is_not_part_of_the_picture() {
+        let width = |picture: Sample, strip: Sample| {
+            picture_width(
+                |x, y| {
+                    if x < MASKED {
+                        picture(x, y)
+                    } else {
+                        strip(x, y)
+                    }
+                },
+                &[],
+            )
+        };
+        let found = MASKED as u32;
+        assert_eq!(width(&scene, &masked), found);
+        // The D4, Df, and D5100 have unused columns of zeros at the edge.
+        let unused = |x, y| if x < 632 { masked(x, y) } else { 0.0 };
+        assert_eq!(width(&scene, &unused), found);
+        // High sensitivity, and a hot pixel, which weighs nine times less on a real sensor.
+        let noisy = |x: usize, y: usize| {
+            if (x, y) == (620, 7) {
+                4000.0
+            } else {
+                1019.0 + noise(x, y, 60.0)
+            }
+        };
+        assert_eq!(width(&scene, &noisy), found);
+        // Black is subtracted from the picture and not from the strip, so the strip is the
+        // brighter part of a dark frame, whose picture stays whole.
+        for deviation in [0.0, 3.0, 40.0] {
+            let dark = |x, y| noise(x, y, deviation);
+            assert_eq!(width(&dark, &masked), found, "{deviation}");
+        }
+    }
+
+    #[test]
+    fn dark_pictures_stay_whole() {
+        let whole = MADE.0 as u32;
+        let dark = |x, y| noise(x, y, 3.0);
+        // The scene, which turns into `level` around column 608 over `blur` pixels.
+        let edge = |blur: f32, level: f32| {
+            move |x: usize, y: usize| {
+                let part = 1.0 / (1.0 + ((x as f32 - 607.5) / blur).exp());
+                part * scene(x, y) + (1.0 - part) * (level + noise(x, y, 4.7))
+            }
+        };
+        let cases: &[(&str, Sample)] = &[
+            ("a lit scene", &scene),
+            ("a lens cap", &dark),
+            ("a lens cap, black not subtracted", &|x, y| masked(x, y)),
+            ("nothing but zeros", &|_, _| 0.0),
+            ("a night sky", &|x, y| {
+                let star = (x * 7 + y * 13) % 997 == 0;
+                if star { 9000.0 } else { 40.0 + dark(x, y) }
+            }),
+            ("an underexposed scene", &|x, y| {
+                scene(x, y) / 100.0 + dark(x, y)
+            }),
+            ("a black border", &|x, y| {
+                if x < MASKED { scene(x, y) } else { dark(x, y) }
+            }),
+            ("a border of zeros", &|x, y| {
+                if x < MASKED { scene(x, y) } else { 0.0 }
+            }),
+            ("a border just above black", &|x, y| {
+                if x < MASKED { scene(x, y) } else { 100.0 }
+            }),
+            ("a dark right edge", &edge(12.0, 60.0)),
+            ("an edge as dark as a strip", &edge(0.7, 1019.0)),
+            ("the same, less sharp", &edge(3.0, 1019.0)),
+            ("an edge over two columns", &|x, y| match x {
+                0..606 => scene(x, y),
+                606..MASKED => 0.6 * scene(x, y) + 0.4 * masked(x, y),
+                _ => masked(x, y),
+            }),
+            ("an even dark wall", &|x, y| {
+                if x < MASKED {
+                    scene(x, y)
+                } else {
+                    1019.0 * [[0.5, 1.0], [1.0, 0.6]][y % 2][x % 2] + noise(x, y, 4.7)
+                }
+            }),
+            ("a noisy wall", &|x, y| {
+                if x < MASKED {
+                    scene(x, y)
+                } else {
+                    1019.0 + noise(x, y, 200.0)
+                }
+            }),
+            ("a striped wall", &|x, y| {
+                if x < MASKED {
+                    scene(x, y)
+                } else {
+                    [719.0, 1319.0][y % 2]
+                }
+            }),
+            ("a wall with a gradient", &|x, y| {
+                if x < MASKED {
+                    scene(x, y)
+                } else {
+                    masked(x, y) + (y as f32 - 160.0) / 4.0
+                }
+            }),
+            ("a dark object of half the height", &|x, y| {
+                if x < MASKED || y < 160 {
+                    scene(x, y)
+                } else {
+                    masked(x, y)
+                }
+            }),
+            ("a step in half the rows", &|x, y| {
+                if x < MASKED && y < 160 {
+                    scene(x, y)
+                } else {
+                    masked(x, y)
+                }
+            }),
+            ("a narrow strip", &|x, y| {
+                if x < 634 { scene(x, y) } else { masked(x, y) }
+            }),
+            ("a wide strip", &|x, y| {
+                if x < 500 { scene(x, y) } else { masked(x, y) }
+            }),
+            ("one column more at the same level", &|x, y| {
+                if x < 607 { scene(x, y) } else { masked(x, y) }
+            }),
+            ("a bright border", &|x, y| {
+                if x < MASKED {
+                    scene(x, y)
+                } else {
+                    9000.0 + noise(x, y, 9.0)
+                }
+            }),
+            ("a clipped border", &|x, y| {
+                if x < MASKED { scene(x, y) } else { 16383.0 }
+            }),
+        ];
+        for (name, sample) in cases {
+            assert_eq!(picture_width(sample, &[]), whole, "{name}");
+        }
+    }
+
+    /// The strip would be real picture if the file states where the picture is, or that its
+    /// black is above 0.
+    #[test]
+    fn a_file_that_states_its_borders_or_black_is_not_searched() {
+        let sample = |x, y| {
+            if x < MASKED {
+                scene(x, y)
+            } else {
+                masked(x, y)
+            }
+        };
+        let whole = MADE.0 as u32;
+        let black = Value::Short(vec![1008; 4]);
+        let area = Value::Short(vec![0, 0, 640, 320]);
+        assert_eq!(
+            picture_width(sample, &[(maker_tags::BLACK_LEVEL, black)]),
+            whole
+        );
+        assert_eq!(
+            picture_width(sample, &[(maker_tags::CROP_AREA, area)]),
+            whole
+        );
     }
 
     #[test]
