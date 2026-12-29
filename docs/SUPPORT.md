@@ -155,7 +155,7 @@ What it covers:
 | FFmpeg versions | 7, 8, and 9 (`libavcodec` 61, 62, and 63). The layout of FFmpeg's structures changes between major versions, so any other is refused. With several installed, the newest that has the codec is used |
 | Codecs | HEVC, for HEIC. HEVC, H.264, AV1, VP9, and ProRes, for video. AV1 needs an FFmpeg built with libdav1d |
 | HEIC | 8 to 16 bits, monochrome, 4:2:0, 4:2:2, and 4:4:4, as far as the installed FFmpeg decodes them. An image with two different sequence parameter sets is refused |
-| Video | ProRes: see below. Other codecs: 8 and 10 bits, 4:2:0 and 4:2:2. HEVC and H.264 from every container. In AVI and MXF, the file has to have parameter sets, which some AVC-Intra cameras leave out. An H.264 stream that does not state how far it reorders its pictures comes out later, by as many frames as its level has room for, up to 15 |
+| Video | ProRes: see below. Other codecs: 8 and 10 bits, 4:2:0 and 4:2:2. HEVC and H.264 from every container. In AVI and MXF, the file has to have parameter sets, which some AVC-Intra cameras leave out. An H.264 stream that does not state how far it reorders its pictures comes out later, by as many frames as its level has room for, up to 15. Where that level is too low for its size or reordering, which the standard forbids, early frames can be missing without an error |
 
 - **ProRes.** The six profiles, from 422 Proxy to 4444 XQ, progressive and interlaced,
   in MOV, AVI, and MXF. 422 comes out at 10 bits and 4444 at 12, with its alpha where it

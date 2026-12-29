@@ -42,8 +42,9 @@ feature. Applications normally do not depend on this crate directly.
   its alpha, so this crate checks for both and refuses the frame. Changed samples can pass.
 - An H.264 stream that does not state how far it reorders its pictures is held back as far as
   its level allows, up to 15 frames, because FFmpeg would otherwise drop the frames that come
-  late. A caller that knows that the stream reorders nothing can turn that off
-  (`Decoder::output_in_decoding_order`).
+  late. It still drops them, without an error, where the level is too low for the stream's size
+  or reordering, which the standard forbids. A caller that knows that the stream reorders
+  nothing can turn the delay off (`Decoder::output_in_decoding_order`).
 - After an H.264 recovery point, a caller that has read the slice headers can let packets
   through that name pictures from before it (`Decoder::allow_unknown_pictures`). FFmpeg then
   does not report every damaged slice header, so the caller has to refuse those itself.
