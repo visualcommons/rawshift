@@ -18,12 +18,33 @@ Applications normally use it through `rawshift-video` with its `libav` feature.
   `VideoError::HwDecoderUnavailable`.
 - ProRes 422 at 10 bits, and 4444 at 12, progressive and interlaced. A frame with alpha has
   it as a fourth plane.
-- Every frame, in display order, with the display time of its packet.
+- Every frame, in display order, with the display time of its packet. H.264 has one exception,
+  under [Delay](#delay).
 - HEVC and H.264 tracks need a configuration record (`hvcC`, `avcC`). AVI and MXF files have
   none, and their demuxers build it from the parameter sets in the stream.
 - An H.264 packet without a display time only starts a stream if it is an IDR picture. After
   another recovery point, pictures can come that are shown before it and cannot be decoded,
   and only the time tells which those are.
+
+## Delay
+
+A decoder holds frames back until it is sure that no other goes before them. An H.264 stream
+can state how far it reorders its pictures, and most encoders do. Then that is the delay.
+
+Where it is not stated, the decoder holds back as many frames as the level of the stream has
+room for, and at most 15. In 1080p that is 4 frames at level 4, and 15 at level 5.1. So the
+first frame comes out after that many more packets, also after each seek, and that many frames
+are in memory. `flush` gives the rest. A thumbnail takes the keyframe alone and then flushes, so
+it needs no further packets. Without this delay, FFmpeg drops the frames that turn out to be
+late, and reports nothing.
+
+That still happens where the level is too low for the size of the pictures or for how far they
+are reordered. The standard forbids such a stream, but an encoder can be told to write one. The
+delay is then too short at first, and FFmpeg only makes it longer once a frame was late.
+
+Streams that cannot reorder pictures have no such delay: those with a picture order count of
+type 2, as x264 writes without B-frames, and those of the intra-only profiles. A stream of the
+Baseline profile can reorder pictures.
 
 ## ProRes
 
@@ -98,8 +119,16 @@ misses in each codec.
 ## Testing
 
 `crates/rawshift-video/tests/ffmpeg_exact.rs` makes files with the `ffmpeg` command line,
-and compares every decoded sample with what the same `ffmpeg` decodes. `mise run test:libav` runs it, and
-fails where FFmpeg is missing instead of skipping.
+and compares every decoded sample with what the same `ffmpeg` decodes. `h264_conformance.rs`
+beside it does so for H.264 streams that do not state their reordering. `mise run test:libav` runs
+both, and fails where FFmpeg is missing instead of skipping.
+
+`h264_conformance.rs` can also read the public H.264 conformance streams, which are not part of
+this repository. Unpack an archive from the
+[ITU](https://www.itu.int/wftp3/av-arch/jvt-site/draft_conformance/) into a directory of its own,
+with one stream and one `.yuv` file in it, and name the directory above it in
+`RAWSHIFT_H264_CONFORMANCE`. Take only streams that FFmpeg decodes: not those of the Extended
+profile, with flexible macroblock ordering, or in 4:0:0 or 4:4:4.
 
 ## License
 

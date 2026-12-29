@@ -40,6 +40,11 @@ feature. Applications normally do not depend on this crate directly.
   samples. In VP9 it notices little of the damage. In ProRes it notices a frame that is cut
   short. It does not notice one that is cut between its two fields, nor a slice that lacks
   its alpha, so this crate checks for both and refuses the frame. Changed samples can pass.
+- An H.264 stream that does not state how far it reorders its pictures is held back as far as
+  its level allows, up to 15 frames, because FFmpeg would otherwise drop the frames that come
+  late. It still drops them, without an error, where the level is too low for the stream's size
+  or reordering, which the standard forbids. A caller that knows that the stream reorders
+  nothing can turn the delay off (`Decoder::output_in_decoding_order`).
 - After an H.264 recovery point, a caller that has read the slice headers can let packets
   through that name pictures from before it (`Decoder::allow_unknown_pictures`). FFmpeg then
   does not report every damaged slice header, so the caller has to refuse those itself.
@@ -61,4 +66,4 @@ decodes untrusted files.
 compares every sample with what `ffmpeg` decodes. It skips where they are not installed.
 `mise run test:libav` sets `RAWSHIFT_REQUIRE_LIBAV`, which makes it fail instead. CI does
 so for each supported version. The tests of the other codecs are in
-`crates/rawshift-video/tests/ffmpeg_exact.rs`.
+`crates/rawshift-video/tests/ffmpeg_exact.rs` and `h264_conformance.rs`.

@@ -19,6 +19,9 @@ pub struct References {
     /// The recovery point that decoding went through last, unless every picture from before
     /// it is forgotten since.
     recovery: Option<Recovery>,
+    /// Whether the last packet was one field of a frame, whose other one can be the next
+    /// packet: if it was the bottom field, and its display time.
+    first_field: Option<(bool, Option<i64>)>,
 }
 
 struct Recovery {
@@ -35,6 +38,7 @@ impl References {
             length_size: NalLengthSize::from_config(VideoCodecId::H264, config),
             headers: Headers::default(),
             recovery: None,
+            first_field: None,
         };
         this.headers.read_configuration(config.as_bytes());
         this
@@ -43,6 +47,37 @@ impl References {
     /// Forgets where in the stream this is, as before a seek.
     pub fn reset(&mut self) {
         self.recovery = None;
+        self.first_field = None;
+    }
+
+    /// The display time of the packet that a frame began with, for the packet that comes next in
+    /// the stream. That is another packet than this one if each has a field of the frame.
+    ///
+    /// A packet that cannot be read counts as the second field, where one is due.
+    pub fn frame_begins(&mut self, packet: &[u8], pts: Option<i64>) -> Option<i64> {
+        let units = self
+            .length_size
+            .map(|size| split_length_prefixed(packet, size));
+        let slices = units.into_iter().flatten().filter_map(|unit| {
+            let is_slice = matches!(unit.first()? & 0x1f, 1 | 5);
+            is_slice.then(|| self.headers.slice(unit)).flatten()
+        });
+        let (mut top, mut bottom, mut frame) = (false, false, false);
+        for slice in slices {
+            frame |= !slice.is_field;
+            top |= slice.is_field && !slice.is_bottom;
+            bottom |= slice.is_bottom;
+        }
+        let first = self.first_field.take();
+        let is_whole = frame || (top && bottom);
+        let is_unknown = !(frame || top || bottom);
+        match first {
+            Some((first, begun)) if !is_whole && (is_unknown || first != bottom) => begun,
+            _ => {
+                self.first_field = (!is_whole && !is_unknown).then_some((bottom, pts));
+                pts
+            }
+        }
     }
 
     /// Whether a packet names a picture from before the last recovery point. `starts` is
@@ -75,6 +110,12 @@ impl References {
             }
         }
         earlier
+    }
+
+    /// Whether every picture is shown in the order it is stored in, by the parameter sets up to
+    /// the packet that [`names_earlier`](Self::names_earlier) read last.
+    pub fn keeps_storage_order(&self) -> bool {
+        self.headers.keeps_storage_order()
     }
 
     /// Goes on to a slice, and tells whether it names an earlier picture than the recovery
@@ -278,6 +319,41 @@ mod tests {
             let units = [sequence(true), picture(0, false), slice(I, 14, &[])];
             stream.names_earlier(&packet(&units), true);
         }
+    }
+
+    #[test]
+    fn a_frame_begins_with_its_first_field() {
+        let field = |bottom: u32| {
+            let writer = Writer::default().codes(&[0, I, 0]).put(4, 3);
+            writer.put(2, 2 | bottom).put(30, 0).unit(0x61)
+        };
+        let whole = Writer::default().codes(&[0, I, 0]).put(30, 0).unit(0x61);
+        let mut stream = References::new(&config(false));
+        for (units, pts, begins) in [
+            // Two pairs, the second with the bottom field first.
+            (vec![field(0)], 0, 0),
+            (vec![field(1)], 1, 0),
+            (vec![field(1)], 2, 2),
+            (vec![field(0)], 3, 2),
+            // Both fields in a packet, and a frame.
+            (vec![field(0), field(1)], 4, 4),
+            (vec![whole.clone()], 5, 5),
+            // A field without its other one, before another top field and before a frame.
+            (vec![field(0)], 6, 6),
+            (vec![field(0)], 7, 7),
+            (vec![whole], 8, 8),
+            // A packet that cannot be read, with and without a field before it.
+            (vec![field(0)], 9, 9),
+            (vec![vec![0x61]], 10, 9),
+            (vec![vec![0x61]], 11, 11),
+        ] {
+            let begun = stream.frame_begins(&packet(&units), Some(pts));
+            assert_eq!(begun, Some(begins), "{pts}");
+        }
+        stream.frame_begins(&packet(&[field(0)]), Some(12));
+        stream.reset();
+        let begun = stream.frame_begins(&packet(&[field(1)]), Some(13));
+        assert_eq!(begun, Some(13));
     }
 
     #[test]

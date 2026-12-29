@@ -10,6 +10,10 @@
 //! a supported FFmpeg, or on a target other than 64-bit linux-gnu, a factory
 //! supports no track, and says why.
 //!
+//! An H.264 stream that reorders pictures, and does not state by how many, comes out later
+//! than others: after as many frames as its level has room for, up to 15. That holds after
+//! each seek too. FFmpeg would otherwise drop the frames that come late.
+//!
 //! # Damaged streams
 //!
 //! A packet FFmpeg finds an error in fails. The frames decoded before it still
@@ -236,7 +240,7 @@ struct LibavDecoder {
     /// After an interruption, the display time of the random access point that decoding
     /// goes on from. Frames shown before it are dropped.
     start: Option<i64>,
-    /// The display time of the last packet.
+    /// The display time of the frame that the last packet belongs to.
     last: Option<i64>,
     /// The display times of the last random access points.
     starts: VecDeque<i64>,
@@ -361,8 +365,14 @@ impl LibavDecoder {
         self.last = packet.pts;
         if let Some(references) = &mut self.references {
             let earlier = references.names_earlier(&packet.data, starts);
+            // Where the stream does not say how far it reorders pictures, FFmpeg has to hold back
+            // as many as it could, or it drops those that come late.
+            let in_order = references.keeps_storage_order();
+            // FFmpeg gives a frame the time of its first field.
+            self.last = references.frame_begins(&packet.data, packet.pts);
             self.inner
                 .allow_unknown_pictures(earlier)
+                .and_then(|()| self.inner.output_in_decoding_order(in_order))
                 .map_err(|error| video_error(codec, error))?;
         }
         match self.inner.send_packet(&packet.data, packet.pts) {

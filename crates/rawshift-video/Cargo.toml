@@ -85,3 +85,8 @@ serde = ["rawshift-video-core/serde"]
 [[test]]
 name = "ffmpeg_exact"
 required-features = ["mp4", "mkv", "h264", "hevc", "av1", "vp9", "prores", "avi", "mxf", "libav"]
+
+# H.264 streams that do not state how far they reorder pictures.
+[[test]]
+name = "h264_conformance"
+required-features = ["mp4", "mkv", "avi", "mxf", "h264", "libav"]
