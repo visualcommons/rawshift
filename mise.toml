@@ -119,6 +119,7 @@ description = "Test hardware decode on this machine's real decoder (pre-release 
 run = [
   "cargo test -p rawshift-hwdec --features hw -- --nocapture --test-threads=1",
   "cargo test -p rawshift-image --features heic,avif,hw --test heic_hw_decode --test avif_hw_decode -- --nocapture",
+  "cargo test -p rawshift-video --features mp4,h264,hevc,hw --test hw_camera_files -- --nocapture",
 ]
 
 # RAWSHIFT_REQUIRE_LIBAV makes a test fail, not skip, without a supported FFmpeg that
