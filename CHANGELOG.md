@@ -153,6 +153,12 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   state it, as those from x264 do, and streams that cannot reorder, come out as before.
 - **Damaged H.264 fields** — where each field of a frame is a packet of its own and the second
   one fails, the half decoded frame no longer comes out beside the error.
+- **H.264 streams with more views or layers** — the base view of an MVC stream, as for stereo
+  video, and the base layer of an SVC stream now decode. Earlier commits on `master` gave an
+  error and no frame through FFmpeg. The other views and layers are not decoded. They stay in
+  the packets from the demuxers. A packet that has nothing of the base view is accepted by the
+  decoder, and gives no frame. The new `h264::BaseView` in `rawshift-video-core` finds what a
+  decoder gets.
 - **ProRes through FFmpeg** — with `libav`, all six profiles from 422 Proxy to 4444 XQ decode
   from MOV, AVI, and MXF, progressive and interlaced, behind the new `prores` feature,
   which `video` includes. 422 comes out at 10 bits and 4444 at 12. `FramePixelFormat` has
