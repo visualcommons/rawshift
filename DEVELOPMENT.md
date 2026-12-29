@@ -141,12 +141,39 @@ codecs: [Hevc, Av1]`.
 | Backend | Platform | What a run needs |
 | --- | --- | --- |
 | VideoToolbox | macOS (Apple silicon; AV1 needs M3 / A17 Pro or later) | `brew install ffmpeg libheif libavif` |
-| VAAPI | Linux (gnu) with an Intel/AMD GPU, or NVIDIA via `nvidia-vaapi-driver` | `ffmpeg`, a `/dev/dri/renderD*` node |
+| VAAPI | Linux (gnu) with an Intel/AMD GPU, or NVIDIA via `nvidia-vaapi-driver` | a driver with H.264 and HEVC ([not Fedora's own](#vaapi-on-fedora)), `ffmpeg` with libx264 and libx265, a `/dev/dri/renderD*` node |
 | MediaCodec | Android device or emulator, API 29+ | see the backend's own harness |
 
 Codecs the machine cannot decode skip rather than fail — an Apple machine
 older than M3 has no AV1 block, and that is expected, not a regression. What
 must not happen is a *listed* codec failing to decode.
+
+#### VAAPI on Fedora
+
+Fedora builds Mesa without H.264 and HEVC, so on an AMD GPU its driver opens but offers
+neither codec. The full driver is `mesa-va-drivers-freeworld` from
+[RPM Fusion](https://rpmfusion.org/Configuration), as is an `ffmpeg` with libx264 and
+libx265. `vainfo` shows what a driver decodes: look for `VAProfileH264High` and
+`VAProfileHEVCMain` with `VAEntrypointVLD`.
+
+A container has both without a change to the host. This is for an AMD GPU; an Intel GPU
+needs another driver package.
+
+```sh
+podman build -t rawshift-vaapi - <<'EOF'
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y install https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-45.noarch.rpm \
+ && dnf -y install --allowerasing mesa-va-drivers-freeworld libva libva-utils ffmpeg cargo rust gcc
+EOF
+
+podman run --rm --device /dev/dri --group-add keep-groups --security-opt label=disable \
+  -v "$PWD":/src -w /src -v rawshift-vaapi-target:/target -v rawshift-vaapi-cargo:/root/.cargo \
+  -e CARGO_TARGET_DIR=/target -e RAWSHIFT_REQUIRE_VAAPI_H264=1 -e RAWSHIFT_REQUIRE_VAAPI_HEVC=1 \
+  rawshift-vaapi sh -c 'vainfo; cargo test -p rawshift-hwdec --features hw --no-fail-fast \
+    --test vaapi_video_device --test vaapi_device -- --nocapture'
+```
+
+The two variables make the video tests fail where they would skip.
 
 ## One-time setup
 

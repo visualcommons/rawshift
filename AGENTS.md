@@ -76,10 +76,12 @@ Consequently, for `rawshift-video` and the `rawshift-video-*` crates:
   necessary"), not by the upstream-first rule. Current choices:
   `mp4-atom` (MIT) and `symphonia-format-mkv` (MPL-2.0) for demuxing, both pure
   Rust with no build script.
-- Video **decode** stays in `rawshift-hwdec`. `docs/SUPPORT.md` fixes the
-  reasons: software HEVC is ruled out by the patent posture, and linking or
-  bundling FFmpeg/libav is ruled out on license and portability grounds (see
-  "Excluded" there).
+- Video **decode** stays in two crates: `rawshift-hwdec` for the platform APIs,
+  and `rawshift-libav` for the FFmpeg installed on a Linux system, which it opens
+  at run time. `docs/SUPPORT.md` fixes the reasons: a software HEVC or H.264
+  decoder of our own is ruled out by the patent posture, and linking or bundling
+  FFmpeg/libav is ruled out on license and portability grounds (see "Excluded"
+  there).
 - Everything else in this file still applies to video: no git dependencies,
   the fixed target list, the MSRV rule, and a CHANGELOG note for behavioral
   change.
