@@ -306,6 +306,39 @@ impl NalStream {
         })
     }
 
+    /// As [`place`](Self::place) for a seek, which looks for a start: `None` where decoding
+    /// cannot start on the next access unit. That is known from its own first slice, so
+    /// nothing after it is read then.
+    ///
+    /// `left` is how many bytes the seek may still read. It goes down by what is read here,
+    /// and the last read can go past it. Once it is used up, the answer is `None` too.
+    ///
+    /// # Errors
+    ///
+    /// Those of `read`.
+    pub fn place_start(
+        &mut self,
+        left: &mut u64,
+        mut read: impl FnMut(u64, usize) -> VideoResult<Option<Vec<u8>>>,
+    ) -> VideoResult<Option<Placement>> {
+        let mut is_cut_short = false;
+        let mut read = |at, most| {
+            if *left == 0 {
+                is_cut_short = true;
+                return Ok(None);
+            }
+            let data = read(at, most)?;
+            let size = data.as_ref().map_or(0, Vec::len);
+            *left = left.saturating_sub(size as u64);
+            Ok(data)
+        };
+        let place = match self.look_ahead(0, &mut read)? {
+            Some(Look { starts: true, .. }) => self.place(&mut read)?,
+            _ => return Ok(None),
+        };
+        Ok((place.is_start && !is_cut_short).then_some(place))
+    }
+
     /// Goes on to the access unit after the one that [`place`](Self::place) found the place of.
     pub fn advance(&mut self) {
         self.next += 1;
@@ -780,6 +813,23 @@ mod tests {
             .collect()
     }
 
+    /// What [`NalStream::place_start`] says about picture `at` with `left` bytes to read, and
+    /// the number of each picture it read, and what is left.
+    fn start(
+        nal: &mut NalStream,
+        stream: &[Vec<u8>],
+        at: u64,
+        mut left: u64,
+    ) -> (Option<Placement>, Vec<u64>, u64) {
+        let mut asked = Vec::new();
+        nal.restart(at);
+        let place = nal.place_start(&mut left, |at, most| {
+            asked.push(at);
+            reader(stream)(at, most)
+        });
+        (place.unwrap(), asked, left)
+    }
+
     /// An IDR picture, and then an open group of pictures.
     fn h264_stream() -> Vec<Vec<u8>> {
         let sets = [sequence(0), picture_set()];
@@ -851,6 +901,41 @@ mod tests {
         assert_eq!(places(&mut nal, &stream, 0), all);
         // The same from the open group on, with the pictures that are shown before it.
         assert_eq!(places(&mut nal, &stream, 4), all[4..]);
+    }
+
+    /// Only a start is compared with the pictures after it.
+    #[test]
+    fn a_picture_that_is_no_start_is_refused_by_its_own_slice() {
+        let stream = h264_stream();
+        let mut nal = open(VideoCodecId::H264, &[], &stream);
+        for at in 0..stream.len() as u64 {
+            nal.restart(at);
+            let expected = nal.place(reader(&stream)).unwrap();
+            let (found, asked, _) = start(&mut nal, &stream, at, u64::MAX);
+            assert_eq!(found, expected.is_start.then_some(expected), "{at}");
+            if !expected.is_start {
+                assert_eq!(asked, [at]);
+            }
+        }
+        // A recovery point still needs the pictures that are shown before it.
+        let (_, asked, _) = start(&mut nal, &stream, 4, u64::MAX);
+        assert_eq!(asked, [4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn a_search_for_a_start_ends_with_its_bytes() {
+        let stream = h264_stream();
+        let mut nal = open(VideoCodecId::H264, &[], &stream);
+        let needed: usize = stream[4..].iter().map(Vec::len).sum();
+        let needed = needed as u64;
+        let (found, _, left) = start(&mut nal, &stream, 4, needed + 1);
+        assert_eq!((found.unwrap().shown, left), (Some(6), 1));
+        // Its place would be a guess without the last picture.
+        let less = needed - stream[7].len() as u64;
+        let (found, asked, left) = start(&mut nal, &stream, 4, less);
+        assert_eq!((found, left), (None, 0));
+        assert_eq!(asked, [4, 5, 6]);
+        assert_eq!(start(&mut nal, &stream, 0, 0), (None, vec![], 0));
     }
 
     #[test]

@@ -113,7 +113,7 @@ impl<'a> Iterator for NalUnits<'a> {
 ///
 /// A start code is two zero bytes and a one, and the zeros before it belong to
 /// no unit. What comes before the first start code is left out.
-pub fn split_start_codes(data: &[u8]) -> StartCodeUnits<'_> {
+pub(crate) fn split_start_codes(data: &[u8]) -> StartCodeUnits<'_> {
     StartCodeUnits {
         rest: find_start_code(data).map(|at| &data[at + 3..]),
     }
@@ -121,7 +121,7 @@ pub fn split_start_codes(data: &[u8]) -> StartCodeUnits<'_> {
 
 /// Iterator over the NAL units between start codes. See [`split_start_codes`].
 #[derive(Debug, Clone)]
-pub struct StartCodeUnits<'a> {
+pub(crate) struct StartCodeUnits<'a> {
     /// What follows the last start code found.
     rest: Option<&'a [u8]>,
 }

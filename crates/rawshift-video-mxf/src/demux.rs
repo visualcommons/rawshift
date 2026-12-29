@@ -20,8 +20,10 @@ const CONTAINER_NAME: &str = "MXF";
 /// How many samples a packet holds at most, for PCM that is read in parts.
 const PCM_SAMPLES: u64 = 4096;
 
-/// How many frames one seek looks at to find one that decoding can start on.
+/// How many frames of a track one seek looks at to find one that decoding can start on.
 const SEEK_FRAMES: usize = 4096;
+/// How many bytes of frames one seek reads for that, in all tracks together.
+const SEEK_BYTES: u64 = 256 << 20;
 
 /// A demuxer for MXF files.
 ///
@@ -643,7 +645,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             let place = if index.states_order() {
                 Ok((packet.pts, packet.is_keyframe))
             } else {
-                self.place(at, slot, unit, clip)
+                self.place(at, slot, unit, clip, None)
             };
             // Also after an error, so that the next packet gets its own time.
             if let Some((stream, _)) = &mut self.coded[slot] {
@@ -655,22 +657,31 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
     }
 
     /// When the next frame of an H.264 or HEVC track, which is number `unit`, is shown, by the
-    /// bitstream, and whether decoding can start on it.
+    /// bitstream, and whether decoding can start on it. A seek gives the bytes it has `left`
+    /// to read, and gets a time only for a frame that decoding can start on.
     fn place(
         &mut self,
         at: usize,
         slot: usize,
         unit: u64,
         clip: Option<Clip>,
+        left: Option<&mut u64>,
     ) -> VideoResult<(Option<i64>, bool)> {
         let Some((stream, ahead)) = &mut self.coded[slot] else {
             return Ok((None, false));
         };
         let container = &self.containers[at];
-        let place = stream.place(|unit, most| {
+        let read = |unit, most| {
             let (source, essence) = (&mut self.source, &self.essence);
             container.read_ahead(source, essence, slot, clip, ahead, unit, most)
-        })?;
+        };
+        let place = match left {
+            None => stream.place(read)?,
+            Some(left) => match stream.place_start(left, read)? {
+                Some(place) => place,
+                None => return Ok((None, false)),
+            },
+        };
         // The label of an AVC-Intra track tells that nothing is moved, also where its
         // parameter sets are missing.
         let stored = self.essence[slot].is_intra.then_some(unit);
@@ -692,7 +703,8 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
     /// The last frame of an H.264 or HEVC track that is shown at `time` or before, and that
     /// decoding can start on, or the first frame. Leaves the container at any place.
     ///
-    /// The index says which to look at, and each has to confirm it. Without an index only an
+    /// The index says which to look at, and each has to confirm it, for which `left` bytes may
+    /// be read. Without an index only an
     /// intra track has any but the first.
     fn find_start(
         &mut self,
@@ -700,6 +712,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
         slot: usize,
         clip: Option<Clip>,
         time: i64,
+        left: &mut u64,
     ) -> VideoResult<u64> {
         let container = &mut self.containers[at];
         let candidates: Vec<_> = if container.index.is_empty() {
@@ -722,7 +735,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
                 continue;
             }
             self.restart(at, slot, unit);
-            let (by_stream, is_start) = self.place(at, slot, unit, clip)?;
+            let (by_stream, is_start) = self.place(at, slot, unit, clip, Some(&mut *left))?;
             let index = &self.containers[at].index;
             let shown = if index.states_order() {
                 index.display_time(unit)
@@ -737,8 +750,14 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
     }
 
     /// Move container `at` to `time`, in ticks of the track `slot` in it. Returns
-    /// where that track landed.
-    fn seek_container(&mut self, at: usize, slot: usize, time: i64) -> VideoResult<i64> {
+    /// where that track landed. `left` is how many bytes may be read to find a start.
+    fn seek_container(
+        &mut self,
+        at: usize,
+        slot: usize,
+        time: i64,
+        left: &mut u64,
+    ) -> VideoResult<i64> {
         let container = &mut self.containers[at];
         let clip = container.first_clip(&mut self.source, &self.essence)?;
         let wrapped = clip.is_some();
@@ -769,7 +788,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             };
             let package = match video {
                 Some(video) if self.coded[video].is_some() => {
-                    let package = self.find_start(at, video, clip, package)?;
+                    let package = self.find_start(at, video, clip, package, left)?;
                     self.containers[at].rewind();
                     package
                 }
@@ -811,7 +830,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
         let stored = i64::try_from(unit).unwrap_or(i64::MAX);
         let index = &self.containers[at].index;
         if self.coded[slot].is_some() && !index.states_order() {
-            let (shown, _) = self.place(at, slot, unit, clip)?;
+            let (shown, _) = self.place(at, slot, unit, clip, None)?;
             return Ok(shown.unwrap_or(stored));
         }
         if self.essence[slot].track.as_video().is_none() || self.essence[slot].is_intra {
@@ -893,12 +912,13 @@ impl<R: Read + Seek + Send> Demuxer for MxfDemuxer<R> {
             .position(|container| container.slots.contains(&slot))
             .filter(|&at| !self.containers[at].spans.is_empty())
             .ok_or_else(|| malformed("track has no packets to seek within"))?;
-        let landed = self.seek_container(home, slot, target)?;
+        let mut left = SEEK_BYTES;
+        let landed = self.seek_container(home, slot, target, &mut left)?;
         for at in 0..self.containers.len() {
             if at != home {
                 let other = self.containers[at].slots[0];
                 let there = rescale(landed, time_base, self.tracks[other].time_base());
-                self.seek_container(at, other, there)?;
+                self.seek_container(at, other, there, &mut left)?;
             }
         }
         Ok(landed)

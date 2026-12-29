@@ -784,6 +784,41 @@ fn h264_with_start_codes_gets_a_record_lengths_and_display_times() {
     }
 }
 
+/// The index marks every picture, and only two are a start. A seek asks 4096 of them.
+#[test]
+fn a_seek_that_asks_too_many_frames_lands_on_the_first() {
+    let last = 10 + 4096;
+    let (mut essence, mut entries) = (Vec::new(), Vec::new());
+    for at in 0..=last {
+        let units = match at {
+            0 => avc_units().remove(0),
+            10 => avc_units()[0][2..].to_vec(),
+            _ => {
+                let order = at % 32 * 2;
+                vec![unit(
+                    0x61,
+                    &format!("1 1 1 0000 {order:06b} 000000 11111111"),
+                )]
+            }
+        };
+        entries.push((0, 0x80, essence.len() as u64));
+        essence.extend(element(PICTURE, &with_start_codes(&units)));
+    }
+    let segments = entries.chunks(200).enumerate();
+    let segments: Vec<_> = segments
+        .map(|(at, entries)| index(at as i64 * 200, 0, entries))
+        .collect();
+    let spec = video(AVC, FRAME_AVC, last + 1);
+    let mut demuxer = open(clip_file(spec, segments.concat(), essence)).unwrap();
+    for (target, expected) in [(last - 1, 10), (last, 0)] {
+        let to = SeekTo::Timestamp(target);
+        let landed = demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap();
+        assert_eq!(landed, expected, "seek to {target}");
+        let packet = demuxer.next_packet().unwrap().unwrap();
+        assert_eq!((packet.pts, packet.is_keyframe), (Some(expected), true));
+    }
+}
+
 /// AVC-Intra of some cameras has no parameter sets, and the label says that every picture
 /// stands on its own. It is listed and read, and a decoder refuses it for lack of a record.
 #[test]

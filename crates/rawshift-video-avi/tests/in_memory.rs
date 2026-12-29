@@ -467,6 +467,54 @@ fn h264_with_start_codes_gets_a_record_lengths_and_display_times() {
     }
 }
 
+/// The index marks every frame, and only two are a start. A seek asks 4096 of them.
+#[test]
+fn a_seek_that_asks_too_many_frames_lands_on_the_first() {
+    let frame = |at: usize| match at {
+        0 => h264().remove(0),
+        10 => picture('K', 0),
+        _ => picture('P', (at % 32 * 2) as u8),
+    };
+    let last = 10 + 4096;
+    let chunks: Vec<_> = (0..=last).map(|at| with_start_codes(&frame(at))).collect();
+    let marked: Vec<_> = (0..=last).collect();
+    let mut demuxer = open(h264_file(&chunks, Some(&marked))).unwrap();
+    for (target, expected) in [(last - 1, 10), (last, 0)] {
+        let to = SeekTo::Timestamp(target as i64);
+        let landed = demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap();
+        assert_eq!(landed, expected, "seek to {target}");
+        let packet = demuxer.next_packet().unwrap().unwrap();
+        assert_eq!((packet.pts, packet.is_keyframe), (Some(expected), true));
+    }
+}
+
+/// Frames that hide their first slice behind 256 KiB cost a seek that much each, up to 256 MiB.
+#[test]
+fn a_seek_that_reads_too_much_lands_on_the_first_frame() {
+    let hidden = [&[0, 0, 1, 6, 5][..], &[0xff; 256 << 10]].concat();
+    let chunks = [
+        with_start_codes(&h264()[0]),
+        with_start_codes(&picture('K', 0)),
+        hidden,
+    ];
+    let mut file = h264_file(&chunks, Some(&[0, 1, 2]));
+    // The index names the last frame 1100 times.
+    let index = file.len() - 3 * 16;
+    let entry = file[index + 2 * 16..].to_vec();
+    file.extend(entry.repeat(1099));
+    let size = (file.len() - index) as u32;
+    file[index - 4..index].copy_from_slice(&size.to_le_bytes());
+    let size = file.len() as u32 - 8;
+    file[4..8].copy_from_slice(&size.to_le_bytes());
+
+    let mut demuxer = open(file).unwrap();
+    for (target, expected) in [(700, 1), (1100, 0)] {
+        let to = SeekTo::Timestamp(target);
+        let landed = demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap();
+        assert_eq!(landed, expected, "seek to {target}");
+    }
+}
+
 #[test]
 fn a_dropped_h264_frame_keeps_the_times_of_the_others() {
     let mut units = h264();

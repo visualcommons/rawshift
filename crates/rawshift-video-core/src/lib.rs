@@ -63,7 +63,7 @@ pub use error::{VideoError, VideoResult};
 pub use frame::{FrameDesc, FramePixelFormat, Plane, VideoFrame};
 pub use id::{AudioCodecId, ContainerId, FourCc, TrackId, TrackKind, VideoCodecId};
 pub use metadata::{ContainerMetadata, VideoMetadata};
-pub use nal::{NalLengthSize, is_random_access_point, split_length_prefixed, split_start_codes};
+pub use nal::{NalLengthSize, is_random_access_point, split_length_prefixed};
 pub use packet::{Packet, SeekMode, SeekTo};
 pub use stream::{NalStream, Placement};
 pub use track::{AudioTrack, CicpColor, CodecConfig, OtherTrack, Rotation, Track, VideoTrack};

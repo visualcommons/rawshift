@@ -23,8 +23,10 @@ const MAX_STREAMS: usize = 100;
 /// No text or header chunk comes near this size.
 const MAX_HEADER: u32 = 1 << 20;
 
-/// How many frames one seek looks at to find one that decoding can start on.
+/// How many frames of a track one seek looks at to find one that decoding can start on.
 const SEEK_FRAMES: usize = 4096;
+/// How many bytes of frames one seek reads for that, in all tracks together.
+const SEEK_BYTES: u64 = 256 << 20;
 
 /// A demuxer for AVI files, OpenDML ones over 2 GB included.
 ///
@@ -332,8 +334,13 @@ impl<R: Read + Seek + Send> AviDemuxer<R> {
     /// last one that decoding can start on, or the first.
     ///
     /// For H.264 and HEVC a frame that the index marks has to say so itself, and is asked when
-    /// it is shown.
-    fn landing(&mut self, slot: usize, time: i64) -> VideoResult<(usize, Option<i64>)> {
+    /// it is shown. `left` is how many bytes may be read for that.
+    fn landing(
+        &mut self,
+        slot: usize,
+        time: i64,
+        left: &mut u64,
+    ) -> VideoResult<(usize, Option<i64>)> {
         let index = &self.indices[slot];
         let shown = |at: usize| index.samples.get(at).map(|sample| sample.time);
         let Some(coded) = &mut self.coded[slot] else {
@@ -343,9 +350,11 @@ impl<R: Read + Seek + Send> AviDemuxer<R> {
         let mut read = |at, most| read_start(&mut self.source, index, at, most);
         for at in index.starts_back_from(time).take(SEEK_FRAMES) {
             coded.restart(at as u64);
-            let place = coded.place(&mut read)?;
+            let Some(place) = coded.place_start(left, &mut read)? else {
+                continue;
+            };
             let time_shown = place.shown.map_or(shown(at), |at| shown(at as usize));
-            if place.is_start && time_shown.is_some_and(|shown| shown <= time) {
+            if time_shown.is_some_and(|shown| shown <= time) {
                 return Ok((at, time_shown));
             }
         }
@@ -431,7 +440,8 @@ impl<R: Read + Seek + Send> Demuxer for AviDemuxer<R> {
                 ));
             }
         };
-        let (landing, landed) = self.landing(slot, target)?;
+        let mut left = SEEK_BYTES;
+        let (landing, landed) = self.landing(slot, target, &mut left)?;
         let Some(landed) = landed else {
             return Err(malformed("track has no packets to seek within"));
         };
@@ -442,7 +452,7 @@ impl<R: Read + Seek + Send> Demuxer for AviDemuxer<R> {
             let at = if other == slot {
                 landing
             } else {
-                self.landing(other, there)?.0
+                self.landing(other, there, &mut left)?.0
             };
             self.go_to(other, at);
         }
