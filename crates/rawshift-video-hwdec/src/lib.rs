@@ -15,12 +15,15 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::borrow::Cow;
+
 use rawshift_core::CodecId;
 use rawshift_hwdec as hw;
+use rawshift_video_core::h264::BaseView;
 use rawshift_video_core::{
-    ChromaSubsampling, CicpColor, ColorRange, DecodeLimits, FrameDesc, FramePixelFormat,
-    MatrixCoefficients, Packet, Plane, VideoCodecId, VideoDecoder, VideoDecoderFactory, VideoError,
-    VideoFrame, VideoResult, VideoTrack,
+    ChromaSubsampling, CicpColor, CodecConfig, ColorRange, DecodeLimits, FrameDesc,
+    FramePixelFormat, MatrixCoefficients, Packet, Plane, VideoCodecId, VideoDecoder,
+    VideoDecoderFactory, VideoError, VideoFrame, VideoResult, VideoTrack,
 };
 
 /// Register every hardware-backed decoder compiled into this build.
@@ -71,6 +74,16 @@ fn hw_config<'a>(codec: VideoCodecId, record: &'a [u8]) -> Option<hw::VideoConfi
     }
 }
 
+/// Finds the base view of an H.264 stream, which is all that the hardware layer gets of one
+/// with more views. Also returns the configuration record it gets. HEVC stays as it is.
+fn base_view(codec: VideoCodecId, config: &CodecConfig) -> (Option<BaseView>, CodecConfig) {
+    if codec != VideoCodecId::H264 {
+        return (None, config.clone());
+    }
+    let (view, config) = BaseView::new(config);
+    (Some(view), config)
+}
+
 impl VideoDecoderFactory for HwDecoderFactory {
     fn id(&self) -> CodecId {
         match self.codec {
@@ -106,17 +119,19 @@ impl VideoDecoderFactory for HwDecoderFactory {
             let chroma = track.chroma.unwrap_or(ChromaSubsampling::Cs400);
             check_size(self.codec, limits, size, chroma)?;
         }
-        let record = track.codec_config.as_bytes();
-        let config = hw_config(self.codec, record).ok_or(VideoError::UnsupportedCodec {
-            codec: self.codec,
-            fourcc: track.fourcc,
-        })?;
+        let (base_view, record) = base_view(self.codec, &track.codec_config);
+        let config =
+            hw_config(self.codec, record.as_bytes()).ok_or(VideoError::UnsupportedCodec {
+                codec: self.codec,
+                fourcc: track.fourcc,
+            })?;
 
         let inner = hw::video_decoder(config).map_err(|e| video_error(self.codec, e))?;
 
         Ok(Box::new(HwVideoDecoder {
             codec: self.codec,
             inner,
+            base_view,
             color: track.color,
             limits,
         }))
@@ -171,6 +186,8 @@ fn check_size(
 struct HwVideoDecoder {
     codec: VideoCodecId,
     inner: Box<dyn hw::HwVideoDecoder>,
+    /// Finds what the session gets of an H.264 stream with more views. `None` for HEVC.
+    base_view: Option<BaseView>,
     /// What the container states.
     color: CicpColor,
     limits: DecodeLimits,
@@ -204,9 +221,17 @@ impl VideoDecoder for HwVideoDecoder {
     }
 
     fn send_packet(&mut self, packet: &Packet) -> VideoResult<()> {
+        let data = match &mut self.base_view {
+            Some(view) => match view.packet(&packet.data) {
+                Some(data) => data,
+                // It has no picture of the base view.
+                None => return Ok(()),
+            },
+            None => Cow::Borrowed(&packet.data[..]),
+        };
         self.inner
             .send_packet(&hw::VideoPacket {
-                data: &packet.data,
+                data: &data,
                 pts: packet.pts,
                 dts: packet.dts,
                 is_sync: packet.is_keyframe,
@@ -274,7 +299,7 @@ impl HwVideoDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rawshift_video_core::{CodecConfig, DecoderRegistry, TrackId};
+    use rawshift_video_core::{DecoderRegistry, TrackId};
 
     fn track(codec: VideoCodecId, config: Vec<u8>) -> VideoTrack {
         let mut t = VideoTrack::new(
@@ -376,6 +401,7 @@ mod tests {
         let mut decoder = HwVideoDecoder {
             codec: VideoCodecId::Hevc,
             inner: Box::new(StubSession(Some(frame))),
+            base_view: None,
             color: CicpColor {
                 full_range: true,
                 ..CicpColor::UNSPECIFIED
@@ -393,6 +419,80 @@ mod tests {
         assert!(decoder.receive_frame().expect("receives").is_none());
     }
 
+    /// Keeps the packets that it gets.
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>);
+
+    impl hw::HwVideoDecoder for Recorder {
+        fn codec(&self) -> hw::HwCodec {
+            hw::HwCodec::H264
+        }
+        fn send_packet(&mut self, packet: &hw::VideoPacket<'_>) -> Result<(), hw::HwDecodeError> {
+            self.0.lock().unwrap().push(packet.data.to_vec());
+            Ok(())
+        }
+        fn receive_frame(&mut self) -> Result<Option<hw::VideoFrame>, hw::HwDecodeError> {
+            Ok(None)
+        }
+        fn flush(&mut self) -> Result<(), hw::HwDecodeError> {
+            Ok(())
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    fn a_session_gets_the_base_view_of_an_h264_stream() {
+        // Sequence parameter sets 0 and 1, of the base view and of another one, and a picture
+        // parameter set for each.
+        const SEQUENCE: &[u8] = &[0x67, 77, 0, 30, 0x95];
+        const SUBSET: &[u8] = &[0x6f, 118, 0, 30, 0x4a];
+        const PICTURE: &[u8] = &[0x68, 0xce, 0x38, 0x80];
+        const OTHER_PICTURE: &[u8] = &[0x68, 0x4b, 0x8e, 0x20];
+        const SLICE: &[u8] = &[0x65, 0x88, 0x80];
+        const OTHER_SLICE: &[u8] = &[0x74, 0x40, 0, 0x88, 0x80];
+        let record = |pictures: &[&[u8]]| {
+            let mut out = vec![1, 77, 0, 30, 0xff, 0xe1, 0, SEQUENCE.len() as u8];
+            out.extend(SEQUENCE);
+            out.push(pictures.len() as u8);
+            for set in pictures {
+                out.extend([0, set.len() as u8]);
+                out.extend(*set);
+            }
+            CodecConfig::new(out)
+        };
+        let packet = |units: &[&[u8]]| {
+            let prefixed = |unit: &&[u8]| [&[0, 0, 0, unit.len() as u8], *unit].concat();
+            units.iter().flat_map(prefixed).collect::<Vec<_>>()
+        };
+
+        let whole = record(&[PICTURE, OTHER_PICTURE]);
+        let (view, config) = base_view(VideoCodecId::H264, &whole);
+        assert_eq!(config, record(&[PICTURE]));
+        let (none, same) = base_view(VideoCodecId::Hevc, &whole);
+        assert!(none.is_none() && same == whole);
+
+        let sent = std::sync::Arc::default();
+        let mut decoder = HwVideoDecoder {
+            codec: VideoCodecId::H264,
+            inner: Box::new(Recorder(std::sync::Arc::clone(&sent))),
+            base_view: view,
+            color: CicpColor::UNSPECIFIED,
+            limits: DecodeLimits::new(),
+        };
+        for units in [
+            &[SEQUENCE, SUBSET, PICTURE, OTHER_PICTURE, SLICE, OTHER_SLICE][..],
+            &[OTHER_PICTURE, OTHER_SLICE],
+            &[SLICE],
+        ] {
+            let packet = Packet::new(TrackId::new(1), packet(units));
+            decoder.send_packet(&packet).expect("is taken");
+        }
+        let expected = [
+            packet(&[SEQUENCE, SUBSET, PICTURE, SLICE, OTHER_SLICE]),
+            packet(&[SLICE]),
+        ];
+        assert_eq!(*sent.lock().unwrap(), expected);
+    }
+
     #[test]
     fn a_422_frame_stays_one() {
         // 2x2 in 16-bit words, with a row of chroma for each row of luma.
@@ -407,6 +507,7 @@ mod tests {
         let decoder = HwVideoDecoder {
             codec: VideoCodecId::Hevc,
             inner: Box::new(StubSession(None)),
+            base_view: None,
             color: CicpColor::UNSPECIFIED,
             limits: DecodeLimits::new().with_max_width(2),
         };
@@ -459,6 +560,7 @@ mod tests {
             let mut decoder = HwVideoDecoder {
                 codec,
                 inner: Box::new(StubSession(Some(frame))),
+                base_view: None,
                 color: CicpColor::UNSPECIFIED,
                 limits: DecodeLimits::new().with_max_image_bytes(bytes),
             };

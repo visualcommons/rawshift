@@ -165,9 +165,13 @@ impl NalStream {
         } else {
             configuration_units(codec, record.as_bytes())
         };
-        stored_units.into_iter().for_each(|unit| sets.keep(unit));
+        if codec == VideoCodecId::H264 && !record.is_empty() {
+            sets.views.read_record(&stored_units);
+        }
+        sets.keep_all(&stored_units);
         // Of the same number, the ones in the stream count.
-        units(framing, &first, true).for_each(|(unit, _)| sets.keep(unit));
+        let first_units: Vec<_> = units(framing, &first, true).map(|(unit, _)| unit).collect();
+        sets.keep_all(&first_units);
         let keeps_record = !record.is_empty() && framing != Framing::StartCodes;
         'search: for at in 1..MOST_SEARCHED {
             if keeps_record || sets.is_whole() {
@@ -181,7 +185,8 @@ impl NalStream {
                 let found: Vec<_> = units(framing, &data, is_whole).collect();
                 // Parameter sets come before the first slice.
                 if is_whole || found.iter().any(|(unit, _)| is_slice(codec, unit)) {
-                    found.into_iter().for_each(|(unit, _)| sets.keep(unit));
+                    let found: Vec<_> = found.into_iter().map(|(unit, _)| unit).collect();
+                    sets.keep_all(&found);
                     break;
                 }
             }
@@ -201,8 +206,11 @@ impl NalStream {
             ahead: VecDeque::new(),
             shown_last: Vec::new(),
         };
-        for unit in configuration_units(codec, out.config.as_bytes()) {
-            out.headers.read_parameters(unit);
+        match &mut out.headers {
+            Headers::H264(headers) => headers.read_configuration(out.config.as_bytes()),
+            Headers::Hevc(headers) => configuration_units(codec, out.config.as_bytes())
+                .into_iter()
+                .for_each(|unit| headers.read_parameters(unit)),
         }
         Ok(Some(out))
     }
@@ -550,6 +558,8 @@ struct ParameterSets {
     codec: VideoCodecId,
     /// Each with its place in the record, which is its kind, and its number.
     units: Vec<((usize, u32), Vec<u8>)>,
+    /// Which views of an H.264 stream the sets belong to.
+    views: h264::Views,
 }
 
 impl ParameterSets {
@@ -557,6 +567,7 @@ impl ParameterSets {
         Self {
             codec,
             units: Vec::new(),
+            views: h264::Views::default(),
         }
     }
 
@@ -575,6 +586,22 @@ impl ParameterSets {
             _ => hevc::unit_type(unit)?,
         };
         Self::types(codec).iter().position(|&known| known == kind)
+    }
+
+    /// Keeps the parameter sets among the units of a record or an access unit, except for those
+    /// of other views, which a decoder of the base view refuses.
+    fn keep_all(&mut self, units: &[&[u8]]) {
+        if self.codec != VideoCodecId::H264 {
+            units.iter().for_each(|unit| self.keep(unit));
+            return;
+        }
+        units.iter().for_each(|unit| self.views.read_sequence(unit));
+        let views = self.views.clone();
+        for (unit, is_kept) in views.choose(units.iter().copied()) {
+            if is_kept {
+                self.keep(unit);
+            }
+        }
     }
 
     /// Keeps `unit` if it is a parameter set, in the place of one with the same number.
@@ -869,6 +896,96 @@ mod tests {
         // Damage is not hidden.
         assert_eq!(nal.into_packet(vec![5, 6]), [0, 0, 0, 2, 5, 6]);
         assert!(nal.into_packet(Vec::new()).is_empty());
+    }
+
+    /// The record is for a decoder of the base view, and the packets keep everything.
+    #[test]
+    fn the_record_has_nothing_of_a_second_view() {
+        let [sequence, picture] = [sequence(0), picture_set()];
+        // Number 1 is of the second view, or number 0 is of both. Then the set after the slice
+        // has other content than the one before it.
+        let subset = |id| {
+            let set = Writer::default().put(24, 118 << 16 | 30).codes(&[id, 1]);
+            set.put(16, 0).unit(0x6f)
+        };
+        let naming = |id, sequence| {
+            let set = Writer::default().codes(&[id, sequence]).put(2, 0b11);
+            let set = set.codes(&[0, 3, 3]).put(3, 0).codes(&[0, 0, 0]);
+            set.put(3, 0b100).unit(0x68)
+        };
+        let (idr, second) = (slice(0x65, I, 0), slice(0x74, I, 0));
+        let [sequence, picture] = [&sequence, &picture].map(Vec::clone);
+        let plain = [sequence.clone(), picture.clone(), idr.clone()];
+        let expected = open(VideoCodecId::H264, &[], &[coded(&plain)]);
+        for units in [
+            vec![
+                sequence.clone(),
+                subset(1),
+                picture.clone(),
+                naming(1, 1),
+                idr.clone(),
+                second.clone(),
+            ],
+            vec![
+                sequence.clone(),
+                picture.clone(),
+                idr.clone(),
+                subset(0),
+                naming(0, 0),
+                second.clone(),
+            ],
+            // The same without the slice of the second view, as where that is in the next unit.
+            vec![
+                sequence.clone(),
+                picture.clone(),
+                idr.clone(),
+                subset(0),
+                naming(0, 0),
+            ],
+            // The set of the picture has the number of another one.
+            vec![
+                sequence.clone(),
+                subset(1),
+                picture.clone(),
+                naming(0, 1),
+                idr.clone(),
+                second.clone(),
+            ],
+        ] {
+            let mut stream = vec![coded(&units)];
+            stream.extend_from_slice(&h264_stream()[1..]);
+            let mut nal = open(VideoCodecId::H264, &[], &stream);
+            assert_eq!(nal.config(), expected.config());
+            assert_eq!(nal.into_packet(stream[0].clone()), prefixed(&units));
+            let mut plain = open(VideoCodecId::H264, &[], &h264_stream());
+            let expected = places(&mut plain, &h264_stream(), 0);
+            assert_eq!(places(&mut nal, &stream, 0), expected);
+        }
+
+        // A record that the container has stays as it is. Its last set names a sequence
+        // parameter set that it does not have, so the order is read with the one before.
+        let mut record = expected.config().as_bytes().to_vec();
+        let count_at = 8 + sequence.len();
+        assert_eq!(record[count_at], 1);
+        record[count_at] = 2;
+        let other = naming(0, 1);
+        record.extend([0, other.len() as u8]);
+        record.extend(other);
+        let mut stream = h264_stream();
+        stream[0] = coded(&[idr]);
+        // Beside packets with start codes it is built again, from the sets of the base view.
+        let nal = open(VideoCodecId::H264, &record, &stream);
+        assert_eq!(nal.framing, Framing::StartCodes);
+        assert_eq!(nal.config(), expected.config());
+        let stream: Vec<_> = stream
+            .iter()
+            .map(|unit| expected.into_packet(unit.clone()))
+            .collect();
+        let mut nal = open(VideoCodecId::H264, &record, &stream);
+        assert_eq!(nal.config().as_bytes(), record);
+        let mut plain = open(VideoCodecId::H264, &[], &h264_stream());
+        let expected = places(&mut plain, &h264_stream(), 0);
+        assert_eq!(places(&mut nal, &stream, 0), expected);
     }
 
     #[test]

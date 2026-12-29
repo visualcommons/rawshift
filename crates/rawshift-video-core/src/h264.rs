@@ -3,13 +3,250 @@
 //! This reads what the order of the pictures and the names of earlier ones need, and nothing
 //! of the pictures themselves. The section numbers are those of ITU-T H.264.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::bits::Bits;
 use crate::id::VideoCodecId;
-use crate::nal::configuration_units;
+use crate::nal::{NalLengthSize, configuration_units, split_length_prefixed};
+use crate::track::CodecConfig;
 
-/// The parameter sets that a stream has stated so far, as far as slice headers need them.
+/// Leaves out of a stream what makes a decoder of the base view refuse it.
+///
+/// A stream can have more views than one, as for stereo video (MVC, Annex H), or more layers
+/// (SVC, Annex G). The base view is a stream of its own, and the units of the others have types
+/// that its decoder passes over. Only their picture parameter sets have the same type as its
+/// own, 8. They name a sequence parameter set of type 15, which the decoder does not have.
+///
+/// This takes those sets out, of the configuration record and of the packets, and nothing else.
+/// Which ones they are is told by the sequence parameter set that they name. If its number
+/// belongs to the base view and to another one, the slices that follow in the packet tell.
+#[derive(Debug, Clone)]
+pub struct BaseView {
+    views: Views,
+    length_size: Option<NalLengthSize>,
+}
+
+impl BaseView {
+    /// For a track with this `avcC` record. Also returns the record of the base view, which is
+    /// the same one if it has nothing of another view, or is damaged.
+    #[must_use]
+    pub fn new(config: &CodecConfig) -> (Self, CodecConfig) {
+        let units = configuration_units(VideoCodecId::H264, config.as_bytes());
+        let mut views = Views::default();
+        views.read_record(&units);
+        let record = views.record(config.as_bytes(), &units);
+        let this = Self {
+            views,
+            length_size: NalLengthSize::from_config(VideoCodecId::H264, config),
+        };
+        (
+            this,
+            record.map_or_else(|| config.clone(), CodecConfig::new),
+        )
+    }
+
+    /// What a decoder of the base view gets of the next packet. The packet is only copied where
+    /// something is left out of it.
+    ///
+    /// `None` where the whole packet belongs to other views, as in files that store those in
+    /// packets of their own. It is not to be sent then: there is no picture in it, which a
+    /// decoder reports as damage. A packet whose units do not fill it is damaged, and never
+    /// `None`.
+    pub fn packet<'a>(&mut self, packet: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+        let Some(size) = self.length_size else {
+            return Some(Cow::Borrowed(packet));
+        };
+        let (mut has_base, mut has_other, mut has_pictures) = (false, false, false);
+        let mut end = 0;
+        for unit in split_length_prefixed(packet, size) {
+            end += size.get() + unit.len();
+            self.views.read_sequence(unit);
+            match unit_type(unit) {
+                1..=5 | 7 => has_base = true,
+                8 => has_pictures = true,
+                15 | 20 | 21 => has_other = true,
+                _ => {}
+            }
+        }
+        let is_whole = end == packet.len();
+        if !has_pictures || !self.views.has_other() {
+            let is_other = has_other && !has_base && !has_pictures && is_whole;
+            return (!is_other).then_some(Cow::Borrowed(packet));
+        }
+
+        let mut out: Option<Vec<u8>> = None;
+        let mut at = 0;
+        for (unit, is_kept) in self.views.choose(split_length_prefixed(packet, size)) {
+            let end = at + size.get() + unit.len();
+            if is_kept {
+                has_base |= unit_type(unit) == 8;
+                if let Some(out) = &mut out {
+                    out.extend_from_slice(&packet[at..end]);
+                }
+            } else {
+                out.get_or_insert_with(|| packet[..at].to_vec());
+            }
+            at = end;
+        }
+        let Some(mut out) = out else {
+            return Some(Cow::Borrowed(packet));
+        };
+        // Damage at the end stays, so that a decoder can say so.
+        out.extend_from_slice(&packet[at..]);
+        (has_base || !is_whole).then_some(Cow::Owned(out))
+    }
+}
+
+/// Which views the sequence parameter sets so far belong to. Each number is a bit.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Views {
+    /// Those of type 7.
+    base: u32,
+    /// Those of type 15.
+    other: u32,
+    /// Those that a configuration record names in a picture parameter set and does not have. A
+    /// writer that does not know type 15 leaves such a record. They count as another view's
+    /// until there is one of type 7.
+    missing: u32,
+}
+
+impl Views {
+    /// Notes a sequence parameter set, of any view. Ignores any other unit.
+    pub(crate) fn read_sequence(&mut self, unit: &[u8]) {
+        let of_type = match unit_type(unit) {
+            7 => &mut self.base,
+            15 => &mut self.other,
+            _ => return,
+        };
+        let mut bits = Bits::new(unit);
+        // The profile, the constraints, and the level come first.
+        let id = bits.take(24).and_then(|_| bits.unsigned());
+        if let Some(bit) = id.and_then(number_bit) {
+            *of_type |= bit;
+            self.missing &= !self.base;
+        }
+    }
+
+    /// Notes what the units of a configuration record say.
+    pub(crate) fn read_record(&mut self, units: &[&[u8]]) {
+        units.iter().for_each(|unit| self.read_sequence(unit));
+        // Without any set of the base view, the record is damaged.
+        if self.base != 0 {
+            let named = units.iter().filter_map(|unit| named_sequence(unit));
+            self.missing |= named.fold(0, |all, bit| all | bit) & !(self.base | self.other);
+        }
+    }
+
+    /// Whether any number belongs to another view.
+    fn has_other(&self) -> bool {
+        self.other | self.missing != 0
+    }
+
+    /// Goes through the units of a packet, and tells which are for a decoder of the base view.
+    ///
+    /// A packet can be made of parameter sets alone, so this takes time in proportion to its
+    /// units, however many of them are sets: it looks for each slice once.
+    pub(crate) fn choose<'a>(
+        &self,
+        mut units: impl Iterator<Item = &'a [u8]> + Clone,
+    ) -> impl Iterator<Item = (&'a [u8], bool)> {
+        // Whether a slice of the base view came before in the same access unit.
+        let mut after_slice = false;
+        // Whether the next slice is one of the base view, once that was looked for. `None` in
+        // it if no slice follows.
+        let mut next: Option<Option<bool>> = None;
+        std::iter::from_fn(move || {
+            let unit = units.next()?;
+            if of_base_slice(unit).is_some() {
+                next = None;
+            }
+            match unit_type(unit) {
+                1..=5 => after_slice = true,
+                // Another access unit, as the second field of a frame is.
+                9 => after_slice = false,
+                _ => {}
+            }
+            let is_kept = self.keeps(unit, || {
+                let next = next.get_or_insert_with(|| units.clone().find_map(of_base_slice));
+                next.unwrap_or(!after_slice)
+            });
+            Some((unit, is_kept))
+        })
+    }
+
+    /// Whether `unit` is for a decoder of the base view, which is every unit but a picture
+    /// parameter set of another view. One that cannot be read is damaged, and stays.
+    ///
+    /// `is_before_base` is for a number that two views have a sequence parameter set of. The set
+    /// is then for the view of the next slice, and this tells whether that is the base view.
+    fn keeps(&self, unit: &[u8], is_before_base: impl FnOnce() -> bool) -> bool {
+        let others = self.other | self.missing;
+        let Some(bit) = named_sequence(unit).filter(|bit| others & bit != 0) else {
+            return true;
+        };
+        self.base & bit != 0 && is_before_base()
+    }
+
+    /// An `avcC` record, whose units are given, without the picture parameter sets of other
+    /// views. `None` where it has none, or is cut short.
+    fn record(&self, record: &[u8], units: &[&[u8]]) -> Option<Vec<u8>> {
+        // The number of sequence parameter sets has five bits (ISO/IEC 14496-15 §5.3.3.1).
+        let sequences = usize::from(record.get(5)? & 0x1f);
+        let (sequences, pictures) = units.split_at_checked(sequences)?;
+        let size = |units: &[&[u8]]| units.iter().map(|unit| 2 + unit.len()).sum::<usize>();
+        let count_at = 6 + size(sequences);
+        if usize::from(*record.get(count_at)?) != pictures.len() {
+            return None;
+        }
+        let keeps = |unit: &&&[u8]| self.keeps(unit, || true);
+        let kept: Vec<_> = pictures.iter().filter(keeps).collect();
+        if kept.len() == pictures.len() {
+            return None;
+        }
+        let mut out = record[..count_at].to_vec();
+        out.push(kept.len() as u8);
+        for unit in kept {
+            out.extend((unit.len() as u16).to_be_bytes());
+            out.extend_from_slice(unit);
+        }
+        out.extend_from_slice(&record[count_at + 1 + size(pictures)..]);
+        Some(out)
+    }
+}
+
+/// `nal_unit_type` (§7.4.1), and 0, which is no type in use, for an empty unit.
+fn unit_type(unit: &[u8]) -> u8 {
+    unit.first().map_or(0, |header| header & 0x1f)
+}
+
+/// Whether a slice is one of the base view. `None` for a unit that is no slice.
+fn of_base_slice(unit: &[u8]) -> Option<bool> {
+    match unit_type(unit) {
+        1..=5 => Some(true),
+        20 | 21 => Some(false),
+        _ => None,
+    }
+}
+
+/// The bit of the sequence parameter set with this number, of which there are 32.
+fn number_bit(id: u32) -> Option<u32> {
+    1u32.checked_shl(id)
+}
+
+/// The bit of the sequence parameter set that a picture parameter set names. `None` for any
+/// other unit.
+fn named_sequence(unit: &[u8]) -> Option<u32> {
+    if unit_type(unit) != 8 {
+        return None;
+    }
+    let mut bits = Bits::new(unit);
+    bits.unsigned()?;
+    number_bit(bits.unsigned()?)
+}
+
+/// The parameter sets that the base view of a stream has stated so far, as far as slice headers
+/// need them.
 #[derive(Debug, Clone, Default)]
 pub struct Headers {
     /// By their numbers, of which there are 32 and 256 (§7.4.2).
@@ -19,6 +256,7 @@ pub struct Headers {
     /// shown in another order, or could not be read.
     has_sequence: bool,
     may_reorder: bool,
+    views: Views,
 }
 
 /// What a sequence parameter set says about slice headers, and about the samples.
@@ -94,16 +332,19 @@ pub enum OrderCount {
 impl Headers {
     /// Keeps the parameter sets of an `avcC` record.
     pub fn read_configuration(&mut self, record: &[u8]) {
-        for unit in configuration_units(VideoCodecId::H264, record) {
+        let units = configuration_units(VideoCodecId::H264, record);
+        self.views.read_record(&units);
+        for unit in units {
             self.read_parameters(unit);
         }
     }
 
-    /// Keeps `unit` if it is a parameter set that can be read. It replaces the one with the
-    /// same number.
+    /// Keeps `unit` if it is a parameter set that can be read, and not one of another view, as
+    /// far as the sets before it tell. It replaces the one with the same number.
     pub fn read_parameters(&mut self, unit: &[u8]) {
-        match unit.first().map(|header| header & 0x1f) {
-            Some(7) => {
+        self.views.read_sequence(unit);
+        match unit_type(unit) {
+            7 => {
                 let sequence = Sequence::read(unit);
                 self.has_sequence = true;
                 self.may_reorder |= !sequence.as_ref().is_some_and(|(_, sequence)| {
@@ -114,7 +355,7 @@ impl Headers {
                     self.sequences.insert(id, sequence);
                 }
             }
-            Some(8) => {
+            8 if self.views.keeps(unit, || true) => {
                 if let Some((id, picture)) = Picture::read(&mut Bits::new(unit)) {
                     self.pictures.insert(id, picture);
                 }
@@ -383,6 +624,281 @@ mod tests {
         let mut out = Headers::default();
         units.iter().for_each(|unit| out.read_parameters(unit));
         out
+    }
+
+    /// A sequence parameter set of the base view with this number, and one of another view.
+    fn base(id: u32) -> Vec<u8> {
+        let set = Writer::default().put(24, 77 << 16 | 30);
+        let set = set.codes(&[id, 0, 0, 2, 4]).put(1, 0).codes(&[7, 3]);
+        set.put(1, 1).unit(0x67)
+    }
+
+    fn other(id: u32) -> Vec<u8> {
+        let set = Writer::default().put(24, 118 << 16 | 30).codes(&[id, 1]);
+        set.put(16, 0).unit(0x6f)
+    }
+
+    /// Picture parameter set `id`, which names the sequence parameter set `sequence`.
+    fn naming(id: u32, sequence: u32) -> Vec<u8> {
+        let set = Writer::default().codes(&[id, sequence]).put(2, 0);
+        let set = set.codes(&[0, 0, 0]).put(3, 0).codes(&[0, 0, 0]);
+        set.put(3, 0b100).unit(0x68)
+    }
+
+    const DELIMITER: [u8; 2] = [9, 0xf0];
+    const PREFIX: [u8; 4] = [0x6e, 0x40, 0, 0x80];
+    const IDR: [u8; 3] = [0x65, 0x88, 0x80];
+    const SLICE: [u8; 3] = [0x41, 0x9a, 0x80];
+    const OTHER_SLICE: [u8; 5] = [0x74, 0x40, 0, 0x88, 0x80];
+
+    fn packet(units: &[&[u8]]) -> Vec<u8> {
+        let prefixed = |unit: &&[u8]| [&(unit.len() as u32).to_be_bytes()[..], unit].concat();
+        units.iter().flat_map(prefixed).collect()
+    }
+
+    /// An `avcC` record of a High profile, with the fields after the sets.
+    fn record(sequences: &[&[u8]], pictures: &[&[u8]]) -> CodecConfig {
+        let mut out = vec![1, 100, 0, 30, 0xff];
+        for (mask, sets) in [(0xe0, sequences), (0, pictures)] {
+            out.push(mask | sets.len() as u8);
+            for set in sets {
+                out.extend((set.len() as u16).to_be_bytes());
+                out.extend_from_slice(set);
+            }
+        }
+        out.extend([0xfd, 0xf8, 0xf8, 0]);
+        CodecConfig::new(out)
+    }
+
+    /// Sends packets in turn. For each, the units that come out of it are those that do not
+    /// have `true` beside them, and a packet that is `None` has none.
+    fn check(config: &CodecConfig, packets: &[&[(&[u8], bool)]]) {
+        let (mut view, _) = BaseView::new(config);
+        for (at, units) in packets.iter().enumerate() {
+            let all: Vec<_> = units.iter().map(|(unit, _)| *unit).collect();
+            let left = units.iter().filter(|(_, is_dropped)| !is_dropped);
+            let left: Vec<_> = left.map(|(unit, _)| *unit).collect();
+            let (all, left) = (packet(&all), packet(&left));
+            let out = view.packet(&all).expect("a picture of the base view");
+            assert_eq!(*out, left, "packet {at}");
+            // Nothing is copied without need.
+            assert_eq!(matches!(out, Cow::Borrowed(_)), all == left, "packet {at}");
+        }
+    }
+
+    #[test]
+    fn only_the_picture_parameter_sets_of_other_views_are_left_out_of_packets() {
+        let config = record(&[&base(0)], &[&naming(0, 0)]);
+        // The numbers of the conformance streams, and the set before the one it names.
+        check(
+            &config,
+            &[
+                &[
+                    (&base(0), false),
+                    (&other(1), false),
+                    (&naming(0, 0), false),
+                    (&naming(1, 1), true),
+                    (&PREFIX, false),
+                    (&IDR, false),
+                    (&OTHER_SLICE, false),
+                ],
+                &[(&SLICE, false), (&OTHER_SLICE, false)],
+                &[(&naming(1, 1), true), (&SLICE, false)],
+            ],
+        );
+        check(
+            &config,
+            &[&[
+                (&naming(1, 1), true),
+                (&other(1), false),
+                (&IDR, false),
+                (&OTHER_SLICE, false),
+            ]],
+        );
+        // Without another view, also where a set names one that is missing.
+        check(
+            &config,
+            &[&[
+                (&naming(1, 1), false),
+                (&naming(0, 0), false),
+                (&IDR, false),
+            ]],
+        );
+    }
+
+    #[test]
+    fn views_that_share_a_number_are_told_apart_by_the_next_slice() {
+        let config = record(&[&base(0)], &[&naming(0, 0)]);
+        let shared = naming(0, 0);
+        check(
+            &config,
+            &[
+                &[
+                    (&DELIMITER, false),
+                    (&base(0), false),
+                    (&shared, false),
+                    (&IDR, false),
+                    (&other(0), false),
+                    (&shared, true),
+                    (&OTHER_SLICE, false),
+                ],
+                // Two fields, each with both views.
+                &[
+                    (&SLICE, false),
+                    (&shared, true),
+                    (&OTHER_SLICE, false),
+                    (&shared, false),
+                    (&SLICE, false),
+                    (&OTHER_SLICE, false),
+                ],
+                // Without a slice behind it.
+                &[(&SLICE, false), (&shared, true)],
+                &[(&SLICE, false), (&DELIMITER, false), (&shared, false)],
+                &[(&shared, false)],
+            ],
+        );
+    }
+
+    /// A small packet has room for many sets, and the next slice can be far behind each.
+    #[test]
+    fn many_sets_with_a_shared_number_cost_no_more_than_their_units() {
+        type Units<'a> = &'a [&'a [u8]];
+        const SETS: usize = 5_000;
+        let config = record(&[&base(0)], &[&naming(0, 0)]);
+        let (own, second, set) = (base(0), other(0), naming(0, 0));
+        // What comes before the sets, between them, and after them, and which of them stay.
+        let cases: [(Units<'_>, Units<'_>, Units<'_>, bool); 6] = [
+            (&[], &[], &[&IDR], true),
+            (&[], &[], &[&OTHER_SLICE], false),
+            (&[], &[], &[], true),
+            (&[&IDR], &[], &[], false),
+            (&[], &[&IDR], &[&IDR], true),
+            (&[], &[&OTHER_SLICE], &[&OTHER_SLICE], false),
+        ];
+        for (at, (before, between, after, stays)) in cases.into_iter().enumerate() {
+            let mut units: Vec<&[u8]> = vec![&own, &second];
+            units.extend(before);
+            for _ in 0..SETS {
+                units.push(&set);
+                units.extend(between);
+            }
+            units.extend(after);
+            let mut views = Views::default();
+            units.iter().for_each(|unit| views.read_sequence(unit));
+            let read = std::cell::Cell::new(0);
+            let counted = units.iter().copied().inspect(|_| read.set(read.get() + 1));
+            let is_other = |unit: &[u8]| unit == set && !stays;
+            for (unit, is_kept) in views.choose(counted) {
+                assert_eq!(is_kept, !is_other(unit), "case {at}");
+            }
+            // Once to go through them, and once to look ahead.
+            assert!(read.get() <= 2 * units.len(), "case {at}: {}", read.get());
+
+            let (mut view, _) = BaseView::new(&config);
+            let left: Vec<_> = units
+                .iter()
+                .copied()
+                .filter(|unit| !is_other(unit))
+                .collect();
+            let data = packet(&units);
+            assert!(*view.packet(&data).unwrap() == packet(&left), "case {at}");
+        }
+    }
+
+    #[test]
+    fn a_packet_of_another_view_is_left_out_as_a_whole() {
+        let config = record(&[&base(0)], &[&naming(0, 0)]);
+        let (mut view, _) = BaseView::new(&config);
+        let is_none = |view: &mut BaseView, units: &[&[u8]]| view.packet(&packet(units)).is_none();
+        assert!(is_none(&mut view, &[&OTHER_SLICE]));
+        assert!(is_none(
+            &mut view,
+            &[&other(1), &naming(1, 1), &OTHER_SLICE]
+        ));
+        assert!(is_none(&mut view, &[&naming(1, 1)]));
+        assert!(is_none(
+            &mut view,
+            &[&other(0), &naming(0, 0), &OTHER_SLICE]
+        ));
+        // Parameter sets of the base view, other units, and nothing.
+        assert!(!is_none(&mut view, &[&base(0), &OTHER_SLICE]));
+        assert!(!is_none(&mut view, &[&naming(2, 2), &OTHER_SLICE]));
+        assert!(!is_none(&mut view, &[&[6, 5, 0, 0x80]]));
+        assert!(!is_none(&mut view, &[]));
+        // Damage has to reach the decoder.
+        for units in [&[&OTHER_SLICE[..]][..], &[&naming(1, 1), &OTHER_SLICE]] {
+            let mut cut = packet(units);
+            cut.pop();
+            let left = view.packet(&cut).expect("a damaged packet");
+            assert!(left.ends_with(&cut[cut.len() - 8..]));
+        }
+        // Also behind a whole unit of the other view, and with nothing else in the packet.
+        let cut = packet(&[&OTHER_SLICE, &SLICE]);
+        let cut = &cut[..cut.len() - 1];
+        assert!(matches!(view.packet(cut), Some(Cow::Borrowed(left)) if left == cut));
+        let cut = packet(&[&naming(1, 1), &SLICE]);
+        let cut = &cut[..cut.len() - 1];
+        assert_eq!(*view.packet(cut).unwrap(), packet(&[&SLICE])[..6]);
+        // Sets that are cut short stay too.
+        let short = packet(&[&[0x68], &[0x6f, 118], &SLICE]);
+        assert!(matches!(view.packet(&short), Some(Cow::Borrowed(_))));
+    }
+
+    #[test]
+    fn a_record_gets_only_the_sets_of_the_base_view() {
+        let (own, second) = (naming(0, 0), naming(1, 1));
+        let expected = record(&[&base(0)], &[&own]);
+        // As FFmpeg writes it, which leaves type 15 out.
+        let bare = record(&[&base(0)], &[&own, &second]);
+        let (mut view, config) = BaseView::new(&bare);
+        assert_eq!(config, expected);
+        // The number counts as the other view's until the base view defines it.
+        let set = packet(&[&second, &SLICE]);
+        assert_eq!(*view.packet(&set).unwrap(), packet(&[&SLICE]));
+        let defined = packet(&[&base(1), &second, &IDR]);
+        assert!(matches!(view.packet(&defined), Some(Cow::Borrowed(_))));
+        assert!(matches!(view.packet(&set), Some(Cow::Borrowed(_))));
+
+        let both = record(&[&base(0), &other(1)], &[&second, &own]);
+        let expected = record(&[&base(0), &other(1)], &[&own]);
+        assert_eq!(BaseView::new(&both).1, expected);
+        let shared = record(&[&base(0), &other(0)], &[&own]);
+        assert_eq!(BaseView::new(&shared).1, shared);
+        // A record without a sequence parameter set of the base view is damaged, and so is one
+        // that is cut short. A decoder gets them as they are.
+        let lost = record(&[], &[&own]);
+        assert_eq!(BaseView::new(&lost).1, lost);
+        let sets = bare.as_bytes().len() - 4;
+        for end in 0..sets {
+            let cut = CodecConfig::new(bare.as_bytes()[..end].to_vec());
+            assert_eq!(BaseView::new(&cut).1, cut, "{end}");
+        }
+    }
+
+    #[test]
+    fn slice_headers_are_read_with_the_sets_of_the_base_view() {
+        // Set 0 of the other view would say that the order is not stated.
+        let fields = Writer::default().codes(&[0, 0, 0]).put(4, 3).codes(&[0]);
+        let slice = fields.put(6, 9).put(12, 0).unit(0x65);
+        let mut headers = headers(&[base(0), naming(0, 0)]);
+        let expected = headers.slice(&slice);
+        assert!(expected.is_some());
+        headers.read_parameters(&other(1));
+        headers.read_parameters(&naming(0, 1));
+        assert_eq!(headers.slice(&slice), expected);
+        let mut headers = Headers::default();
+        let config = record(&[&base(0)], &[&naming(0, 0), &naming(0, 1)]);
+        headers.read_configuration(config.as_bytes());
+        assert_eq!(headers.slice(&slice), expected);
+    }
+
+    #[test]
+    fn another_view_does_not_change_whether_the_order_of_storage_is_kept() {
+        let stored = Writer::default().put(24, 66 << 16).codes(&[0, 0, 2, 4]);
+        let stored = stored.put(1, 0).codes(&[7, 3]).put(1, 1).unit(0x67);
+        assert!(headers(&[stored.clone(), other(1), naming(1, 1)]).keeps_storage_order());
+        assert!(!headers(&[stored, base(1)]).keeps_storage_order());
+        assert!(!headers(&[other(1)]).keeps_storage_order());
     }
 
     #[test]

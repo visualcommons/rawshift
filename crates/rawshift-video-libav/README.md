@@ -26,6 +26,21 @@ Applications normally use it through `rawshift-video` with its `libav` feature.
   another recovery point, pictures can come that are shown before it and cannot be decoded,
   and only the time tells which those are.
 
+## More views or layers
+
+An H.264 stream can have more views than one (MVC, as for stereo video) or more layers (SVC).
+The base view or layer decodes, as with the `ffmpeg` command line, and the others do not. FFmpeg
+passes over their units, except for their picture parameter sets, which it refuses. So rawshift
+leaves those out of what FFmpeg gets. The packets that a demuxer gives still have them.
+
+Which sets those are is told by the number of the sequence parameter set they name. In some
+streams the base view and another one use the same number. Then a set that comes before a slice
+of the base view goes to FFmpeg. If it is another layer's after all, and has a feature that
+FFmpeg does not decode, such as flexible macroblock ordering, the stream is refused.
+
+Some files have the second view in packets of its own. `send_packet` takes such a packet without
+an error, and no frame comes out for it.
+
 ## Delay
 
 A decoder holds frames back until it is sure that no other goes before them. An H.264 stream
@@ -120,8 +135,9 @@ misses in each codec.
 
 `crates/rawshift-video/tests/ffmpeg_exact.rs` makes files with the `ffmpeg` command line,
 and compares every decoded sample with what the same `ffmpeg` decodes. `h264_conformance.rs`
-beside it does so for H.264 streams that do not state their reordering. `mise run test:libav` runs
-both, and fails where FFmpeg is missing instead of skipping.
+beside it does so for H.264 streams that do not state their reordering, and for those with a
+second view, whose units the test adds. `mise run test:libav` runs both, and fails where FFmpeg
+is missing instead of skipping.
 
 `h264_conformance.rs` can also read the public H.264 conformance streams, which are not part of
 this repository. Unpack an archive from the
