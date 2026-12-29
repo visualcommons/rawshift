@@ -314,7 +314,7 @@ fn map_track(trak: &Trak, entry: Option<(FourCC, Vec<u8>)>) -> Track {
         video.duration = duration;
         video.frame_count = Some(stbl_sample_count(stbl));
         video.rotation = rotation_of(trak);
-        if let (Some(_), Some((_, entry)), Some(size)) = (video.fourcc, entry, video.dimensions) {
+        if let (Some((_, entry)), Some(size)) = (entry, video.dimensions) {
             video.clean_aperture = clean_aperture(entry, size);
         }
         return Track::Video(video);
