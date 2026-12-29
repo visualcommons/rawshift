@@ -585,6 +585,11 @@ fn developed_pictures_have_no_masked_border() {
             "NEF",
             bayer,
         ),
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_14bit_lossless.NEF",
+            "NEF",
+            bayer,
+        ),
         ("FUJIFILM/X-A1/X-A1_12bit_uncompressed.RAF", "RAF", bayer),
         ("FUJIFILM/X-T2/X-T2_lossless.RAF", "RAF", xtrans),
         ("FUJIFILM/X-T4/X-T4_lossless.RAF", "RAF", xtrans),
@@ -592,9 +597,10 @@ fn developed_pictures_have_no_masked_border() {
         let Some((mut raw, _)) = open_camera_file(path, format) else {
             return;
         };
-        let (width, height) = raw.metadata().image.default_crop_size.unwrap();
         let options = ProcessingOptions::new().demosaic(method);
         let picture = raw.process(&options).unwrap();
+        // The decoder finds the area of the D300 in the samples.
+        let (width, height) = raw.metadata().image.default_crop_size.unwrap();
         assert_eq!(
             (picture.width(), picture.height()),
             (width, height),
