@@ -17,7 +17,7 @@
 //! - Canon-specific `CR2Slice` tag (0xC640) for slice reconstruction
 //!
 //! The MakerNote states the black and white levels, and which part of the sensor is the
-//! picture.
+//! picture. Where it states no black level, that is measured from the masked pixels.
 //!
 //! The raw data IFD may have no dimensions. The components of the LJPEG data are neighbouring
 //! pixels of a row, and its samples run down the sensor slice by slice. See
@@ -34,7 +34,7 @@ use gamut_ifd::{Ifd, IfdReader, Value};
 use rawshift_image_core::image::{CfaPattern, Dimensions, Point, RawImage, Rect};
 use rawshift_image_core::{FormatError, ParseError, RawError, RawResult};
 use rawshift_image_ifd as ifd;
-use rawshift_image_ifd::canon::MakerNote;
+use rawshift_image_ifd::canon::{MakerNote, image_area, note_tags};
 use rawshift_image_ifd::tags;
 use rawshift_image_ljpeg::{FrameInfo, LjpegDecoder};
 
@@ -121,15 +121,103 @@ impl Slices {
     }
 }
 
-/// Reads the MakerNote of the file `data`, or `None` when it has none.
-fn maker_note(data: &[u8]) -> Option<MakerNote> {
+/// Reads the MakerNote of the file `data`, or `None` when it has none. The second value is
+/// the part of the sensor that it states for measuring black.
+fn maker_note(data: &[u8]) -> Option<(MakerNote, Option<Rect>)> {
     let mut reader = IfdReader::open(data).ok()?;
     let ifd0 = reader.read_ifd(reader.first_ifd_offset()).ok()?;
     let pointer = reader.value(ifd0.entry(tags::EXIF_IFD_POINTER)?).ok()?;
     let exif = reader.read_ifd(pointer.as_u64()?).ok()?;
     // The note is a directory whose offsets count from the start of the file.
     let offset = reader.value_offset(exif.entry(tags::MAKER_NOTE)?)?;
-    Some(MakerNote::read(&mut reader, offset))
+    let note = MakerNote::read(&mut reader, offset);
+    let mut masked_area = || {
+        let directory = reader.read_ifd(offset).ok()?;
+        let info = reader
+            .value(directory.entry(note_tags::SENSOR_INFO)?)
+            .ok()?;
+        // These borders follow those of the picture, and are stated the same way.
+        image_area(info.as_u32_vec()?.get(4..)?)
+    };
+    let masked_area = masked_area();
+    Some((note, masked_area))
+}
+
+/// Measures the black level of a sensor whose file states none, from the `stated` masked
+/// area, or else from the masked columns left of the `picture`. `None` if neither is masked
+/// beyond doubt.
+fn measure_black(
+    samples: &[u16],
+    sensor: Dimensions,
+    stated: Option<Rect>,
+    picture: Rect,
+    white_level: u16,
+) -> Option<u16> {
+    let stated = stated.filter(|area| {
+        let beside = area.right() <= picture.origin.x || area.origin.x >= picture.right();
+        let above_or_below = area.bottom() <= picture.origin.y || area.origin.y >= picture.bottom();
+        area.right() <= sensor.width()
+            && area.bottom() <= sensor.height()
+            && (beside || above_or_below)
+    });
+    // Light can reach the columns next to the picture, so take the outer half.
+    let left = Rect::from_coords(
+        0,
+        picture.origin.y,
+        picture.origin.x / 2,
+        picture.size.height(),
+    );
+    [stated, left]
+        .into_iter()
+        .flatten()
+        .find_map(|area| masked_level(samples, sensor.width() as usize, area, white_level))
+}
+
+/// The mean of the samples in `area`, or `None` if it is too small, or not as even as masked
+/// pixels are.
+fn masked_level(samples: &[u16], stride: usize, area: Rect, white_level: u16) -> Option<u16> {
+    const MIN_COLUMNS: usize = 2;
+    const BANDS: usize = 8;
+    const MIN_ROWS: usize = 32 * BANDS;
+
+    let (width, height) = (area.size.width() as usize, area.size.height() as usize);
+    if width < MIN_COLUMNS || height < MIN_ROWS {
+        return None;
+    }
+    let left = area.origin.x as usize;
+    let rows = samples
+        .chunks_exact(stride)
+        .skip(area.origin.y as usize)
+        .take(height)
+        .map(|row| &row[left..left + width]);
+
+    // Sums of the columns, and of bands of rows.
+    let mut columns = vec![0u64; width];
+    let mut bands = [(0u64, 0u64); BANDS];
+    let mut squares = 0;
+    for (y, row) in rows.enumerate() {
+        let (sum, count) = &mut bands[y * BANDS / height];
+        for (column, &sample) in columns.iter_mut().zip(row) {
+            let sample = u64::from(sample);
+            *column += sample;
+            *sum += sample;
+            squares += sample * sample;
+        }
+        *count += width as u64;
+    }
+
+    let count = (width * height) as f64;
+    let mean = columns.iter().sum::<u64>() as f64 / count;
+    let variance = squares as f64 / count - mean * mean;
+    // Every known level is at most an eighth of the range. One that noise cuts off at 0 would
+    // have a wrong mean.
+    let plausible = mean <= f64::from(white_level) / 4.0 && variance <= (mean / 2.0) * (mean / 2.0);
+    // The colours of light differ, and so do its columns.
+    let columns = columns.iter().map(|&sum| (sum, height as u64));
+    let even = columns
+        .chain(bands)
+        .all(|(sum, count)| (sum as f64 / count as f64 - mean).abs() <= mean / 32.0);
+    (plausible && even).then(|| mean.round() as u16)
 }
 
 /// Refuses an `ifd` that states another compression than JPEG.
@@ -192,7 +280,8 @@ pub struct Cr2Metadata {
     pub bit_depth: u8,
     /// CFA pattern (Bayer arrangement)
     pub cfa_pattern: CfaPattern,
-    /// Black level for each position of a 2x2 block, or 0 if the file states none
+    /// Black level for each position of a 2x2 block. If the file states none, this is 0
+    /// until [`Cr2File::decode_raw`] has measured it from the masked pixels.
     pub black_levels: [u16; 4],
     /// The highest level at which the sensor is linear, or the highest value of
     /// `bit_depth` if the file states none
@@ -211,6 +300,8 @@ pub struct Cr2File<R> {
     ifds: Vec<Ifd>,
     /// Extracted metadata
     metadata: Option<Cr2Metadata>,
+    /// The part of the sensor that the file states for measuring black.
+    masked_area: Option<Rect>,
     limits: DecodeLimits,
     /// The reader type this file was parsed from.
     _reader: PhantomData<R>,
@@ -243,6 +334,7 @@ impl<R: Read + Seek> Cr2File<R> {
             data,
             ifds: tree.ifds,
             metadata: None,
+            masked_area: None,
             limits: DecodeLimits::new(),
             _reader: PhantomData,
         };
@@ -346,7 +438,7 @@ impl<R: Read + Seek> Cr2File<R> {
             _ => CfaPattern::Rggb,
         };
 
-        let maker = maker_note(&self.data).unwrap_or_default();
+        let (maker, masked_area) = maker_note(&self.data).unwrap_or_default();
         let active_area = maker
             .image_area
             .filter(|area| {
@@ -355,6 +447,7 @@ impl<R: Read + Seek> Cr2File<R> {
             .unwrap_or(Rect::new(Point::ORIGIN, sensor_size));
         let (black_levels, white_level) = maker.levels(bit_depth, cfa_pattern);
 
+        self.masked_area = masked_area;
         self.metadata = Some(Cr2Metadata {
             make,
             model,
@@ -383,14 +476,15 @@ impl<R: Read + Seek> Cr2File<R> {
     /// Decode the raw image data into a [`RawImage`].
     ///
     /// Reads the LJPEG-compressed data from `raw_data_offset`, decodes it, and
-    /// puts its slices side by side.
+    /// puts its slices side by side. If the file states no black level, this measures it from
+    /// the masked pixels, and [`metadata`](Self::metadata) has it from then on.
     ///
     /// # Errors
     /// [`RawError::Unsupported`] for sRaw and mRaw, which hold YCbCr, and for a
     /// compression other than JPEG, and [`RawError::LimitExceeded`] for an image
     /// past the [limits](Self::with_limits).
     pub fn decode_raw(&mut self) -> RawResult<RawImage> {
-        let metadata = self.metadata.as_ref().cloned().ok_or_else(|| {
+        let mut metadata = self.metadata.as_ref().cloned().ok_or_else(|| {
             RawError::Format(FormatError::Cr2("Metadata not extracted".to_string()))
         })?;
 
@@ -426,6 +520,20 @@ impl<R: Read + Seek> Cr2File<R> {
         }
         if let Some(slices) = slices {
             pixels = slices.assemble(&pixels);
+        }
+
+        // Bodies that write zeros have no black level to state either.
+        if metadata.black_levels == [0; 4]
+            && let Some(level) = measure_black(
+                &pixels,
+                size,
+                self.masked_area,
+                metadata.active_area,
+                metadata.white_level,
+            )
+        {
+            metadata.black_levels = [level; 4];
+            self.metadata = Some(metadata.clone());
         }
 
         Ok(RawImage::builder(
@@ -1092,6 +1200,110 @@ mod tests {
         let metadata = file.metadata().unwrap();
         assert_eq!((metadata.black_levels, metadata.white_level), none);
         assert_eq!(metadata.active_area.size, metadata.sensor_size);
+    }
+
+    /// Decodes a sensor of 64x300 of `sample`, whose picture starts at column 24 and row 8,
+    /// and returns its black levels. SensorInfo ends with `mask`, the borders of the masked
+    /// area, and ColorData of version 6 states `black`.
+    fn measured_black(
+        sample: impl Fn(usize, usize) -> u16,
+        mask: &[u16],
+        black: Option<u16>,
+    ) -> [u16; 4] {
+        let samples: Vec<u16> = (0..64 * 300).map(|i| sample(i % 64, i / 64)).collect();
+        let mut info = vec![34, 64, 300, 1, 1, 24, 8, 63, 299];
+        info.extend(mask);
+        let levels = black.map(|black| color_data(1250, 6, &[(0x2CB, &[black; 4])]));
+        let mut note = vec![(note_tags::SENSOR_INFO, &info[..])];
+        note.extend(levels.iter().map(|data| (note_tags::COLOR_DATA, &data[..])));
+        let jpeg = encode_ljpeg(2, 64, &samples);
+        let mut file = open(build_cr2_with_note(&jpeg, |_| {}, &note)).unwrap();
+
+        let stated = file.metadata().unwrap().black_levels;
+        assert_eq!(stated, [black.unwrap_or(0); 4]);
+        let raw = file.decode_raw().unwrap();
+        assert_eq!(raw.data, samples);
+        assert_eq!(file.metadata().unwrap().black_levels, *raw.black_levels());
+        *raw.black_levels()
+    }
+
+    /// Noise of up to 6 around `level`.
+    fn dark(level: u16, x: usize, y: usize) -> u16 {
+        level - 6 + ((x * 31 + y * 17) % 13) as u16
+    }
+
+    fn light(x: usize, y: usize) -> u16 {
+        [4000, 7000, 7000, 3000][x % 2 + y % 2 * 2] + (x + y) as u16
+    }
+
+    #[test]
+    fn black_that_is_not_stated_is_measured() {
+        let mask = [16, 8, 19, 299];
+        // Light reaches the columns next to the picture, as on the PowerShot G9.
+        let sensor = |x, y| match x {
+            0..12 => dark(512, x, y),
+            16..20 => dark(500, x, y),
+            30..34 => dark(700, x, y),
+            _ => light(x, y),
+        };
+        assert_eq!(measured_black(sensor, &mask, None), [500; 4]);
+        // Without a stated area that is usable, the outer half of the left border.
+        for mask in [
+            &[][..],
+            &[0, 0, 0, 0],
+            // Past the sensor, in the picture, upside down, too short, and lit.
+            &[16, 8, 19, 300],
+            &[30, 8, 33, 299],
+            &[19, 8, 16, 299],
+            &[16, 8, 19, 60],
+            &[12, 8, 15, 299],
+        ] {
+            assert_eq!(measured_black(sensor, mask, None), [512; 4], "{mask:?}");
+        }
+        // A level that the file states stays.
+        assert_eq!(measured_black(sensor, &mask, Some(1000)), [1000; 4]);
+        // A dark picture does not change it.
+        let cap = |x, y| dark(512, x, y);
+        assert_eq!(measured_black(cap, &mask, None), [512; 4]);
+        // As noisy as a high sensitivity makes it.
+        let noisy = |x: usize, y: usize| 512 - 180 + ((x * 31 + y * 17) % 13 * 30) as u16;
+        assert_eq!(measured_black(noisy, &mask, None), [512; 4]);
+    }
+
+    #[test]
+    fn a_border_that_is_not_evenly_dark_gives_no_black() {
+        /// The sample at a column and a row.
+        type Sample<'a> = &'a dyn Fn(usize, usize) -> u16;
+        let cases: &[(&str, Sample)] = &[
+            ("lit", &light),
+            ("lit evenly", &|x, y| dark(9000, x, y)),
+            ("dimly lit, so that the colours differ", &|x, y| {
+                light(x, y) / 10
+            }),
+            ("brighter to the right", &|x, y| {
+                dark(500, x, y) + x as u16 * 5
+            }),
+            ("brighter to the bottom", &|x, y| {
+                dark(500, x, y) + y as u16 / 4
+            }),
+            ("striped", &|_, y| [100, 1900][y % 2]),
+            ("zeros", &|_, _| 0),
+        ];
+        for (name, sample) in cases {
+            assert_eq!(measured_black(sample, &[], None), [0; 4], "{name}");
+        }
+
+        // Without a border, or with one of a few columns or rows.
+        for (picture, rows) in [([0, 8], 300), ([2, 8], 300), ([24, 8], 200)] {
+            let samples: Vec<u16> = (0..64 * rows).map(|i| dark(512, i % 64, i / 64)).collect();
+            let [left, top] = picture;
+            let info = [34, 64, rows as u16, 1, 1, left, top, 63, rows as u16 - 1];
+            let note = [(note_tags::SENSOR_INFO, &info[..])];
+            let jpeg = encode_ljpeg(2, 64, &samples);
+            let mut file = open(build_cr2_with_note(&jpeg, |_| {}, &note)).unwrap();
+            let raw = file.decode_raw().unwrap();
+            assert_eq!(raw.black_levels(), &[0; 4], "{picture:?}, {rows} rows");
+        }
     }
 
     /// The EOS 5D Mark IV arrangement: a JPEG line is two sensor rows.
