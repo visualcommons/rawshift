@@ -168,21 +168,28 @@ What it covers:
   is listed as `VideoCodecId::Other`, and opening a decoder for it fails with
   `VideoError::UnsupportedCodec`.
 - **Order for video.** FFmpeg goes first for every stream, because it decodes every
-  frame, and because rawshift's tests never ran a hardware path on a device. The
+  frame, except for early ones of an H.264 stream whose level is too low, as above, and
+  because rawshift's tests never ran a hardware path on a device. The
   hardware is offered a track only where FFmpeg cannot open it.
 - **Order for HEIC.** With `hw` too, the GPU is offered 8- and 10-bit 4:2:0 pictures without
   scaling lists first, and FFmpeg gets those that the GPU does not take or fails on.
   Every other kind goes to FFmpeg first, because rawshift has never run one on a real
   GPU. That includes the originals of many phones and cameras, which use scaling lists.
 - **Damaged files.** A picture FFmpeg finds an error in is refused. The `ffmpeg`
-  command line conceals errors instead. A file that ends before its picture data
-  does is always refused. Two kinds of damage inside a complete file can go
+  command line conceals errors instead. A HEIC that ends before its picture data
+  does is always refused. In HEVC, two kinds of damage inside a complete file can go
   unnoticed by FFmpeg. A picture with a whole slice missing decodes with that
   area blank. One with a slice cut short can decode with wrong pixels after the
   cut, unless the encoder wrote entry points for the rows of blocks (wavefront
   parallel processing). In a video, decoding goes on from the next random access
   point after an error, and the pictures between are lost. In VP9, FFmpeg notices
-  little of the damage.
+  little of the damage. In H.264, a slice that is cut short, or whose data was changed, can
+  give a wrong frame without an error. There is one exception to the refusal: an H.264 packet
+  that tells the decoder to forget a picture from before the last recovery point decodes with
+  FFmpeg's concealment, because a healthy stream can do that too. The damage that FFmpeg finds
+  in a slice is still an error there, but a missing reference picture can go unnoticed. The
+  [README of `rawshift-video-libav`](../crates/rawshift-video-libav/README.md#damaged-streams)
+  has the details.
 - **Untrusted files.** The size is held to `DecodeLimits` before FFmpeg allocates the
   picture, also where a video changes its size. There are two exceptions. For HEVC,
   FFmpeg allocates tables of about a quarter of a byte per pixel first. For AV1, only
@@ -283,6 +290,18 @@ for a refused budget.
 
 `ArwFile`, `Cr2File`, `Cr3File`, `CrwFile`, `NefFile`, and `RafFile` hold `decode_raw` to a
 `DecodeLimits` budget, set through `with_limits`.
+
+A seek in a video reads packets to find one that decoding can start on. How much one seek reads
+for that is bounded, for all tracks together unless stated:
+
+| Container | Bound | Past it |
+| --- | --- | --- |
+| MP4, QuickTime | 4096 H.264 or HEVC samples that the file marks as sync samples, and 256 MiB or the length of the file, whichever is less | the seek lands on the first sample |
+| AVI, MXF | 4096 H.264 or HEVC frames of each track, and about 256 MiB | the seek lands on the first frame |
+| Matroska, WebM | about 12 times the length of the file | not reached: the last attempt starts at the first packet |
+
+`VideoFile::thumbnail` reads on from the current position to the next keyframe. It fails with
+`VideoError::Decode` once the packets it read, of all tracks, have more bytes than the file.
 
 ## Camera RAW
 
@@ -402,7 +421,7 @@ setting "Custom" without a number on those PowerShots, and are reported as absen
 | JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with gamut's encoders. No corpus from other encoders |
 | HEIC | Container, metadata, and auxiliary images, on synthetic files. Pixels through FFmpeg 7, 8, and 9, equal to what its command line decodes: single images and grids, 8 and 10 bits, 4:2:0 and 4:2:2, with and without scaling lists, all encoded by libx265. No camera file. **Pixel decode on a GPU was not run** |
 | VAAPI | Unit tests, and a stand-in decoder behind AVIF and HEIC. **Not run on a device** |
-| Video containers | MP4, MOV, MKV, and WebM files that the tests build in memory. Further MP4 and MOV tests, fragmented files among them, generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
+| Video containers | MP4, MOV, MKV, WebM, AVI, and MXF files that the tests build in memory. Further MP4 and MOV tests, fragmented files among them, generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
 | Video decode through FFmpeg 7, 8, and 9 | Every sample and display time, compared with its command line. HEVC and H.264 at 8 and 10 bits, 4:2:0 and 4:2:2: intra only, and closed and open groups of pictures with B-frames, and interlaced H.264. The same in AVI, and H.264 in MXF, with AVC-Intra 100. `ffmpeg` cannot write HEVC into MXF, so the test puts such a stream behind the header of an H.264 file, and compares it with the same stream in Matroska. AV1 and VP9 likewise, with one structure. Seeking to every frame, also with the default settings of x264 and x265, past scene cuts, gradual refreshes, and AV1 intra-only and switch frames, a stream that changes its colour, edit lists, files cut and joined at H.264 recovery points, changing sizes, and damaged packets, at 8-bit 4:2:0. H.264 streams that do not state their reordering, with seeks and damage, and the base view of H.264 streams with the units of a second view added. ProRes in all six profiles, progressive and in both field orders, with and without alpha, at odd sizes, with cut and changed frames, and slices without their alpha. Encoded by libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's `prores_ks` and `prores_aw`. No camera file, and no ProRes file from an Apple encoder |
 | Video decode on a GPU | HEVC keyframes on one AMD GPU, during development. No CI run covers it, because it needs a GPU. **Inter frames of HEVC, and H.264 as a whole, were not run on a device.** The parameter buffers, reference lists, and output order were compared with those of FFmpeg, which gave the same streams to a stand-in driver that decodes nothing: the public conformance streams of both codecs that are within scope, and streams from libx264 and libx265. HEIC stills go through the same code. Since then, `collocated_from_l0_flag`, `collocated_ref_idx`, and `num_ref_idx_l0/l1_active_minus1` of their I slices are those that FFmpeg gives. HEVC gives them no meaning there, but Intel's drivers pass `collocated_from_l0_flag` on to the hardware, as with FFmpeg's same value. **That was not run on a device either** |
 | VideoToolbox | An earlier revision decoded HEVC and AV1 on an M3 Pro. The size limits, error kinds, and session handling changed since were **not run on a device** |

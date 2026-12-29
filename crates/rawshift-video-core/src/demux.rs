@@ -66,9 +66,10 @@ pub trait Demuxer: Send {
     /// QuickTime, AVI, and MXF take the container's word.
     ///
     /// Two cases have no such point to land on. A request before the
-    /// first one lands on the first packet of the track. So does one in AVI or
-    /// MXF where the 4096 candidates before it are all none, or where looking at them
-    /// takes more than 256 MiB. In Matroska and WebM,
+    /// first one lands on the first packet of the track. So does one in MP4,
+    /// QuickTime, AVI, or MXF where the 4096 H.264 or HEVC candidates before it are
+    /// all none, or where looking at them takes more than 256 MiB. In MP4 and
+    /// QuickTime, the length of the file is the limit where that is less. In Matroska and WebM,
     /// a video codec other than H.264, HEVC, AV1, and VP9 has no keyframes that
     /// rawshift can recognise, and lands on its last packet at or before the
     /// request. If no packet from there on is a point to start on,

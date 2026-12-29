@@ -54,7 +54,7 @@ a `dts` and no `pts` in AVI. See the READMEs of
 | Codec | With `libav` (FFmpeg 7, 8, or 9 installed) | With `hw` | Notes |
 | --- | --- | --- | --- |
 | HEVC / H.265 | ✅ every frame | every frame, VAAPI only | with `hw`, only keyframes have been run on a device |
-| H.264 / AVC | ✅ every frame | every frame of 8-bit 4:2:0 without field pictures, VAAPI only | the VAAPI path has not been run on a device |
+| H.264 / AVC | ✅ every frame, unless the [level is too low](../rawshift-video-libav/README.md#delay) | every frame of 8-bit 4:2:0 without field pictures, VAAPI only | the VAAPI path has not been run on a device |
 | AV1 | ✅ every frame, where FFmpeg has libdav1d | no | AV1 stills decode through `rawshift-image` |
 | VP9 | ✅ every frame | no | |
 | ProRes 422 and 4444 | ✅ every frame, with alpha | no | in MOV, AVI, and MXF; Matroska lists it as a data track |
@@ -62,9 +62,11 @@ a `dts` and no `pts` in AVI. See the READMEs of
 | Any other | no | no | MP4, MOV, and AVI list the track as `VideoCodecId::Other`, with its code in `VideoTrack::fourcc`; MXF does so without a code; Matroska does so for a codec its backend names, such as VP8, and lists the rest as data tracks, both with the file's `CodecID` in `codec_id` |
 
 **Through FFmpeg**, streams of 8 and 10 bits, 4:2:0 and 4:2:2, decode completely, in
-display order. So does ProRes at 10 and 12 bits, 4:2:2 and 4:4:4. H.264 and HEVC decode from
-AVI and MXF as from the other containers, unless the file has no parameter sets, as with some
-AVC-Intra cameras. The tests compare every sample with the `ffmpeg` command line, on files
+display order. So does ProRes at 10 and 12 bits, 4:2:2 and 4:4:4. The exception is an H.264
+stream whose level is too low for its size or reordering, which the standard forbids. It can
+lose early frames [without an error](../rawshift-video-libav/README.md#delay). H.264 and HEVC
+decode from AVI and MXF as from the other containers, unless the file has no parameter sets,
+as with some AVC-Intra cameras. The tests compare every sample with the `ffmpeg` command line, on files
 from libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's own ProRes encoders. No
 camera file was tested, and no ProRes file from an Apple encoder. FFmpeg goes before the
 hardware. [`rawshift-video-libav`](../rawshift-video-libav/README.md) describes seeking
