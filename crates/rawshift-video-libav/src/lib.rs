@@ -14,6 +14,9 @@
 //! than others: after as many frames as its level has room for, up to 15. That holds after
 //! each seek too. FFmpeg would otherwise drop the frames that come late.
 //!
+//! Of an H.264 stream with more views or layers than one (MVC, SVC), the base view comes out.
+//! A packet with nothing of it is taken without an error, and gives no frame.
+//!
 //! # Damaged streams
 //!
 //! A packet FFmpeg finds an error in fails. The frames decoded before it still
@@ -27,10 +30,12 @@
 
 mod h264;
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use rawshift_core::{CodecId, Dimensions};
 use rawshift_libav::{Codec, Decoder, Frame, LibavError, probe};
+use rawshift_video_core::h264::BaseView;
 use rawshift_video_core::{
     ChromaSubsampling, CicpColor, ColorRange, DecodeLimits, FrameDesc, FramePixelFormat,
     MatrixCoefficients, NalLengthSize, Packet, Plane, VideoCodecId, VideoDecoder,
@@ -174,6 +179,13 @@ impl VideoDecoderFactory for LibavDecoderFactory {
                 codec: track.codec,
                 fourcc: track.fourcc,
             })?;
+        let mut track = track.clone();
+        let mut base_view = None;
+        if codec == Codec::H264 {
+            let (view, config) = BaseView::new(&track.codec_config);
+            track.codec_config = config;
+            base_view = Some(view);
+        }
         let code = track.fourcc.map_or(Vec::new(), |code| code.get().to_vec());
         let config: &[u8] = match codec {
             // MP4 has a `vpcC` record, which the decoder has no use for.
@@ -185,9 +197,10 @@ impl VideoDecoderFactory for LibavDecoderFactory {
         let inner =
             Decoder::open(codec, config, limits).map_err(|error| video_error(self.codec, error))?;
         Ok(Box::new(LibavDecoder {
-            track: track.clone(),
             inner,
             references: (codec == Codec::H264).then(|| References::new(&track.codec_config)),
+            base_view,
+            track,
             ready: VecDeque::new(),
             phase: Phase::Opened,
             start: None,
@@ -234,6 +247,8 @@ struct LibavDecoder {
     inner: Decoder,
     /// Which pictures an H.264 stream names. `None` for the other codecs.
     references: Option<References>,
+    /// Finds what FFmpeg gets of an H.264 stream with more views. `None` for the other codecs.
+    base_view: Option<BaseView>,
     /// Frames taken from FFmpeg before the caller asked for them.
     ready: VecDeque<VideoFrame>,
     phase: Phase,
@@ -259,10 +274,18 @@ impl VideoDecoder for LibavDecoder {
         if packet.data.is_empty() {
             return Ok(());
         }
+        let data = match &mut self.base_view {
+            Some(view) => match view.packet(&packet.data) {
+                Some(data) => data,
+                // It has no picture of the base view.
+                None => return Ok(()),
+            },
+            None => Cow::Borrowed(&packet.data[..]),
+        };
         // FFmpeg takes no packet while frames wait. The packet is submitted even if that
         // fails, because it may be the one to start again on.
         let taken = self.take_ready();
-        let sent = self.submit(packet);
+        let sent = self.submit(packet, &data);
         taken.and(sent)
     }
 
@@ -338,16 +361,17 @@ impl LibavDecoder {
         result
     }
 
-    fn submit(&mut self, packet: &Packet) -> VideoResult<()> {
+    /// Sends `data`, which is what FFmpeg gets of `packet`.
+    fn submit(&mut self, packet: &Packet, data: &[u8]) -> VideoResult<()> {
         // Where the coded picture cannot say, the demuxer has already read it, or trusts
         // the container.
         let (codec, config) = (self.track.codec, &self.track.codec_config);
-        let starts = is_random_access_point(codec, config, &packet.data);
+        let starts = is_random_access_point(codec, config, data);
         let starts = starts.unwrap_or(packet.is_keyframe);
         if matches!(self.phase, Phase::Opened | Phase::Interrupted) {
             // After another H.264 picture than an IDR one, pictures can come that are shown
             // before it and refer to what is missing. Only the display time tells them apart.
-            if !starts || (packet.pts.is_none() && self.may_have_leading(packet)) {
+            if !starts || (packet.pts.is_none() && self.may_have_leading(data)) {
                 return Ok(());
             }
             if self.phase == Phase::Interrupted {
@@ -364,18 +388,18 @@ impl LibavDecoder {
         }
         self.last = packet.pts;
         if let Some(references) = &mut self.references {
-            let earlier = references.names_earlier(&packet.data, starts);
+            let earlier = references.names_earlier(data, starts);
             // Where the stream does not say how far it reorders pictures, FFmpeg has to hold back
             // as many as it could, or it drops those that come late.
             let in_order = references.keeps_storage_order();
             // FFmpeg gives a frame the time of its first field.
-            self.last = references.frame_begins(&packet.data, packet.pts);
+            self.last = references.frame_begins(data, packet.pts);
             self.inner
                 .allow_unknown_pictures(earlier)
                 .and_then(|()| self.inner.output_in_decoding_order(in_order))
                 .map_err(|error| video_error(codec, error))?;
         }
-        match self.inner.send_packet(&packet.data, packet.pts) {
+        match self.inner.send_packet(data, packet.pts) {
             Ok(()) => Ok(()),
             // It may refer to a picture before the start, and is not shown either way.
             Err(LibavError::Decode { .. }) if self.is_before_start(packet.pts) => Ok(()),
@@ -391,11 +415,11 @@ impl LibavDecoder {
 
     /// Whether the pictures after a random access point can be some that FFmpeg cannot decode
     /// and does not leave out. It leaves out those of HEVC.
-    fn may_have_leading(&self, packet: &Packet) -> bool {
+    fn may_have_leading(&self, data: &[u8]) -> bool {
         let codec = self.track.codec;
         codec == VideoCodecId::H264
             && NalLengthSize::from_config(codec, &self.track.codec_config).is_some_and(|size| {
-                !split_length_prefixed(&packet.data, size)
+                !split_length_prefixed(data, size)
                     .any(|unit| unit.first().is_some_and(|header| header & 0x1f == 5))
             })
     }
