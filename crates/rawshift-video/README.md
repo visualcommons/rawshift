@@ -53,8 +53,8 @@ a `dts` and no `pts` in AVI. See the READMEs of
 
 | Codec | With `libav` (FFmpeg 7, 8, or 9 installed) | With `hw` | Notes |
 | --- | --- | --- | --- |
-| HEVC / H.265 | ✅ every frame | every frame, VAAPI only | with `hw`, only keyframes have been run on a device |
-| H.264 / AVC | ✅ every frame, unless the [level is too low](../rawshift-video-libav/README.md#delay) | every frame of 8-bit 4:2:0 without field pictures, VAAPI only | the VAAPI path has not been run on a device |
+| HEVC / H.265 | ✅ every frame | every frame, VAAPI only | the VAAPI path has been run on one AMD GPU |
+| H.264 / AVC | ✅ every frame, unless the [level is too low](../rawshift-video-libav/README.md#delay) | every frame of 8-bit 4:2:0 without field pictures, VAAPI only | the VAAPI path has been run on one AMD GPU |
 | AV1 | ✅ every frame, where FFmpeg has libdav1d | no | AV1 stills decode through `rawshift-image` |
 | VP9 | ✅ every frame | no | |
 | ProRes 422 and 4444 | ✅ every frame, with alpha | no | in MOV, AVI, and MXF; Matroska lists it as a data track |
@@ -73,9 +73,8 @@ hardware. [`rawshift-video-libav`](../rawshift-video-libav/README.md) describes 
 and damaged streams.
 
 **Through hardware**, HEVC and H.264 streams decode in display order, H.264 at 8 bits and
-4:2:0. No device has decoded an inter frame of either codec, or any H.264 frame, through
-this path yet, so a wrong picture without an error is possible there. That is why FFmpeg
-goes first. What the hardware path does not take, such as H.264 field pictures, reports
+4:2:0. One AMD GPU has run this path, and every sample was right. No Intel or NVIDIA GPU has,
+so a wrong picture without an error is possible there. That is why FFmpeg goes first. What the hardware path does not take, such as H.264 field pictures, reports
 `VideoError::HwDecoderUnavailable`. A frame whose reference is known to be missing fails, and
 decoding goes on from the next keyframe. An H.264 or HEVC stream that lost pictures does
 not always show it, and frames can then be wrong, or come out in the wrong order,

@@ -10,7 +10,7 @@
 //! HEVC and H.264 frames of every type, in the profiles that the [parent module](super) lists.
 //! H.264 field pictures, and slices in arbitrary order, are [`HwDecodeError::Unavailable`].
 //!
-//! No part of this has been run on a device, apart from HEVC random access points.
+//! An AMD GPU is the only device that has run this. It gave the samples of FFmpeg.
 //!
 //! # Lost pictures
 //!

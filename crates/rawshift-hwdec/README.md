@@ -91,13 +91,13 @@ Sequence scope, through `video_decoder()`. Frames come out in output order:
 
 | Codec | Streams | Output |
 | --- | --- | --- |
-| HEVC | I, P, and B pictures, in the profiles above. **Inter frames were not yet run on a device** | as above |
-| H.264 | I, P, and B frames of Baseline, Main, and High at 8-bit 4:2:0, all scaling lists, with or without field macroblocks. Field pictures, slice groups, slices of one picture with different picture parameter sets, arbitrary slice order, switching slices, data partitioning, lossless, and frames that list one that a gap in `frame_num` stands for are `Unavailable`, although a stream may do the last. **Not yet run on a device** | NV12 |
+| HEVC | I, P, and B pictures, in the profiles above. Run on one AMD GPU, 4:2:0 only | as above |
+| H.264 | I, P, and B frames of Baseline, Main, and High at 8-bit 4:2:0, all scaling lists, with or without field macroblocks. Field pictures, slice groups, slices of one picture with different picture parameter sets, arbitrary slice order, switching slices, data partitioning, lossless, and frames that list one that a gap in `frame_num` stands for are `Unavailable`, although a stream may do the last. Run on one AMD GPU | NV12 |
 
 The picture buffer is safe Rust in `src/bitstream/dpb.rs`, without platform types. Its
 reference lists, order counts, and output order were compared with FFmpeg's on the public
-conformance streams and on streams from x264 and x265. No GPU has decoded an inter frame
-with them. [`tests/vaapi_video_device.rs`](tests/vaapi_video_device.rs) names the command
+conformance streams and on streams from x264 and x265. One AMD GPU has decoded inter frames
+with them, all exact. [`tests/vaapi_video_device.rs`](tests/vaapi_video_device.rs) names the command
 that compares every sample with FFmpeg on a machine that has one.
 
 Decoding starts at a random access point: an IRAP picture in HEVC, and in H.264 an IDR
@@ -155,7 +155,7 @@ codec, so CI stays green without ever exercising hardware. That means CI does
 documented pre-release gate (see "Pre-release hardware verification" in
 `DEVELOPMENT.md`).
 
-No device has run the H.264 path. This command compares it with FFmpeg's software
+Of the H.264 path, only an AMD GPU has run it. This command compares it with FFmpeg's software
 decoder, sample by sample, and fails where it cannot. It needs a GPU that decodes H.264
 and an `ffmpeg` with libx264:
 

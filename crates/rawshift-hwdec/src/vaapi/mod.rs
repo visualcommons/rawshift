@@ -14,10 +14,10 @@
 //!   4:2:0 or monochrome, 8/10-bit → NV12 / P010.
 //! - **HEVC** Main 4:2:2 10 still pictures → P210. The driver gives a packed
 //!   Y210 surface, which is split on readback. Not yet run on a device.
-//! - **HEVC** sequences of the same profiles, with P and B pictures. Those have
-//!   not yet been run on a device.
+//! - **HEVC** sequences of the same profiles, with P and B pictures.
+//!   Run on an AMD GPU only, at 4:2:0.
 //! - **H.264** Baseline, Main, and High, 8-bit 4:2:0, on the sequence seam only:
-//!   I, P, and B frames, with or without MBAFF → NV12. Not yet run on a device.
+//!   I, P, and B frames, with or without MBAFF → NV12. Run on an AMD GPU only.
 //! - **AV1** Profile 0 (Main) still pictures (AVIF): one intra frame, any
 //!   tiling, optional film grain, 8/10-bit 4:2:0 or monochrome → NV12 /
 //!   P010.

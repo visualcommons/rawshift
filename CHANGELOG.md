@@ -64,11 +64,11 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 
 **Not verified**
 
-- HEIC pixel decode on a GPU, and the VAAPI decoder: no GPU was available. The
+- HEIC pixel decode on a GPU, apart from single test pictures on an AMD one. The
   containers, metadata, and the code around the decoders are tested. MediaCodec has no
   implementation yet.
-- H.264 decode through VAAPI, which no device has run. What it reads from a stream and
-  gives a driver was compared with FFmpeg's.
+- HEVC and H.264 video through VAAPI on Intel and NVIDIA GPUs. On an AMD Radeon RX 7900 XT,
+  every sample equals FFmpeg's.
 - HEIC and video decode through FFmpeg on camera files, and on `aarch64`. It is tested on
   `x86_64`, on images made with libx265 and videos made with libx264, libx265, libaom,
   SVT-AV1, and libvpx.
@@ -180,9 +180,8 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   only: I, P, and B pictures, in display order. H.264 decodes at 8 bits and 4:2:0, and field
   pictures do not. A frame whose reference is known to be missing fails. An H.264 or
   HEVC stream that lost pictures does not always show it, and then frames can come out wrong,
-  or in the wrong order, without an error. No device has decoded an inter frame of
-  either codec, or any H.264 frame, through it yet, so FFmpeg goes first where it is
-  available. HEIC stills go through the same code, and give the driver other values than
+  or in the wrong order, without an error. Only one AMD GPU has run it, with every
+  sample right, so FFmpeg goes first where it is available. HEIC stills go through the same code, and give the driver other values than
   before in three fields of an I slice: `collocated_from_l0_flag`, `collocated_ref_idx`, and
   `num_ref_idx_l0/l1_active_minus1`. They are now those that FFmpeg gives. HEVC gives them no
   meaning there, but Intel's drivers pass `collocated_from_l0_flag` on to the hardware, as

@@ -83,8 +83,8 @@ With the `video` feature, rawshift reads the tracks, timeline, and metadata of
 MP4, M4V, QuickTime, Matroska, WebM, AVI, and MXF files on every target. With `libav`
 too, HEVC, H.264, AV1, VP9, and ProRes streams decode completely where FFmpeg is installed
 on a Linux system, except for [H.264 streams whose level is too low](./crates/rawshift-video-libav/README.md#delay),
-which can lose early frames. With `hw` alone, HEVC and 8-bit H.264 decode through VAAPI, but only
-HEVC keyframes have been run on a device. The full support table is in the [`rawshift-video` README](./crates/rawshift-video/README.md#support).
+which can lose early frames. With `hw` alone, HEVC and 8-bit H.264 decode through VAAPI, which
+has been run on one AMD GPU. The full support table is in the [`rawshift-video` README](./crates/rawshift-video/README.md#support).
 
 ## Crates
 

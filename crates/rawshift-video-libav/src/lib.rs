@@ -58,7 +58,7 @@ use h264::References;
 
 /// Register a decoder for every codec compiled into this build.
 ///
-/// The hardware backends have never decoded an inter frame on a device, so an
+/// The hardware backends have decoded video on one AMD GPU only, so an
 /// application that has both registers this one first.
 pub fn register(registry: &mut rawshift_video_core::DecoderRegistry) {
     #[cfg(feature = "hevc")]
