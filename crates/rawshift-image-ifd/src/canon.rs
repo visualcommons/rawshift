@@ -6,7 +6,7 @@
 
 use gamut_ifd::{IfdReader, Value};
 
-use rawshift_image_core::image::{CfaPattern, Rect, white_level_from_bit_depth};
+use rawshift_image_core::image::{CfaPattern, Dimensions, Rect, white_level_from_bit_depth};
 
 /// MakerNote tags.
 pub mod note_tags {
@@ -158,9 +158,106 @@ pub fn image_area(info: &[u32]) -> Option<Rect> {
     Rect::from_coords(left, top, width, height)
 }
 
+/// The part of the sensor for measuring black in the values of SensorInfo, if they go that
+/// far. Its borders follow those of the picture, and are stated the same way.
+pub fn masked_area(info: &[u32]) -> Option<Rect> {
+    image_area(info.get(4..)?)
+}
+
+/// Measures the black level of a sensor whose file states none, from the `stated` masked
+/// area, or else from the masked columns left of the `picture`. `None` if neither is masked
+/// beyond doubt.
+///
+/// `samples` are the rows of the whole `sensor`.
+pub fn measure_black(
+    samples: &[u16],
+    sensor: Dimensions,
+    stated: Option<Rect>,
+    picture: Rect,
+    white_level: u16,
+) -> Option<u16> {
+    let stated = stated.filter(|area| {
+        let beside = area.right() <= picture.origin.x || area.origin.x >= picture.right();
+        let above_or_below = area.bottom() <= picture.origin.y || area.origin.y >= picture.bottom();
+        area.right() <= sensor.width()
+            && area.bottom() <= sensor.height()
+            && (beside || above_or_below)
+    });
+    // Light can reach the columns next to the picture, so take the outer half.
+    let left = Rect::from_coords(
+        0,
+        picture.origin.y,
+        picture.origin.x / 2,
+        picture.size.height(),
+    );
+    [stated, left]
+        .into_iter()
+        .flatten()
+        .find_map(|area| masked_level(samples, sensor.width() as usize, area, white_level))
+}
+
+/// The mean of the samples in `area`, or `None` if it is too small, or not as even as masked
+/// pixels are.
+fn masked_level(samples: &[u16], stride: usize, area: Rect, white_level: u16) -> Option<u16> {
+    const MIN_COLUMNS: usize = 2;
+    const BANDS: usize = 8;
+    const MIN_ROWS: usize = 32 * BANDS;
+
+    let (width, height) = (area.size.width() as usize, area.size.height() as usize);
+    if width < MIN_COLUMNS || height < MIN_ROWS {
+        return None;
+    }
+    let left = area.origin.x as usize;
+    let rows = samples
+        .chunks_exact(stride)
+        .skip(area.origin.y as usize)
+        .take(height)
+        .map(|row| &row[left..left + width]);
+
+    // Sums of the columns, and of bands of rows.
+    let mut columns = vec![0u64; width];
+    let mut bands = [(0u64, 0u64); BANDS];
+    let mut squares = 0;
+    for (y, row) in rows.enumerate() {
+        let (sum, count) = &mut bands[y * BANDS / height];
+        for (column, &sample) in columns.iter_mut().zip(row) {
+            let sample = u64::from(sample);
+            *column += sample;
+            *sum += sample;
+            squares += sample * sample;
+        }
+        *count += width as u64;
+    }
+
+    let count = (width * height) as f64;
+    let mean = columns.iter().sum::<u64>() as f64 / count;
+    let variance = squares as f64 / count - mean * mean;
+    // Every known level is at most an eighth of the range. One that noise cuts off at 0 would
+    // have a wrong mean.
+    let plausible = mean <= f64::from(white_level) / 4.0 && variance <= (mean / 2.0) * (mean / 2.0);
+    // The colours of light differ, and so do its columns.
+    let columns = columns.iter().map(|&sum| (sum, height as u64));
+    let even = columns
+        .chain(bands)
+        .all(|(sum, count)| (sum as f64 / count as f64 - mean).abs() <= mean / 32.0);
+    (plausible && even).then(|| mean.round() as u16)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SensorInfo ends after the borders of the picture in some files.
+    #[test]
+    fn sensor_info_can_lack_a_masked_area() {
+        let info = [34, 64, 300, 1, 1, 24, 8, 63, 299, 16, 8, 19, 299];
+        let area = Rect::from_coords(16, 8, 4, 292);
+        assert_eq!(masked_area(&info), area);
+        assert_eq!(image_area(&info), Rect::from_coords(24, 8, 40, 292));
+        for length in [0, 3, 9, 12] {
+            assert_eq!(masked_area(&info[..length]), None, "{length} values");
+        }
+    }
 
     /// The layouts of CR3 files, with the indices that ExifTool reads. The tests of the CR2
     /// decoder cover the others.
