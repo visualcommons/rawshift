@@ -204,7 +204,12 @@ fn compare_with_ffmpeg(path: &Path) {
             .annex_b(payload, &mut stream)
             .expect("a sound payload");
         let expected = decode_in_software(&stream);
-        let actual = planar(&frame);
+        let mut actual = planar(&frame);
+        if config.chroma_subsampling() == ChromaSubsampling::Cs400 {
+            // The surface has chroma all the same, which rawshift does not read.
+            let sample_bytes = frame.format().bytes_per_sample();
+            actual.truncate(frame.width() as usize * frame.height() as usize * sample_bytes);
+        }
         assert_eq!(actual.len(), expected.len(), "{name}, item {id}: the size");
         let differing = actual.iter().zip(&expected).filter(|(a, b)| a != b).count();
         assert_eq!(

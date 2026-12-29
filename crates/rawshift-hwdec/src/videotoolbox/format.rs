@@ -415,17 +415,10 @@ pub(super) mod tests {
         (size.width, size.height)
     }
 
-    /// A minimal NAL with the given type in its two-byte header.
-    fn nal(nal_type: u8) -> Vec<u8> {
-        vec![nal_type << 1, 0x01, 0xAA, 0xBB]
-    }
-
     #[test]
     fn hevc_requires_a_complete_parameter_set() {
         // VPS + SPS but no PPS, and nothing in band to make up for it.
-        let vps = nal(32);
-        let sps = nal(33);
-        let hvcc = hvcc_with(&[(32, &vps), (33, &sps)]);
+        let hvcc = hvcc_with(&[(32, VPS), (33, SPS)]);
         let err = hevc_format_description(&hvcc, &request(CodecConfig::Hvcc(&hvcc), &[]))
             .expect_err("an incomplete parameter set must be rejected");
         assert!(
