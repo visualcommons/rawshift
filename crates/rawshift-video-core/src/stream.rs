@@ -206,8 +206,11 @@ impl NalStream {
             ahead: VecDeque::new(),
             shown_last: Vec::new(),
         };
-        for unit in configuration_units(codec, out.config.as_bytes()) {
-            out.headers.read_parameters(unit);
+        match &mut out.headers {
+            Headers::H264(headers) => headers.read_configuration(out.config.as_bytes()),
+            Headers::Hevc(headers) => configuration_units(codec, out.config.as_bytes())
+                .into_iter()
+                .for_each(|unit| headers.read_parameters(unit)),
         }
         Ok(Some(out))
     }
@@ -951,6 +954,27 @@ mod tests {
             let expected = places(&mut plain, &h264_stream(), 0);
             assert_eq!(places(&mut nal, &stream, 0), expected);
         }
+
+        // A record that the container has stays as it is. Its last set names a sequence
+        // parameter set that it does not have, so the order is read with the one before.
+        let mut record = expected.config().as_bytes().to_vec();
+        let count_at = 8 + sequence.len();
+        assert_eq!(record[count_at], 1);
+        record[count_at] = 2;
+        let other = naming(0, 1);
+        record.extend([0, other.len() as u8]);
+        record.extend(other);
+        let mut stream = h264_stream();
+        stream[0] = coded(&[idr]);
+        let stream: Vec<_> = stream
+            .iter()
+            .map(|unit| expected.into_packet(unit.clone()))
+            .collect();
+        let mut nal = open(VideoCodecId::H264, &record, &stream);
+        assert_eq!(nal.config().as_bytes(), record);
+        let mut plain = open(VideoCodecId::H264, &[], &h264_stream());
+        let expected = places(&mut plain, &h264_stream(), 0);
+        assert_eq!(places(&mut nal, &stream, 0), expected);
     }
 
     #[test]
