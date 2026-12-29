@@ -65,6 +65,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             other => println!("  #{} {:?}", other.id(), other.kind()),
         }
+        if let Some(clean) = track.as_video().and_then(|v| v.clean_aperture) {
+            println!(
+                "     clean aperture {}x{} at {}, {}",
+                clean.size.width(),
+                clean.size.height(),
+                clean.origin.x,
+                clean.origin.y
+            );
+        }
         if let Some(codec_id) = track.codec_id() {
             println!("     codec id {codec_id:?}");
         }

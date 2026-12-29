@@ -43,6 +43,17 @@ The identifier that the video of a Live Photo shares with its still comes from t
 `VideoMetadata::common.content_identifier`, the field that a still has too. Where a file states
 either key more than once, the first valid value counts.
 
+The clean aperture, the part of the picture that a file asks to show, comes from the `clap` atom
+of the first sample entry, where MP4 and QuickTime have it in the same form. It is in
+`VideoTrack::clean_aperture`, as a rectangle in pixels of the coded picture, before rotation and
+before pixels that are not square are stretched. rawshift does not crop decoded frames to it, where
+the `ffmpeg` command line does. An edge at an odd position falls inside a sample of subsampled
+chroma, so an exact crop needs RGB, or upsampled chroma. An aperture that covers the whole picture
+is reported too. One that is damaged, not in whole pixels, or not inside the picture is none, and
+so is one for a picture of another size than the track reports. FFmpeg rounds one that is not in
+whole pixels. A sample entry has one `clap` atom at most. Of more, the first counts, where FFmpeg
+takes the last. The `clef` atom of QuickTime's `tapt`, which states a size only, is not read.
+
 The frame rate is the average over the track, from the durations of its samples in `stts` and in
 the fragments. The last sample does not count, because no frame follows it and writers give it
 other durations. Samples that last no time do not count either. So 30000/1001 comes out as that,

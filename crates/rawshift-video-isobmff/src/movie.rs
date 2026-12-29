@@ -18,6 +18,7 @@ use rawshift_video_core::{
 };
 
 use crate::allow::{first_entry, keep_listed_atoms};
+use crate::aperture::clean_aperture;
 use crate::index::{SampleIndex, child, children, index_fragment, presentation_shift};
 use crate::quicktime::{content_identifier, creation_date};
 
@@ -313,6 +314,9 @@ fn map_track(trak: &Trak, entry: Option<(FourCC, Vec<u8>)>) -> Track {
         video.duration = duration;
         video.frame_count = Some(stbl_sample_count(stbl));
         video.rotation = rotation_of(trak);
+        if let (Some((_, entry)), Some(size)) = (entry, video.dimensions) {
+            video.clean_aperture = clean_aperture(entry, size);
+        }
         return Track::Video(video);
     }
 

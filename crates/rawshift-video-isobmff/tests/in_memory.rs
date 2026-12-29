@@ -1644,3 +1644,176 @@ fn metadata_that_cannot_be_read_is_no_value_and_no_error() {
         date("2023:07:14 21:03:11", "+02:00")
     );
 }
+
+/// A `clap` atom with the eight numbers of its four fractions.
+fn clap(numbers: [i32; 8]) -> Vec<u8> {
+    atom(b"clap", &[&numbers.map(i32::to_be_bytes).concat()])
+}
+
+/// A file with one track in portrait, whose sample entry of type `kind` states `size` and ends
+/// with `atoms`. The track header states the size [`VISUAL`].
+fn file_with_entry(kind: &[u8; 4], size: (u16, u16), atoms: &[u8]) -> Vec<u8> {
+    let entry = Avc1 {
+        visual: Visual {
+            width: size.0,
+            height: size.1,
+            ..Default::default()
+        },
+        avcc: Avcc {
+            configuration_version: 1,
+            length_size: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut track = TestTrack::new(entry, b"vide", 600);
+    (track.matrix.a, track.matrix.b) = (0, 1 << 16);
+    (track.matrix.c, track.matrix.d) = (-1 << 16, 0);
+    let mut bytes = file(&[track]);
+
+    let mut end = 0;
+    for around in [
+        b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd", b"avc1",
+    ] {
+        let at = bytes
+            .windows(4)
+            .position(|w| w == around)
+            .expect("is there")
+            - 4;
+        let old = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        end = at + old as usize;
+        let size = old + u32::try_from(atoms.len()).expect("small atoms");
+        bytes[at..at + 4].copy_from_slice(&size.to_be_bytes());
+    }
+    bytes.splice(end..end, atoms.iter().copied());
+    retag(bytes, Avc1::KIND, kind)
+}
+
+/// The clean aperture of the track, which has to be there with its size and rotation.
+fn aperture(kind: &[u8; 4], size: (u16, u16), atoms: &[u8]) -> Option<(u32, u32, u32, u32)> {
+    let demuxer = open(file_with_entry(kind, size, atoms));
+    let video = demuxer.tracks()[0].as_video().expect("a video track");
+    assert_eq!(video.rotation, Rotation::Clockwise90);
+    let stated = video.dimensions.map(|d| (d.width(), d.height()));
+    let expected = match kind {
+        b"mp4v" => VISUAL,
+        _ => size,
+    };
+    assert_eq!(stated, Some((expected.0.into(), expected.1.into())));
+    let rect = video.clean_aperture?;
+    let size = (rect.size.width(), rect.size.height());
+    Some((rect.origin.x, rect.origin.y, size.0, size.1))
+}
+
+#[test]
+fn the_clean_aperture_is_a_part_of_the_picture_before_rotation() {
+    // The values of `prores4444_with_transparency.mov` from FFmpeg's test suite.
+    let full_hd = clap([1888, 1, 1062, 1, 0, 1, 0, 1]);
+    for kind in [b"ap4h", b"avc1"] {
+        let found = aperture(kind, (1920, 1080), &full_hd);
+        assert_eq!(found, Some((16, 9, 1888, 1062)));
+    }
+
+    // Off the middle, after pixels that are not square and an atom that rawshift does not know.
+    let small = clap([48, 1, 40, 1, -8, 1, 6, 2]);
+    let atoms = [
+        atom(b"pasp", &[&[0, 0, 0, 4, 0, 0, 0, 3]]),
+        atom(b"abcd", &[b"any"]),
+        small,
+    ]
+    .concat();
+    assert_eq!(aperture(b"avc1", VISUAL, &atoms), Some((0, 7, 48, 40)));
+
+    // The whole picture is reported like any other part.
+    let whole = clap([64, 1, 48, 1, 0, 1, 0, 1]);
+    assert_eq!(aperture(b"avc1", VISUAL, &whole), Some((0, 0, 64, 48)));
+
+    // The size of a track of an unread codec is that of its header. The aperture counts only
+    // if it is for a picture of that size, even where it fits into both.
+    let middle = clap([48, 1, 40, 1, 0, 1, 0, 1]);
+    assert_eq!(aperture(b"mp4v", VISUAL, &middle), Some((8, 4, 48, 40)));
+    for size in [(60, 44), (60, VISUAL.1), (VISUAL.0, 44)] {
+        assert_eq!(aperture(b"mp4v", size, &middle), None, "{size:?}");
+    }
+}
+
+/// The formats allow one `clap` atom in a sample entry. FFmpeg takes the last of more.
+#[test]
+fn the_first_clean_aperture_of_a_sample_entry_counts() {
+    let first = clap([48, 1, 40, 1, 0, 1, 0, 1]);
+    let second = clap([32, 1, 20, 1, 0, 1, 0, 1]);
+    let damaged = clap([0; 8]);
+    for kind in [b"avc1", b"ap4h"] {
+        let read = |atoms: [&[u8]; 2]| aperture(kind, VISUAL, &atoms.concat());
+        assert_eq!(read([&first, &second]), Some((8, 4, 48, 40)));
+        assert_eq!(read([&second, &first]), Some((16, 14, 32, 20)));
+        // Also where only the second is valid.
+        assert_eq!(read([&damaged, &second]), None);
+    }
+}
+
+#[test]
+fn a_clean_aperture_that_is_absent_or_not_valid_changes_nothing() {
+    for atoms in [
+        vec![],
+        // Too short, and less than the header of one.
+        atom(b"clap", &[&[0; 31]]),
+        clap([48, 1, 40, 1, 0, 1, 0, 1])[..4].to_vec(),
+        // Only one axis is right.
+        clap([48, 1, 49, 1, 0, 1, 0, 1]),
+        clap([65, 1, 40, 1, 0, 1, 0, 1]),
+        clap([48, 1, 40, 1, 0, 1, 5, 1]),
+        clap([48, 1, 40, 1, 9, 1, 0, 1]),
+        clap([48, 1, 40, 1, 0, 1, 0, 0]),
+        // Empty.
+        clap([0, 1, 40, 1, 0, 1, 0, 1]),
+        clap([48, 1, 0, 1, 0, 1, 0, 1]),
+        clap([0; 8]),
+        clap([-1; 8]),
+        clap([i32::MIN; 8]),
+        clap([i32::MAX; 8]),
+        clap([i32::MAX, 1, i32::MAX, 1, i32::MAX, 1, i32::MIN, 1]),
+    ] {
+        assert_eq!(aperture(b"avc1", VISUAL, &atoms), None, "{atoms:?}");
+        assert_eq!(aperture(b"ap4h", VISUAL, &atoms), None, "{atoms:?}");
+    }
+    // One that does not fit into the entry. The box layer does not get this entry.
+    let cut_off = &clap([48, 1, 40, 1, 0, 1, 0, 1])[..39];
+    assert_eq!(aperture(b"ap4h", VISUAL, cut_off), None);
+}
+
+/// As with everything else of a track, only the first sample entry counts.
+#[test]
+fn the_clean_aperture_of_a_later_sample_entry_does_not_count() {
+    let apertures = [
+        clap([48, 1, 40, 1, 0, 1, 0, 1]),
+        clap([32, 1, 20, 1, 0, 1, 0, 1]),
+    ];
+    for (first, expected) in [(&apertures[0][..], Some((8, 4, 48, 40))), (&[], None)] {
+        let mut bytes = file_with_entry(b"avc1", VISUAL, first);
+        let stsd = bytes.windows(4).position(|w| w == b"stsd").unwrap() - 4;
+        let number = |bytes: &[u8], at: usize| {
+            u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+        };
+        // A second entry, equal but for its aperture.
+        let entry = stsd + 16;
+        let end = entry + number(&bytes, entry);
+        let body = &bytes[entry + 8..end - first.len()];
+        let second = atom(b"avc1", &[body, &apertures[1]]);
+        bytes[stsd + 12..stsd + 16].copy_from_slice(&2u32.to_be_bytes());
+        for around in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
+            let at = bytes.windows(4).position(|w| w == around).unwrap() - 4;
+            let size = (number(&bytes, at) + second.len()) as u32;
+            bytes[at..at + 4].copy_from_slice(&size.to_be_bytes());
+        }
+        bytes.splice(end..end, second);
+
+        let demuxer = open(bytes);
+        let video = demuxer.tracks()[0].as_video().expect("a video track");
+        let found = video.clean_aperture.map(|rect| {
+            let size = (rect.size.width(), rect.size.height());
+            (rect.origin.x, rect.origin.y, size.0, size.1)
+        });
+        assert_eq!(found, expected);
+    }
+}
