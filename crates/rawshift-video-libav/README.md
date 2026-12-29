@@ -33,6 +33,11 @@ The base view or layer decodes, as with the `ffmpeg` command line, and the other
 passes over their units, except for their picture parameter sets, which it refuses. So rawshift
 leaves those out of what FFmpeg gets. The packets that a demuxer gives still have them.
 
+Which sets those are is told by the number of the sequence parameter set they name. In some
+streams the base view and another one use the same number. Then a set that comes before a slice
+of the base view goes to FFmpeg. If it is another layer's after all, and has a feature that
+FFmpeg does not decode, such as flexible macroblock ordering, the stream is refused.
+
 Some files have the second view in packets of its own. `send_packet` takes such a packet without
 an error, and no frame comes out for it.
 
