@@ -584,11 +584,16 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   and `FramePixelFormat` have the new variant `P210` for these frames, and `chroma_subsampling()`.
   A 4:2:0 picture whose SPS turns on range extensions, which its profile does not have, is now
   `Unavailable`. The extensions used to be ignored.
+- *(hwdec)* The VAAPI backend refuses monochrome HEVC as `Unavailable`. The HDR gain maps of
+  iPhones are coded so, and often alpha and depth images. No VAAPI profile covers it, and an
+  AMD GPU gave wrong samples without an error. With `libav`, FFmpeg decodes these. With `hw`
+  alone, a HEIC whose alpha image is monochrome no longer decodes, although the alpha is
+  dropped afterwards.
 - *(hwdec)* The VAAPI backend decodes HEVC with scaling lists, which the original HEIC
   files of many phones and cameras use
   ([#146](https://github.com/visualcommons/rawshift/issues/146)). They were `Unavailable`.
-  This has not been run on a GPU, so with `libav` too, a HEIC that uses them goes to
-  FFmpeg first. `hevc_uses_scaling_lists` tells whether a stream does.
+  On an AMD GPU, the colour pictures of an iPhone's HEIC and an x265 stream with lists of its
+  own have every sample of FFmpeg's.
 - *(image)* HEIC decodes without a GPU, with the new `libav` feature, through FFmpeg 7, 8,
   or 9 where it is installed on a 64-bit linux-gnu system
   ([#154](https://github.com/visualcommons/rawshift/issues/154)). FFmpeg is opened at run

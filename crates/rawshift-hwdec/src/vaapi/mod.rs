@@ -11,7 +11,7 @@
 //! ## Codec scope (see `hevc`/`h264`/`av1` module docs for the precise contract)
 //!
 //! - **HEVC** Main / Main 10 still pictures (HEIC): IRAP intra frame(s),
-//!   4:2:0 or monochrome, 8/10-bit → NV12 / P010.
+//!   4:2:0, 8/10-bit → NV12 / P010. Monochrome is in neither profile.
 //! - **HEVC** Main 4:2:2 10 still pictures → P210. The driver gives a packed
 //!   Y210 surface, which is split on readback. Not yet run on a device.
 //! - **HEVC** sequences of the same profiles, with P and B pictures.
@@ -491,6 +491,13 @@ fn hevc_surface(sps: &hevc::Sps, pps: &hevc::Pps) -> bits::PResult<(sys::VAProfi
         ));
     }
     sps.require_main10()?;
+    // Main and Main 10 are 4:2:0 only (H.265 A.3.2 and A.3.3), and libva has no profile
+    // for less. Mesa's radeonsi takes the picture all the same, and gives wrong samples.
+    if sps.chroma_format_idc == 0 {
+        return Err(bits::OutOfScope(
+            "monochrome HEVC is outside the Main and Main 10 profiles of VAAPI",
+        ));
+    }
     hevc::require_range_extensions_in_profile(sps, pps)?;
     Ok(match sps.bit_depth_luma.max(sps.bit_depth_chroma) {
         8 => (
@@ -1414,7 +1421,7 @@ mod tests {
             )
         );
         assert_eq!(
-            surface_of(0, 10, 8).unwrap(),
+            surface_of(1, 10, 8).unwrap(),
             (
                 sys::VA_PROFILE_HEVC_MAIN10,
                 sys::VA_RT_FORMAT_YUV420_10,
@@ -1430,6 +1437,8 @@ mod tests {
             )
         );
         for (chroma, luma_depth, chroma_depth) in [
+            (0, 8, 8),
+            (0, 10, 10),
             (2, 8, 8),
             (2, 10, 8),
             (2, 12, 12),

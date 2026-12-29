@@ -83,7 +83,7 @@ Still-picture scope:
 
 | Codec | Profiles | Output |
 | --- | --- | --- |
-| HEVC (HEIC) | Main, Main 10 — IRAP intra, 4:2:0/monochrome, tiles/WPP and scaling lists OK, the lists **not yet run on a device**; range/SCC extensions are `Unavailable` | NV12 (8-bit), P010 (10-bit) |
+| HEVC (HEIC) | Main, Main 10 — IRAP intra, 4:2:0, tiles/WPP and scaling lists OK; range/SCC extensions are `Unavailable`, and so is monochrome, which neither profile has and an AMD GPU decoded wrongly | NV12 (8-bit), P010 (10-bit) |
 | HEVC (HEIC) | Main 4:2:2 10, where the driver has it — as above, with range extensions; 8-bit 4:2:2 is `Unavailable`. **Not yet run on a device** | P210 (10-bit), split from the driver's packed Y210 |
 | AV1 (AVIF) | Profile 0 (Main) — one intra frame, any tiling, film grain OK; profiles 1/2 and large-scale tile are `Unavailable` | NV12 (8-bit), P010 (10-bit) |
 
