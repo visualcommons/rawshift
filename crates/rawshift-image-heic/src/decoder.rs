@@ -496,8 +496,6 @@ mod pipeline {
     use gamut_codec_abi::Registry;
     use gamut_core::convert::{AlphaPolicy, ConvertPolicy, convert};
     use gamut_core::{Cicp, Error as GamutError, ImageBuf, Result as GamutResult, Rgb16};
-    #[cfg(feature = "hw")]
-    use gamut_heic::iter_nal_units;
     use gamut_heic::{
         ChromaSubsampling, ChromaUpsampling, DecodeLimits, DecodeOptions, DecodedFrame, HeifImage,
         Hevc, HevcCodestreamDecoder, HevcConfig,
@@ -624,29 +622,12 @@ mod pipeline {
     }
 
     /// Whether rawshift has decoded streams of this kind on a real GPU: 8- and 10-bit
-    /// 4:2:0 without scaling lists, on an AMD one. For any other kind, a hardware
-    /// decoder that accepts the stream and returns a wrong picture would go unnoticed.
-    pub(super) fn proven_on_hardware(config: &HevcConfig, payload: &[u8]) -> bool {
+    /// 4:2:0, on an AMD one. For any other kind, a hardware decoder that accepts the stream
+    /// and returns a wrong picture would go unnoticed.
+    pub(super) fn proven_on_hardware(config: &HevcConfig) -> bool {
         config.chroma_subsampling() == ChromaSubsampling::Cs420
             && matches!(config.bit_depth_luma(), 8 | 10)
             && config.bit_depth_chroma() == config.bit_depth_luma()
-            && !uses_scaling_lists(config, payload)
-    }
-
-    /// Whether the parameter sets of a coded picture, in its record or among its own
-    /// units, enable scaling lists.
-    #[cfg(feature = "hw")]
-    fn uses_scaling_lists(config: &HevcConfig, payload: &[u8]) -> bool {
-        let configured = config.arrays.iter().flat_map(|array| &array.nal_units);
-        // What comes after a unit that cannot be read is no decoder's to read either.
-        let coded = iter_nal_units(payload, config.nal_length_size()).map_while(Result::ok);
-        rawshift_hwdec::hevc_uses_scaling_lists(configured.map(Vec::as_slice).chain(coded))
-    }
-
-    /// Without the hardware decoder there is no order to choose.
-    #[cfg(not(feature = "hw"))]
-    fn uses_scaling_lists(_config: &HevcConfig, _payload: &[u8]) -> bool {
-        false
     }
 
     impl HevcCodestreamDecoder for Decoders {
@@ -666,7 +647,7 @@ mod pipeline {
                 (HARDWARE, &mut self.hardware),
                 (SOFTWARE, &mut self.software),
             ];
-            if !proven_on_hardware(config, payload) {
+            if !proven_on_hardware(config) {
                 order.reverse();
             }
             let mut reasons = Vec::new();
@@ -1567,39 +1548,6 @@ mod tests {
                 assert!(result.is_ok());
                 assert_eq!(asked, [first], "chroma format {chroma}, {depth} bits");
             }
-        }
-
-        /// The SPS of a 64x64 picture by x265 with `scaling-list=default`.
-        #[cfg(feature = "hw")]
-        const SPS_WITH_LISTS: &[u8] = &[
-            0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00,
-            0x00, 0x03, 0x00, 0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0x56, 0x69, 0x24, 0xe5, 0x78,
-            0x0b, 0x40, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x03, 0x00, 0x42,
-        ];
-
-        /// `nal` with the length prefix that [`minimal_hvcc`] states.
-        #[cfg(feature = "hw")]
-        fn prefixed(nal: &[u8]) -> Vec<u8> {
-            [&(nal.len() as u32).to_be_bytes(), nal].concat()
-        }
-
-        #[cfg(feature = "hw")]
-        #[test]
-        fn a_picture_with_scaling_lists_goes_to_ffmpeg_first() {
-            let mut record = hvcc(1, 8);
-            record[22] = 1;
-            record.extend_from_slice(&[0x80 | 33, 0, 1, 0, SPS_WITH_LISTS.len() as u8]);
-            record.extend_from_slice(SPS_WITH_LISTS);
-            let (result, asked) = decode(record, Some(picture), Some(picture));
-            assert!(result.is_ok());
-            assert_eq!(asked, ["ffmpeg"]);
-
-            // The set may be among the units of the picture too.
-            let config = HevcConfig::parse(&hvcc(1, 8)).unwrap();
-            let slice = prefixed(&[0x26, 0x01, 0xDD]);
-            let in_band = [prefixed(SPS_WITH_LISTS), slice.clone()].concat();
-            assert!(pipeline::proven_on_hardware(&config, &slice));
-            assert!(!pipeline::proven_on_hardware(&config, &in_band));
         }
 
         #[test]
