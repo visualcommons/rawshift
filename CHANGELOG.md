@@ -108,6 +108,13 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   as `VideoCodecId::Other`, is recognised. Opening such a file reads its first frames. A track
   without parameter sets, as some AVC-Intra cameras record it, is refused by the decoders, and
   its packets keep their start codes.
+- **Lost frames in long OP-Atom files** — earlier commits on `master` lost frames of MXF files
+  that store a track in one piece, without an error. It happened with every video codec, where
+  the entries of one index segment took more than 65,535 bytes: from 4,369 frames on in files
+  from `ffmpeg`. A file of 4,400 frames gave 30, and then looked finished. All frames are now
+  read, and seeks reach them. Where the index has fewer entries than it states, or the file was
+  cut off, reading fails after the last frame that is whole, instead of ending as if nothing
+  was missing. Sound in PCM needs no index, and still ends where a file was cut off.
 - **Frame rate** — `VideoTrack::frame_rate` is set for all containers. MP4 and QuickTime give
   the average over the frames of the track, without the last one, so a variable rate has one
   too. Matroska and WebM give the rate of the track's `DefaultDuration`, or `None` without one.

@@ -55,6 +55,8 @@ struct Container {
     position: u64,
     span: usize,
     clip: Option<Clip>,
+    /// Whether frames are missing if no other clip follows the one before.
+    is_short: bool,
     /// Whether elements are read in parts, once the first one has told.
     in_parts: Option<bool>,
     /// How many PCM samples the clips before this one hold.
@@ -66,7 +68,10 @@ struct Container {
 struct Clip {
     slot: usize,
     start: u64,
+    /// Where it ends, or the file does.
     end: u64,
+    /// Whether the file ends first.
+    is_cut_off: bool,
     /// Where the element starts in the stream that the index describes.
     stream: u64,
 }
@@ -195,6 +200,7 @@ fn containers(
             position: 0,
             span: 0,
             clip: None,
+            is_short: false,
             in_parts: None,
             samples_before: 0,
         };
@@ -235,6 +241,7 @@ fn containers(
 impl Container {
     fn rewind(&mut self) {
         self.clip = None;
+        self.is_short = false;
         self.samples_before = 0;
         self.go_to(0);
     }
@@ -338,13 +345,40 @@ impl Container {
             .map(Some)
     }
 
-    /// Where frame `unit` starts and ends in a clip, by the index.
+    /// Where frame `unit` starts and ends in a clip, by the index. `None` for one that is not
+    /// in the clip, or not whole, or whose end is not known.
     fn frame_in(&self, clip: Clip, unit: u64) -> Option<(u64, u64)> {
         let len = clip.end.saturating_sub(clip.start);
-        let place = |unit| self.index.offset(unit)?.checked_sub(clip.stream);
-        let start = place(unit)?;
-        let end = place(unit.checked_add(1)?).unwrap_or(len).min(len);
+        let start = self.index.offset(unit)?.checked_sub(clip.stream)?;
+        let next = unit.checked_add(1)?;
+        let end = match self.index.offset(next) {
+            Some(end) => end.saturating_sub(clip.stream),
+            // The last frame goes on to the end of the clip. Behind the last one that a
+            // damaged index has, there are more.
+            None if next < self.index.promised() => return None,
+            None if clip.is_cut_off => return None,
+            None => len,
+        };
+        if clip.is_cut_off && end > len {
+            return None;
+        }
+        let end = end.min(len);
         (start < end).then_some((start, end))
+    }
+
+    /// Whether frames are missing when `unit` is the first that is not in `clip`, and no other
+    /// clip has it.
+    fn misses(&self, clip: Clip, unit: u64) -> bool {
+        let promised = self.index.promised();
+        if promised == 0 {
+            // Units of one size, whose number only the length of the clip says.
+            return clip.is_cut_off;
+        }
+        // An entry for the end of the clip is of no frame.
+        let len = clip.end.saturating_sub(clip.start);
+        let end = clip.stream.saturating_add(len);
+        let is_end = unit + 1 == promised && self.index.offset(unit) == Some(end);
+        unit < promised && (clip.is_cut_off || !is_end)
     }
 
     /// The clip that `klv` is, or `None` if it is one frame.
@@ -355,6 +389,7 @@ impl Container {
             slot,
             start: klv.value,
             end: klv.end.min(len),
+            is_cut_off: klv.end > len,
             stream: span.body_offset,
         })
     }
@@ -366,9 +401,21 @@ impl Container {
         essence: &[EssenceTrack],
     ) -> VideoResult<Option<Clip>> {
         self.rewind();
-        let clip = self
-            .next_element(source, essence)?
-            .and_then(|(slot, klv)| self.clip_of(slot, &klv, &essence[slot], source.len()));
+        let mut clip = None;
+        if let Some((slot, klv)) = self.next_element(source, essence)? {
+            // Whatever the label says, the only element has all the frames. A damaged index can
+            // be too short to tell by the size of the first.
+            if self.in_parts.is_none()
+                && self.slots.len() == 1
+                && self.index.promised() > 1
+                && self.index.offset(1).is_none()
+            {
+                let (mut span, mut position) = (self.span, self.position);
+                let next = self.element_from(source, essence, &mut span, &mut position)?;
+                self.in_parts = next.is_none().then_some(true);
+            }
+            clip = self.clip_of(slot, &klv, &essence[slot], source.len());
+        }
         self.rewind();
         Ok(clip)
     }
@@ -547,6 +594,13 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             }
             let container = &mut self.containers[at];
             let Some((slot, klv)) = container.next_element(&mut self.source, &self.essence)? else {
+                // Reported once. This container is not asked again.
+                if std::mem::take(&mut container.is_short) {
+                    return Err(malformed(
+                        "frames are missing at the end of a track that is stored in one piece, \
+                         because its index table is damaged or the file was cut off",
+                    ));
+                }
                 return Ok(None);
             };
             let track = &self.essence[slot];
@@ -600,6 +654,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             ));
         } else {
             let Some((start, end)) = container.frame_in(clip, unit) else {
+                container.is_short = container.misses(clip, unit);
                 return Ok(None);
             };
             (start, end, 1)
@@ -938,6 +993,7 @@ mod tests {
             position: 0,
             span: 0,
             clip: None,
+            is_short: false,
             in_parts: None,
             samples_before: 0,
         }

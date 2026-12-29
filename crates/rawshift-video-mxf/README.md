@@ -11,7 +11,10 @@ from 2017. It covers:
 - Partitioned files, found by the random index pack, by the footer, or by reading
   through a recording that was never finished.
 - Index tables, for the order in which frames are shown, for keyframes, and for
-  seeking.
+  seeking. In a file with one element per track, the index also says where each frame is.
+  Its entries are read whole where there are more than their 16-bit length can state. If it
+  has fewer than it should, or the file was cut off, the frames before that come out, and
+  then an error.
 - Picture size, frame rate, bit depth, chroma subsampling, and colour, from the
   descriptors.
 - The writing application, as `mxf.*` entries, and the creation and modification
