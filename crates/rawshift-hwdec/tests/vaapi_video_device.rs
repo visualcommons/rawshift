@@ -694,8 +694,33 @@ fn h264_streams_match_ffmpegs_software_decoder() {
     }
 }
 
+/// Scaling lists in the format of x265, all different and none symmetric, so that a list in
+/// the wrong place or order shows. The default ones are symmetric.
+fn hevc_matrices() -> String {
+    let mut text = String::new();
+    let mut list = 0;
+    for (size, count) in [("4X4", 16), ("8X8", 64), ("16X16", 64), ("32X32", 64)] {
+        for prediction in ["INTRA", "INTER"] {
+            for plane in ["LUMA", "CHROMAU", "CHROMAV"] {
+                let first = 10 + list;
+                list += 1;
+                let values = (0..count).map(|i| format!("{},", first + i * 96 / count));
+                let name = format!("{prediction}{size}_{plane}");
+                text += &format!("{name}\n{}\n", values.collect::<String>());
+                if count == 64 && size != "8X8" {
+                    text += &format!("{name}_DC\n{},\n", first + 5);
+                }
+            }
+        }
+    }
+    text
+}
+
 #[test]
 fn hevc_streams_match_ffmpegs_software_decoder() {
+    let matrices = TempFile::new("matrices.txt");
+    std::fs::write(&matrices.0, hevc_matrices()).expect("writes");
+    let own_matrices = format!("keyint=16:bframes=3:ref=3:scaling-list={}", matrices.path());
     let cases = [
         case("p-frames", 40, "keyint=16:bframes=0:ref=4"),
         case(
@@ -738,6 +763,7 @@ fn hevc_streams_match_ffmpegs_software_decoder() {
             40,
             "keyint=16:scaling-list=default:tskip=1:cbqpoffs=3:crqpoffs=-3:ref=3",
         ),
+        case("own-matrices", 40, &own_matrices),
         case(
             "partitions",
             40,

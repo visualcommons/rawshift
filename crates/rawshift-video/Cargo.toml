@@ -106,5 +106,9 @@ required-features = [
 
 # H.264 streams that do not state how far they reorder pictures.
 [[test]]
+name = "hw_camera_files"
+required-features = ["mp4", "h264", "hevc", "hw"]
+
+[[test]]
 name = "h264_conformance"
 required-features = ["mp4", "mkv", "avi", "mxf", "h264", "libav"]

@@ -163,3 +163,12 @@ and an `ffmpeg` with libx264:
 RAWSHIFT_REQUIRE_VAAPI_H264=1 cargo test -p rawshift-hwdec --features hw \
     --test vaapi_video_device -- --nocapture h264
 ```
+
+`RAWSHIFT_CAMERA_FILES` names a directory of camera files for two more tests, which
+`mise run test:hw` runs. They compare every sample with FFmpeg's software decoder: of each
+coded picture of a `.heic`, `.heif`, or `.hif` file, and of each frame of an `.mp4`, `.mov`,
+or `.m4v` file. The second needs FFmpeg 7.1 or later. Without the variable, both skip.
+
+```sh
+RAWSHIFT_CAMERA_FILES=/path/to/files mise run test:hw
+```
