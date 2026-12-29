@@ -76,17 +76,10 @@ impl BaseView {
         }
 
         let mut out: Option<Vec<u8>> = None;
-        let (mut at, mut after_slice) = (0, false);
-        let mut units = split_length_prefixed(packet, size);
-        while let Some(unit) = units.next() {
+        let mut at = 0;
+        for (unit, is_kept) in self.views.choose(split_length_prefixed(packet, size)) {
             let end = at + size.get() + unit.len();
-            match unit_type(unit) {
-                1..=5 => after_slice = true,
-                // Another access unit, as the second field of a frame is.
-                9 => after_slice = false,
-                _ => {}
-            }
-            if self.views.keeps(unit, units.clone(), after_slice) {
+            if is_kept {
                 has_base |= unit_type(unit) == 8;
                 if let Some(out) = &mut out {
                     out.extend_from_slice(&packet[at..end]);
@@ -150,32 +143,49 @@ impl Views {
         self.other | self.missing != 0
     }
 
+    /// Goes through the units of a packet, and tells which are for a decoder of the base view.
+    ///
+    /// A packet can be made of parameter sets alone, so this takes time in proportion to its
+    /// units, however many of them are sets: it looks for each slice once.
+    pub(crate) fn choose<'a>(
+        &self,
+        mut units: impl Iterator<Item = &'a [u8]> + Clone,
+    ) -> impl Iterator<Item = (&'a [u8], bool)> {
+        // Whether a slice of the base view came before in the same access unit.
+        let mut after_slice = false;
+        // Whether the next slice is one of the base view, once that was looked for. `None` in
+        // it if no slice follows.
+        let mut next: Option<Option<bool>> = None;
+        std::iter::from_fn(move || {
+            let unit = units.next()?;
+            if of_base_slice(unit).is_some() {
+                next = None;
+            }
+            match unit_type(unit) {
+                1..=5 => after_slice = true,
+                // Another access unit, as the second field of a frame is.
+                9 => after_slice = false,
+                _ => {}
+            }
+            let is_kept = self.keeps(unit, || {
+                let next = next.get_or_insert_with(|| units.clone().find_map(of_base_slice));
+                next.unwrap_or(!after_slice)
+            });
+            Some((unit, is_kept))
+        })
+    }
+
     /// Whether `unit` is for a decoder of the base view, which is every unit but a picture
     /// parameter set of another view. One that cannot be read is damaged, and stays.
     ///
-    /// `rest` is what follows in the packet, and `after_slice` whether a slice of the base view
-    /// came before it in the same access unit.
-    pub(crate) fn keeps<'a>(
-        &self,
-        unit: &[u8],
-        mut rest: impl Iterator<Item = &'a [u8]>,
-        after_slice: bool,
-    ) -> bool {
+    /// `is_before_base` is for a number that two views have a sequence parameter set of. The set
+    /// is then for the view of the next slice, and this tells whether that is the base view.
+    fn keeps(&self, unit: &[u8], is_before_base: impl FnOnce() -> bool) -> bool {
         let others = self.other | self.missing;
         let Some(bit) = named_sequence(unit).filter(|bit| others & bit != 0) else {
             return true;
         };
-        if self.base & bit == 0 {
-            return false;
-        }
-        // Two views have a sequence parameter set of this number. The set is for the view of
-        // the next slice.
-        let next = rest.find_map(|unit| match unit_type(unit) {
-            1..=5 => Some(true),
-            20 | 21 => Some(false),
-            _ => None,
-        });
-        next.unwrap_or(!after_slice)
+        self.base & bit != 0 && is_before_base()
     }
 
     /// An `avcC` record, whose units are given, without the picture parameter sets of other
@@ -189,7 +199,7 @@ impl Views {
         if usize::from(*record.get(count_at)?) != pictures.len() {
             return None;
         }
-        let keeps = |unit: &&&[u8]| self.keeps(unit, std::iter::empty(), false);
+        let keeps = |unit: &&&[u8]| self.keeps(unit, || true);
         let kept: Vec<_> = pictures.iter().filter(keeps).collect();
         if kept.len() == pictures.len() {
             return None;
@@ -208,6 +218,15 @@ impl Views {
 /// `nal_unit_type` (§7.4.1), and 0, which is no type in use, for an empty unit.
 fn unit_type(unit: &[u8]) -> u8 {
     unit.first().map_or(0, |header| header & 0x1f)
+}
+
+/// Whether a slice is one of the base view. `None` for a unit that is no slice.
+fn of_base_slice(unit: &[u8]) -> Option<bool> {
+    match unit_type(unit) {
+        1..=5 => Some(true),
+        20 | 21 => Some(false),
+        _ => None,
+    }
 }
 
 /// The bit of the sequence parameter set with this number, of which there are 32.
@@ -336,7 +355,7 @@ impl Headers {
                     self.sequences.insert(id, sequence);
                 }
             }
-            8 if self.views.keeps(unit, std::iter::empty(), false) => {
+            8 if self.views.keeps(unit, || true) => {
                 if let Some((id, picture)) = Picture::read(&mut Bits::new(unit)) {
                     self.pictures.insert(id, picture);
                 }
@@ -740,6 +759,52 @@ mod tests {
         );
     }
 
+    /// A small packet has room for many sets, and the next slice can be far behind each.
+    #[test]
+    fn many_sets_with_a_shared_number_cost_no_more_than_their_units() {
+        type Units<'a> = &'a [&'a [u8]];
+        const SETS: usize = 5_000;
+        let config = record(&[&base(0)], &[&naming(0, 0)]);
+        let (own, second, set) = (base(0), other(0), naming(0, 0));
+        // What comes before the sets, between them, and after them, and which of them stay.
+        let cases: [(Units<'_>, Units<'_>, Units<'_>, bool); 6] = [
+            (&[], &[], &[&IDR], true),
+            (&[], &[], &[&OTHER_SLICE], false),
+            (&[], &[], &[], true),
+            (&[&IDR], &[], &[], false),
+            (&[], &[&IDR], &[&IDR], true),
+            (&[], &[&OTHER_SLICE], &[&OTHER_SLICE], false),
+        ];
+        for (at, (before, between, after, stays)) in cases.into_iter().enumerate() {
+            let mut units: Vec<&[u8]> = vec![&own, &second];
+            units.extend(before);
+            for _ in 0..SETS {
+                units.push(&set);
+                units.extend(between);
+            }
+            units.extend(after);
+            let mut views = Views::default();
+            units.iter().for_each(|unit| views.read_sequence(unit));
+            let read = std::cell::Cell::new(0);
+            let counted = units.iter().copied().inspect(|_| read.set(read.get() + 1));
+            let is_other = |unit: &[u8]| unit == set && !stays;
+            for (unit, is_kept) in views.choose(counted) {
+                assert_eq!(is_kept, !is_other(unit), "case {at}");
+            }
+            // Once to go through them, and once to look ahead.
+            assert!(read.get() <= 2 * units.len(), "case {at}: {}", read.get());
+
+            let (mut view, _) = BaseView::new(&config);
+            let left: Vec<_> = units
+                .iter()
+                .copied()
+                .filter(|unit| !is_other(unit))
+                .collect();
+            let data = packet(&units);
+            assert!(*view.packet(&data).unwrap() == packet(&left), "case {at}");
+        }
+    }
+
     #[test]
     fn a_packet_of_another_view_is_left_out_as_a_whole() {
         let config = record(&[&base(0)], &[&naming(0, 0)]);
@@ -767,6 +832,10 @@ mod tests {
             let left = view.packet(&cut).expect("a damaged packet");
             assert!(left.ends_with(&cut[cut.len() - 8..]));
         }
+        // Also behind a whole unit of the other view, and with nothing else in the packet.
+        let cut = packet(&[&OTHER_SLICE, &SLICE]);
+        let cut = &cut[..cut.len() - 1];
+        assert!(matches!(view.packet(cut), Some(Cow::Borrowed(left)) if left == cut));
         let cut = packet(&[&naming(1, 1), &SLICE]);
         let cut = &cut[..cut.len() - 1];
         assert_eq!(*view.packet(cut).unwrap(), packet(&[&SLICE])[..6]);

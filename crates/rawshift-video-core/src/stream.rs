@@ -591,15 +591,14 @@ impl ParameterSets {
     /// Keeps the parameter sets among the units of a record or an access unit, except for those
     /// of other views, which a decoder of the base view refuses.
     fn keep_all(&mut self, units: &[&[u8]]) {
-        let is_h264 = self.codec == VideoCodecId::H264;
-        if is_h264 {
-            units.iter().for_each(|unit| self.views.read_sequence(unit));
+        if self.codec != VideoCodecId::H264 {
+            units.iter().for_each(|unit| self.keep(unit));
+            return;
         }
-        let mut after_slice = false;
-        for (at, unit) in units.iter().enumerate() {
-            after_slice |= is_slice(self.codec, unit);
-            let rest = units[at + 1..].iter().copied();
-            if !is_h264 || self.views.keeps(unit, rest, after_slice) {
+        units.iter().for_each(|unit| self.views.read_sequence(unit));
+        let views = self.views.clone();
+        for (unit, is_kept) in views.choose(units.iter().copied()) {
+            if is_kept {
                 self.keep(unit);
             }
         }
@@ -935,6 +934,14 @@ mod tests {
                 naming(0, 0),
                 second.clone(),
             ],
+            // The same without the slice of the second view, as where that is in the next unit.
+            vec![
+                sequence.clone(),
+                picture.clone(),
+                idr.clone(),
+                subset(0),
+                naming(0, 0),
+            ],
             // The set of the picture has the number of another one.
             vec![
                 sequence.clone(),
@@ -966,6 +973,10 @@ mod tests {
         record.extend(other);
         let mut stream = h264_stream();
         stream[0] = coded(&[idr]);
+        // Beside packets with start codes it is built again, from the sets of the base view.
+        let nal = open(VideoCodecId::H264, &record, &stream);
+        assert_eq!(nal.framing, Framing::StartCodes);
+        assert_eq!(nal.config(), expected.config());
         let stream: Vec<_> = stream
             .iter()
             .map(|unit| expected.into_packet(unit.clone()))
