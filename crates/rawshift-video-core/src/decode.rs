@@ -319,6 +319,7 @@ mod tests {
             fourcc: None,
             codec_id: None,
             dimensions: Dimensions::new(1920, 1080).ok(),
+            clean_aperture: None,
             color: CicpColor::UNSPECIFIED,
             bit_depth: None,
             chroma: None,

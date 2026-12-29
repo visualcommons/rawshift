@@ -11,7 +11,7 @@ use gamut_color::{
     ChromaSubsampling, ColorPrimaries, ColorRange, MatrixCoefficients, TransferCharacteristics,
 };
 use rawshift_core::metadata::URational;
-use rawshift_core::{BitDepth, ColorDescription, Dimensions};
+use rawshift_core::{BitDepth, ColorDescription, Dimensions, Rect};
 
 use crate::id::{AudioCodecId, FourCc, TrackId, TrackKind, VideoCodecId};
 
@@ -246,6 +246,23 @@ pub struct VideoTrack {
     ///
     /// `None` when the container states no size, or a zero one.
     pub dimensions: Option<Dimensions>,
+    /// The clean aperture: the part of the picture that the file asks to show.
+    ///
+    /// rawshift does not crop. Decoded frames have the whole picture, where the `ffmpeg`
+    /// command line cuts it down to this. An edge can be at an odd position, which falls
+    /// inside a sample of subsampled chroma. For an exact crop, convert to RGB or upsample
+    /// the chroma first.
+    ///
+    /// The rectangle is in pixels of a picture of the size [`dimensions`](Self::dimensions),
+    /// from its top left corner, before [`rotation`](Self::rotation) is applied and before
+    /// pixels that are not square are stretched. It is always inside the picture, and can be
+    /// all of it.
+    ///
+    /// From the `clap` atom of MP4 and QuickTime. `None` for the other containers, and where
+    /// the file has none, or one that is damaged, not in whole pixels, or not inside the
+    /// picture. Also `None` where `dimensions` is not the size that the sample entry states,
+    /// as with some [`VideoCodecId::Other`] tracks.
+    pub clean_aperture: Option<Rect>,
     /// The track's colour signalling.
     pub color: CicpColor,
     /// Bits per luma sample, when the container states it.
@@ -310,6 +327,7 @@ impl VideoTrack {
             fourcc: None,
             codec_id: None,
             dimensions,
+            clean_aperture: None,
             color: CicpColor::UNSPECIFIED,
             bit_depth: None,
             chroma: None,

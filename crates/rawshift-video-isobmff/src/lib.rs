@@ -40,6 +40,7 @@
 #![warn(missing_docs)]
 
 mod allow;
+mod aperture;
 mod demux;
 mod index;
 mod movie;

@@ -71,6 +71,9 @@ pub use track::{AudioTrack, CicpColor, CodecConfig, OtherTrack, Rotation, Track,
 // The budget a decoder holds its pictures to.
 pub use gamut_core::DecodeLimits;
 
+// The type of `VideoTrack::clean_aperture`.
+pub use rawshift_core::Rect;
+
 // The colour vocabulary is gamut's, re-exported so callers need not depend on
 // gamut directly — the same arrangement `rawshift-core` already uses for the
 // pixel and CICP types.
