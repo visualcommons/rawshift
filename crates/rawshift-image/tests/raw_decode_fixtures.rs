@@ -472,12 +472,42 @@ fn image_areas_match_libraw() {
             (8, 8, 6048, 4024),
             Some((8, 8, 6048, 4024)),
         ),
-        // The D300 states no area, so this is the full sensor.
+        // The D300 states no area, and rawshift finds the masked strip in the samples.
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_12bit_lossless.NEF",
+            "NEF",
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
+        ),
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_12bit_lossy.NEF",
+            "NEF",
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
+        ),
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_12bit_uncompressed.NEF",
+            "NEF",
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
+        ),
         (
             "NIKON_CORPORATION/NIKON_D300/D300_14bit_lossless.NEF",
             "NEF",
-            (0, 0, 4352, 2868),
-            None,
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
+        ),
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_14bit_lossy.NEF",
+            "NEF",
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
+        ),
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_14bit_uncompressed.NEF",
+            "NEF",
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
         ),
         (
             "FUJIFILM/X-A1/X-A1_12bit_uncompressed.RAF",

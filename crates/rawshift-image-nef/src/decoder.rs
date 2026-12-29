@@ -476,16 +476,21 @@ fn width_without_masked_strip(
     }
     let edges = || samples.chunks_exact(width).map(|row| &row[width - EDGE..]);
 
+    let first = edges().next()?;
     let mut sums = [0u64; EDGE];
+    let mut varies = [false; EDGE];
     for row in edges() {
-        for (sum, &sample) in sums.iter_mut().zip(row) {
+        for (((sum, varies), &sample), &first) in
+            sums.iter_mut().zip(&mut varies).zip(row).zip(first)
+        {
             *sum += u64::from(sample);
+            *varies |= sample != first;
         }
     }
     let means = sums.map(|sum| sum as f32 / height as f32);
 
-    // Some sensors have unused columns of zeros after the strip.
-    let end = means.iter().rposition(|&mean| mean > 0.0)? + 1;
+    // Some sensors have unused columns after the strip, each of a single value.
+    let end = varies.iter().rposition(|&varies| varies)? + 1;
     let last = means[..end].last_chunk::<MIN_STRIP>()?;
     let level = last.iter().sum::<f32>() / MIN_STRIP as f32;
     let range = f32::from(white_level);
@@ -1061,9 +1066,16 @@ mod tests {
         };
         let found = MASKED as u32;
         assert_eq!(width(&scene, &masked), found);
-        // The D4, Df, and D5100 have unused columns of zeros at the edge.
-        let unused = |x, y| if x < 632 { masked(x, y) } else { 0.0 };
-        assert_eq!(width(&scene, &unused), found);
+        // Unused columns at the edge: zeros on the D4, Df, and D5100, and two values on the
+        // D800.
+        for (first, rest) in [(0.0, 0.0), (16382.0, 1.0)] {
+            let unused = |x, y| match x {
+                0..630 => masked(x, y),
+                630..632 => first,
+                _ => rest,
+            };
+            assert_eq!(width(&scene, &unused), found);
+        }
         // High sensitivity, and a hot pixel, which weighs nine times less on a real sensor.
         let noisy = |x: usize, y: usize| {
             if (x, y) == (620, 7) {
@@ -1111,7 +1123,14 @@ mod tests {
                 if x < MASKED { scene(x, y) } else { 0.0 }
             }),
             ("a border just above black", &|x, y| {
-                if x < MASKED { scene(x, y) } else { 100.0 }
+                if x < MASKED {
+                    scene(x, y)
+                } else {
+                    [100.0, 101.0][y % 2]
+                }
+            }),
+            ("a border of one value", &|x, y| {
+                if x < MASKED { scene(x, y) } else { 1019.0 }
             }),
             ("a dark right edge", &edge(12.0, 60.0)),
             ("an edge as dark as a strip", &edge(0.7, 1019.0)),
