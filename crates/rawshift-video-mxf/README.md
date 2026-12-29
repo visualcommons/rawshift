@@ -33,7 +33,9 @@ other track counts frames. The index says in what order frames are shown. Some w
 then says it. For another codec that may reorder frames, `Packet::pts` is `None`.
 
 A seek lands on a frame that decoding can start on. The frames of H.264 and HEVC have to
-say so themselves, whatever the index marks. Sound that is stored between the frames lands
+say so themselves, whatever the index marks. A seek asks up to 4096 of the marked frames, and
+reads up to 256 MiB of frames for that in all tracks together. If none can be a start, it lands
+on the first frame. Sound that is stored between the frames lands
 with them. Without an index, the frame is found by counting from the start of the file, and
 a codec whose frames depend on each other lands on its first one.
 

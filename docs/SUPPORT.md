@@ -251,8 +251,9 @@ AVI and MXF normally store H.264 and HEVC with start codes and without a configu
 record. rawshift converts the packets to those of MP4, with a length before each NAL unit,
 and builds the record from the parameter sets of the first frames. The bitstream also tells
 which frames are keyframes and, where the file does not, in what order they are shown. The
-times start at 0, and are earlier than those the `ffmpeg` command line reports for AVI by
-the number of frames that its decoder holds back. A track without parameter sets, as some
+times start at 0. Those the `ffmpeg` command line reports for AVI are later by the number of
+frames that its decoder holds back, and in some files by a number that changes. An AVI chunk
+with two access units is not supported. A track without parameter sets, as some
 AVC-Intra cameras record it, is listed, and opening a decoder for it fails with an error
 that says so.
 

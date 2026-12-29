@@ -161,6 +161,7 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   keyframe before them.
 - **Bounded seeks** — a seek in an MP4 reads at most 4096 of those sync samples, and 256 MiB
   or the length of the file, whichever is less. Past that it lands on the first sample. One in
+  AVI or MXF asks at most 4096 H.264 or HEVC frames of a track, and reads 256 MiB of them. One in
   Matroska reads at most about 12 times the length of the file. `VideoFile::thumbnail` fails
   after as many bytes of packets without a keyframe as the file is long.
 - **No silent end** — packets that decoding cannot start on make `VideoDecoder::flush` and
