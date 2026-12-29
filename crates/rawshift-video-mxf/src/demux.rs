@@ -41,6 +41,9 @@ pub struct MxfDemuxer<R> {
     /// ahead.
     coded: Vec<Option<(NalStream, Ahead)>>,
     metadata: VideoMetadata,
+    /// Whether the end of the file has been looked at for missing frames, or an error has already
+    /// told of some, since the start or the last seek.
+    is_reported: bool,
 }
 
 /// One essence container, which a file spreads over its partitions.
@@ -155,6 +158,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             essence,
             containers,
             coded,
+            is_reported: false,
         })
     }
 }
@@ -180,6 +184,20 @@ fn describe<R: Read + Seek>(
         container.read_ahead(source, essence, slot, clip, &mut ahead, unit, most)
     })?;
     Ok(stream.map(|stream| (stream, start)))
+}
+
+/// Whether a footer or a random index pack comes after `position`, which only a file that was
+/// written to its end has.
+fn is_finished<R: Read + Seek>(source: &mut Source<R>, mut position: u64) -> VideoResult<bool> {
+    const FOOTER: u8 = 0x04;
+
+    while let Some(klv) = source.klv(position, u64::MAX)? {
+        if klv.is_random_index() || (klv.is_partition() && klv.key[13] == FOOTER) {
+            return Ok(true);
+        }
+        position = klv.end;
+    }
+    Ok(false)
 }
 
 /// Sort the tracks, the partitions, and the index by essence container.
@@ -495,6 +513,14 @@ impl Container {
             .is_some_and(|size| size != 0 && klv.len() > size)
     }
 
+    /// Whether something of an element can be read in a file of `len` bytes: all of it, or a
+    /// sample where it is read in parts. Pictures in one piece have errors of their own.
+    fn is_readable(&self, klv: &Klv, track: &EssenceTrack, len: u64) -> bool {
+        let least = track.sample_size.map_or(0, u64::from);
+        let is_in_parts = self.in_parts == Some(true);
+        klv.end <= len || (is_in_parts && len.saturating_sub(klv.value) >= least)
+    }
+
     /// The first sample of content package `package`, for PCM at `time_base`.
     ///
     /// A package rarely holds a whole number of samples on average, and writers
@@ -613,6 +639,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
             let Some((slot, klv)) = container.next_element(&mut self.source, &self.essence)? else {
                 // Reported once. This container is not asked again.
                 if std::mem::take(&mut container.is_short) {
+                    self.is_reported = true;
                     return Err(malformed(
                         "frames are missing at the end of a track that is stored in one piece, \
                          because its index table is damaged or the file was cut off",
@@ -647,6 +674,53 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
         }
     }
 
+    /// Whether a track has no whole element because the file was cut off.
+    ///
+    /// This looks at the start of each container, and not at the packets that came out, so it is
+    /// the same after a seek. A track that states a duration of 0 has lost nothing. A track can
+    /// also be declared and never written. A footer tells that apart, and so does an element of
+    /// another track that comes again: by then, each track had its turn. Without either, only
+    /// pictures and sound count as lost, because not every recorder that declares a data track
+    /// writes it. An element that is there and cut off counts for every track.
+    fn has_lost_track(&mut self) -> VideoResult<bool> {
+        'containers: for container in &self.containers {
+            let mut missing = container.slots.clone();
+            let mut cut_off = None;
+            let mut position = container.spans.first().map_or(0, |span| span.start);
+            let mut span = 0;
+            while let Some((slot, klv)) =
+                container.element_from(&mut self.source, &self.essence, &mut span, &mut position)?
+            {
+                if klv.len() == 0 {
+                    continue;
+                }
+                if !container.is_readable(&klv, &self.essence[slot], self.source.len()) {
+                    cut_off = Some(slot);
+                    break;
+                }
+                let before = missing.len();
+                missing.retain(|&other| other != slot);
+                if missing.is_empty() || missing.len() == before {
+                    continue 'containers;
+                }
+            }
+            missing.retain(|&slot| {
+                let track = &self.essence[slot];
+                let is_data = matches!(track.track, Track::Other(_));
+                track.duration != Some(0) && (cut_off == Some(slot) || !is_data)
+            });
+            if missing.is_empty() {
+                continue;
+            }
+            let spans = self.containers.iter().flat_map(|other| &other.spans);
+            let end = spans.map(|span| span.end).max().unwrap_or(0);
+            if cut_off.is_some() || !is_finished(&mut self.source, end)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The next part of a clip, or `None` at its end.
     fn read_clip(&mut self, at: usize, clip: Clip) -> VideoResult<Option<Packet>> {
         let container = &mut self.containers[at];
@@ -666,6 +740,7 @@ impl<R: Read + Seek + Send> MxfDemuxer<R> {
         } else if container.index.is_empty() {
             // Reported once. The next call goes on behind the clip.
             container.clip = None;
+            self.is_reported = true;
             return Err(malformed(
                 "a track is stored in one piece, and no index table says where its frames are",
             ));
@@ -957,6 +1032,11 @@ impl<R: Read + Seek + Send> Demuxer for MxfDemuxer<R> {
                 return Ok(Some(packet));
             }
         }
+        if !std::mem::replace(&mut self.is_reported, true) && self.has_lost_track()? {
+            return Err(malformed(
+                "a track has no whole frame in this file, which may be cut off",
+            ));
+        }
         Ok(None)
     }
 
@@ -984,6 +1064,7 @@ impl<R: Read + Seek + Send> Demuxer for MxfDemuxer<R> {
             .position(|container| container.slots.contains(&slot))
             .filter(|&at| !self.containers[at].spans.is_empty())
             .ok_or_else(|| malformed("track has no packets to seek within"))?;
+        self.is_reported = false;
         let mut left = SEEK_BYTES;
         let landed = self.seek_container(home, slot, target, &mut left)?;
         for at in 0..self.containers.len() {

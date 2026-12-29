@@ -116,7 +116,12 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   instead of ending as if nothing was missing. The frame of the last entry of a short index was
   in a packet with all frames after it, and no longer comes out. If the track does not state its
   duration, that packet still comes, and then the error. PCM sound needs no index, and still
-  ends where a file was cut off. So does a file that lost its index with its end.
+  ends where a file was cut off, if a sample is left.
+- **MXF files cut off in their first frame** — a picture or sound track of which no whole frame
+  is left gave no packet and no error. After the packets of the other tracks, reading now fails
+  once. This is also how an OP-Atom file with pictures ends that lost its index with its end. A
+  recording with one element per frame that was cut off later still ends without an error, after
+  its last whole element.
 - **Frame rate** — `VideoTrack::frame_rate` is set for all containers. MP4 and QuickTime give
   the average over the frames of the track, without the last one, so a variable rate has one
   too. Matroska and WebM give the rate of the track's `DefaultDuration`, or `None` without one.
