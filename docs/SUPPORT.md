@@ -254,9 +254,9 @@ which frames are keyframes and, where the file does not, in what order they are 
 times start at 0. Those the `ffmpeg` command line reports for AVI are later by the number of
 frames that its decoder holds back, and in some files by a number that changes. An AVI chunk
 with two access units is not supported. Neither are chunks or MXF frames that hold only the
-second view of an H.264 stream: the frames decode, but their times can be wrong. A track without parameter sets, as some
-AVC-Intra cameras record it, is listed, and opening a decoder for it fails with an error
-that says so.
+second view of an H.264 stream: the frames decode, but their times can be wrong. A
+track without parameter sets, as some AVC-Intra cameras record it, is listed, and opening a
+decoder for it fails with an error that says so.
 
 ### Limits and refusals
 

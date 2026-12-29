@@ -131,8 +131,8 @@ misses in each codec.
 `crates/rawshift-video/tests/ffmpeg_exact.rs` makes files with the `ffmpeg` command line,
 and compares every decoded sample with what the same `ffmpeg` decodes. `h264_conformance.rs`
 beside it does so for H.264 streams that do not state their reordering, and for those with a
-second view, whose units the test adds. `mise run test:libav` runs
-both, and fails where FFmpeg is missing instead of skipping.
+second view, whose units the test adds. `mise run test:libav` runs both, and fails where FFmpeg
+is missing instead of skipping.
 
 `h264_conformance.rs` can also read the public H.264 conformance streams, which are not part of
 this repository. Unpack an archive from the
