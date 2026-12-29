@@ -1149,6 +1149,11 @@ fn a_track_that_is_cut_off_before_its_first_element_ends_is_an_error() {
         let mut demuxer = open(without_footer(parts, Finish::RandomIndex)).unwrap();
         assert_lost(&mut demuxer, 1, false, "random index pack");
     }
+    // A picture whose length runs past the end of the file is lost, footer or not.
+    let mut parts = parts;
+    parts[1].essence[17] = 1;
+    let mut demuxer = open(file(CLOSED, &parts, Finish::Footer)).unwrap();
+    assert_lost(&mut demuxer, 0, true, "damaged length");
 }
 
 /// A file that counts the bytes read from it.
