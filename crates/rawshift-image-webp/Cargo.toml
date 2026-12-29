@@ -5,13 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "WebP decoding for rawshift"
 readme = "README.md"
 
 [dependencies]
 rawshift-image-core = { workspace = true }
-rawshift-image-metadata = { workspace = true, optional = true, features = ["exif"] }
+rawshift-image-metadata = { workspace = true, optional = true, features = [
+    "exif",
+] }
 gamut-core = { workspace = true, optional = true }
 gamut-metadata = { workspace = true, optional = true }
 gamut-webp = { workspace = true, optional = true }
@@ -19,5 +20,10 @@ serde = { workspace = true, optional = true }
 
 [features]
 default = ["decode"]
-decode = ["dep:gamut-core", "dep:gamut-metadata", "dep:gamut-webp", "dep:rawshift-image-metadata"]
+decode = [
+    "dep:gamut-core",
+    "dep:gamut-metadata",
+    "dep:gamut-webp",
+    "dep:rawshift-image-metadata",
+]
 serde = ["dep:serde", "rawshift-image-core/serde"]

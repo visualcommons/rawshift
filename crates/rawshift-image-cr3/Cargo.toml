@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Canon CR3 decoding for rawshift"
 readme = "README.md"
 
@@ -21,4 +20,12 @@ tracing = { workspace = true, optional = true }
 
 [features]
 default = ["decode"]
-decode = ["dep:gamut-core", "dep:gamut-ifd", "dep:gamut-isobmff", "dep:rawshift-image-ifd", "dep:rawshift-image-ljpeg", "dep:rayon", "dep:tracing"]
+decode = [
+    "dep:gamut-core",
+    "dep:gamut-ifd",
+    "dep:gamut-isobmff",
+    "dep:rawshift-image-ifd",
+    "dep:rawshift-image-ljpeg",
+    "dep:rayon",
+    "dep:tracing",
+]

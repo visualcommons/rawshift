@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Shared contracts and image types for rawshift format crates"
 documentation = "https://docs.rs/rawshift-image-core"
 keywords = ["raw", "image", "codec", "metadata"]

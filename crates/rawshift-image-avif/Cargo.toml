@@ -5,13 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "AVIF decoding for rawshift"
 readme = "README.md"
 
 [dependencies]
 rawshift-image-core = { workspace = true }
-rawshift-image-metadata = { workspace = true, features = ["exif"], optional = true }
+rawshift-image-metadata = { workspace = true, features = [
+    "exif",
+], optional = true }
 gamut-avif = { workspace = true }
 gamut-codec-abi = { workspace = true }
 gamut-core = { workspace = true }
@@ -23,7 +24,11 @@ serde = { workspace = true, optional = true }
 default = ["decode"]
 decode = ["dep:rawshift-image-metadata"]
 serde = ["dep:serde", "gamut-core/serde", "rawshift-image-core/serde"]
-hw = ["dep:rawshift-hwdec", "rawshift-hwdec/hw", "rawshift-image-core/hw-planes"]
+hw = [
+    "dep:rawshift-hwdec",
+    "rawshift-hwdec/hw",
+    "rawshift-image-core/hw-planes",
+]
 hw-videotoolbox = ["hw", "rawshift-hwdec/videotoolbox"]
 hw-vaapi = ["hw", "rawshift-hwdec/vaapi"]
 hw-mediacodec = ["hw", "rawshift-hwdec/mediacodec"]

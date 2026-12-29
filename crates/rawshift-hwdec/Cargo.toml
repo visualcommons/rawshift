@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Hardware still-frame HEVC/AV1 decode for rawshift (VideoToolbox / VAAPI / MediaCodec)"
 documentation = "https://docs.rs/rawshift-hwdec"
 keywords = ["hevc", "av1", "hardware", "decode", "heic"]
@@ -23,8 +22,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 # decoded-frame contract reuses gamut's types instead of redefining them.
 gamut-color = { workspace = true }
 # DecodeLimits — the hostile-input size bounds a request carries.
-gamut-core  = { workspace = true }
-thiserror   = { workspace = true }
+gamut-core = { workspace = true }
+thiserror = { workspace = true }
 
 # VAAPI is dlopen'd at runtime (never linked): libloading is the mature safe
 # dlopen wrapper. Target-gated so non-Linux builds never see it; the backend
@@ -98,6 +97,6 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
 # compile the no-backend stub — `decoder()` returns `None`, `backend()`
 # returns `None`, and `available_codecs()` is empty.
 videotoolbox = []
-vaapi        = []
-mediacodec   = []
-hw           = []
+vaapi = []
+mediacodec = []
+hw = []

@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Still-image decoding and RAW processing for rawshift"
 documentation = "https://docs.rs/rawshift-image"
 keywords = ["raw", "image", "dng", "arw", "photo"]
@@ -17,7 +16,7 @@ features = ["full"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-rawshift-core  = { workspace = true }
+rawshift-core = { workspace = true }
 rawshift-image-core = { workspace = true }
 rawshift-image-metadata = { workspace = true }
 rawshift-image-ifd = { workspace = true, optional = true }
@@ -39,43 +38,43 @@ rawshift-image-ppm = { workspace = true, default-features = false }
 rawshift-image-svg = { workspace = true, default-features = false }
 rawshift-image-tiff = { workspace = true, default-features = false }
 rawshift-image-webp = { workspace = true, default-features = false }
-gamut-core     = { workspace = true }
+gamut-core = { workspace = true }
 # Primaries, matrices, and transfer curves for `transforms::convert_to_srgb`.
-gamut-color    = { workspace = true }
+gamut-color = { workspace = true }
 # The HDR to SDR pipeline behind `transforms::convert_hdr_to_srgb`.
-gamut-tonemap  = { workspace = true }
-gamut-exif     = { workspace = true, optional = true }
+gamut-tonemap = { workspace = true }
+gamut-exif = { workspace = true, optional = true }
 # gamut-ifd backs the TIFF IFD structure walking of the TIFF-based RAW decoders
 # (ARW/CR2/NEF, CR3's embedded CMT TIFF blocks, and DNG's metadata/thumbnail
 # tree). `bigtiff` is enabled so BigTIFF-shaped containers parse (DNG 1.7
 # permits 64-bit offsets).
-gamut-ifd      = { workspace = true, optional = true, features = ["bigtiff"] }
+gamut-ifd = { workspace = true, optional = true, features = ["bigtiff"] }
 # gamut-dng backs DNG decode (DngDecoder: uncompressed/Deflate/JPEG/
 # JPEG XL raw data, RawLevels, CameraProfile).
-gamut-dng      = { workspace = true, optional = true }
+gamut-dng = { workspace = true, optional = true }
 gamut-metadata = { workspace = true, optional = true }
 # gamut-png backs PNG decode (PngDecoder: every colour type and bit depth,
 # Adam7 interlace, eXIf/iCCP/XMP chunk extraction, hostile-input resource
 # guards).
-gamut-png      = { workspace = true, optional = true }
-gamut-webp     = { workspace = true, optional = true }
+gamut-png = { workspace = true, optional = true }
+gamut-webp = { workspace = true, optional = true }
 # gamut-avif backs AVIF decode, pure Rust with no C toolchain or system AV1
 # library: container parsing,
 # item/metadata enumeration, grid/iden/iovl derivation, colour conversion,
 # alpha merge, the clap/irot/imir transforms, and software AV1 (gamut-av1) for
 # every item that no backend takes. With the `hw` feature a rawshift-hwdec
 # hardware decoder is offered each item first.
-gamut-avif     = { workspace = true, optional = true }
+gamut-avif = { workspace = true, optional = true }
 # gamut-jpeg backs JPEG decode (baseline + progressive, grayscale/YCbCr/RGB/
 # CMYK/YCCK presentation) and reads the APP-segment EXIF/XMP/ICC metadata.
-gamut-jpeg     = { workspace = true, optional = true }
+gamut-jpeg = { workspace = true, optional = true }
 # gamut-heic backs HEIC decode: container parsing, item/metadata/auxiliary
 # enumeration, grid/iden/iovl derivation, colour conversion, and the
 # clap/irot/imir transforms. The HEVC codestream itself is decoded through the
 # pluggable HevcDecoder seam, which rawshift plugs with a rawshift-hwdec
 # hardware decoder (the `hw` feature) and the system's FFmpeg (the `libav`
 # feature). Container and metadata paths work with no decoder at all.
-gamut-heic     = { workspace = true, optional = true }
+gamut-heic = { workspace = true, optional = true }
 # rawshift-hwdec provides hardware HEVC/AV1 still-frame decode. Optional and
 # pulled only by the `hw`/`hw-*` features: without it AVIF decodes in software
 # and a `heic`-only build is a valid container/metadata-only configuration
@@ -83,15 +82,15 @@ gamut-heic     = { workspace = true, optional = true }
 rawshift-hwdec = { workspace = true, optional = true }
 # gamut-jxl backs JPEG XL decode (a pure-Rust jxl-rs wrapper — no C toolchain).
 # Its `encode` half, which builds the reference libjxl, stays off.
-gamut-jxl      = { workspace = true, optional = true }
-rayon          = { workspace = true }
-resvg          = { version = "0.44",   optional = true }
-serde          = { workspace = true, optional = true }
-thiserror      = { workspace = true }
-tracing        = { workspace = true }
-zune-core      = { version = "0.5",    optional = true }
-zune-ppm       = { version = "0.5",    optional = true }
-gif            = { version = "0.13",   optional = true }
+gamut-jxl = { workspace = true, optional = true }
+rayon = { workspace = true }
+resvg = { version = "0.44", optional = true }
+serde = { workspace = true, optional = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+zune-core = { version = "0.5", optional = true }
+zune-ppm = { version = "0.5", optional = true }
+gif = { version = "0.13", optional = true }
 
 [dev-dependencies]
 clap = { version = "4.5", features = ["derive"] }
@@ -138,29 +137,51 @@ tracing = { workspace = true, features = ["release_max_level_debug"] }
 default = ["jpeg", "png", "webp", "jxl", "gif", "tiff", "ppm"]
 
 # ── Tier 1: bundle features ───────────────────────────────────────────────────
-full = ["jpeg", "png", "webp", "jxl", "gif", "tiff", "avif", "heic", "svg", "ppm",
-        "serde", "experimental", "hw", "libav"]
-experimental    = ["raw-stabilizing"]
-raw-stabilizing = ["arw", "cr2", "cr3", "crw", "dng", "nef", "raf"]  # sensor data proven on camera files
+full = [
+    "jpeg",
+    "png",
+    "webp",
+    "jxl",
+    "gif",
+    "tiff",
+    "avif",
+    "heic",
+    "svg",
+    "ppm",
+    "serde",
+    "experimental",
+    "hw",
+    "libav",
+]
+experimental = ["raw-stabilizing"]
+raw-stabilizing = [
+    "arw",
+    "cr2",
+    "cr3",
+    "crw",
+    "dng",
+    "nef",
+    "raf",
+] # sensor data proven on camera files
 
 # ── Tier 2: format features ───────────────────────────────────────────────────
 jpeg = ["jpeg-decode"]
-png  = ["png-decode"]
+png = ["png-decode"]
 webp = ["webp-decode"]
-jxl  = ["jxl-decode"]
+jxl = ["jxl-decode"]
 avif = ["avif-decode"]
-gif  = ["gif-decode"]
+gif = ["gif-decode"]
 tiff = ["tiff-decode"]
 heic = ["heic-decode"]
-svg  = ["svg-decode"]
-ppm  = ["ppm-decode"]
-arw  = ["arw-decode"]
-cr2  = ["cr2-decode"]
-cr3  = ["cr3-decode"]
-crw  = ["crw-decode"]
-dng  = ["dng-decode"]
-nef  = ["nef-decode"]
-raf  = ["raf-decode"]
+svg = ["svg-decode"]
+ppm = ["ppm-decode"]
+arw = ["arw-decode"]
+cr2 = ["cr2-decode"]
+cr3 = ["cr3-decode"]
+crw = ["crw-decode"]
+dng = ["dng-decode"]
+nef = ["nef-decode"]
+raf = ["raf-decode"]
 
 # ── Tier 3: decode features ───────────────────────────────────────────────────
 # gamut-backed decode features pull their `dep:gamut-*` directly — gamut is
@@ -180,15 +201,15 @@ jpeg-decode = ["dep:gamut-jpeg", "exif", "rawshift-image-jpeg/decode"]
 # itself pulls the dependency. Decode covers every PNG colour type and bit depth
 # (incl. Adam7 interlace) with hostile-input resource guards, and surfaces eXIf/iCCP/XMP chunk metadata;
 # `exif` supplies the parser that maps the eXIf payload into `ImageMetadata`.
-png-decode  = ["dep:gamut-png", "exif", "rawshift-image-png/decode"]
+png-decode = ["dep:gamut-png", "exif", "rawshift-image-png/decode"]
 # WebP is backed directly by gamut-webp (pure Rust VP8/VP8L plus RIFF
 # EXIF/XMP/ICC metadata).
 webp-decode = ["dep:gamut-webp", "exif", "rawshift-image-webp/decode"]
 # JXL is backed directly by gamut-jxl (no tier-4 layer): like PNG and
 # the RAW decode features, it has a single gamut-backed implementation, so the
 # feature itself pulls the dependency. It wraps the pure-Rust jxl-rs decoder.
-jxl-decode  = ["dep:gamut-jxl", "gamut-jxl/decode", "rawshift-image-jxl/decode"]
-gif-decode  = ["gif-decode-gif"]
+jxl-decode = ["dep:gamut-jxl", "gamut-jxl/decode", "rawshift-image-jxl/decode"]
+gif-decode = ["gif-decode-gif"]
 # TIFF is backed directly by gamut-tiff, inside `rawshift-image-tiff` (no tier-4
 # layer). Decode covers 1-, 8-, and 16-bit pages and 4-bit grey. `exif` supplies
 # the EXIF model.
@@ -204,20 +225,38 @@ avif-decode = ["dep:gamut-avif", "exif", "rawshift-image-avif/decode"]
 # reports `RawError::HwDecoderUnavailable` without one. `exif` supplies the
 # parser for the container's Exif item.
 heic-decode = ["dep:gamut-heic", "exif", "rawshift-image-heic/decode"]
-svg-decode  = ["svg-decode-resvg"]
-ppm-decode  = ["ppm-decode-zune"]
-arw-decode  = ["ifd-parser", "dep:rawshift-image-ljpeg", "rawshift-image-arw/decode"]
-cr2-decode  = ["ifd-parser", "dep:rawshift-image-ljpeg", "rawshift-image-core/cr2-decode", "rawshift-image-cr2/decode"]
-cr3-decode  = ["ifd-parser", "rawshift-image-core/cr3-decode", "rawshift-image-cr3/decode"]
-crw-decode  = ["rawshift-image-core/crw-decode", "rawshift-image-crw/decode"]
+svg-decode = ["svg-decode-resvg"]
+ppm-decode = ["ppm-decode-zune"]
+arw-decode = [
+    "ifd-parser",
+    "dep:rawshift-image-ljpeg",
+    "rawshift-image-arw/decode",
+]
+cr2-decode = [
+    "ifd-parser",
+    "dep:rawshift-image-ljpeg",
+    "rawshift-image-core/cr2-decode",
+    "rawshift-image-cr2/decode",
+]
+cr3-decode = [
+    "ifd-parser",
+    "rawshift-image-core/cr3-decode",
+    "rawshift-image-cr3/decode",
+]
+crw-decode = ["rawshift-image-core/crw-decode", "rawshift-image-crw/decode"]
 # DNG decode is backed by gamut-dng (raw image, levels, camera profile; JPEG
 # XL tile decode is built into gamut-dng, so `jxl-decode` is no longer pulled).
 # `ifd-parser` is additionally pulled because format sniffing
 # (`RawFile::detect_format`) and the EXIF/GPS/thumbnail tree walk read the
 # container through gamut-ifd.
-dng-decode  = ["ifd-parser", "dep:gamut-dng", "rawshift-image-dng/decode"]
-nef-decode  = ["ifd-parser", "dep:rawshift-image-ljpeg", "rawshift-image-core/nef-decode", "rawshift-image-nef/decode"]
-raf-decode  = ["rawshift-image-core/raf-decode", "rawshift-image-raf/decode"]
+dng-decode = ["ifd-parser", "dep:gamut-dng", "rawshift-image-dng/decode"]
+nef-decode = [
+    "ifd-parser",
+    "dep:rawshift-image-ljpeg",
+    "rawshift-image-core/nef-decode",
+    "rawshift-image-nef/decode",
+]
+raf-decode = ["rawshift-image-core/raf-decode", "rawshift-image-raf/decode"]
 
 # ── Tier 4: implementation features (three retained aliases only) ──────────────
 # The gamut migrations collapsed this tier for every gamut-backed format — the
@@ -232,23 +271,47 @@ raf-decode  = ["rawshift-image-core/raf-decode", "rawshift-image-raf/decode"]
 #
 # Each also enables its tier-3 decode feature, so it can be selected
 # standalone.
-gif-decode-gif       = ["gif-decode", "dep:gif", "rawshift-image-gif/decode"]
-svg-decode-resvg     = ["svg-decode", "dep:resvg", "rawshift-image-svg/decode"]
-ppm-decode-zune      = ["ppm-decode", "dep:zune-ppm", "zune-runtime", "rawshift-image-ppm/decode"]
+gif-decode-gif = ["gif-decode", "dep:gif", "rawshift-image-gif/decode"]
+svg-decode-resvg = ["svg-decode", "dep:resvg", "rawshift-image-svg/decode"]
+ppm-decode-zune = [
+    "ppm-decode",
+    "dep:zune-ppm",
+    "zune-runtime",
+    "rawshift-image-ppm/decode",
+]
 
 # ── Tier 5: infrastructure / linking features ─────────────────────────────────
 # gamut-ifd TIFF/IFD structure engine (used by the migrated TIFF-based RAW
 # decoders and by format detection).
-ifd-parser    = ["dep:gamut-ifd", "dep:rawshift-image-ifd", "rawshift-image-metadata/ifd-parser"]
-serde         = ["dep:serde", "rawshift-core/serde", "rawshift-image-core/serde", "rawshift-image-dng/serde", "rawshift-image-avif/serde", "rawshift-image-gif/serde", "rawshift-image-heic/serde", "rawshift-image-jpeg/serde", "rawshift-image-jxl/serde", "rawshift-image-png/serde", "rawshift-image-ppm/serde", "rawshift-image-svg/serde", "rawshift-image-tiff/serde", "rawshift-image-webp/serde"]
+ifd-parser = [
+    "dep:gamut-ifd",
+    "dep:rawshift-image-ifd",
+    "rawshift-image-metadata/ifd-parser",
+]
+serde = [
+    "dep:serde",
+    "rawshift-core/serde",
+    "rawshift-image-core/serde",
+    "rawshift-image-dng/serde",
+    "rawshift-image-avif/serde",
+    "rawshift-image-gif/serde",
+    "rawshift-image-heic/serde",
+    "rawshift-image-jpeg/serde",
+    "rawshift-image-jxl/serde",
+    "rawshift-image-png/serde",
+    "rawshift-image-ppm/serde",
+    "rawshift-image-svg/serde",
+    "rawshift-image-tiff/serde",
+    "rawshift-image-webp/serde",
+]
 # `zune-core` codec primitives (bit depth, colorspace, decoder option
 # builders). Pulled by the zune-backed PPM impl feature (`zune-ppm` is a
 # permanent exception to the gamut migration — see AGENTS.md).
-zune-runtime  = ["dep:zune-core"]
+zune-runtime = ["dep:zune-core"]
 # Typed EXIF reading via the gamut metadata stack (`gamut-exif` for the
 # blob model, `gamut-metadata` + `gamut-xmp` for the unified-model bridge).
 # Pulled by the format features that parse embedded EXIF.
-exif          = ["dep:gamut-exif", "dep:gamut-metadata", "rawshift-image-metadata/exif"]
+exif = ["dep:gamut-exif", "dep:gamut-metadata", "rawshift-image-metadata/exif"]
 # Hardware still-frame decode (HEVC for HEIC; AV1 for AVIF). These are
 # **verified** feature flags — see docs/SUPPORT.md for the permanent
 # target/API matrix:
@@ -259,16 +322,36 @@ exif          = ["dep:gamut-exif", "dep:gamut-metadata", "rawshift-image-metadat
 # Without any of them or `libav`, AVIF decodes in software and `heic` is a valid
 # container/metadata-only build whose pixel decode returns
 # `RawError::HwDecoderUnavailable`.
-hw              = ["dep:rawshift-hwdec", "rawshift-hwdec/hw", "rawshift-image-avif/hw", "rawshift-image-heic/hw"]
-hw-videotoolbox = ["hw", "rawshift-hwdec/videotoolbox", "rawshift-image-avif/hw-videotoolbox", "rawshift-image-heic/hw-videotoolbox"]
-hw-vaapi        = ["hw", "rawshift-hwdec/vaapi", "rawshift-image-avif/hw-vaapi", "rawshift-image-heic/hw-vaapi"]
-hw-mediacodec   = ["hw", "rawshift-hwdec/mediacodec", "rawshift-image-avif/hw-mediacodec", "rawshift-image-heic/hw-mediacodec"]
+hw = [
+    "dep:rawshift-hwdec",
+    "rawshift-hwdec/hw",
+    "rawshift-image-avif/hw",
+    "rawshift-image-heic/hw",
+]
+hw-videotoolbox = [
+    "hw",
+    "rawshift-hwdec/videotoolbox",
+    "rawshift-image-avif/hw-videotoolbox",
+    "rawshift-image-heic/hw-videotoolbox",
+]
+hw-vaapi = [
+    "hw",
+    "rawshift-hwdec/vaapi",
+    "rawshift-image-avif/hw-vaapi",
+    "rawshift-image-heic/hw-vaapi",
+]
+hw-mediacodec = [
+    "hw",
+    "rawshift-hwdec/mediacodec",
+    "rawshift-image-avif/hw-mediacodec",
+    "rawshift-image-heic/hw-mediacodec",
+]
 # Software HEVC decode (for HEIC) through the FFmpeg already installed on the
 # machine, opened at run time by rawshift-libav. Nothing is linked or bundled.
 # It works on 64-bit linux-gnu and compiles to a stub on every other target.
 # With `hw` too, the GPU is offered each picture of a kind it has been proven on
 # first. docs/SUPPORT.md has the policy.
-libav           = ["rawshift-image-heic/libav"]
+libav = ["rawshift-image-heic/libav"]
 
 [[bench]]
 name = "decode"

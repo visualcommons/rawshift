@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Hardware-backed H.264 and HEVC video decoders for rawshift"
 documentation = "https://docs.rs/rawshift-video-hwdec"
 keywords = ["video", "h264", "hevc", "decode", "hardware"]

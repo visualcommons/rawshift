@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Canon CR2 decoding for rawshift"
 readme = "README.md"
 
@@ -18,4 +17,9 @@ gamut-ifd = { workspace = true, optional = true, features = ["bigtiff"] }
 
 [features]
 default = ["decode"]
-decode = ["dep:rawshift-image-ifd", "dep:rawshift-image-ljpeg", "dep:gamut-core", "dep:gamut-ifd"]
+decode = [
+    "dep:rawshift-image-ifd",
+    "dep:rawshift-image-ljpeg",
+    "dep:gamut-core",
+    "dep:gamut-ifd",
+]

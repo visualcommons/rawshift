@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "RAW image processing library focused on compatibility, correctness, and interoperability"
 documentation = "https://docs.rs/rawshift"
 keywords = ["raw", "image", "dng", "arw", "photo"]
@@ -39,10 +38,16 @@ serde = ["rawshift-image?/serde", "rawshift-video?/serde"]
 # one explicit backend and fail the compile on any other target. All are
 # no-ops unless `image` is also on. See docs/SUPPORT.md for the permanent
 # target/API matrix.
-hw              = ["rawshift-image?/hw", "rawshift-video?/hw"]
-hw-videotoolbox = ["rawshift-image?/hw-videotoolbox", "rawshift-video?/hw-videotoolbox"]
-hw-vaapi        = ["rawshift-image?/hw-vaapi", "rawshift-video?/hw-vaapi"]
-hw-mediacodec   = ["rawshift-image?/hw-mediacodec", "rawshift-video?/hw-mediacodec"]
+hw = ["rawshift-image?/hw", "rawshift-video?/hw"]
+hw-videotoolbox = [
+    "rawshift-image?/hw-videotoolbox",
+    "rawshift-video?/hw-videotoolbox",
+]
+hw-vaapi = ["rawshift-image?/hw-vaapi", "rawshift-video?/hw-vaapi"]
+hw-mediacodec = [
+    "rawshift-image?/hw-mediacodec",
+    "rawshift-video?/hw-mediacodec",
+]
 # HEIC and video decode through the FFmpeg installed on the system. No effect outside
 # 64-bit linux-gnu, or without `image` or `video`.
 libav = ["rawshift-image?/libav", "rawshift-video?/libav"]

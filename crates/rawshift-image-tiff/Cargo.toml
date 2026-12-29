@@ -5,13 +5,14 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "TIFF decoding for rawshift"
 readme = "README.md"
 
 [dependencies]
 rawshift-image-core = { workspace = true }
-rawshift-image-metadata = { workspace = true, optional = true, features = ["exif"] }
+rawshift-image-metadata = { workspace = true, optional = true, features = [
+    "exif",
+] }
 gamut-core = { workspace = true }
 gamut-tiff = { workspace = true, optional = true }
 tracing = { workspace = true, optional = true }

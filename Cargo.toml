@@ -48,7 +48,6 @@ edition = "2024"
 rust-version = "1.92.0"
 license = "MPL-2.0"
 repository = "https://github.com/visualcommons/rawshift"
-homepage = "https://github.com/visualcommons/rawshift"
 
 [workspace.dependencies]
 # gamut — upstream home for image primitives, color, metadata, container
@@ -99,12 +98,12 @@ mp4-atom = "0.15.0"
 
 # Shared infrastructure dependencies (used across multiple workspace crates).
 thiserror = "2.0"
-tracing   = "0.1"
-rayon     = "1.11.0"
-serde     = { version = "1.0", features = ["derive"] }
+tracing = "0.1"
+rayon = "1.11.0"
+serde = { version = "1.0", features = ["derive"] }
 # Internal crates — referenced by path within the workspace, version pinned for
 # eventual publishing (publish order: core → hwdec, libav → image/video → rawshift).
-rawshift-core  = { path = "crates/rawshift-core", version = "0.1.1" }
+rawshift-core = { path = "crates/rawshift-core", version = "0.1.1" }
 rawshift-hwdec = { path = "crates/rawshift-hwdec", version = "0.1.1" }
 rawshift-libav = { path = "crates/rawshift-libav", version = "0.1.1" }
 rawshift-image = { path = "crates/rawshift-image", version = "0.1.1" }
@@ -146,31 +145,31 @@ rawshift-video-libav = { path = "crates/rawshift-video-libav", version = "0.1.1"
 # Every gamut crate in Cargo.lock is listed, all at one commit: a crate left out would
 # come from crates.io beside its git copy, and their types would not match.
 [patch.crates-io]
-gamut-av1       = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-avif      = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-av1 = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-avif = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
 gamut-bitstream = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
 gamut-codec-abi = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-color     = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-core      = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-deflate   = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-dng       = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-dsp       = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-exif      = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-heic      = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-heif      = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-icc       = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-ifd       = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-iptc      = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-isobmff   = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-jpeg      = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-jxl       = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-metadata  = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-png       = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-riff      = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-tiff      = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-tonemap   = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-webp      = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
-gamut-xmp       = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-color = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-core = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-deflate = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-dng = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-dsp = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-exif = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-heic = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-heif = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-icc = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-ifd = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-iptc = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-isobmff = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-jpeg = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-jxl = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-metadata = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-png = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-riff = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-tiff = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-tonemap = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-webp = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
+gamut-xmp = { git = "https://github.com/visualcommons/gamut", rev = "da2b7b925ec7577bdb6a2c35b3c05c05f39e9122" }
 
 # Profiles must live at the workspace root — Cargo ignores profiles declared in
 # member manifests.

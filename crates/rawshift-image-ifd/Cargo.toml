@@ -5,7 +5,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Shared IFD helpers for rawshift RAW format crates"
 documentation = "https://docs.rs/rawshift-image-ifd"
 keywords = ["raw", "image", "ifd", "tiff"]
