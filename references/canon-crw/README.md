@@ -134,7 +134,7 @@ files fit it at the same place in the G5 and G6.
   them there.
 - **EOS D30:** four values at index 55 of WhiteSample ([ExifTool], which also names the D60, whose
   file has no WhiteSample). In the D30 file they are 127, 128, 128, and 128, and the mean of
-  the masked area that SensorInfo states is 128.2.
+  the masked area that SensorInfo states is 128.3.
 - **PowerShots:** zeros at that place in the G5 and G6 files. The level has to be measured from the
   masked pixels.
 
