@@ -1156,6 +1156,53 @@ fn a_track_that_is_cut_off_before_its_first_element_ends_is_an_error() {
     assert_lost(&mut demuxer, 0, true, "damaged length");
 }
 
+/// A random index pack of one partition. Only its key matters where it does not end the file.
+fn random_index_pack() -> Vec<u8> {
+    let value = [vec![0; 12], word(20 + 12 + 4)].concat();
+    klv([2, 5, 1, 1, 0x0d, 1, 2, 1, 1, 0x11, 1, 0], &value)
+}
+
+/// No footer is named in the header, so the partitions are found by reading over every item.
+#[test]
+fn a_random_index_pack_with_a_byte_behind_it_still_ends_the_file() {
+    let specs = [
+        video(DNXHD, FRAME_VC3, 1),
+        audio(FRAME_WAVE, (30_000, 1001), 1),
+    ];
+    let essence = element(PICTURE, &[1; 40]);
+    let mut file = cut_file(&specs, &essence, essence.len());
+    file.extend(random_index_pack());
+    file.push(0);
+    // The sound was never written, which is no loss in a finished file.
+    assert_lost(&mut open(file).unwrap(), 1, false, "one more byte");
+}
+
+#[test]
+fn a_random_index_pack_between_two_elements_hides_nothing() {
+    let pictures = [element(PICTURE, &[1; 40]), element(PICTURE, &[2; 40])];
+    let essence = pictures.join(&random_index_pack()[..]);
+    let specs = [video(DNXHD, FRAME_VC3, 2)];
+    let mut demuxer = open(cut_file(&specs, &essence, essence.len())).unwrap();
+    assert_lost(&mut demuxer, 2, false, "pack between pictures");
+
+    // Nor before a partition without essence, which has the only metadata here.
+    let [picture, _] = pictures;
+    let parts = [
+        Part::default(),
+        Part {
+            body_sid: 1,
+            essence: [picture, random_index_pack()].concat(),
+            ..Part::default()
+        },
+        Part {
+            head: metadata(&specs),
+            ..Part::default()
+        },
+    ];
+    let mut demuxer = open(file(OPEN, &parts, Finish::Nothing)).unwrap();
+    assert_lost(&mut demuxer, 1, false, "pack before metadata");
+}
+
 /// A file that counts the bytes read from it.
 struct Counted(Cursor<Vec<u8>>, Arc<AtomicUsize>);
 

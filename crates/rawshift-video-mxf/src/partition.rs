@@ -76,7 +76,7 @@ pub fn read<R: Read + Seek>(source: &mut Source<R>) -> VideoResult<Parts> {
     } else if let Some(packs) = chain(source, header)? {
         (packs, source.len())
     } else {
-        (walk(source, header)?, source.len())
+        walk(source, header)?
     };
 
     let last = packs.len() - 1;
@@ -200,17 +200,26 @@ fn chain<R: Read + Seek>(source: &mut Source<R>, header: Pack) -> VideoResult<Op
 }
 
 /// The partitions of a file that was never finished, found by reading over every
-/// item in it.
-fn walk<R: Read + Seek>(source: &mut Source<R>, header: Pack) -> VideoResult<Vec<Pack>> {
+/// item in it, and where the last one ends.
+///
+/// That is at a random index pack, which can have other bytes behind it. With essence or one
+/// more partition behind it, the pack ends nothing.
+fn walk<R: Read + Seek>(source: &mut Source<R>, header: Pack) -> VideoResult<(Vec<Pack>, u64)> {
     let mut packs = vec![header];
+    let mut end = None;
     let mut position = header.klv.end;
     while let Some(klv) = source.klv(position, u64::MAX)? {
         if klv.is_partition()
             && let Some(pack) = Pack::read(source, klv.start)?
         {
             packs.push(pack);
+            end = None;
+        } else if klv.is_essence() {
+            end = None;
+        } else if klv.is_random_index() {
+            end = end.or(Some(klv.start));
         }
         position = klv.end;
     }
-    Ok(packs)
+    Ok((packs, end.unwrap_or(source.len())))
 }
