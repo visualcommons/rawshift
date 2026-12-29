@@ -171,16 +171,65 @@ impl<R: Read + Seek> Source<R> {
     }
 }
 
+/// The tag of the entries in a segment of an index table.
+pub const INDEX_ENTRIES: u16 = 0x3f0a;
+
 /// The items of a local set: a two-byte tag, a two-byte length, and a value.
 ///
-/// Stops at the first item that runs past the end.
+/// Stops at the first item that runs past the end. Also stops after index entries whose length
+/// and number do not agree, unless only whole items follow: what is there can be more entries,
+/// and not a tag. A length of 0 leaves no entries to go on, so the next tag comes right after.
 pub fn local_set(mut data: &[u8]) -> impl Iterator<Item = (u16, &[u8])> {
+    // Asked once at most, so that a crafted set is not walked again for each of its items.
+    let mut is_whole = false;
     std::iter::from_fn(move || {
-        let ([a, b, c, d], rest) = data.split_first_chunk()?;
-        let (value, rest) = rest.split_at_checked(u16::from_be_bytes([*c, *d]).into())?;
-        data = rest;
-        Some((u16::from_be_bytes([*a, *b]), value))
+        let (tag, stated, rest) = split_tag(data)?;
+        let size = match tag {
+            INDEX_ENTRIES => entries_size(stated, rest),
+            _ => Some(stated),
+        };
+        let (value, rest) = rest.split_at_checked(size.unwrap_or(stated))?;
+        is_whole = is_whole || (size.is_none() && stated != 0 && is_whole_set(rest));
+        data = if size.is_some() || stated == 0 || is_whole {
+            rest
+        } else {
+            &[]
+        };
+        Some((tag, value))
     })
+}
+
+/// The tag at the start of `data`, the length it states, and what follows both.
+fn split_tag(data: &[u8]) -> Option<(u16, usize, &[u8])> {
+    let ([a, b, c, d], rest) = data.split_first_chunk()?;
+    let size = u16::from_be_bytes([*c, *d]);
+    Some((u16::from_be_bytes([*a, *b]), size.into(), rest))
+}
+
+/// Whether `data` has nothing but whole items, by the lengths that they state.
+fn is_whole_set(mut data: &[u8]) -> bool {
+    while let Some(rest) = split_tag(data).and_then(|(_, size, rest)| rest.get(size..)) {
+        data = rest;
+    }
+    data.is_empty()
+}
+
+/// The size of the index entries at the start of `data`, or `None` when it cannot be told.
+///
+/// More than 65,535 bytes of them do not fit into the `stated` length of a tag. Writers put
+/// them there all the same, and the length has only the low 16 bits.
+fn entries_size(stated: usize, data: &[u8]) -> Option<usize> {
+    let Some((count, size)) = u32_at(data, 0).zip(u32_at(data, 4)) else {
+        return Some(stated);
+    };
+    let full = u64::from(count)
+        .checked_mul(size.into())
+        .and_then(|size| size.checked_add(8))
+        .and_then(|size| usize::try_from(size).ok())?;
+    if full <= stated {
+        return Some(stated);
+    }
+    (full <= data.len() && full % (1 << 16) == stated).then_some(full)
 }
 
 /// The big-endian `u32` at `at`.
@@ -258,6 +307,82 @@ mod tests {
         let data = [0x3c, 0x0a, 0, 2, 7, 8, 0x48, 0x01, 0, 9, 1];
         let items: Vec<_> = local_set(&data).collect();
         assert_eq!(items, [(0x3c0a, &[7, 8][..])]);
+    }
+
+    /// Index entries of `count` items of 15 bytes, of which `present` are there, under a tag
+    /// that states `stated` bytes, and a tag after them.
+    fn entries(count: u32, present: usize, stated: usize) -> Vec<u8> {
+        let mut data = vec![0x3f, 0x0a];
+        data.extend((stated as u16).to_be_bytes());
+        data.extend(count.to_be_bytes());
+        data.extend(15u32.to_be_bytes());
+        data.resize(data.len() + present * 15, 7);
+        data.extend([0x3f, 0x07, 0, 1, 9]);
+        data
+    }
+
+    /// The tag and the size of each item.
+    fn sizes(data: &[u8]) -> Vec<(u16, usize)> {
+        local_set(data)
+            .map(|(tag, value)| (tag, value.len()))
+            .collect()
+    }
+
+    #[test]
+    fn index_entries_can_be_longer_than_their_tag_states() {
+        // The length wraps to 7 bytes at 4,369 entries, and to none at 34,952.
+        for count in [0, 1, 4_368, 4_369, 4_400, 34_952] {
+            let full = 8 + count * 15;
+            let data = entries(count as u32, count, full);
+            assert_eq!(sizes(&data), [(0x3f0a, full), (0x3f07, 1)], "{count}");
+        }
+        // Only these entries: another tag has the length it states.
+        let mut data = entries(4_400, 4_400, 8 + 4_400 * 15);
+        data[1] = 0x0b;
+        assert_eq!(sizes(&data)[0], (0x3f0b, 472));
+    }
+
+    #[test]
+    fn nothing_is_read_after_damaged_index_entries() {
+        let full = 8 + 4_400 * 15;
+        // Past the end of the set.
+        assert_eq!(sizes(&entries(4_400, 4_000, full)), [(0x3f0a, 472)]);
+        // Not the low 16 bits of the length.
+        assert_eq!(sizes(&entries(4_400, 4_400, full + 1)), [(0x3f0a, 473)]);
+        assert_eq!(sizes(&entries(3, 3, 38)), [(0x3f0a, 38)]);
+        // Too short to have a count.
+        assert_eq!(sizes(&[0x3f, 0x0a, 0, 2, 1, 1]), [(0x3f0a, 2)]);
+    }
+
+    #[test]
+    fn what_follows_index_entries_is_read_if_it_is_whole() {
+        let both = [(0x3f0a, 53), (0x3f07, 1)];
+        // A length with room to spare is as it says.
+        assert_eq!(sizes(&entries(2, 3, 53)), both);
+        // Only the number is wrong.
+        assert_eq!(sizes(&entries(4, 3, 53)), both);
+        assert_eq!(sizes(&entries(u32::MAX, 3, 53)), both);
+        let mut widest = entries(u32::MAX, 3, 53);
+        widest[8..12].fill(0xff);
+        assert_eq!(sizes(&widest), both);
+        // The last item is not whole, so nothing tells that the first is one.
+        widest.pop();
+        assert_eq!(sizes(&widest), both[..1]);
+    }
+
+    /// The bytes behind the length are then those of the next tags, and not a number and a size.
+    #[test]
+    fn a_set_goes_on_after_index_entries_of_no_length() {
+        let empty = [0x3f, 0x0a, 0, 0];
+        let next = [0x3f, 0x05, 0, 4, 0, 0, 1, 0, 0x3f, 0x07, 0, 4, 0, 0, 0, 1];
+        let expected = [(0x3f0a, 0), (0x3f05, 4), (0x3f07, 4)];
+        assert_eq!(sizes(&[&empty[..], &next].concat()), expected);
+        // Also up to an item that is not whole, as after any other tag.
+        assert_eq!(
+            sizes(&[&empty[..], &next, &[0x3f, 0x06, 0, 4]].concat()),
+            expected
+        );
+        assert_eq!(sizes(&empty), expected[..1]);
     }
 
     #[test]

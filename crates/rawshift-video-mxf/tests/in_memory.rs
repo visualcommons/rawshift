@@ -250,7 +250,7 @@ fn index_of(body_sid: u32, start: i64, unit_size: u32, units: &[(i8, u8, u64)]) 
         (0x3f06, word(body_sid + 10)),
     ];
     if !units.is_empty() {
-        let mut entries = vec![0, 0, 0, units.len() as u8, 0, 0, 0, 11];
+        let mut entries = [word(units.len() as u32), word(11)].concat();
         for (temporal, flags, offset) in units {
             entries.extend([*temporal as u8, 0, *flags]);
             entries.extend(offset.to_be_bytes());
@@ -852,6 +852,326 @@ fn pictures_in_one_piece_without_an_index_are_an_error() {
     let error = demuxer.next_packet().unwrap_err().to_string();
     assert!(error.contains("no index table"), "{error}");
     assert!(demuxer.next_packet().unwrap().is_none());
+}
+
+/// An index segment with a duration, and entries of the 15 bytes that `ffmpeg` writes. `frames`
+/// of 3 bytes have one each, their number is given as `declared`, and `state` changes the
+/// length in their tag. The identifiers come last, where a reader has to find them.
+fn long_index(
+    duration: i64,
+    frames: u32,
+    declared: u32,
+    state: impl Fn(usize) -> usize,
+) -> Vec<u8> {
+    let mut entries = [word(declared), word(15)].concat();
+    for at in 0..frames {
+        entries.extend([0; 3]);
+        entries.extend((u64::from(at) * 3).to_be_bytes());
+        entries.extend([0; 4]);
+    }
+    let mut set = items(&[(0x3f0c, long(0)), (0x3f0d, long(duration))]);
+    set.extend([0x3f, 0x0a]);
+    set.extend((state(entries.len()) as u16).to_be_bytes());
+    set.extend(entries);
+    set.extend(items(&[(0x3f05, word(0)), (0x3f06, word(11))]));
+    klv([2, 0x53, 1, 1, 0x0d, 1, 2, 1, 1, 0x10, 1, 0], &set)
+}
+
+/// `frames` frames of 3 bytes, which hold their number.
+fn tiny_frames(frames: u32) -> Vec<u8> {
+    (0..frames)
+        .flat_map(|at| at.to_be_bytes()[1..].to_vec())
+        .collect()
+}
+
+/// Checks that frames `from` to `to` come next, and then the end: with one error if frames are
+/// missing.
+fn assert_tiny_frames(demuxer: &mut impl Demuxer, from: u32, to: u32, is_short: bool) {
+    for at in from..to {
+        let packet = demuxer.next_packet().unwrap().unwrap();
+        assert_eq!(packet.data, at.to_be_bytes()[1..], "frame {at}");
+        assert_eq!(packet.pts, Some(at.into()));
+    }
+    if is_short {
+        let error = demuxer.next_packet().unwrap_err().to_string();
+        assert!(error.contains("frames are missing"), "{error}");
+    }
+    for _ in 0..2 {
+        assert!(demuxer.next_packet().unwrap().is_none());
+    }
+}
+
+/// The length of the entries wraps to 7 bytes at 4,369 frames, and to none at 34,952.
+#[test]
+fn an_index_longer_than_its_tag_can_say_is_read_whole() {
+    for frames in [4_368, 4_369, 4_400, 34_952] {
+        // Some writers give a file in one piece the label of one with a frame per element.
+        for container in [CLIP_VC3, FRAME_VC3] {
+            let index = long_index(frames.into(), frames, frames, |size| size);
+            let spec = video(DNXHD, container, frames.into());
+            let file = clip_file(spec, index, element(PICTURE, &tiny_frames(frames)));
+            let mut demuxer = open(file).unwrap();
+            assert_tiny_frames(&mut demuxer, 0, frames, false);
+            for target in [frames - 1, 4_367, 40] {
+                let to = SeekTo::Timestamp(target.into());
+                let landed = demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap();
+                assert_eq!(landed, i64::from(target));
+                assert_tiny_frames(&mut demuxer, target, frames, false);
+            }
+        }
+    }
+}
+
+#[test]
+fn an_index_that_is_too_short_ends_a_track_in_one_piece_with_an_error() {
+    let clip = element(PICTURE, &tiny_frames(8));
+    // The frames that come out, and what the index states: the frames in all, the entries that
+    // are there, and the number and the length that their array gives.
+    type State = fn(usize) -> usize;
+    let cases: [(u32, i64, u32, u32, State); 6] = [
+        // The end of the last frame with an entry is not known.
+        (4, 8, 5, 5, |size| size),
+        (0, 8, 1, 1, |size| size),
+        // More entries than the set has room for. Only the length tells which are there.
+        (4, 8, 5, 5_000, |size| size),
+        // Damaged lengths.
+        (4, 8, 8, 8, |_| 8 + 5 * 15),
+        (4, 0, 8, 8, |_| 8 + 5 * 15),
+        (0, 8, 8, 8, |_| 8 + 15 + 3),
+    ];
+    for (read, duration, frames, declared, state) in cases {
+        // The identifiers behind a damaged array are not read, so one goes in front of it.
+        let index = long_index(duration, frames, declared, state);
+        let index = with_body_sid(&index);
+        for container in [CLIP_VC3, FRAME_VC3] {
+            let spec = video(DNXHD, container, 8);
+            let mut demuxer = open(clip_file(spec, index.clone(), clip.clone())).unwrap();
+            assert_tiny_frames(&mut demuxer, 0, read, true);
+            // The same after a seek, also past the last frame that is known.
+            for target in [0, 7] {
+                let to = SeekTo::Timestamp(target);
+                let landed = demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap();
+                assert!(landed <= read.into());
+                assert_tiny_frames(&mut demuxer, landed as u32, read, true);
+            }
+        }
+    }
+}
+
+/// Puts the identifier of body 1 at the start of an index segment.
+fn with_body_sid(segment: &[u8]) -> Vec<u8> {
+    let set = [items(&[(0x3f07, word(1))]), segment[20..].to_vec()].concat();
+    klv([2, 0x53, 1, 1, 0x0d, 1, 2, 1, 1, 0x10, 1, 0], &set)
+}
+
+/// Without any entry, no frame can be told from the rest, whatever the label says.
+#[test]
+fn an_index_that_lost_all_entries_does_not_make_one_frame_of_a_track() {
+    let index = with_body_sid(&long_index(8, 8, 8, |_| 7));
+    for container in [CLIP_VC3, FRAME_VC3] {
+        let spec = video(DNXHD, container, 8);
+        let clip = element(PICTURE, &tiny_frames(8));
+        let mut demuxer = open(clip_file(spec, index.clone(), clip)).unwrap();
+        let error = demuxer.next_packet().unwrap_err().to_string();
+        assert!(error.contains("no index table"), "{error}");
+        assert!(demuxer.next_packet().unwrap().is_none());
+    }
+}
+
+#[test]
+fn a_track_in_one_piece_that_is_cut_off_ends_with_an_error() {
+    let listed: Vec<_> = (0..8).map(|at| (0, 0, at * 3)).collect();
+    for index in [index(0, 0, &listed), index(0, 3, &[])] {
+        // In the middle of a frame, at the start of one, and in the last one.
+        for (kept, whole) in [(16, 5), (15, 5), (23, 7), (0, 0)] {
+            let clip = element(PICTURE, &tiny_frames(8));
+            let start = clip.len() - 24;
+            let parts = [
+                Part {
+                    head: metadata(&[video(DNXHD, CLIP_VC3, 8)]),
+                    ..Part::default()
+                },
+                Part {
+                    head: index.clone(),
+                    body_sid: 1,
+                    essence: clip[..start + kept].to_vec(),
+                    ..Part::default()
+                },
+            ];
+            // The last part is the footer, but nothing refers to it as one.
+            let mut demuxer = open(file(OPEN, &parts, Finish::Nothing)).unwrap();
+            assert_tiny_frames(&mut demuxer, 0, whole, true);
+        }
+    }
+}
+
+/// The index goes over all pieces, so the end of the first is not the end of the frames.
+#[test]
+fn a_track_in_two_pieces_is_read_on_and_only_the_last_can_be_short() {
+    let whole = long_index(8, 8, 8, |size| size);
+    let short = with_body_sid(&long_index(8, 8, 8, |_| 8 + 7 * 15));
+    // An entry after the last frame that is not behind it does not take that frame away. It is
+    // one more than the frames, so the end is still in doubt.
+    let mut units: Vec<_> = (0..8).map(|at| (0, 0, at * 3)).collect();
+    units.push((0, 0, 0));
+    let wrong_end = index(0, 0, &units);
+    for (index, read, is_short) in [(whole, 8, false), (short, 6, true), (wrong_end, 8, true)] {
+        let frames = tiny_frames(8);
+        let mut parts = vec![Part {
+            head: [metadata(&[video(DNXHD, CLIP_VC3, 8)]), index].concat(),
+            ..Part::default()
+        }];
+        for (from, to) in [(0, 9), (9, 24)] {
+            parts.push(Part {
+                body_sid: 1,
+                body_offset: from as u64,
+                essence: element(PICTURE, &frames[from..to]),
+                ..Part::default()
+            });
+        }
+        parts.push(Part::default());
+        let mut demuxer = open(file(CLOSED, &parts, Finish::RandomIndex)).unwrap();
+        assert_tiny_frames(&mut demuxer, 0, read, is_short);
+    }
+}
+
+/// The key of an index segment, around its items.
+fn segment(set: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    klv([2, 0x53, 1, 1, 0x0d, 1, 2, 1, 1, 0x10, 1, 0], &items(set))
+}
+
+/// The index has an entry for each of 8 frames, and states 9 or more.
+#[test]
+fn an_index_that_states_too_many_frames_loses_none() {
+    // The first half and the second, each with the duration of the whole.
+    let half = |start: u64| {
+        let mut entries = [word(4), word(11)].concat();
+        for at in start..start + 4 {
+            entries.extend([0; 3]);
+            entries.extend((at * 3).to_be_bytes());
+        }
+        segment(&[
+            (0x3f07, word(1)),
+            (0x3f0c, long(start as i64)),
+            (0x3f0d, long(8)),
+            (0x3f0a, entries),
+        ])
+    };
+    let indexes = [
+        long_index(9, 8, 8, |size| size),
+        [half(0), half(4)].concat(),
+        // The number of entries is wrong, and no duration corrects it.
+        long_index(0, 8, 9, |size| size),
+    ];
+    for index in indexes {
+        for container in [CLIP_VC3, FRAME_VC3] {
+            // The track has 8 by its own duration, or does not say, or is wrong as well. All
+            // frames come out, and only the first of these can tell that none is missing.
+            for (duration, is_short) in [(8, false), (0, true), (-1, true), (3, true)] {
+                let spec = video(DNXHD, container, duration);
+                let clip = element(PICTURE, &tiny_frames(8));
+                let mut demuxer = open(clip_file(spec, index.clone(), clip)).unwrap();
+                assert_tiny_frames(&mut demuxer, 0, 8, is_short);
+                let to = SeekTo::Timestamp(7);
+                assert_eq!(demuxer.seek(VIDEO, to, SeekMode::Precise).unwrap(), 7);
+                assert_tiny_frames(&mut demuxer, 7, 8, is_short);
+            }
+        }
+    }
+}
+
+/// A label that says one frame per element holds, unless the track has several frames by its own
+/// duration.
+#[test]
+fn an_only_frame_is_read_where_the_index_states_two() {
+    // By its duration, and by the number of its entries.
+    for index in [
+        long_index(2, 1, 1, |size| size),
+        long_index(0, 1, 2, |size| size),
+    ] {
+        for duration in [1, 0, -1] {
+            let spec = video(DNXHD, FRAME_VC3, duration);
+            let frame = element(PICTURE, &tiny_frames(1));
+            let mut demuxer = open(clip_file(spec, index.clone(), frame)).unwrap();
+            assert_tiny_frames(&mut demuxer, 0, 1, false);
+        }
+    }
+}
+
+/// The items behind entries of no length, or of a wrong number, say whose index it is and how
+/// large its units are.
+#[test]
+fn an_index_is_read_on_after_damaged_entries() {
+    let empty = segment(&[
+        (0x3f0a, vec![]),
+        (0x3f05, word(3)),
+        (0x3f06, word(11)),
+        (0x3f07, word(1)),
+    ]);
+    let miscounted = long_index(8, 8, 9, |size| size);
+    for index in [empty, miscounted] {
+        for container in [CLIP_VC3, FRAME_VC3] {
+            let spec = video(DNXHD, container, 8);
+            let clip = element(PICTURE, &tiny_frames(8));
+            let mut demuxer = open(clip_file(spec, index.clone(), clip)).unwrap();
+            assert_tiny_frames(&mut demuxer, 0, 8, false);
+        }
+    }
+}
+
+/// An entry for the end of the track is not a frame, also where no duration says so.
+#[test]
+fn an_entry_for_the_end_is_not_a_missing_frame() {
+    for duration in [0, 8] {
+        let index = long_index(duration, 9, 9, |size| size);
+        let spec = video(DNXHD, CLIP_VC3, 8);
+        let file = clip_file(spec, index, element(PICTURE, &tiny_frames(8)));
+        assert_tiny_frames(&mut open(file).unwrap(), 0, 8, false);
+    }
+}
+
+/// Avid writes an entry for each field, and one for the end.
+#[test]
+fn a_long_index_with_two_entries_per_frame_is_read() {
+    const FRAMES: u32 = 3_000;
+    let mut entries = [word(2 * FRAMES + 1), word(11)].concat();
+    for at in 0..=2 * FRAMES {
+        entries.extend([0; 3]);
+        entries.extend((u64::from(at / 2) * 3 + u64::from(at % 2)).to_be_bytes());
+    }
+    for (kept, read) in [(entries.len(), FRAMES), (8 + 11 * 11, 5)] {
+        let mut set = items(&[(0x3f07, word(1)), (0x3f0d, long(FRAMES.into()))]);
+        set.extend([0x3f, 0x0a]);
+        set.extend((kept as u16).to_be_bytes());
+        set.extend(&entries);
+        let index = klv([2, 0x53, 1, 1, 0x0d, 1, 2, 1, 1, 0x10, 1, 0], &set);
+        let spec = video(DNXHD, CLIP_VC3, FRAMES.into());
+        let file = clip_file(spec, index, element(PICTURE, &tiny_frames(FRAMES)));
+        assert_tiny_frames(&mut open(file).unwrap(), 0, read, read < FRAMES);
+    }
+}
+
+/// Frames that are elements of their own are all found by walking, so none is missing.
+#[test]
+fn a_short_index_loses_no_frame_that_is_an_element() {
+    let essence: Vec<_> = (0..8u32)
+        .map(|at| element(PICTURE, &at.to_be_bytes()[1..]))
+        .collect();
+    let mut entries = [word(8), word(11)].concat();
+    for at in 0..8u64 {
+        entries.extend([0; 3]);
+        entries.extend((at * essence[0].len() as u64).to_be_bytes());
+    }
+    for kept in [0, 1, 5, 8] {
+        let mut set = items(&[(0x3f07, word(1)), (0x3f0d, long(8))]);
+        set.extend([0x3f, 0x0a]);
+        set.extend((8 + kept as u16 * 11).to_be_bytes());
+        set.extend(&entries);
+        let index = klv([2, 0x53, 1, 1, 0x0d, 1, 2, 1, 1, 0x10, 1, 0], &set);
+        let spec = video(DNXHD, FRAME_VC3, 8);
+        let mut demuxer = open(clip_file(spec, index, essence.concat())).unwrap();
+        assert_tiny_frames(&mut demuxer, 0, 8, false);
+    }
 }
 
 #[test]

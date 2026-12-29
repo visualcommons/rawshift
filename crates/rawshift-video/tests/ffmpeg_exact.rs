@@ -496,6 +496,123 @@ fn seeking_works_in_avi_and_mxf() {
     }
 }
 
+/// The time and the size of every video packet in a file, by `ffprobe`.
+fn probe_packets(path: &Path) -> Vec<(i64, usize)> {
+    let out = Command::new("ffprobe")
+        .args(["-loglevel", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "packet=pts,size", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .expect("run ffprobe");
+    assert!(out.status.success(), "ffprobe {path:?} failed");
+    let lines = String::from_utf8(out.stdout).unwrap();
+    let packets = lines.lines().map(|line| {
+        let mut values = line.split(',');
+        let mut next = || values.next().unwrap();
+        (next().parse().unwrap(), next().parse().unwrap())
+    });
+    packets.collect()
+}
+
+/// `ffmpeg` writes the index of an OP-Atom file in one piece, and the 16-bit length of its
+/// entries wraps from 4,369 frames on.
+#[test]
+fn long_op_atom_files_are_read_whole() {
+    if !available() {
+        return;
+    }
+    const PRORES: [&str; 6] = [
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "0",
+        "-pix_fmt",
+        "yuv422p10le",
+    ];
+    const GROUPS: &str = "keyint=100:min-keyint=100:scenecut=0:bframes=2:b-adapt=0";
+    let h264 = |params| [&["-pix_fmt", "yuv420p"], &x26x(&X264, params)[..]].concat();
+    for (kind, args, counts, group) in [
+        (
+            "prores",
+            PRORES.to_vec(),
+            &[4_368, 4_369, 4_400, 6_500][..],
+            1,
+        ),
+        ("h264_intra", h264(H264_INTRA), &[4_369, 4_400], 1),
+        ("h264_groups", h264(GROUPS), &[4_369, 4_400], 100),
+    ] {
+        let args = [&args[..], &["-f", "mxf_opatom"]].concat();
+        let most = *counts.last().unwrap();
+        let longest = encode(&format!("long_{kind}_{most}.mxf"), "64x64", most, &args);
+        for &frames in counts {
+            let name = format!("long_{kind}_{frames}.mxf");
+            let path = file(&name);
+            // Much faster than encoding each.
+            if frames != most {
+                let count = frames.to_string();
+                #[rustfmt::skip]
+                ffmpeg(&[
+                    "-i", text(&longest), "-c", "copy", "-frames:v", &count,
+                    "-f", "mxf_opatom", text(&path),
+                ]);
+            }
+            let (mut file, track) = open(&path);
+            let all = packets(&mut file, track);
+            assert_eq!(all.len(), frames as usize, "{name}");
+            let probed = probe_packets(&path);
+            assert_eq!(probed.len(), all.len(), "{name}");
+            for (packet, (time, size)) in all.iter().zip(probed) {
+                // `ffprobe` counts frames as they are stored, also where they are moved.
+                assert!(group > 1 || packet.pts == Some(time), "{name}, at {time}");
+                // H.264 changes its start codes to lengths.
+                let same = kind != "prores" || packet.data.len() == size;
+                assert!(same, "{name}, at {time}");
+            }
+            // One frame in every tick, each at its own.
+            let mut shown: Vec<_> = all.iter().map(|packet| packet.pts.unwrap()).collect();
+            assert_eq!(shown.is_sorted(), group == 1, "{name}");
+            shown.sort_unstable();
+            assert!(shown.into_iter().eq(0..frames.into()), "{name}");
+            for (at, packet) in all.iter().enumerate() {
+                assert_eq!(packet.is_keyframe, at % group == 0, "{name}, packet {at}");
+            }
+
+            // The last frame, and the ones around the ends that a wrapped length gives.
+            for target in [i64::from(frames) - 1, 4_367, 2_130, 30, 0] {
+                let to = SeekTo::Timestamp(target);
+                let landed = file.seek(track, to, SeekMode::Precise).unwrap();
+                let group = group as i64;
+                assert_eq!(landed, target / group * group, "{name}, seek to {target}");
+                let next = file.next_packet().unwrap().unwrap();
+                assert!(next == all[landed as usize], "{name}, seek to {target}");
+            }
+
+            if frames != most {
+                continue;
+            }
+            // The pictures at the end are the right ones.
+            let start = file
+                .seek(track, SeekTo::Timestamp(i64::MAX), SeekMode::Precise)
+                .unwrap();
+            let left = packets(&mut file, track);
+            let mut decoder = file.decoder(track).unwrap();
+            let decoded = decode_packets(decoder.as_mut(), &left).unwrap();
+            assert!(
+                times(&decoded).into_iter().eq(start..frames.into()),
+                "{name}"
+            );
+            let filter = format!("select=gte(n\\,{start})");
+            #[rustfmt::skip]
+            let expected = ffmpeg(&[
+                "-i", text(&path), "-vf", &filter, "-fps_mode", "passthrough",
+                "-f", "rawvideo", "pipe:1",
+            ]);
+            let decoded: Vec<_> = decoded.iter().map(raw).collect();
+            assert!(decoded.concat() == expected, "{name}");
+        }
+    }
+}
+
 /// Parameter sets that change in the middle stay in the packets, where the decoder finds them.
 #[test]
 fn parameter_sets_can_change_in_avi() {

@@ -1,6 +1,6 @@
 //! Index tables: where each edit unit is, and in what order they are shown.
 
-use crate::klv::{batch, local_set, u32_at, u64_at};
+use crate::klv::{INDEX_ENTRIES, batch, local_set, u32_at, u64_at};
 
 /// The bits of an entry's flags that hold the type of its picture. They are
 /// zero for a picture that needs no other.
@@ -27,6 +27,8 @@ pub struct Segment {
     /// The size of every edit unit, or 0 when they differ and have entries.
     unit_size: u32,
     entries: Vec<Entry>,
+    /// How many entries the file says there are, which can be more than it has.
+    declared: u32,
 }
 
 impl Segment {
@@ -40,6 +42,7 @@ impl Segment {
             duration: 0,
             unit_size: 0,
             entries: Vec::new(),
+            declared: 0,
         };
         for (tag, value) in local_set(data) {
             let long = || u64_at(value, 0).unwrap_or(0);
@@ -48,7 +51,8 @@ impl Segment {
                 0x3f05 => out.unit_size = word(),
                 0x3f06 => out.index_sid = word(),
                 0x3f07 => out.body_sid = word(),
-                0x3f0a => {
+                INDEX_ENTRIES => {
+                    out.declared = word();
                     out.entries = batch(value)
                         .filter_map(|entry| {
                             Some(Entry {
@@ -68,7 +72,9 @@ impl Segment {
         // Avid adds an entry for the end, and may write two per frame.
         let duration = usize::try_from(out.duration).unwrap_or(usize::MAX);
         if duration > 0 {
-            if out.entries.len() == duration.saturating_mul(2).saturating_add(1) {
+            // Damage can change the number that is declared, and the number that is there.
+            let doubled = out.duration.saturating_mul(2).saturating_add(1);
+            if [out.declared.into(), out.entries.len() as u64].contains(&doubled) {
                 let mut at = 0;
                 out.entries.retain_mut(|entry| {
                     at += 1;
@@ -79,6 +85,19 @@ impl Segment {
             out.entries.truncate(duration);
         }
         out
+    }
+
+    /// The number of edit units from the first of the container to the end of this segment, as
+    /// the file states it. 0 for units of one size, which need no entries.
+    fn promised(&self) -> u64 {
+        // Writers put -1 for what they do not know.
+        let known = |value: &u64| i64::try_from(*value).is_ok();
+        if self.unit_size != 0 || !known(&self.start) {
+            return 0;
+        }
+        let duration = Some(self.duration).filter(|value| *value != 0 && known(value));
+        let count = duration.unwrap_or(self.declared.into());
+        if count == 0 { 0 } else { self.start + count }
     }
 }
 
@@ -95,6 +114,8 @@ pub struct IndexTable {
     lag: i64,
     /// Whether the order of display is known.
     ordered: bool,
+    /// How many edit units the segments say there are.
+    promised: u64,
 }
 
 impl IndexTable {
@@ -104,6 +125,7 @@ impl IndexTable {
         segments.sort_by_key(|segment| segment.start);
         let mut out = Self::default();
         for segment in segments {
+            out.promised = out.promised.max(segment.promised());
             let next = out.entries.len() as u64;
             if segment.entries.is_empty() {
                 if segment.unit_size != 0 && out.entries.is_empty() {
@@ -181,6 +203,16 @@ impl IndexTable {
     /// The number of edit units, when the index states it.
     pub fn len(&self) -> Option<u64> {
         self.has_entries().then_some(self.entries.len() as u64)
+    }
+
+    /// The number of edit units that there have to be, by the index alone. It is more than
+    /// [`Self::len`] when entries are missing or this number is wrong, and 0 when all units have
+    /// one size, which says nothing about it.
+    pub fn promised(&self) -> u64 {
+        match self.unit_size {
+            Some(_) => 0,
+            None => self.promised.max(self.entries.len() as u64),
+        }
     }
 
     /// Where the stored unit `at` starts, in bytes from the start of its
@@ -331,5 +363,61 @@ mod tests {
         assert_eq!(segment.entries.len(), 2);
         assert_eq!(segment.entries[1].offset, 200);
         assert_eq!(segment.entries[1].temporal, 1);
+    }
+
+    /// The local set of a segment whose tag for the entries states only `kept` of them.
+    fn damaged(start: i64, duration: i64, declared: u32, kept: usize) -> Segment {
+        let mut data = Vec::new();
+        for (tag, value) in [(0x3f0c_u16, start), (0x3f0d, duration)] {
+            data.extend(tag.to_be_bytes());
+            data.extend([0, 8]);
+            data.extend(value.to_be_bytes());
+        }
+        data.extend(INDEX_ENTRIES.to_be_bytes());
+        data.extend((8 + kept as u16 * 11).to_be_bytes());
+        data.extend(declared.to_be_bytes());
+        data.extend(11u32.to_be_bytes());
+        for at in 0..u64::from(declared) {
+            data.extend([0, 0, 0]);
+            data.extend((at * 100).to_be_bytes());
+        }
+        Segment::read(&data)
+    }
+
+    #[test]
+    fn a_table_knows_how_many_units_it_should_have() {
+        let state = |segments| {
+            let table = IndexTable::new(segments);
+            (table.len(), table.promised())
+        };
+        assert_eq!(state(vec![damaged(0, 5, 5, 5)]), (Some(5), 5));
+        assert_eq!(state(vec![damaged(0, 5, 5, 2)]), (Some(2), 5));
+        assert_eq!(state(vec![damaged(0, 5, 5, 0)]), (None, 5));
+        // Without a duration, the entries say it. -1 stands for none.
+        assert_eq!(state(vec![damaged(0, 0, 6, 2)]), (Some(2), 6));
+        assert_eq!(state(vec![damaged(0, -1, 6, 2)]), (Some(2), 6));
+        assert_eq!(state(vec![damaged(-1, 5, 5, 5)]), (None, 0));
+        // An undamaged copy makes up for it, and one after a gap does not.
+        let copy = vec![damaged(0, 5, 5, 2), damaged(0, 5, 5, 5)];
+        assert_eq!(state(copy), (Some(5), 5));
+        let gap = vec![damaged(0, 5, 5, 2), damaged(5, 5, 5, 5)];
+        assert_eq!(state(gap), (Some(2), 10));
+        // Units of one size have no entries to miss.
+        let mut constant = segment(0, 9, &[]);
+        constant.unit_size = 250;
+        assert_eq!(state(vec![constant]), (None, 0));
+    }
+
+    #[test]
+    fn two_entries_per_frame_are_known_by_the_number_that_is_declared_or_there() {
+        // 4 frames in 9 entries, of which 5 are left: frames 0, 1, and 2.
+        let segment = damaged(0, 4, 9, 5);
+        let offsets: Vec<_> = segment.entries.iter().map(|entry| entry.offset).collect();
+        assert_eq!(offsets, [0, 200, 400]);
+        assert_eq!(segment.promised(), 4);
+        // 2 frames in 5 entries, whose number is given as 6.
+        assert_eq!(damaged(0, 2, 6, 5).entries[1].offset, 200);
+        // Neither number is the two each, and one, of 2 frames.
+        assert_eq!(damaged(0, 2, 6, 4).entries[1].offset, 100);
     }
 }
