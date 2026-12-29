@@ -364,8 +364,9 @@ Two values are found while the sensor data decodes, so the metadata has them onl
   nor a black level, and the samples at the right edge show one clearly: columns at one low,
   even level for every colour and over the full height, next to a step from one column to the
   next. In doubt, the picture keeps the full sensor. That can happen with a very noisy strip,
-  and always does with those of the D3, D3S, and D700, which are two columns wide. A few masked
+  and it did with every file seen of the D3, D3S, D700, D600, D610, and D2H. A few masked
   columns on the left, as on the D4 and Df, stay too.
+  [`references/nikon-nef`](../references/nikon-nef/README.md#masked-columns) has the details.
 
 `DngColorInfo::as_shot_neutral` is set for a CRW whose white balance is known. The EOS D60, 10D,
 and 300D state it. The EOS D30 and the PowerShots from the G3 on state only presets and custom
