@@ -14,8 +14,8 @@
 //! so nothing there is taken for an element unless a seek leads to it.
 //!
 //! The same walk collects the `DefaultDuration` and the `CodecID` of the tracks, which the
-//! backend reads but does not tell. Damage within the tracks loses these at most: the
-//! search for the cues goes on after them.
+//! backend reads but does not tell, and the `PixelCrop` elements, which it does not read.
+//! Damage within the tracks loses these at most: the search for the cues goes on after them.
 
 use std::collections::HashMap;
 use std::io::{BufReader, Error, ErrorKind, Read, Result, Seek, SeekFrom};
@@ -35,6 +35,11 @@ const TRACK_ENTRY: u32 = 0xae;
 const TRACK_NUMBER: u32 = 0xd7;
 const DEFAULT_DURATION: u32 = 0x23_e383;
 const CODEC_ID: u32 = 0x86;
+const VIDEO: u32 = 0xe0;
+const PIXEL_CROP_BOTTOM: u32 = 0x54aa;
+const PIXEL_CROP_TOP: u32 = 0x54bb;
+const PIXEL_CROP_LEFT: u32 = 0x54cc;
+const PIXEL_CROP_RIGHT: u32 = 0x54dd;
 const CUES: u32 = 0x1c53_bb6b;
 const CUE_POINT: u32 = 0xbb;
 const CUE_TRACK_POSITIONS: u32 = 0xb7;
@@ -73,6 +78,19 @@ pub struct Found {
     /// The `CodecID` by the number of the track, for the tracks where it is text. The last
     /// one of a number counts, so there is none when that one is not text.
     pub codec_ids: HashMap<u64, String>,
+    /// The cropping by the number of the track, for the tracks with a `Video` element. The
+    /// last one of a number counts.
+    pub pixel_crops: HashMap<u64, PixelCrop>,
+}
+
+/// How many pixels to cut off each edge of the picture, as the file states it. All zero when
+/// it states nothing, or when the `Video` element that states it is damaged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PixelCrop {
+    pub left: u64,
+    pub right: u64,
+    pub top: u64,
+    pub bottom: u64,
 }
 
 /// Find what [`Found`] lists in `source`.
@@ -143,6 +161,8 @@ struct TrackEntry {
     default_duration: u64,
     /// `None` until it is read, and `Some(None)` when it is not text.
     codec_id: Option<Option<String>>,
+    /// `None` until a `Video` element starts.
+    pixel_crop: Option<PixelCrop>,
 }
 
 impl<R: Read + Seek> Walk<R> {
@@ -365,6 +385,15 @@ impl<R: Read + Seek> Walk<R> {
                     self.track.default_duration = self.uint(0, size)?;
                 }
                 (CODEC_ID, Some(size)) => self.track.codec_id = Some(self.text(size)?),
+                (VIDEO, size) => {
+                    // This element replaces an earlier one, also when it is damaged.
+                    self.track.pixel_crop = Some(PixelCrop::default());
+                    if size.is_some() {
+                        self.track.pixel_crop = Some(self.pixel_crop(body_end)?);
+                        // Whatever the children say.
+                        self.go_to(body_end)?;
+                    }
+                }
                 (_, Some(size)) => self.skip(size)?,
                 // The children come next.
                 (_, None) => {}
@@ -393,6 +422,44 @@ impl<R: Read + Seek> Walk<R> {
             }
             None => {}
         }
+        if let Some(crop) = track.pixel_crop {
+            self.found.pixel_crops.insert(track.number, crop);
+        }
+    }
+
+    /// Read the body of a `Video` element that ends at `end`, for its cropping. That is all
+    /// zero when a child is not an element, has an open size, or ends after `end`, and when
+    /// a value has more than eight bytes. The place this stops at then means nothing.
+    fn pixel_crop(&mut self, end: u64) -> Result<PixelCrop> {
+        let mut crop = PixelCrop::default();
+        while self.position < end {
+            let Some(Header {
+                id,
+                size: Some(size),
+                ..
+            }) = self.header()?
+            else {
+                return Ok(PixelCrop::default());
+            };
+            if self.position.saturating_add(size) > end {
+                return Ok(PixelCrop::default());
+            }
+            let edge = match id {
+                PIXEL_CROP_LEFT => &mut crop.left,
+                PIXEL_CROP_RIGHT => &mut crop.right,
+                PIXEL_CROP_TOP => &mut crop.top,
+                PIXEL_CROP_BOTTOM => &mut crop.bottom,
+                _ => {
+                    self.skip(size)?;
+                    continue;
+                }
+            };
+            if size > 8 {
+                return Ok(PixelCrop::default());
+            }
+            *edge = self.uint(0, size)?;
+        }
+        Ok(crop)
     }
 
     /// Read a string of `size` bytes, up to the first zero, as the backend does. `None` when
@@ -645,6 +712,99 @@ mod tests {
             assert_eq!(found.relative_positions, [at], "{tracks:x?}");
             assert_eq!(found.default_durations, both, "{tracks:x?}");
         }
+    }
+
+    #[test]
+    fn a_damaged_video_element_loses_its_cropping_and_nothing_else() {
+        const LEFT: [u8; 4] = [0x54, 0xcc, 0x81, 8];
+        let video = |body: &[u8]| element(&[0xe0], body);
+        let good = video(&LEFT);
+        for (what, videos, left) in [
+            ("undamaged", good.clone(), Some(8)),
+            ("an empty value", video(&[0x54, 0xcc, 0x80]), Some(0)),
+            (
+                "a value of eight bytes",
+                video(&[0x54, 0xcc, 0x88, 0, 0, 0, 0, 0, 0, 1, 2]),
+                Some(258),
+            ),
+            (
+                "a value of nine bytes",
+                video(&[&LEFT[..], &[0x54, 0xdd, 0x89, 0, 0, 0, 0, 0, 0, 0, 0, 1]].concat()),
+                Some(0),
+            ),
+            (
+                "a value past the element",
+                video(&[&LEFT[..], &[0x54, 0xdd, 0x82, 1]].concat()),
+                Some(0),
+            ),
+            (
+                "a value past the file",
+                video(&[&LEFT[..], &[0x54, 0xdd], &DAMAGED].concat()),
+                Some(0),
+            ),
+            (
+                "a value of open size",
+                video(&[&LEFT[..], &[0x54, 0xdd, 0xff, 1]].concat()),
+                Some(0),
+            ),
+            (
+                "half an element",
+                video(&[&LEFT[..], &[0x54]].concat()),
+                Some(0),
+            ),
+            (
+                "no element",
+                video(&[&LEFT[..], &[0, 0, 0]].concat()),
+                Some(0),
+            ),
+            ("an open size", open(&[0xe0], &LEFT), Some(0)),
+            // The last one counts, as for the backend.
+            (
+                "a second one without cropping",
+                [&good[..], &video(&[])].concat(),
+                Some(0),
+            ),
+            (
+                "a second one that is damaged",
+                [&good[..], &video(&[0, 0])].concat(),
+                Some(0),
+            ),
+            (
+                "a second one of open size",
+                [&good[..], &open(&[0xe0], &[])].concat(),
+                Some(0),
+            ),
+            (
+                "a second one with cropping",
+                [&video(&[]), &good[..]].concat(),
+                Some(8),
+            ),
+        ] {
+            // What follows the element in the entry, in the tracks, and after them is found.
+            let first = [&NUMBER[..], &videos, &DURATION].concat();
+            let second = [&[0xd7, 0x81, 2][..], &good, &[0x23, 0xe3, 0x83, 0x81, 50]].concat();
+            let entries = [element(&[0xae], &first), element(&[0xae], &second)].concat();
+            for tracks in [element(&TRACKS_ID, &entries), open(&TRACKS_ID, &entries)] {
+                let (found, at) = with_cues_after(&tracks);
+                assert_eq!(found.relative_positions, [at], "{what}");
+                let durations = HashMap::from([(1, 40), (2, 50)]);
+                assert_eq!(found.default_durations, durations, "{what}");
+                let crop = |number| found.pixel_crops.get(&number).map(|crop| crop.left);
+                assert_eq!((crop(1), crop(2)), (left, Some(8)), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_video_element_that_the_file_cuts_off_has_no_cropping() {
+        let video = |left| element(&[0xe0], &[0x54, 0xcc, 0x81, left, 0x54, 0xdd, 0x81, 1]);
+        let entry = element(&[0xae], &[&NUMBER[..], &video(8), &video(9)].concat());
+        let file = [&FILE[..10], &element(&TRACKS_ID, &entry)].concat();
+        let left = |file: &[u8]| find(Cursor::new(file)).unwrap().pixel_crops[&1].left;
+        assert_eq!(left(&file), 9);
+        assert_eq!(left(&file[..file.len() - 1]), 0);
+        // Not even the header of the second one is there.
+        assert_eq!(left(&file[..file.len() - 9]), 8);
     }
 
     #[test]
