@@ -223,13 +223,13 @@ time of recording and its UTC offset in `VideoMetadata::common.datetime`. The te
 files built in memory and written by `ffmpeg`. One MOV file from an iPhone 15 Plus was checked
 by hand, the one under [Live Photos](#live-photos).
 
-MP4 and QuickTime files can state a clean aperture, the part of the picture that is meant to be
-shown. `VideoTrack::clean_aperture` reports it. rawshift does not crop, so a decoded frame can be
-larger than the one that other players and the `ffmpeg` command line show. For an exact crop at an
-odd position, convert to RGB or upsample the chroma first. The rectangle was compared with that of
-`ffprobe` on a ProRes file from FFmpeg's test suite and on files written by `ffmpeg`. No file from
-an iPhone or a Mac was tested. The other containers report none. Matroska has fields for the
-same purpose, which are not read.
+MP4, QuickTime, Matroska, and WebM files can state a clean aperture, the part of the picture that
+is meant to be shown. `VideoTrack::clean_aperture` reports it. rawshift does not crop, so a decoded
+frame can be larger than the one that other players and the `ffmpeg` command line show. For an exact
+crop at an odd position, convert to RGB or upsample the chroma first. The rectangle was compared with
+that of `ffprobe` on a ProRes file from FFmpeg's test suite and on files written by `ffmpeg`, and for
+Matroska and WebM also by `mkvmerge` and `mkvpropedit`. No file from an iPhone or a Mac was tested.
+The other containers report none.
 
 MP4 and QuickTime files list a video track even where rawshift has no decoder for
 its codec. `VideoTrack::fourcc` holds the four-character code of its sample entry,

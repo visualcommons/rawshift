@@ -21,6 +21,15 @@ the tracks of codecs that the backend does not name, which are listed as data tr
 terminating NUL and what follows it are left out. One that is empty, not UTF-8, or in more than 128
 bytes is reported as none.
 
+The clean aperture, the part of the picture that a file asks to show, comes from the four
+`PixelCrop` elements of a video track. It is in `VideoTrack::clean_aperture`, as a rectangle in
+pixels of the coded picture, before `DisplayWidth` and `DisplayHeight` stretch it. rawshift does
+not crop decoded frames to it, where the `ffmpeg` command line does. An edge at an odd position
+falls inside a sample of subsampled chroma, so an exact crop needs RGB, or upsampled chroma. It is
+none for a track that crops nothing, and for one that leaves nothing of the picture. Where the
+`Video` element is damaged or has no stated size, it is none too, and the rest of the track is read
+as before.
+
 A seek lands on the last random access point at or before the request. The file
 index does not name it reliably, so rawshift reads the packets before the request
 to find it, a few times over when keyframes are far apart. After nine such steps, 36 hours

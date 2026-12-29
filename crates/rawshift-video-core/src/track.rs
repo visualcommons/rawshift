@@ -258,10 +258,12 @@ pub struct VideoTrack {
     /// pixels that are not square are stretched. It is always inside the picture, and can be
     /// all of it.
     ///
-    /// From the `clap` atom of MP4 and QuickTime. `None` for the other containers, and where
-    /// the file has none, or one that is damaged, not in whole pixels, or not inside the
-    /// picture. Also `None` where `dimensions` is not the size that the sample entry states,
-    /// as with some [`VideoCodecId::Other`] tracks.
+    /// From the `clap` atom of MP4 and QuickTime, and the `PixelCrop` elements of Matroska and
+    /// WebM. `None` for the other containers, and where the file has none, or one that is
+    /// damaged, not in whole pixels, or not inside the picture. A Matroska or WebM track that
+    /// crops nothing has none either. Also `None` where `dimensions` is not the size that the
+    /// sample entry of an MP4 or QuickTime file states, as with some
+    /// [`VideoCodecId::Other`] tracks.
     pub clean_aperture: Option<Rect>,
     /// The track's colour signalling.
     pub color: CicpColor,
