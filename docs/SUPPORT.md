@@ -345,15 +345,31 @@ states. No model table fills in for a file that states none:
 
 | Format | Image area | Black | White |
 | --- | --- | --- | --- |
-| CR2 | Stated | Stated, or 0 (PowerShot G9) | Stated, or the highest value of the bit depth (EOS 40D, PowerShot G9, and older) |
+| CR2 | Stated | Stated, or measured (PowerShot G9) | Stated, or the highest value of the bit depth (EOS 40D, PowerShot G9, and older) |
 | CR3 | Stated | Stated | Stated |
 | CRW | Stated | Stated by the EOS bodies, or 0 (PowerShots) | Highest value of the bit depth |
-| NEF | Stated by the Z 6, or the full sensor. The D300 keeps 32 masked columns on the right | Stated by the Z 6, or 0 | Highest value of the bit depth |
+| NEF | Stated by the Z 6, or the full sensor without a masked strip on the right (D300) | Stated by the Z 6, or 0 | Highest value of the bit depth |
 | RAF | Stated | Stated | Highest value of the bit depth |
 
 `raw_decode_fixtures` compares the areas, and the CR2, CR3, and CRW levels, with ExifTool and LibRaw
 0.22.3 on CR2, CR3, CRW, NEF, and RAF files above. For X-Trans, LibRaw starts the area at the next
-multiple of 6, and rawshift keeps the stated start. Finding the missing values is [#191].
+multiple of 6, and rawshift keeps the stated start. Measuring the black of CRW files is [#255].
+
+Two values are found while the sensor data decodes, so the metadata has them only after that:
+
+- **CR2 black** is the mean of the masked pixels, if the file states no known level. It stays 0
+  if no masked region is large and even enough. The G9 file is not in `fixtures.json`, so the
+  tests use made samples.
+- **The masked strip of a NEF** is left out of the area only if the file states neither an area
+  nor a black level, and the samples at the right edge show one clearly: columns at one low,
+  even level for every colour and over the full height, next to a step from one column to the
+  next. In doubt, the picture keeps the full sensor. That can happen with a very noisy strip,
+  and it did with every file seen of the D3, D3S, D700, D600, D610, and D2H. A few masked
+  columns on the left, as on the D4, Df, and D2Hs, stay too. The search can also be wrong the
+  other way, though that is very unlikely: a picture that is evenly dark grey at the right,
+  behind a perfectly even, sharp, upright edge, could be cut there. Only the area and the crop
+  would change. The samples from `decode_raw` stay whole.
+  [`references/nikon-nef`](../references/nikon-nef/README.md#masked-columns) has the details.
 
 `DngColorInfo::as_shot_neutral` is set for a CRW whose white balance is known. The EOS D60, 10D,
 and 300D state it. The EOS D30 and the PowerShots from the G3 on state only presets and custom
@@ -365,7 +381,7 @@ setting "Custom" without a number on those PowerShots, and are reported as absen
 
 [rawshift-test-fixtures]: https://github.com/visualcommons/rawshift-test-fixtures
 [#177]: https://github.com/visualcommons/rawshift/issues/177
-[#191]: https://github.com/visualcommons/rawshift/issues/191
+[#255]: https://github.com/visualcommons/rawshift/issues/255
 
 ## What v0.2.0 was tested on
 

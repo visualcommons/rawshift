@@ -472,12 +472,42 @@ fn image_areas_match_libraw() {
             (8, 8, 6048, 4024),
             Some((8, 8, 6048, 4024)),
         ),
-        // The D300 states no area, so this is the full sensor.
+        // The D300 states no area, and rawshift finds the masked strip in the samples.
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_12bit_lossless.NEF",
+            "NEF",
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
+        ),
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_12bit_lossy.NEF",
+            "NEF",
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
+        ),
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_12bit_uncompressed.NEF",
+            "NEF",
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
+        ),
         (
             "NIKON_CORPORATION/NIKON_D300/D300_14bit_lossless.NEF",
             "NEF",
-            (0, 0, 4352, 2868),
-            None,
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
+        ),
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_14bit_lossy.NEF",
+            "NEF",
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
+        ),
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_14bit_uncompressed.NEF",
+            "NEF",
+            (0, 0, 4320, 2868),
+            Some((0, 0, 4320, 2868)),
         ),
         (
             "FUJIFILM/X-A1/X-A1_12bit_uncompressed.RAF",
@@ -555,6 +585,11 @@ fn developed_pictures_have_no_masked_border() {
             "NEF",
             bayer,
         ),
+        (
+            "NIKON_CORPORATION/NIKON_D300/D300_14bit_lossless.NEF",
+            "NEF",
+            bayer,
+        ),
         ("FUJIFILM/X-A1/X-A1_12bit_uncompressed.RAF", "RAF", bayer),
         ("FUJIFILM/X-T2/X-T2_lossless.RAF", "RAF", xtrans),
         ("FUJIFILM/X-T4/X-T4_lossless.RAF", "RAF", xtrans),
@@ -562,9 +597,10 @@ fn developed_pictures_have_no_masked_border() {
         let Some((mut raw, _)) = open_camera_file(path, format) else {
             return;
         };
-        let (width, height) = raw.metadata().image.default_crop_size.unwrap();
         let options = ProcessingOptions::new().demosaic(method);
         let picture = raw.process(&options).unwrap();
+        // The decoder finds the area of the D300 in the samples.
+        let (width, height) = raw.metadata().image.default_crop_size.unwrap();
         assert_eq!(
             (picture.width(), picture.height()),
             (width, height),

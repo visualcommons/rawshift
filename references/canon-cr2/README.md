@@ -74,6 +74,18 @@ undefined bytes.
   Mark II).
 - **The PowerShot G9 has no ColorData.** ExifTool and LibRaw find only white balance in its
   MakerNote, and LibRaw measures its black from the masked pixels. See `CR2-7`.
+- **The masked pixels are at the black level**, which gives it where the file states none.
+  This was measured on 93 files of [raw.pixls.us][pixls], one for each body name, all CC0. The G9
+  states no black, and the other 92 do:
+  - The outer half of the columns left of the picture is within 2.3 of the stated black in 90
+    files. In the other two, of the EOS-1D Mark III (2037) and the PowerShot G11 (2755), some of
+    these columns are far brighter. The inner half is not safe: light reaches the last 16 of the
+    64 columns of the G9.
+  - 15 files, all but one from PowerShots, state a masked area in SensorInfo. In nine of them it
+    is at most 16 rows above the picture. In the G9 and five others it is taller: four columns
+    wide, or 42 in an EOS-1D Mark II N. It is within 1 of the stated black in those five.
+  - In the G9, the stated area is columns 38 to 41, with a mean of 127.9. LibRaw 0.22.3
+    reports 128, from a region of its own table.
 - **White** is one or two values after black, `NormalWhiteLevel` and
   `SpecularWhiteLevel` in ExifTool. [rawspeed] scales the picture to the second, and
   LibRaw reports it as the end of the linear range. Sensors go on above it: the EOS 80D
@@ -135,9 +147,13 @@ As of [rawshift#176], in `crates/rawshift-image-cr2/src/decoder.rs`:
   reading their metadata. With another compression, IFD3 must state the size.
 - Takes the image area from SensorInfo, exactly as stated. Without it, or if it does not
   fit the sensor, the area is the full sensor.
-- Takes black and white from ColorData, with `SpecularWhiteLevel` as white. A file that
-  states no known black, such as one of the PowerShot G9, has black 0
-  ([rawshift#191]). One that states no white has the highest value of its bit depth.
+- Takes black and white from ColorData, with `SpecularWhiteLevel` as white. One that states no
+  white has the highest value of its bit depth.
+- Measures black while decoding if the file states no known one ([rawshift#191]). It is the
+  mean of the masked area of SensorInfo, or else of the outer half of the columns left of the
+  picture, for all four colours. A region of less than 2 columns or 256 rows, or one whose
+  columns and rows are not at one level, is not used. Without a region, black is 0. Only the
+  G9 file listed below needs this.
 - Does not apply the aspect ratio set in the camera (MakerNote `0x009a`).
 - Takes the colour pattern from `0xc5e0`, or RGGB without it.
 - Ignores IFD4 of Dual Pixel files.
@@ -166,7 +182,7 @@ instead. The files are entries of [raw.pixls.us][pixls], CC0 unless noted:
 | 14, 15 | EOS 1300D (1555), 200D (2428) |
 | -3 | PowerShot G1 X (1588), S120 (1694), S95 (1742), G12 (1767) |
 | -4 | EOS M100 (3531) |
-| No ColorData | PowerShot G9 (760): area only |
+| No ColorData | PowerShot G9 (760): area, and black measured as 128 |
 
 Versions 4 and 12 follow the sources alone. The EOS 80D has version 13.
 
