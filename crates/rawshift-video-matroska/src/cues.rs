@@ -100,11 +100,13 @@ pub struct PixelCrop {
 ///
 /// # Errors
 ///
-/// Any failure of the reader, except that the file ends or that it refuses an offset.
+/// Any failure of the reader, except that the file ends or that it refuses an offset, and
+/// except one within a `Video` element, which only loses its cropping.
 pub fn find<R: Read + Seek>(source: R) -> Result<Found> {
     let mut walk = Walk {
         reader: BufReader::new(source),
         position: 0,
+        limit: u64::MAX,
         seeks: Vec::new(),
         tracks_read: 0,
         track: TrackEntry::default(),
@@ -144,6 +146,9 @@ struct Header {
 struct Walk<R> {
     reader: BufReader<R>,
     position: u64,
+    /// Where [`Walk::byte`] stops as at the end of the file: the end of a `Video` element while
+    /// the walk reads its children, and [`u64::MAX`] otherwise.
+    limit: u64,
     /// The `SeekPosition` values seen, which count from the segment's body.
     seeks: Vec<u64>,
     /// Where the last read of tracks stopped.
@@ -388,10 +393,15 @@ impl<R: Read + Seek> Walk<R> {
                 (VIDEO, size) => {
                     // This element replaces an earlier one, also when it is damaged.
                     self.track.pixel_crop = Some(PixelCrop::default());
-                    if size.is_some() {
-                        self.track.pixel_crop = Some(self.pixel_crop(body_end)?);
-                        // Whatever the children say.
-                        self.go_to(body_end)?;
+                    if let Some(size) = size {
+                        let body = self.position;
+                        self.limit = body_end;
+                        // The walk goes on as if it had not read the children, also after an
+                        // error. A reader that keeps failing is reported by what follows.
+                        self.track.pixel_crop = Some(self.pixel_crop().unwrap_or_default());
+                        self.limit = u64::MAX;
+                        self.go_to(body)?;
+                        self.skip(size)?;
                     }
                 }
                 (_, Some(size)) => self.skip(size)?,
@@ -427,12 +437,15 @@ impl<R: Read + Seek> Walk<R> {
         }
     }
 
-    /// Read the body of a `Video` element that ends at `end`, for its cropping. That is all
-    /// zero when a child is not an element, has an open size, or ends after `end`, and when
-    /// a value has more than eight bytes. The place this stops at then means nothing.
-    fn pixel_crop(&mut self, end: u64) -> Result<PixelCrop> {
+    /// Read the body of a `Video` element that ends at the limit, for its cropping. That is
+    /// all zero when a child is not an element, has an open size, or ends after the limit, and
+    /// when a value has more than eight bytes. A header across the limit is an error, like one
+    /// across the end of the file. The place this stops at means nothing.
+    fn pixel_crop(&mut self) -> Result<PixelCrop> {
+        let end = self.limit;
         let mut crop = PixelCrop::default();
-        while self.position < end {
+        // The backend ignores what is too short for an element.
+        while end - self.position >= 2 {
             let Some(Header {
                 id,
                 size: Some(size),
@@ -513,6 +526,9 @@ impl<R: Read + Seek> Walk<R> {
     }
 
     fn byte(&mut self) -> Result<u8> {
+        if self.position >= self.limit {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
         let mut byte = [0];
         self.reader.read_exact(&mut byte)?;
         self.position += 1;
@@ -749,8 +765,14 @@ mod tests {
             ),
             (
                 "half an element",
-                video(&[&LEFT[..], &[0x54]].concat()),
+                video(&[&LEFT[..], &[0x54, 0xdd]].concat()),
                 Some(0),
+            ),
+            // Too short for an element, so it is ignored, as the backend does.
+            (
+                "a stray byte",
+                video(&[&LEFT[..], &[0x10]].concat()),
+                Some(8),
             ),
             (
                 "no element",
@@ -805,6 +827,65 @@ mod tests {
         assert_eq!(left(&file[..file.len() - 1]), 0);
         // Not even the header of the second one is there.
         assert_eq!(left(&file[..file.len() - 9]), 8);
+    }
+
+    #[test]
+    fn the_end_of_a_video_element_hides_nothing_after_it_at_the_end_of_the_file() {
+        let id = element(&[CODEC_ID as u8], b"V_VP9");
+        for (tail, left) in [
+            (&[][..], 8),
+            // A stray byte.
+            (&[0x10], 8),
+            // An id, a size, and a value that go on after the element.
+            (&[0x10, 0x54], 0),
+            (&[0x54, 0xdd], 0),
+            (&[0x54, 0xdd, 0x01], 0),
+            (&[0x54, 0xdd, 0x88], 0),
+        ] {
+            let video = element(&[0xe0], &[&[0x54, 0xcc, 0x81, 8], tail].concat());
+            // The number comes last, in the file too.
+            let entry = track_entry(&[&DURATION, &id, &video, &NUMBER]);
+            let file = [&FILE[..10], &element(&TRACKS_ID, &entry)].concat();
+            let found = find(Cursor::new(file)).unwrap();
+            let ids = HashMap::from([(1, "V_VP9".to_owned())]);
+            assert_eq!(found.codec_ids, ids, "{tail:x?}");
+            let durations = HashMap::from([(1, 40)]);
+            assert_eq!(found.default_durations, durations, "{tail:x?}");
+            assert_eq!(found.pixel_crops[&1].left, left, "{tail:x?}");
+        }
+    }
+
+    #[test]
+    fn the_last_entry_of_a_number_with_a_video_element_has_its_cropping() {
+        let video = |left| element(&[0xe0], &[0x54, 0xcc, 0x81, left]);
+        let entry = |children: &[u8]| track_entry(&[&NUMBER, children]);
+        let other = track_entry(&[&[0xd7, 0x81, 2], &video(7)]);
+        for (what, entries, left) in [
+            ("two", vec![entry(&video(8)), entry(&video(9))], 9),
+            (
+                "three, with another number between them",
+                vec![entry(&video(8)), entry(&video(9)), other, entry(&video(3))],
+                3,
+            ),
+            (
+                "the last one without cropping",
+                vec![entry(&video(8)), entry(&element(&[0xe0], &[]))],
+                0,
+            ),
+            (
+                "the last one damaged",
+                vec![entry(&video(8)), entry(&element(&[0xe0], &[0, 0]))],
+                0,
+            ),
+            (
+                "the last one without the element",
+                vec![entry(&video(8)), entry(&DURATION)],
+                8,
+            ),
+        ] {
+            let (found, _) = with_cues_after(&element(&TRACKS_ID, &entries.concat()));
+            assert_eq!(found.pixel_crops[&1].left, left, "{what}");
+        }
     }
 
     #[test]
@@ -1511,5 +1592,29 @@ mod tests {
                 );
             }
         }
+
+        // Within a `Video` element it loses the cropping, and nothing else.
+        let video = element(&[0xe0], &[0x54, 0xcc, 0x81, 8]);
+        let entry = track_entry(&[&video, &NUMBER, &DURATION]);
+        let file = [&FILE[..10], &element(&TRACKS_ID, &entry), &FILE[31..]].concat();
+        let body = 10 + 5 + 2 + 2;
+        for at in body..body + 4 {
+            let failed = Rc::new(Cell::new(false));
+            let source = FailsOnce(Cursor::new(file.clone()), at, Rc::clone(&failed));
+            let found = find(source).unwrap();
+            assert!(failed.get(), "at {at}");
+            assert_eq!(found.pixel_crops[&1], PixelCrop::default(), "at {at}");
+            assert_eq!(found.default_durations, HashMap::from([(1, 40)]));
+            assert_eq!(found.relative_positions, [file.len() as u64 - 2]);
+        }
+
+        // Right after one, it is reported: a header across the end of the element is not read
+        // any further than that.
+        let video = element(&[0xe0], &[0x54, 0xcc]);
+        let entry = track_entry(&[&video, &NUMBER, &DURATION]);
+        let file = [&FILE[..10], &element(&TRACKS_ID, &entry), &FILE[31..]].concat();
+        let failed = Rc::new(Cell::new(false));
+        let error = find(FailsOnce(Cursor::new(file), body + 2, failed)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
     }
 }
