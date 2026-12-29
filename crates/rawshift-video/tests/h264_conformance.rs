@@ -1,6 +1,8 @@
-//! H.264 streams that do not state how far they reorder pictures: every frame has to come out.
+//! H.264 streams that do not state how far they reorder pictures, and those with a second view:
+//! every frame of the base view has to come out.
 //!
-//! libx264 always states it, so the first tests take that out of its streams. Like those in
+//! libx264 always states the reordering, so the first tests take that out of its streams. It
+//! writes one view, so others add the units of a second one. Like those in
 //! `ffmpeg_exact.rs`, they skip on a machine without a supported FFmpeg or an `ffmpeg` program
 //! with libx264, and fail there where `RAWSHIFT_REQUIRE_LIBAV` is set.
 //!
@@ -16,6 +18,7 @@ use rawshift_video::{
     Packet, SeekMode, SeekTo, TrackId, VideoCodecId, VideoDecoder, VideoFile, VideoFrame,
     decode_available,
 };
+use rawshift_video_core::{NalLengthSize, split_length_prefixed};
 
 /// Whether to run: `false` skips.
 fn available() -> bool {
@@ -337,6 +340,173 @@ fn damage_costs_only_the_frames_that_depend_on_it() {
         }
     }
     assert!(reported <= 2 * whole.len(), "{reported} errors");
+}
+
+/// The units of a second view, as MVC stores them, with parameter sets of the given number. Its
+/// slices hold nothing, because a decoder of the base view passes over them. Its picture
+/// parameter set would break the base view: that has CABAC here, and this one says CAVLC.
+fn second_view(number: usize) -> [&'static [u8]; 3] {
+    let sets: [(&[u8], &[u8]); 2] = [
+        (&[0x6f, 118, 0, 30, 0xa8], &[0x68, 0xce, 0x38, 0x80]),
+        (&[0x6f, 118, 0, 30, 0x4a], &[0x68, 0x48, 0xe3, 0x88]),
+    ];
+    let (sequence, picture) = sets[number];
+    [
+        sequence,
+        picture,
+        &[0x74, 0x40, 0x01, 0x07, 0x88, 0x84, 0xff, 0x80],
+    ]
+}
+
+/// Encodes 48 frames, and adds a second view whose parameter sets have the given number. The
+/// base view has number 0. Also returns the samples of the base view, by the command line and
+/// before anything was added.
+fn two_views(name: &str, number: usize) -> (Vec<PathBuf>, Vec<Vec<u8>>) {
+    let plain = file(&format!("{name}_base.264"));
+    let source = "testsrc2=size=128x64:rate=25,noise=alls=20:all_seed=7:allf=t";
+    let input = ["-f", "lavfi", "-i", source, "-frames:v", "48"];
+    let encoder = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt"];
+    let params = ["yuv420p", "-x264-params", REORDERED];
+    ffmpeg(&[&input[..], &encoder, &params, &[text(&plain)]].concat());
+    let samples = ffmpeg(&["-i", text(&plain), "-f", "rawvideo", "pipe:1"]);
+    let frames: Vec<_> = samples
+        .chunks(128 * 64 * 3 / 2)
+        .map(<[u8]>::to_vec)
+        .collect();
+    assert_eq!(frames.len(), 48);
+
+    let [sequence, picture, other_slice] = second_view(number);
+    let coded = std::fs::read(&plain).unwrap();
+    let starts: Vec<_> = (0..coded.len() - 3)
+        .filter(|&at| coded[at..at + 3] == [0, 0, 1])
+        .collect();
+    let mut out = Vec::new();
+    let mut push = |unit: &[u8]| {
+        out.extend([0, 0, 0, 1]);
+        out.extend_from_slice(unit);
+    };
+    let mut keyframes = 0;
+    for (index, &start) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).copied().unwrap_or(coded.len());
+        let unit = &coded[start + 3..end];
+        let unit = unit.strip_suffix(&[0]).unwrap_or(unit);
+        let is_keyframe = unit[0] & 0x1f == 5;
+        keyframes += usize::from(is_keyframe);
+        // With a number of its own, the sets come before the pictures of both views, and with
+        // the same one, between them.
+        if is_keyframe && number != 0 {
+            push(sequence);
+            push(picture);
+        }
+        push(unit);
+        if is_keyframe && number == 0 {
+            push(sequence);
+            push(picture);
+        }
+        if matches!(unit[0] & 0x1f, 1 | 5) {
+            push(other_slice);
+        }
+    }
+    assert_eq!(keyframes, 4);
+    let raw = file(&format!("{name}.264"));
+    std::fs::write(&raw, out).unwrap();
+
+    let first = file(&format!("{name}.mp4"));
+    let input = ["-fflags", "+genpts", "-r", "25", "-i", text(&raw)];
+    ffmpeg(&[&input[..], &["-c", "copy", text(&first)]].concat());
+    let mut files = vec![first.clone()];
+    for extension in ["mkv", "avi", "mxf"] {
+        let path = file(&format!("{name}.{extension}"));
+        let input = ["-ignore_editlist", "1", "-i", text(&first)];
+        ffmpeg(&[&input[..], &["-c", "copy", text(&path)]].concat());
+        files.push(path);
+    }
+    (files, frames)
+}
+
+/// The types of the units in a packet, whose lengths have four bytes.
+fn unit_types(packet: &Packet) -> Vec<u8> {
+    let size = NalLengthSize::new(4).unwrap();
+    split_length_prefixed(&packet.data, size)
+        .map(|unit| unit[0] & 0x1f)
+        .collect()
+}
+
+#[test]
+fn the_base_view_of_a_stream_with_a_second_view_decodes() {
+    if !available() {
+        return;
+    }
+    for (name, number) in [("views", 1), ("views_shared", 0)] {
+        let (files, expected) = two_views(name, number);
+        for path in files {
+            // The packets still have the second view.
+            let (mut file, track) = open(&path);
+            let packets = packets(&mut file, track);
+            let types: Vec<_> = packets.iter().flat_map(unit_types).collect();
+            let count = |kind| types.iter().filter(|&&unit| unit == kind).count();
+            assert_eq!((count(15), count(20)), (4, 48), "{path:?}");
+
+            let out = decode_file(&path);
+            assert_eq!(out.frames.len(), expected.len(), "{path:?}");
+            assert!(out.frames.iter().map(raw).eq(expected.iter().cloned()));
+            // From a stream without a container, `ffmpeg` writes the order of storage as the
+            // display times. AVI has none, so there they come from the slices.
+            if path.extension() == Some("avi".as_ref()) {
+                assert!(times(&out.frames).is_sorted_by(|a, b| a < b), "{path:?}");
+            }
+            // The stream states its reordering, so nothing else decides the delay.
+            assert_eq!(out.held, 2, "{path:?}");
+
+            let target = SeekTo::Timestamp(packets[30].pts.unwrap());
+            let landed = file.seek(track, target, SeekMode::Precise).unwrap();
+            assert_eq!(Some(landed), packets[24].pts, "{path:?}");
+            let thumbnail = file.thumbnail().unwrap().expect("a keyframe");
+            assert!(raw(&thumbnail) == expected[24], "{path:?}");
+        }
+    }
+}
+
+/// Some files have the second view in packets of its own, with the times of the base view.
+#[test]
+fn packets_of_a_second_view_give_no_frame_and_no_error() {
+    if !available() {
+        return;
+    }
+    for (name, number) in [("own_packets", 1), ("own_packets_shared", 0)] {
+        let (files, expected) = two_views(name, number);
+        let (mut file, track) = open(&files[0]);
+        let size = NalLengthSize::new(4).unwrap();
+        let mut split = Vec::new();
+        for packet in packets(&mut file, track) {
+            let parts = [false, true].map(|is_second| {
+                let mut part = packet.clone();
+                part.data.clear();
+                for unit in split_length_prefixed(&packet.data, size) {
+                    if second_view(number).contains(&unit) == is_second {
+                        part.data.extend((unit.len() as u32).to_be_bytes());
+                        part.data.extend_from_slice(unit);
+                    }
+                }
+                part
+            });
+            split.extend(parts);
+        }
+        assert_eq!(split.len(), 96);
+        let mut decoder = file.decoder(track).unwrap();
+        let out = decode(decoder.as_mut(), &split);
+        assert_eq!(out.errors, 0);
+        assert!(out.frames.iter().map(raw).eq(expected.iter().cloned()));
+
+        // With no other packets there is no frame, and the end is no silent one.
+        let second: Vec<_> = split.iter().skip(1).step_by(2).cloned().collect();
+        let mut decoder = file.decoder(track).unwrap();
+        for packet in &second {
+            decoder.send_packet(packet).unwrap();
+            assert!(decoder.receive_frame().unwrap().is_none());
+        }
+        assert!(decoder.flush().is_err());
+    }
 }
 
 /// `RAWSHIFT_H264_CONFORMANCE` names a directory that has one for each stream, with the stream
