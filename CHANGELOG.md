@@ -112,10 +112,12 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   that store a track in one piece, without an error. It happened with every video codec, where
   the entries of one index segment took more than 65,535 bytes: from 4,369 frames on in files
   from `ffmpeg`. A file of 4,400 frames gave 30, and then looked finished. All frames are now
-  read, and seeks reach them. Where the index has fewer entries than it states, or is whole
-  and the frames were cut off, reading fails after the last whole frame that it gives, instead
-  of ending as if nothing was missing. PCM sound needs no index, and still ends where a file
-  was cut off. So does a file that lost its index with its end.
+  read, and seeks reach them. Where the index has fewer entries than it and the track state, or
+  is whole and the frames were cut off, reading fails after the last frame whose end is known,
+  instead of ending as if nothing was missing. The frame of the last entry of a short index was
+  in a packet with all frames after it, and no longer comes out. If the track does not state its
+  duration, that packet still comes, and then the error. PCM sound needs no index, and still
+  ends where a file was cut off. So does a file that lost its index with its end.
 - **Frame rate** — `VideoTrack::frame_rate` is set for all containers. MP4 and QuickTime give
   the average over the frames of the track, without the last one, so a variable rate has one
   too. Matroska and WebM give the rate of the track's `DefaultDuration`, or `None` without one.

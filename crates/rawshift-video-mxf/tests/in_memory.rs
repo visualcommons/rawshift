@@ -1010,7 +1010,12 @@ fn a_track_in_one_piece_that_is_cut_off_ends_with_an_error() {
 fn a_track_in_two_pieces_is_read_on_and_only_the_last_can_be_short() {
     let whole = long_index(8, 8, 8, |size| size);
     let short = with_body_sid(&long_index(8, 8, 8, |_| 8 + 7 * 15));
-    for (index, read) in [(whole, 8), (short, 6)] {
+    // An entry after the last frame that is not behind it does not take that frame away. It is
+    // one more than the frames, so the end is still in doubt.
+    let mut units: Vec<_> = (0..8).map(|at| (0, 0, at * 3)).collect();
+    units.push((0, 0, 0));
+    let wrong_end = index(0, 0, &units);
+    for (index, read, is_short) in [(whole, 8, false), (short, 6, true), (wrong_end, 8, true)] {
         let frames = tiny_frames(8);
         let mut parts = vec![Part {
             head: [metadata(&[video(DNXHD, CLIP_VC3, 8)]), index].concat(),
@@ -1026,7 +1031,7 @@ fn a_track_in_two_pieces_is_read_on_and_only_the_last_can_be_short() {
         }
         parts.push(Part::default());
         let mut demuxer = open(file(CLOSED, &parts, Finish::RandomIndex)).unwrap();
-        assert_tiny_frames(&mut demuxer, 0, read, read < 8);
+        assert_tiny_frames(&mut demuxer, 0, read, is_short);
     }
 }
 
