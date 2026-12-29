@@ -66,6 +66,8 @@ pub struct Slice {
     pub all: bool,
     /// Whether the picture is one field of a frame.
     pub is_field: bool,
+    /// Whether that is the bottom field.
+    pub is_bottom: bool,
     /// The place in the order of display.
     pub order: OrderCount,
 }
@@ -155,7 +157,7 @@ impl Headers {
         let is_field = !sequence.frames_only && bits.flag()?;
         slice.is_field = is_field;
         if is_field {
-            bits.flag()?;
+            slice.is_bottom = bits.flag()?;
         }
         if is_idr {
             bits.unsigned()?;
@@ -416,6 +418,7 @@ mod tests {
             forgotten: vec![2],
             all: false,
             is_field: false,
+            is_bottom: false,
             order: OrderCount::Coded {
                 low: 0,
                 limit: 64,
@@ -549,6 +552,7 @@ mod tests {
         let field = field.put(6, 20).put(1, 0).unit(0x61);
         let slice = coded.slice(&field).unwrap();
         assert_eq!((slice.is_field, slice.order), (true, order(20, 0)));
+        assert!(slice.is_bottom);
 
         // The two other types of count.
         let of_type = |kind, rest: &[u32]| {

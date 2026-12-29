@@ -240,7 +240,7 @@ struct LibavDecoder {
     /// After an interruption, the display time of the random access point that decoding
     /// goes on from. Frames shown before it are dropped.
     start: Option<i64>,
-    /// The display time of the last packet.
+    /// The display time of the frame that the last packet belongs to.
     last: Option<i64>,
     /// The display times of the last random access points.
     starts: VecDeque<i64>,
@@ -368,6 +368,8 @@ impl LibavDecoder {
             // Where the stream does not say how far it reorders pictures, FFmpeg has to hold back
             // as many as it could, or it drops those that come late.
             let in_order = references.keeps_storage_order();
+            // FFmpeg gives a frame the time of its first field.
+            self.last = references.frame_begins(&packet.data, packet.pts);
             self.inner
                 .allow_unknown_pictures(earlier)
                 .and_then(|()| self.inner.output_in_decoding_order(in_order))
