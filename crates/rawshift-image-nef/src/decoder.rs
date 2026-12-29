@@ -451,10 +451,15 @@ impl<R: Read + Seek> NefFile<R> {
 /// and no black level, and returns the width that is left of them.
 ///
 /// Such a body subtracts black from the picture, which is then near 0 where it is dark, but
-/// leaves the masked columns at a level far above that. No picture has all of what this
-/// asks for: a strip of columns at one level, the same for every colour and over the full
-/// height, that starts between two neighbouring columns. Optics blur an edge in the scene,
-/// and the colours of a sensor respond differently to light. When in doubt, this is `None`.
+/// leaves the masked columns at a level far above that. This asks for a strip of columns at one level,
+/// the same for every colour and over the full height, that starts between two neighbouring
+/// columns. A picture is very unlikely to have all of that, because optics blur an edge in the
+/// scene, and the colours of a sensor respond differently to light. When in doubt, this is
+/// `None`.
+///
+/// It is not impossible: an even, dark grey area at the right, behind an edge that is almost
+/// perfectly sharp and upright, is taken for a strip. The picture area and the crop then end at
+/// that edge, but the samples stay whole.
 fn width_without_masked_strip(
     samples: &[u16],
     sensor: Dimensions,

@@ -43,7 +43,8 @@ Other bodies without `0x0045` have such columns too. This was seen in files of
 | D800 (750), D800E (2552) | 14 masked, 2 near the highest value, then 30 of one value, 0 or 1 |
 | D600 (916), D610 (888) | 8 masked, 6 that hold something else, then 32 of one value, 0 or 1 |
 | D3 (3520), D3S (5203), D700 (2249) | 2 masked, and 2 more at the left edge |
-| D2H (5632), D2Hs (2852) | 8 masked |
+| D2H (5632) | 8 masked |
+| D2Hs (2852) | 8 masked, and 6 more at the left edge |
 
 - **The masked columns are above black.** These bodies state no black and subtract it from the
   picture, so dark parts are near 0. The masked columns stay at about 600 to 1020 on the scale

@@ -365,7 +365,10 @@ Two values are found while the sensor data decodes, so the metadata has them onl
   even level for every colour and over the full height, next to a step from one column to the
   next. In doubt, the picture keeps the full sensor. That can happen with a very noisy strip,
   and it did with every file seen of the D3, D3S, D700, D600, D610, and D2H. A few masked
-  columns on the left, as on the D4 and Df, stay too.
+  columns on the left, as on the D4, Df, and D2Hs, stay too. The search can also be wrong the
+  other way, though that is very unlikely: a picture that is evenly dark grey at the right,
+  behind a perfectly even, sharp, upright edge, could be cut there. Only the area and the crop
+  would change. The samples from `decode_raw` stay whole.
   [`references/nikon-nef`](../references/nikon-nef/README.md#masked-columns) has the details.
 
 `DngColorInfo::as_shot_neutral` is set for a CRW whose white balance is known. The EOS D60, 10D,

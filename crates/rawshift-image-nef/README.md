@@ -10,6 +10,8 @@ exact variants. `with_limits` holds a decode to a memory budget.
 The image area comes from the MakerNote. If a file states neither an area nor a black level,
 as on the D300, `decode_raw` looks for a strip of masked columns at the right edge and leaves
 it out. Until then, or without clear evidence of one, the area is the full sensor.
+In rare cases, a picture with a perfectly even, sharp, upright edge at the right could be cut
+there. The samples from `decode_raw` stay whole, and only the area and the crop change.
 
 The decoded samples and the image area match LibRaw on files from a Nikon D300 and Z 6.
 
