@@ -17,8 +17,9 @@ use gamut_isobmff::{IsoBmffImage, Item, ItemReference, Property, PropertyKind};
 use rawshift_image::core::RgbImage;
 use rawshift_image::error::RawError;
 use rawshift_image::formats::{
-    DecodeLimits, DecodeOptions, HeicDecodeConfig, HeicFile, StandardFormat, decode_standard_image,
-    decode_standard_image_with, heic_decode_available, heic_hw_decode_available,
+    DecodeLimits, DecodeOptions, HeicAuxKind, HeicDecodeConfig, HeicFile, StandardFormat,
+    decode_standard_image, decode_standard_image_with, heic_decode_available,
+    heic_hw_decode_available,
 };
 
 /// Whether to run: `false` skips.
@@ -349,6 +350,86 @@ fn grids_match_the_command_line() {
                 assert_eq!(*pixel, expected, "{kind:?} {x265} at {x}, {y}");
             }
         }
+    }
+}
+
+/// The layout of an iPhone 17 Pro photo: a turned grid, its thumbnail, a monochrome gain map,
+/// the `tmap` item that joins the two, and a `uri ` item with Apple's Photographic Styles.
+/// gamut once refused the whole file because of that last one.
+#[test]
+fn a_file_laid_out_like_an_iphone_17_photo_decodes() {
+    if !available() {
+        return;
+    }
+    let tiles = encode(KINDS[0], 2, "scaling-list=default");
+    let gain = encode(KINDS[4], 1, "scaling-list=default");
+    let (width, height) = (2 * WIDTH - 10, HEIGHT - 6);
+    let mut layout = vec![0, 0, 0, 1]; // version, flags, rows - 1, columns - 1
+    layout.extend_from_slice(&(width as u16).to_be_bytes());
+    layout.extend_from_slice(&(height as u16).to_be_bytes());
+    let turned = || Property::new(true, PropertyKind::Rotation(3));
+    let refers = |kind: &[u8; 4], to: Vec<u32>| vec![ItemReference::new(*kind, to)];
+
+    let tile = |id: u32, picture: usize| {
+        let record = hvcc(tiles.kind, &tiles.parameter_sets);
+        coded_item(
+            id,
+            b"hvc1",
+            record,
+            length_prefixed(&tiles.pictures[picture]),
+        )
+    };
+    let mut gain_map = coded_item(
+        5,
+        b"hvc1",
+        hvcc(gain.kind, &gain.parameter_sets),
+        length_prefixed(&gain.pictures[0]),
+    )
+    .with_references(refers(b"auxl", vec![1, 6]));
+    gain_map.properties.push(Property::new(
+        true,
+        PropertyKind::AuxiliaryType {
+            aux_type: "urn:com:apple:photo:2020:aux:hdrgainmap".into(),
+            aux_subtype: Vec::new(),
+        },
+    ));
+    let file = heic(vec![
+        Item::new(1, *b"grid")
+            .with_properties(vec![size(width, height), turned()])
+            .with_references(refers(b"dimg", vec![2, 3]))
+            .with_payload(layout),
+        tile(2, 0),
+        tile(3, 1),
+        tile(4, 0).with_references(refers(b"thmb", vec![1])),
+        gain_map,
+        Item::new(6, *b"tmap")
+            .with_properties(vec![size(width, height), turned()])
+            .with_references(refers(b"dimg", vec![1, 5]))
+            .with_payload(vec![0; 62]),
+        Item::new(7, *b"uri ")
+            .with_name("metadata")
+            .with_uri_type("tag:apple.com,2023:photo:metadata:styles")
+            .with_references(refers(b"cdsc", vec![1, 6]))
+            .with_payload(b"bplist00".to_vec()),
+    ]);
+
+    let file = HeicFile::open(file).expect("opens");
+    let kinds: Vec<HeicAuxKind> = file.aux_images().iter().map(|aux| aux.kind).collect();
+    assert_eq!(kinds, [HeicAuxKind::Thumbnail, HeicAuxKind::GainMap]);
+    let gain_map = file.decode_aux(&file.aux_images()[1]).expect("a gain map");
+    assert!(pixels(&gain_map) == default_rgb16(&gain, 0));
+
+    let image = file.decode_primary().expect("decodes");
+    assert_eq!(
+        (image.width() as usize, image.height() as usize),
+        (height, width)
+    );
+    let tiles = [default_rgb16(&tiles, 0), default_rgb16(&tiles, 1)];
+    for (at, pixel) in pixels(&image).iter().enumerate() {
+        // Three quarter turns anticlockwise put the bottom row on the left.
+        let (x, y) = (at / height, height - 1 - at % height);
+        let expected = tiles[x / WIDTH][y * WIDTH + x % WIDTH];
+        assert_eq!(*pixel, expected, "at {x}, {y} of the grid");
     }
 }
 
