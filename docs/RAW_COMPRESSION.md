@@ -153,14 +153,16 @@ Limits:
 - **It does not describe lossy files.** Their error counts as noise. Both C-RAW files
   (`EOS_M50_CRAW.CR3` and `EOS_R6_CRAW_crop.CR3`) hold fewer bits per sample than the estimate,
   which could not be if it were information that the file stores.
-- **It is too low where a sensor clips below the white level** and a tenth or more of a level's
-  blocks are clipped throughout, because they then pass for smooth ones. No pinned file is known to
-  show this. `EOS_10D_table2.CRW` does clip early, with about 91,000 samples at 4002 to 4005
-  below its white level of 4095, but only 11 of its 24,576 blocks are clipped throughout.
-  Leaving out every block that holds such a sample does lower its noise, from 5.69 to 5.50
-  bits, but not because of that error. Those blocks are the brightest 9%, where noise is
-  strongest, at 7.37 bits on average. The other blocks alone average 5.53 bits before any
-  level is estimated again.
+- **It is too low where a sensor clips below the white level,** because clipped samples have no
+  noise and their blocks are not left out. Partly clipped blocks are enough: flat made-up noise
+  with a deviation of 60, cut at its mean, is estimated at 35.5 and 6.49 bits instead of 60.6
+  and 7.97. `EOS_10D_table2.CRW` shows signs of this. It clips at about 4002 to 4005, below its
+  white level of 4095, and the deviation of both greens falls in the brightest of their 32
+  levels, from 63.2 to 42.6 and from 61.3 to 40.8, where noise should grow. With the deviation
+  of the level below in those two, the 5.69 bits of the file would be 0.01 higher. Leaving out
+  every block with such a sample is no correction: it takes out 9% of the blocks, mostly bright
+  ones with strong noise, and the result falls to 5.50 bits. The other files were not checked
+  for early clipping.
 - **It is not a lower bound for a whole file.** Detail and the cost of a real code come on top.
 
 [immerkaer]: https://doi.org/10.1006/cviu.1996.0060
