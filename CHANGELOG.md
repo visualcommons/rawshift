@@ -69,7 +69,7 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
   implementation yet.
 - HEVC and H.264 video through VAAPI on Intel and NVIDIA GPUs. On an AMD Radeon RX 7900 XT,
   every sample equals FFmpeg's.
-- Video decode through FFmpeg on camera files, and HEIC and video decode through it on `aarch64`. Two
+- Video decode through FFmpeg on camera files, and HEIC and video decode through it on `aarch64`. Four
   iPhone HEICs were checked by hand. Otherwise it is tested on
   `x86_64`, on images made with libx265 and videos made with libx264, libx265, libaom,
   SVT-AV1, and libvpx.
@@ -264,11 +264,15 @@ rawshift decodes. It no longer writes any format, and needs no C++ toolchain.
 
 #### Dependencies
 
-- gamut is temporarily taken from git, at commit `da2b7b92`, through
+- gamut is temporarily taken from git, at commit `649d1681`, through
   `[patch.crates-io]`. rawshift cannot be released until that is undone. What changes
   for callers:
   - A DNG whose raw image is lossy JPEG (compression 34892) decodes. It was
     `Unsupported`.
+  - HEIC photos of the iPhone 17 Pro open. They hold a `uri ` item for Photographic Styles,
+    and a file with one was `Unsupported`.
+  - An AVIF or HEIC stored as limited-range RGB (matrix coefficients 0) decodes to its full
+    range. Black was 16 and white 235.
   - TIFF decode gains JPEG (compression 7), separate planes, and 4-bit grey.
   - A baseline JPEG preview in a DNG is now decoded, so `DngContainer::decode` counts it
     against `DecodeLimits`. A limit that only just fitted such a file can refuse it.

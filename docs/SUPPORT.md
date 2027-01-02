@@ -430,7 +430,7 @@ allow it. [compat/samples.json](../compat/samples.json) has their hashes and sou
 
 | Camera | Picture | FFmpeg 9, x86_64 Linux | VAAPI |
 | --- | --- | --- | --- |
-| iPhone 17 Pro Max, two files | 24 MP, 45 tiles, gain map, Photographic Styles | **Refused**: [gamut#1527](https://github.com/visualcommons/gamut/issues/1527) | The same |
+| iPhone 17 Pro Max, two files | 24 MP, 45 tiles, gain map, Photographic Styles | Exact | Not run |
 | iPhone 15 Plus | 45 tiles, gain map | Not run | The tiles and the thumbnail are exact, on an AMD GPU. It refuses the gain map |
 | iPhone 13 Pro Max | 12 MP, gain map, turned | Exact | Not run |
 | iPhone 11 Pro Max | 8.5 MP | Exact | Not run |

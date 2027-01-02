@@ -147,7 +147,7 @@ them here would duplicate state that drifts. See each crate's README:
 
 > The list holds phones and Sony cameras. Canon, Nikon, and Fujifilm are in [docs/SUPPORT.md](./docs/SUPPORT.md#camera-raw), with every supported variant and the camera file that proves it. The [compatibility page](https://visualcommons.github.io/rawshift/) shows which file was tested on which platform.
 
-> HEIC photos of the iPhone 17 Pro do not open yet: see [iPhone HEIC](./docs/SUPPORT.md#iphone-heic).
+> HEIC needs a GPU or FFmpeg: see [iPhone HEIC](./docs/SUPPORT.md#iphone-heic).
 
 > The **Image Formats** column lists formats with verified decode support. The **Video Formats** column lists formats produced by the device — none is verified on a file from the device, and only part of them decodes (see [Video](#video)).
 
@@ -158,6 +158,7 @@ them here would duplicate state that drifts. See each crate's README:
 | iPhone 11 Pro Max      | HEIC            | HEVC, H.264           | HEIC checked by hand through FFmpeg |
 | iPhone 12 Pro          | DNG             | HEVC, H.264, ProRes   |       |
 | iPhone 13 Pro Max      | HEIC            | HEVC, H.264, ProRes   | HEIC checked by hand through FFmpeg |
+| iPhone 17 Pro Max      | HEIC            | HEVC, H.264, ProRes   | HEIC checked by hand through FFmpeg |
 | Samsung SM-S901E       | DNG             | HEVC, H.264           |       |
 
 ## MSRV
