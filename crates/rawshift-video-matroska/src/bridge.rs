@@ -22,8 +22,8 @@ use symphonia_core::units::TimeBase;
 use rawshift_core::metadata::URational;
 use rawshift_core::{Dimensions, Rect};
 use rawshift_video_core::{
-    AudioCodecId, AudioTrack, CodecConfig, OtherTrack, Packet, SeekTo, Track, TrackId, TrackKind,
-    VideoCodecId, VideoError, VideoResult, VideoTrack, nal,
+    AudioCodecId, AudioTrack, CicpColor, CodecConfig, OtherTrack, Packet, Rotation, SeekTo, Track,
+    TrackId, TrackKind, VideoCodecId, VideoError, VideoResult, VideoTrack, nal,
 };
 
 use crate::cues;
@@ -143,9 +143,6 @@ impl MediaSource for SharedSource {
 }
 
 /// Translate a symphonia track, with what the walk `found` of it.
-///
-/// A video track keeps the default rotation and colour, because the backend
-/// surfaces neither; see the crate documentation.
 #[must_use]
 pub fn map_track(track: &SymTrack, found: &cues::Found) -> Track {
     let id = TrackId::new(track.id);
@@ -166,11 +163,13 @@ pub fn map_track(track: &SymTrack, found: &cues::Found) -> Track {
                 .default_durations
                 .get(&number)
                 .and_then(|&duration| frame_rate(duration));
-            out.clean_aperture = found
-                .pixel_crops
-                .get(&number)
-                .zip(out.dimensions)
-                .and_then(|(&crop, picture)| clean_aperture(crop, picture));
+            if let Some(video) = found.videos.get(&number) {
+                out.clean_aperture = out
+                    .dimensions
+                    .and_then(|picture| clean_aperture(video.crop, picture));
+                out.color = color(video.colour);
+                out.rotation = rotation(video.projection);
+            }
             Track::Video(out)
         }
         Some(CodecParameters::Audio(a)) => {
@@ -220,6 +219,40 @@ fn clean_aperture(crop: cues::PixelCrop, picture: Dimensions) -> Option<Rect> {
     let (y, height) = extent(picture.height(), crop.top, crop.bottom)?;
     // This refuses an empty one.
     Rect::from_coords(x, y, width, height)
+}
+
+/// The colour that the file states. A code point too large for [`CicpColor`] is unspecified.
+fn color(colour: cues::Colour) -> CicpColor {
+    let code_point = |value| u16::try_from(value).unwrap_or(CicpColor::UNSPECIFIED.matrix);
+    CicpColor {
+        primaries: code_point(colour.primaries),
+        transfer: code_point(colour.transfer),
+        matrix: code_point(colour.matrix),
+        full_range: colour.range == 2,
+    }
+}
+
+/// The turn of a flat picture that `projection` asks for, which is none unless it is a quarter
+/// turn in the plane of the picture. A yaw of half a turn mirrors the picture, which
+/// [`Rotation`] cannot tell.
+fn rotation(projection: cues::Projection) -> Rotation {
+    /// How far off a quarter turn an angle can be, in degrees, for writers that round it.
+    const TOLERANCE: f64 = 0.1;
+
+    let cues::Projection {
+        kind,
+        yaw,
+        pitch,
+        roll,
+    } = projection;
+    let off = (roll - (roll / 90.0).round() * 90.0).abs();
+    // Written so that a roll that is not a number has none.
+    let is_quarter_turn = off <= TOLERANCE;
+    if kind != 0 || yaw != 0.0 || pitch != 0.0 || !is_quarter_turn {
+        return Rotation::None;
+    }
+    // The file counts counter-clockwise.
+    Rotation::from_degrees(-roll)
 }
 
 /// The rate of frames that last `duration` nanoseconds each, or `None` for zero and for a

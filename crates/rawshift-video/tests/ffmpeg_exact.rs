@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use rawshift_video::{
-    ColorRange, DecodeLimits, FourCc, FramePixelFormat, MatrixCoefficients, Packet, SeekMode,
-    SeekTo, TrackId, VideoCodecId, VideoDecoder, VideoError, VideoFile, VideoFrame,
-    decode_available,
+    CicpColor, ColorRange, DecodeLimits, FourCc, FramePixelFormat, MatrixCoefficients, Packet,
+    Rotation, SeekMode, SeekTo, TrackId, VideoCodecId, VideoDecoder, VideoError, VideoFile,
+    VideoFrame, decode_available,
 };
 
 /// Whether to run: `false` skips.
@@ -1285,6 +1285,113 @@ fn a_stream_can_change_its_colour() {
         let colours: Vec<_> = frames.iter().map(|f| (f.range(), f.matrix())).collect();
         let expected = [vec![(Limited, Bt709); 20], vec![(Full, Bt2020Ncl); 20]].concat();
         assert_eq!(colours, expected, "{kind}");
+    }
+}
+
+/// What the file alone states: the streams here state neither, except that the header of VP9
+/// has a range and a matrix. Some versions of `ffprobe` report those and not the file's.
+#[test]
+fn matroska_rotation_and_colour_are_those_that_ffprobe_reports() {
+    if !available() {
+        return;
+    }
+    const KEYS: &str = "stream=color_range,color_space,color_transfer,color_primaries\
+                        :stream_side_data=rotation";
+    let hdr = CicpColor {
+        primaries: 9,
+        transfer: 16,
+        matrix: 9,
+        full_range: true,
+    };
+    let sdr = CicpColor {
+        primaries: 1,
+        transfer: 1,
+        matrix: 1,
+        full_range: false,
+    };
+    let none = CicpColor::UNSPECIFIED;
+    let yuv = ["-pix_fmt", "yuv420p"];
+    for (extension, args) in [("mkv", x26x(&X264, H264_CLOSED)), ("webm", VP9.to_vec())] {
+        let source = encode(
+            &format!("stated_source_{extension}.mkv"),
+            "128x64",
+            2,
+            &[&yuv[..], &args].concat(),
+        );
+        // `-display_rotation` and `ffprobe` count counter-clockwise, like the file.
+        for (degrees, reported, rotation, [range, matrix, transfer, primaries], color) in [
+            (
+                "-90",
+                Some("-90"),
+                Rotation::Clockwise90,
+                ["pc", "bt2020nc", "smpte2084", "bt2020"],
+                hdr,
+            ),
+            (
+                "90",
+                Some("90"),
+                Rotation::Clockwise270,
+                ["tv", "bt709", "bt709", "bt709"],
+                sdr,
+            ),
+            (
+                "180",
+                Some("-180"),
+                Rotation::Clockwise180,
+                ["unknown"; 4],
+                none,
+            ),
+            ("-45", Some("-45"), Rotation::None, ["unknown"; 4], none),
+            ("0", None, Rotation::None, ["unknown"; 4], none),
+        ] {
+            let name = format!("stated_{degrees}.{extension}");
+            let path = file(&name);
+            #[rustfmt::skip]
+            ffmpeg(&[
+                "-display_rotation", degrees, "-i", text(&source), "-c", "copy",
+                "-color_range", range, "-colorspace", matrix, "-color_trc", transfer,
+                "-color_primaries", primaries, text(&path),
+            ]);
+
+            let out = Command::new("ffprobe")
+                .args(["-v", "error", "-of", "default=nw=1", "-show_entries", KEYS])
+                .arg(&path)
+                .output()
+                .expect("run ffprobe");
+            let out = String::from_utf8(out.stdout).unwrap();
+            let value = |key| {
+                let mut lines = out.lines().filter_map(|line| line.split_once('='));
+                lines.find(|line| line.0 == key).map(|line| line.1)
+            };
+            assert_eq!(value("rotation"), reported, "{name}");
+            let in_stream = extension == "webm";
+            for (key, expected, in_stream) in [
+                ("color_range", range, in_stream),
+                ("color_space", matrix, in_stream),
+                ("color_transfer", transfer, false),
+                ("color_primaries", primaries, false),
+            ] {
+                if !in_stream {
+                    assert_eq!(value(key), Some(expected), "{name}: {key}");
+                }
+            }
+
+            let (video, id) = open(&path);
+            let track = video.tracks().iter().find(|track| track.id() == id);
+            let track = track.and_then(|track| track.as_video()).unwrap();
+            assert_eq!(track.rotation, rotation, "{name}");
+            assert_eq!(track.color, color, "{name}");
+
+            // And frames are read with it.
+            let frames = decode(&path);
+            assert_eq!(frames.len(), 2, "{name}");
+            for frame in frames {
+                assert_eq!(frame.matrix(), color.resolved_matrix(64), "{name}");
+                if !in_stream {
+                    assert_eq!(frame.range(), color.range(), "{name}");
+                }
+            }
+        }
     }
 }
 

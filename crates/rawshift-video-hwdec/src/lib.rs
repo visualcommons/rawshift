@@ -333,7 +333,7 @@ mod tests {
             // Studio range in a container tagged full range.
             (signal(false, None), color(true, Bt709), (Limited, Bt709)),
             (signal(true, None), nothing, (Full, Bt709)),
-            // BT.2020 in Matroska, where the container's colour is not read.
+            // BT.2020 in a container that states no colour.
             (signal(false, Some(9)), nothing, (Limited, Bt2020Ncl)),
             (
                 signal(false, Some(9)),

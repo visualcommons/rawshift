@@ -30,6 +30,17 @@ none for a track that crops nothing, and for one that leaves nothing of the pict
 `Video` element is damaged or has no stated size, it is none too, and the rest of the track is read
 as before.
 
+The display rotation comes from the roll of the track's `Projection` element, which counts
+counter-clockwise, where `VideoTrack::rotation` counts clockwise. A roll more than 0.1 degrees off a
+quarter turn reports no rotation, and so does a picture that is spherical, mirrored, or turned out
+of its plane.
+
+The colour in `VideoTrack::color` is that of the `Colour` element: primaries, transfer, matrix, and
+range. What the element does not state is unspecified, and only a range stated as full is full.
+Decoded frames take their range and matrix from the bitstream where it states them, and from here
+where it does not. Damage inside the `Colour` or the `Projection` element loses that element alone.
+One without a stated size loses all that is read of the `Video` element, as above.
+
 A seek lands on the last random access point at or before the request. The file
 index does not name it reliably, so rawshift reads the packets before the request
 to find it, a few times over when keyframes are far apart. After nine such steps, 36 hours
@@ -38,9 +49,7 @@ file.
 
 ## Not covered
 
-Display rotation and colour. Matroska can state both, but the backend surfaces
-neither, so every track reports no rotation and unspecified colour. Decoded HEVC
-frames take their range and matrix from the bitstream where it states them.
+Spherical projections, and mastering display and light level metadata.
 
 Keyframes of other video codecs, such as VP8. A seek on such a track lands on the
 last packet at or before the request, which need not be a keyframe.

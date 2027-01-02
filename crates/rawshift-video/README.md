@@ -40,7 +40,7 @@ without one it reports `VideoError::HwDecoderUnavailable`, and
 | --- | --- | --- |
 | MP4 / M4V | ✅ | `mp4-atom` boxes, rawshift sample index |
 | QuickTime (MOV) | ✅ | the same |
-| Matroska / WebM | ✅ without rotation and colour | `symphonia-format-mkv`, which surfaces neither |
+| Matroska / WebM | ✅ | `symphonia-format-mkv`; rawshift reads rotation, colour, and clean aperture itself |
 | AVI | ✅ OpenDML and unfinished files included | `rawshift-video-avi`, written for rawshift |
 | MXF | ✅ one element per frame (OP1a) or per track (OP-Atom) | `rawshift-video-mxf`, written for rawshift |
 

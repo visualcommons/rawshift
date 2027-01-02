@@ -21,16 +21,17 @@
 //! therefore reads the cues once more and hides the names of those blocks, so
 //! that the backend reads the cluster from its start.
 //!
+//! Display rotation and colour come from `Video/Projection` and `Video/Colour`, which the
+//! backend does not surface, so rawshift reads them in the same pass. A track without them
+//! reports [`Rotation::None`](rawshift_video_core::Rotation::None) and
+//! [`CicpColor::UNSPECIFIED`](rawshift_video_core::CicpColor::UNSPECIFIED).
+//!
 //! # Not covered
 //!
-//! Matroska states display rotation in `Video/Projection` and colour in
-//! `Video/Colour`. The backend surfaces neither, so every track reports
-//! [`Rotation::None`](rawshift_video_core::Rotation::None) and
-//! [`CicpColor::UNSPECIFIED`](rawshift_video_core::CicpColor::UNSPECIFIED),
-//! whatever the file says. Decoded HEVC frames take their range and matrix from
-//! the bitstream where it states them.
+//! Spherical projections, mirrored pictures, and turns that are not a quarter one report no
+//! rotation. Mastering display and light level metadata is not read.
 //!
-//! The backend does not name ProRes either, so such a track is listed as a data
+//! The backend does not name ProRes, so such a track is listed as a data
 //! track. Its [`codec_id`](rawshift_video_core::OtherTrack::codec_id) tells what it is.
 
 #![forbid(unsafe_code)]
