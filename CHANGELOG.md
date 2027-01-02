@@ -7,6 +7,150 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/visualcommons/rawshift/compare/v0.1.1...v0.2.0) - 2027-01-02
+
+### Added
+
+- show which sample files were tested on which platform ([#280](https://github.com/visualcommons/rawshift/pull/280))
+- *(hwdec)* decode H.264 and HEVC inter frames through VAAPI ([#217](https://github.com/visualcommons/rawshift/pull/217))
+- *(hwdec)* decode H.264 random access points through VAAPI ([#209](https://github.com/visualcommons/rawshift/pull/209))
+- *(video)* decode ProRes through the system's FFmpeg ([#207](https://github.com/visualcommons/rawshift/pull/207))
+- *(video)* [**breaking**] decode in software through the system's FFmpeg ([#202](https://github.com/visualcommons/rawshift/pull/202))
+- *(image)* [**breaking**] decode CRW sensor data ([#196](https://github.com/visualcommons/rawshift/pull/196))
+- *(image)* decode CR3 sensor data ([#194](https://github.com/visualcommons/rawshift/pull/194))
+- *(image)* decode HEIC without a GPU through the system's FFmpeg ([#184](https://github.com/visualcommons/rawshift/pull/184))
+- *(video)* demux AVI and MXF ([#182](https://github.com/visualcommons/rawshift/pull/182))
+- *(image)* [**breaking**] decode CR2, NEF, and RAF camera files, proven against LibRaw ([#175](https://github.com/visualcommons/rawshift/pull/175))
+- *(image)* convert PQ and HLG images to sRGB with gamut-tonemap ([#171](https://github.com/visualcommons/rawshift/pull/171))
+- [**breaking**] path to a full rawshift-video crate ([#68](https://github.com/visualcommons/rawshift/pull/68))
+- *(gallery)* colour-managed decode/encode round-trip GUI, and the library colour fixes it forced ([#67](https://github.com/visualcommons/rawshift/pull/67))
+- [**breaking**] decode uncompressed and lossy Sony ARW, and expose its lens-correction arrays ([#107](https://github.com/visualcommons/rawshift/pull/107))
+- [**breaking**] finish the container migration to gamut-tiff, gamut-isobmff, and gamut-avif metadata ([#103](https://github.com/visualcommons/rawshift/pull/103))
+- [**breaking**] move to the gamut 2026-12-25 release and decode AVIF in software ([#92](https://github.com/visualcommons/rawshift/pull/92))
+- *(api)* [**breaking**] finalize the v1 image API surface; consolidated CHANGELOG
+- *(hwdec,heic)* [**breaking**] create rawshift-hwdec; rebuild HEIC on gamut-heic; drop libheif-rs
+- *(metadata)* read the identifier that pairs the files of a Live Photo ([#242](https://github.com/visualcommons/rawshift/pull/242))
+- *(image)* [**breaking**] read the C2PA manifest store, and reserve space for a signer ([#114](https://github.com/visualcommons/rawshift/pull/114))
+- *(avif)* [**breaking**] AVIF decode via gamut-avif container + hardware AV1; drop the image crate
+- *(avif)* [**breaking**] migrate AVIF encode to gamut-avif; delete libaom and ravif
+- *(core)* [**breaking**] replace generic primitives with gamut re-exports, keep sensor types
+- *(image)* add libaom as an optional AVIF encoder backend
+- *(hwdec)* decode HEVC 4:2:2 10-bit through VAAPI ([#190](https://github.com/visualcommons/rawshift/pull/190))
+- *(hwdec)* decode HEVC with scaling lists through VAAPI ([#187](https://github.com/visualcommons/rawshift/pull/187))
+- *(hwdec)* VideoToolbox backend — HEVC + AV1 still decode on macOS/iOS ([#65](https://github.com/visualcommons/rawshift/pull/65))
+- [**breaking**] open untrusted RAW, AVIF and HEIC files within a caller's budget ([#98](https://github.com/visualcommons/rawshift/pull/98))
+- *(crw)* measure the black level that a file does not state ([#263](https://github.com/visualcommons/rawshift/pull/263))
+- *(image)* keep the colour space of TIFF and JPEG XL, and declare it on every encode ([#112](https://github.com/visualcommons/rawshift/pull/112))
+- *(image)* recompress JPEG to JPEG XL, and encode 10- and 12-bit AVIF ([#106](https://github.com/visualcommons/rawshift/pull/106))
+- *(image)* [**breaking**] keep the real colour space through decode, encode, and conversion to sRGB ([#104](https://github.com/visualcommons/rawshift/pull/104))
+- *(image)* expose leaf encoder contracts
+- *(png)* [**breaking**] migrate PNG decode to gamut-png; drop zune-png
+- *(jpeg)* [**breaking**] migrate JPEG to gamut-jpeg; delete jpegli stack and img-parts
+- *(hwdec)* VAAPI backend — HEVC Main/Main10 + AV1 still decode over dlopen'd libva
+- *(jxl)* [**breaking**] migrate JXL to gamut-jxl; drop jxl-oxide, zune-jpegxl, and the libjxl glue
+- *(png)* [**breaking**] migrate PNG encode to gamut-png
+- *(dng)* [**breaking**] migrate DNG decode/encode to gamut-dng; delete the binrw TIFF layer
+- *(formats)* [**breaking**] migrate ARW/CR2/NEF/CR3 IFD walking to gamut-ifd
+- *(metadata)* [**breaking**] migrate metadata stack to gamut-exif/gamut-icc/gamut-xmp
+- *(deps)* add gamut as pinned git dependency and raise MSRV to 1.92
+- *(video)* report the rotation and colour of Matroska and WebM tracks ([#275](https://github.com/visualcommons/rawshift/pull/275))
+- *(video)* report the clean aperture that MP4 and MOV files store ([#260](https://github.com/visualcommons/rawshift/pull/260))
+- *(video)* decode H.264 and HEVC from AVI and MXF ([#246](https://github.com/visualcommons/rawshift/pull/246))
+- *(video)* keep the CodecID of a Matroska track ([#245](https://github.com/visualcommons/rawshift/pull/245))
+- *(video)* report the frame rate of MP4, MOV, Matroska, and WebM tracks ([#231](https://github.com/visualcommons/rawshift/pull/231))
+- *(video)* read Apple's local creation time from MOV and MP4 ([#228](https://github.com/visualcommons/rawshift/pull/228))
+- *(video)* name the codec of a video track rawshift does not know ([#172](https://github.com/visualcommons/rawshift/pull/172))
+- *(video)* report the cropping that Matroska and WebM files store ([#262](https://github.com/visualcommons/rawshift/pull/262))
+- *(video)* demux fragmented MP4 ([#173](https://github.com/visualcommons/rawshift/pull/173))
+
+### Fixed
+
+- *(image)* open HEIC photos of the iPhone 17 Pro ([#281](https://github.com/visualcommons/rawshift/pull/281))
+- *(core)* make XTransPattern::standard a real X-Trans layout ([#119](https://github.com/visualcommons/rawshift/pull/119))
+- *(hwdec)* refuse monochrome HEVC in the VAAPI backend ([#269](https://github.com/visualcommons/rawshift/pull/269))
+- *(hwdec)* read the chroma format of H.264 profile 144 ([#224](https://github.com/visualcommons/rawshift/pull/224))
+- *(heic)* convert with the matrix the HEVC stream states ([#198](https://github.com/visualcommons/rawshift/pull/198))
+- *(hwdec)* report a refused decode budget as its own error ([#113](https://github.com/visualcommons/rawshift/pull/113))
+- *(video)* keep early H.264 frames when the stream does not state its reordering ([#251](https://github.com/visualcommons/rawshift/pull/251))
+- *(video)* report an H.264 slice header that is cut off ([#208](https://github.com/visualcommons/rawshift/pull/208))
+- *(image)* probe the primary item's size in HEIC and AVIF ([#274](https://github.com/visualcommons/rawshift/pull/274))
+- *(raw)* find the black level and image area of CR2 and NEF files that do not state them ([#254](https://github.com/visualcommons/rawshift/pull/254))
+- *(image)* read CR2 levels, and crop CR2, NEF, and RAF to the image area ([#192](https://github.com/visualcommons/rawshift/pull/192))
+- *(image)* gate the codec bench helpers on the formats that use them ([#188](https://github.com/visualcommons/rawshift/pull/188))
+- *(image)* tag a JPEG XL without an ICC profile from its structured colour encoding ([#167](https://github.com/visualcommons/rawshift/pull/167))
+- *(image)* decode AVIF and HEIC images whose only colour box is an ICC profile ([#163](https://github.com/visualcommons/rawshift/pull/163))
+- *(image)* detect heix files as HEIC and read the brands of mif1 files ([#152](https://github.com/visualcommons/rawshift/pull/152))
+- *(image)* skip examples whose codecs are not compiled in ([#144](https://github.com/visualcommons/rawshift/pull/144))
+- *(image)* encode WebP at effort 0 by default and expose the setting ([#134](https://github.com/visualcommons/rawshift/pull/134))
+- *(image)* keep the colour of border pixels in AMaZE, LMMSE, and RCD ([#129](https://github.com/visualcommons/rawshift/pull/129))
+- *(image)* keep the colour of border pixels in bilinear demosaicing ([#128](https://github.com/visualcommons/rawshift/pull/128))
+- *(image)* keep RAW highlights and follow the X-Trans pattern ([#126](https://github.com/visualcommons/rawshift/pull/126))
+- *(image)* [**breaking**] pick the demosaicer from the sensor pattern and return its errors ([#123](https://github.com/visualcommons/rawshift/pull/123))
+- *(image)* return an error for undefined lossless JPEG differences ([#117](https://github.com/visualcommons/rawshift/pull/117))
+- *(image)* [**breaking**] hold ARW, CR2, and NEF decode to the caller's budget ([#115](https://github.com/visualcommons/rawshift/pull/115))
+- [**breaking**] follow the documented CR2, CRW, NEF, and RAF file layouts ([#109](https://github.com/visualcommons/rawshift/pull/109))
+- *(image)* allow metadata shim in hw-only builds
+- *(image)* complete extracted feature boundaries
+- *(ljpeg)* keep BitPump at an EOI marker ([#124](https://github.com/visualcommons/rawshift/pull/124))
+- *(ljpeg)* pad reads past the end of BitPump with zeros ([#121](https://github.com/visualcommons/rawshift/pull/121))
+- *(cr3)* tell damaged sensor data from a variant without a decoder ([#225](https://github.com/visualcommons/rawshift/pull/225))
+- *(image)* keep empty leaf builds warning-free
+- *(image-webp)* use target-native C char
+- *(video)* decode the base view of an H.264 stream with more views ([#258](https://github.com/visualcommons/rawshift/pull/258))
+- *(mxf)* read index entry arrays longer than their 16-bit length ([#250](https://github.com/visualcommons/rawshift/pull/250))
+- *(video)* keep damaged MP4 and MOV files from aborting the process ([#235](https://github.com/visualcommons/rawshift/pull/235))
+- *(video)* take a Void in the Matroska cue walk only before a segment child ([#244](https://github.com/visualcommons/rawshift/pull/244))
+- *(video)* stop the Matroska cue walk where the backend stops ([#240](https://github.com/visualcommons/rawshift/pull/240))
+- *(video)* open Matroska files with a damaged size, and keep their seek times right ([#236](https://github.com/visualcommons/rawshift/pull/236))
+- *(mxf)* end the last partition at a random index pack with bytes after it ([#261](https://github.com/visualcommons/rawshift/pull/261))
+- *(mxf)* report a track that a cut-off file left without a whole frame ([#256](https://github.com/visualcommons/rawshift/pull/256))
+
+### Other
+
+- record the first run of VAAPI video on a GPU ([#268](https://github.com/visualcommons/rawshift/pull/268))
+- fix redundant homepage field and format Cargo.toml files
+- *(video)* state the H.264 decode exceptions and the seek bounds ([#264](https://github.com/visualcommons/rawshift/pull/264))
+- [**breaking**] remove encoding
+- take gamut from git until its next release ([#161](https://github.com/visualcommons/rawshift/pull/161))
+- record v0.2.0 benchmarks and match the documentation to the code ([#130](https://github.com/visualcommons/rawshift/pull/130))
+- move gates to mise and hk, and publish only when a release PR merges ([#90](https://github.com/visualcommons/rawshift/pull/90))
+- merge origin/master into format crate refactor
+- *(image)* document format crate boundaries
+- Merge branch 'master' of github.com:justin13888/rawshift
+- migrate gamut dependencies from git pin to crates.io versions
+- *(features,ci)* [**breaking**] consolidate the post-migration feature tree; add compile-boundary CI
+- Merge pull request #40 from justin13888/17-add-gamut-pinned-git-dependency
+- *(video)* park rawshift-video as an unpublished placeholder for v1
+- add v1 design doc, permanent support matrix, and gamut policy
+- Revise Scope section and add key priorities
+- Update README with project status and scope
+- update GitHub org references from justin13888 to visualcommons
+- compare camera files on a GPU with FFmpeg ([#267](https://github.com/visualcommons/rawshift/pull/267))
+- name the VAAPI driver that Fedora needs and both video decode crates ([#266](https://github.com/visualcommons/rawshift/pull/266))
+- *(hwdec)* correct the limit on noticing lost pictures and the I slice claim ([#223](https://github.com/visualcommons/rawshift/pull/223))
+- remove or explain the remaining dead-code allows ([#170](https://github.com/visualcommons/rawshift/pull/170))
+- float Rust toolchain on latest stable and test the MSRV for real ([#85](https://github.com/visualcommons/rawshift/pull/85))
+- *(image)* state the real range of lossy ARW samples ([#278](https://github.com/visualcommons/rawshift/pull/278))
+- *(image)* encode lossy WebP at effort 4 by default ([#174](https://github.com/visualcommons/rawshift/pull/174))
+- *(image)* enforce the repository structure rules ([#166](https://github.com/visualcommons/rawshift/pull/166))
+- *(image)* gate the integration tests on the features they use ([#143](https://github.com/visualcommons/rawshift/pull/143))
+- *(image)* gate the unit tests on the features they use ([#141](https://github.com/visualcommons/rawshift/pull/141))
+- *(image)* convert linear sRGB to sRGB with a lookup table ([#139](https://github.com/visualcommons/rawshift/pull/139))
+- *(image)* gate the GIF decode tests on gif-decode ([#138](https://github.com/visualcommons/rawshift/pull/138))
+- *(image)* describe the AVIF EXIF and XMP paths separately ([#101](https://github.com/visualcommons/rawshift/pull/101))
+- *(image)* extract standard decoder crates
+- *(image)* extract AVIF and HEIC crates
+- *(image)* extract RAW format crates
+- *(image-core)* add shared format contracts
+- *(tests,bench)* fixtures and benchmark final pass for the gamut migration
+- Merge branch 'master' into avif-libaom-encoder
+- *(image)* note that the CR3 byte budget omits the thread pool start ([#200](https://github.com/visualcommons/rawshift/pull/200))
+- *(heic)* correct the colr comment in the adapter test ([#212](https://github.com/visualcommons/rawshift/pull/212))
+- *(heic)* let the reported matrix decide in the decoder tests ([#206](https://github.com/visualcommons/rawshift/pull/206))
+- *(video)* cover the second-choice decoder's reset and codec filter ([#222](https://github.com/visualcommons/rawshift/pull/222))
+- *(video)* give each decoder registry test its own counters ([#213](https://github.com/visualcommons/rawshift/pull/213))
+- *(video)* name the fraction separators that parse_date reads ([#234](https://github.com/visualcommons/rawshift/pull/234))
+
 ### About v0.2.0
 
 rawshift's generic ground — image primitives, colour, containers, metadata, and
