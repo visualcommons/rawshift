@@ -642,7 +642,9 @@ Every gamut requirement moves to the new majors (gamut-core/color/ifd/isobmff
   layer (see `docs/SUPPORT.md`). HEIC and AVIF pixel decode in
   `rawshift-image` work end-to-end on hardware through this backend.
 - *(image)* Uncompressed (`Compression` 1) and lossy (`Compression` 32767, ARW 2)
-  Sony ARW files decode, to the same sensor values as LibRaw.
+  Sony ARW files decode, to the same sensor values as LibRaw. A lossy file is
+  reported as 14-bit, but single samples can be above its white level; clamp them
+  before packing or scaling.
 - *(image)* Nikon NEF files with lossless and lossy compression, and with packed 12- and
   14-bit samples, decode to the same sensor values as LibRaw.
 - *(image)* Fujifilm RAF files with lossless and lossy compression from X-Trans sensors,

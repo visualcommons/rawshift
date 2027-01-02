@@ -34,9 +34,10 @@ pub struct ArwMetadata {
     pub sensor_size: Dimensions,
     /// Active/crop area
     pub active_area: Rect,
-    /// Bits per decoded sample (typically 12 or 14).
+    /// Nominal bits per decoded sample (typically 12 or 14).
     ///
-    /// Lossy data always decodes to 14 bits, whatever `BitsPerSample` says.
+    /// Always 14 for lossy data, whatever `BitsPerSample` says. Single lossy samples
+    /// can need more; see [`ArwFile::decode_raw`].
     pub bit_depth: u8,
     /// CFA pattern (Bayer arrangement)
     pub cfa_pattern: CfaPattern,
@@ -44,7 +45,8 @@ pub struct ArwMetadata {
     pub compression: u16,
     /// Black level values (per CFA channel)
     pub black_levels: [u16; 4],
-    /// White/saturation level
+    /// White/saturation level: the file's `WhiteLevel`, or the highest value of
+    /// `bit_depth` if it has none
     pub white_level: u16,
     /// Offset to raw data (for strip-based storage)
     pub raw_data_offset: u64,
@@ -321,7 +323,7 @@ impl<R: Read + Seek> ArwFile<R> {
         };
 
         // Extract bit depth. Some bodies call lossy data 8- or 12-bit, but its tone
-        // curve always yields 14 bits.
+        // curve restores the 14-bit scale.
         let bit_depth = match Storage::detect(compression, sensor_size, raw_data_size) {
             Some(Storage::Lossy) => 14,
             _ => raw_ifd
@@ -729,6 +731,15 @@ impl<R: Read + Seek> ArwFile<R> {
     /// The samples are the sensor values, before black level subtraction. Lossy data
     /// is mapped back to linear values through the tone curve in the file.
     ///
+    /// # Range of lossy samples
+    /// A lossy file has a [`bit_depth`](RawImage::bit_depth) of 14, and its
+    /// [`white_level`](RawImage::white_level) is the file's own, or 16383 if it states
+    /// none. Both describe the sensor's scale and are not an upper bound: near
+    /// saturation, the coarse steps of the format can round a sample to above the
+    /// white level. Such a sample is a rounding error and not highlight detail, but it
+    /// is returned as decoded, as LibRaw does. Clamp the samples to the white level
+    /// before you pack them into 14 bits or scale them by either value.
+    ///
     /// # Errors
     /// [`RawError::Unsupported`] for a storage type with no decoder, such as ARW 1,
     /// ARW 6, and pixel-shift files, and [`RawError::LimitExceeded`] for an image,
@@ -951,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn lossy_data_decodes_to_14_bits_through_the_tone_curve() {
+    fn lossy_data_decodes_through_the_tone_curve() {
         // Flat blocks: maximum and minimum are both 1000, at positions 0 and 1.
         let block = (1000u128 | 1000 << 11 | 1 << 26).to_le_bytes();
         let strip = block.repeat(4);
@@ -965,7 +976,27 @@ mod tests {
         );
         let image = open(data).decode_raw().unwrap();
         assert_eq!(image.data, [2000; 64]);
-        // BitsPerSample says 12, but the curve yields 14 bits.
+        // BitsPerSample says 12, but the curve restores the 14-bit scale.
+        assert_eq!(image.bit_depth(), 14);
+        assert_eq!(image.white_level(), 16383);
+    }
+
+    #[test]
+    fn lossy_samples_above_the_white_level_are_kept() {
+        // A saturated maximum of 2021, a minimum of 509, and offsets of 95 steps of
+        // 16, which round up to 2029.
+        let offsets = (0..14).fold(0u128, |bits, i| bits | 95 << (30 + 7 * i));
+        let block = (2021u128 | 509 << 11 | 1 << 26 | offsets).to_le_bytes();
+        let curve = Value::Short(vec![8000, 10400, 12900, 14100]);
+        let data = build_arw(
+            ByteOrder::LittleEndian,
+            32767,
+            32,
+            &block.repeat(4),
+            &[(tags::SONY_TONE_CURVE, curve)],
+        );
+        let image = open(data).decode_raw().unwrap();
+        assert_eq!(image.data[..6], [16372, 16372, 1018, 1018, 16628, 16628]);
         assert_eq!(image.bit_depth(), 14);
         assert_eq!(image.white_level(), 16383);
     }
