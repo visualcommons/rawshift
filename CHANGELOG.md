@@ -64,12 +64,13 @@ release, on one machine. `docs/BENCHMARKS.md` has the measurements.
 
 **Not verified**
 
-- HEIC pixel decode on a GPU, apart from single test pictures on an AMD one. The
+- HEIC pixel decode on a GPU, apart from an iPhone 15 Plus photo and single test pictures on an AMD one. The
   containers, metadata, and the code around the decoders are tested. MediaCodec has no
   implementation yet.
 - HEVC and H.264 video through VAAPI on Intel and NVIDIA GPUs. On an AMD Radeon RX 7900 XT,
   every sample equals FFmpeg's.
-- HEIC and video decode through FFmpeg on camera files, and on `aarch64`. It is tested on
+- Video decode through FFmpeg on camera files, and HEIC and video decode through it on `aarch64`. Two
+  iPhone HEICs were checked by hand. Otherwise it is tested on
   `x86_64`, on images made with libx265 and videos made with libx264, libx265, libaom,
   SVT-AV1, and libvpx.
 - The VideoToolbox decoder in its released form. An earlier revision decoded HEVC and AV1
