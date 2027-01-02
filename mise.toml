@@ -64,11 +64,11 @@ run = "cargo clippy --workspace --all-targets -- -D warnings"
 # exclusive, so enabling them together is a compile_error! on every target.
 [tasks.lint]
 description = "Clippy with rawshift-image/full"
-run = "cargo clippy --workspace --all-targets --features rawshift-image/full -- -D warnings"
+run = "cargo clippy --workspace --all-targets --features rawshift-image/full,raw-measure/measure -- -D warnings"
 
 [tasks."lint:fix"]
 description = "Auto-fix Clippy lints"
-run = "cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features rawshift-image/full -- -D warnings"
+run = "cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features rawshift-image/full,raw-measure/measure -- -D warnings"
 
 # ── Tests and fixtures ───────────────────────────────────────────────────────
 # RAWSHIFT_REQUIRE_FIXTURES makes a test fail, not skip, when a camera file that
@@ -97,7 +97,7 @@ description = "Test the workspace with rawshift-image/full"
 env = { RAWSHIFT_REQUIRE_FIXTURES = "1" }
 run = [
   { task = "fixtures" },
-  "cargo test --workspace --features rawshift-image/full",
+  "cargo test --workspace --features rawshift-image/full,raw-measure/measure",
 ]
 
 [tasks."test:default"]
@@ -142,6 +142,16 @@ run = [
 [tasks."coverage-report"]
 description = "Show which decoders have fixtures and tests"
 run = "python3 scripts/test_coverage_report.py"
+
+# The tables of docs/RAW_COMPRESSION.md. `raw-measure/measure`, here and in `lint` and
+# `test`, turns on the part of that tool that needs the RAW decoders and zstd.
+# `--profile test` shares the builds of the test run, as above.
+[tasks."raw:measure"]
+description = "Measure the sizes and noise of the pinned RAW fixtures (docs/RAW_COMPRESSION.md)"
+run = [
+  { task = "fixtures:fetch" },
+  "cargo run --profile test -p raw-measure --features measure",
+]
 
 # ── Gallery ──────────────────────────────────────────────────────────────────
 # examples/gallery is a standalone package outside the workspace, so nothing above
