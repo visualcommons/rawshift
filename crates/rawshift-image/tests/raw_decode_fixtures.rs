@@ -132,6 +132,30 @@ fn arw_lossy_matches_libraw() {
     assert_arw_matches_libraw("ILCE-7M4/ILCE-7M4_DSC06681", 32767);
 }
 
+/// The bit depth and white level of a lossy file are the sensor's scale, not a bound.
+#[test]
+fn arw_lossy_samples_can_exceed_the_white_level() {
+    let Some(reader) = open_fixture("SONY/ILCE-7M4/ILCE-7M4_DSC06681.ARW") else {
+        return;
+    };
+    let image = RawFile::open(reader).unwrap().decode_raw().unwrap();
+    assert_eq!(image.bit_depth(), 14);
+    assert_eq!(image.white_level(), 16383);
+    assert_eq!(image.data.iter().max(), Some(&16628));
+
+    let area = image.active_area();
+    let (left, top) = (area.origin.x as usize, area.origin.y as usize);
+    let above = image
+        .data
+        .chunks_exact(image.width() as usize)
+        .skip(top)
+        .take(area.size.height() as usize)
+        .flat_map(|row| &row[left..left + area.size.width() as usize])
+        .filter(|&&sample| sample > image.white_level())
+        .count();
+    assert_eq!(above, 2893);
+}
+
 /// Bilinear averages samples and never clamps to the white level, so the default
 /// algorithm has to keep highlights about as bright as it does.
 #[test]

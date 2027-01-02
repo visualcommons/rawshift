@@ -115,7 +115,15 @@ Offsets are shifted left by the smallest `s` in 0 to 4 for which
 `0x80 << s > maximum - minimum`, and the sum is clamped to 11 bits. The result
 is doubled and mapped through a piecewise linear curve whose segments have slopes
 1, 2, 4, 8, and 16. The segment boundaries are the values of `0x7010` divided by
-four, and the output is 14-bit. Files with other storage hold four zeros there.
+four. Files with other storage hold four zeros there.
+
+The output is on a 14-bit scale but can go past 16383. In `ILCE-7M4_DSC06681.ARW` the
+points are 8000, 10400, 12900, and 14100, so the curve ends at 17204. The file states
+a white level of 16383 (`0xc61d`), and no block has a maximum above code 2021, which
+maps to 16372: that is saturation. Its largest sample is still 16628, because a
+rounded offset can lift a pixel above the maximum of its own block. All samples above
+the white level arise this way, so they hold no highlight detail. Observed with
+rawshift, whose samples equal LibRaw's ([rawshift#276]).
 
 The loss is therefore twofold: the curve quantises highlights, and a block with
 high contrast loses the low bits of its offsets. A comment in rawspeed says one
@@ -179,6 +187,9 @@ Checked with [rawshift#63], in `crates/rawshift-image-arw/src/`:
   `ImageMetadata::sony_lens_correction`. The MakerNote copies are not read.
 - Takes the black level from the DNG tag `0xc61a`, or else assumes 512. It does not
   read `0x7310`.
+- Takes the white level from the DNG tag `0xc61d`, or else the highest value of the
+  bit depth.
+- Reports lossy data as 14-bit and returns samples above the white level unchanged.
 
 ## Open questions
 
@@ -203,9 +214,11 @@ Checked with [rawshift#63], in `crates/rawshift-image-arw/src/`:
 - [rawspeed], the darktable project: `ArwDecoder.cpp`, `SonyArw1Decompressor.cpp`,
   and `SonyArw2Decompressor.cpp`, at `e45d109`.
 - [rawshift#63], for the lens correction array layout.
+- [rawshift#276], for the range of lossy samples.
 
 [ExifTool]: https://github.com/exiftool/exiftool/blob/e326221318b6a720bc2009e9594a32975968f3da/lib/Image/ExifTool/Sony.pm
 [LibRaw]: https://github.com/LibRaw/LibRaw/tree/a8f6488f4403ea3bd8d7ec6b16e904b2e82b89b3/src
 [LibRaw#824]: https://github.com/LibRaw/LibRaw/pull/824
 [rawspeed]: https://github.com/darktable-org/rawspeed/tree/e45d1091f5ed56d8a1485a29d49cc5300af1cfe6/src/librawspeed
 [rawshift#63]: https://github.com/visualcommons/rawshift/issues/63
+[rawshift#276]: https://github.com/visualcommons/rawshift/issues/276

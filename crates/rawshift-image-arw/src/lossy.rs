@@ -11,7 +11,10 @@ const BLOCK: usize = 16;
 /// Largest value an 11-bit sample takes.
 const MAX_SAMPLE: u16 = 0x7FF;
 
-/// Maps an 11-bit sample to its linear 14-bit value.
+/// Maps an 11-bit sample to its linear value.
+///
+/// The values are on a 14-bit scale, but the last ones can be above 16383: with the
+/// points of an ILCE-7M4 the curve ends at 17204.
 pub(crate) struct ToneCurve(Vec<u16>);
 
 impl ToneCurve {
