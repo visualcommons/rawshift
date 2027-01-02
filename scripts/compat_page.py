@@ -107,6 +107,8 @@ def columns(directories):
             unknown = {result["status"] for result in run["results"]} - STATUSES
             if unknown:
                 sys.exit(f"{path}: unknown status {unknown}")
+            if ROOT / "compat" / "runs" in path.resolve().parents and not run["device"]:
+                sys.exit(f"{path}: no device, so a run of CI could replace it (--device)")
             name = platform(run)
             if name not in latest or latest[name]["finished_at"] < run["finished_at"]:
                 latest[name] = run

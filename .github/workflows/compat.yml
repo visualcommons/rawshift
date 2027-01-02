@@ -83,6 +83,8 @@ jobs:
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      artifact: ${{ steps.name.outputs.artifact }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4
@@ -95,8 +97,12 @@ jobs:
           path: reports
       - run: bash scripts/fetch_test_fixtures.sh
       - run: python3 scripts/compat_page.py page site compat/runs reports
+      # Each attempt has its own name: with two artifacts of one name, a rerun cannot publish.
+      - id: name
+        run: echo "artifact=github-pages-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-pages-artifact@v3
         with:
+          name: ${{ steps.name.outputs.artifact }}
           path: site
 
   publish:
@@ -114,3 +120,5 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ needs.page.outputs.artifact }}

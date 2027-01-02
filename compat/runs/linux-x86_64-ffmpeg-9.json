@@ -1,7 +1,7 @@
 {
   "arch": "x86_64",
   "commit": "ffb47e9a52b479a98c126724c79a65e98fcc4742",
-  "device": null,
+  "device": "Fedora 45 VM",
   "finished_at": 1798867014,
   "hevc_decoder": "FFmpeg, libavcodec 63.1.103",
   "modified": false,
