@@ -43,6 +43,9 @@ gamut-core = { workspace = true }
 gamut-color = { workspace = true }
 # The HDR to SDR pipeline behind `transforms::convert_hdr_to_srgb`.
 gamut-tonemap = { workspace = true }
+# Reads the primary image's size for the AVIF/HEIC probe, which works without the
+# decoders. The heic/avif tests also build their synthetic containers with it.
+gamut-isobmff = { workspace = true }
 gamut-exif = { workspace = true, optional = true }
 # gamut-ifd backs the TIFF IFD structure walking of the TIFF-based RAW decoders
 # (ARW/CR2/NEF, CR3's embedded CMT TIFF blocks, and DNG's metadata/thumbnail
@@ -105,11 +108,6 @@ gamut-exif = { workspace = true }
 gamut-jpeg = { workspace = true }
 gamut-png = { workspace = true }
 gamut-webp = { workspace = true }
-# heic/avif tests construct synthetic HEIF/AVIF containers (gamut-isobmff
-# writer) so the backend-less enumeration/metadata/decode-pipeline paths
-# always run, with or without an on-disk fixture; gamut-color's ycbcr module
-# supplies the expected values for the YCbCr→RGB conversion assertions.
-gamut-isobmff = { workspace = true }
 gamut-tiff = { workspace = true }
 gamut-icc = { workspace = true }
 serde = { workspace = true }

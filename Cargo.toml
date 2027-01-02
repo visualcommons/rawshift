@@ -73,8 +73,8 @@ gamut-avif = "3.0.0"
 gamut-heic = "0.3.0"
 # Registry — the ordered backend list gamut-avif / gamut-heic decode items through.
 gamut-codec-abi = "1.0.0"
-# Walks CR3 boxes. Dev-only elsewhere: constructs synthetic HEIF containers for
-# the backend-less HEIC enumeration/decode-pipeline tests.
+# Walks CR3 boxes, and reads the size of an AVIF or HEIC for the probe. The HEIC
+# and AVIF tests also construct synthetic containers with it.
 gamut-isobmff = "4.0.0"
 
 # symphonia — demuxing for rawshift's video crates. MPL-2.0 (rawshift's own

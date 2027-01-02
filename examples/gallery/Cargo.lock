@@ -3180,6 +3180,7 @@ dependencies = [
  "gamut-exif",
  "gamut-heic",
  "gamut-ifd",
+ "gamut-isobmff",
  "gamut-jpeg",
  "gamut-jxl",
  "gamut-metadata",

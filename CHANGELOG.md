@@ -753,6 +753,11 @@ hung off them:
   its compatible brands, where it was always taken for AVIF. HEIC is detected in a
   build without `heic-decode` too: it can be probed, and decoding it is
   `RawError::Unsupported`.
+- `probe_standard_image` reports the size of the primary image of an **AVIF** or
+  **HEIC**. It took the largest `ispe` found anywhere in the file, so picture data or a
+  vendor's box that held those four bytes gave a wrong size, and so did an image larger
+  than the primary one. The probe now needs the whole file, and a container that
+  the decoders refuse as malformed is an error.
 - `CFAPattern` is now also accepted from UNDEFINED-typed IFD fields
   (previously BYTE only, silently defaulting to RGGB).
 

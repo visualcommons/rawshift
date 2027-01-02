@@ -1,5 +1,7 @@
 //! Reading the format, size, and colour space of a file from its header.
 
+use gamut_isobmff::{IsoBmffImage, PropertyKind};
+
 use super::decode::decoder_resolves_color;
 use super::{StandardFormat, detect_standard_format};
 use crate::core::Dimensions;
@@ -42,9 +44,14 @@ fn probe_err(format: &'static str, msg: impl Into<String>) -> RawError {
 /// raster format regardless of which decoder features are compiled in — except
 /// JXL, whose header parser needs the `jxl-decode` feature.
 ///
+/// The size is the stored one, before any rotation or cropping the file asks
+/// for. For AVIF and HEIC it is that of the primary image, and `data` has to be
+/// the whole file: the container is refused when it points past the end.
+///
 /// # Errors
 /// Returns an error when the format is unrecognised, the header is truncated,
-/// or (for SVG/APV) the format has no intrinsic raster dimensions.
+/// the AVIF or HEIC container is malformed or incomplete, or (for SVG/APV) the
+/// format has no intrinsic raster dimensions.
 pub fn probe_standard_image(data: &[u8]) -> RawResult<ImageProbe> {
     let format = detect_standard_format(data)
         .ok_or_else(|| RawError::Unsupported("unrecognized image format".to_string()))?;
@@ -288,28 +295,24 @@ fn probe_tiff(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
     }
 }
 
-/// AVIF / HEIC: locate the ISOBMFF `ispe` (image spatial extents) box. Several
-/// may exist (thumbnails, alpha planes) — the largest is taken as the primary.
+/// AVIF / HEIC: the `ispe` (image spatial extents) property of the primary item,
+/// which is the stored size, before any rotation, mirroring, or cropping.
 fn probe_isobmff(data: &[u8], format: &'static str) -> RawResult<(Dimensions, Option<u8>)> {
-    let mut best: Option<(u32, u32)> = None;
-    let mut i = 0;
-    while i + 16 <= data.len() {
-        if &data[i..i + 4] == b"ispe" {
-            // ispe payload: 4-byte version+flags, then BE width and height.
-            let w = u32::from_be_bytes([data[i + 8], data[i + 9], data[i + 10], data[i + 11]]);
-            let h = u32::from_be_bytes([data[i + 12], data[i + 13], data[i + 14], data[i + 15]]);
-            let larger =
-                best.is_none_or(|(bw, bh)| (bw as u64 * bh as u64) < (w as u64 * h as u64));
-            if larger {
-                best = Some((w, h));
-            }
-        }
-        i += 1;
-    }
-    match best {
-        Some((w, h)) => Ok((probe_dims(format, w, h)?, None)),
-        None => Err(probe_err(format, "no `ispe` box found")),
-    }
+    let image = IsoBmffImage::parse(data).map_err(|e| probe_err(format, e.to_string()))?;
+    let primary = image
+        .items
+        .iter()
+        .find(|item| item.id == image.primary_item_id)
+        .ok_or_else(|| probe_err(format, "the primary item does not exist"))?;
+    let (width, height) = primary
+        .properties
+        .iter()
+        .find_map(|property| match *property.kind {
+            PropertyKind::ImageSpatialExtents { width, height } => Some((width, height)),
+            _ => None,
+        })
+        .ok_or_else(|| probe_err(format, "the primary item has no `ispe` property"))?;
+    Ok((probe_dims(format, width, height)?, None))
 }
 
 /// PPM / PGM / PBM (Netpbm): a whitespace-separated ASCII header.
@@ -367,7 +370,111 @@ fn probe_jxl(data: &[u8]) -> RawResult<(Dimensions, Option<u8>)> {
 
 #[cfg(test)]
 mod tests {
+    use gamut_isobmff::{Item, Property, TopLevelBox, TopLevelPosition};
+
     use super::*;
+
+    /// The container formats, each with its brand and its coded item type.
+    const ISOBMFF: [(StandardFormat, [u8; 4], [u8; 4]); 2] = [
+        (StandardFormat::Avif, *b"avif", *b"av01"),
+        (StandardFormat::Heic, *b"heic", *b"hvc1"),
+    ];
+
+    /// The bytes of an `ispe` box after its size field.
+    fn stray_ispe(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"ispe\0\0\0\0".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes
+    }
+
+    fn ispe(width: u32, height: u32) -> Property {
+        Property::new(false, PropertyKind::ImageSpatialExtents { width, height })
+    }
+
+    fn container(brand: [u8; 4], primary: u32, items: Vec<Item>) -> IsoBmffImage {
+        IsoBmffImage::new(brand, vec![brand, *b"mif1"], primary, items)
+    }
+
+    fn assert_probes(image: &IsoBmffImage, format: StandardFormat, width: u32, height: u32) {
+        let probe = probe_standard_image(&image.to_bytes().unwrap()).unwrap();
+        assert_eq!(probe.format, format);
+        assert_eq!(probe.size, Dimensions::new(width, height).unwrap());
+    }
+
+    #[test]
+    fn probe_isobmff_ignores_ispe_in_picture_data() {
+        for (format, brand, codec) in ISOBMFF {
+            let item = Item::new(1, codec)
+                .with_properties(vec![ispe(640, 480)])
+                .with_payload(stray_ispe(2_092_295_304, 1_179_315_373));
+            assert_probes(&container(brand, 1, vec![item]), format, 640, 480);
+        }
+    }
+
+    #[test]
+    fn probe_isobmff_ignores_ispe_in_unknown_boxes() {
+        for (format, brand, codec) in ISOBMFF {
+            for position in [TopLevelPosition::AfterFtyp, TopLevelPosition::Trailing] {
+                let item = Item::new(1, codec)
+                    .with_properties(vec![ispe(640, 480)])
+                    .with_payload(vec![0; 8]);
+                let vendor =
+                    TopLevelBox::uuid([7; 16], stray_ispe(4000, 3000)).with_position(position);
+                let image = container(brand, 1, vec![item]).with_top_level_boxes(vec![vendor]);
+                assert_probes(&image, format, 640, 480);
+            }
+        }
+    }
+
+    #[test]
+    fn probe_isobmff_reads_the_primary_item_not_the_largest() {
+        for (format, brand, codec) in ISOBMFF {
+            let item = |id, width, height| {
+                Item::new(id, codec)
+                    .with_properties(vec![ispe(width, height)])
+                    .with_payload(vec![0; 8])
+            };
+            let items = vec![item(1, 4000, 3000), item(2, 640, 480), item(3, 160, 120)];
+            assert_probes(&container(brand, 2, items), format, 640, 480);
+        }
+    }
+
+    #[test]
+    fn probe_isobmff_reports_the_size_before_rotation() {
+        for (format, brand, codec) in ISOBMFF {
+            let rotation = Property::new(true, PropertyKind::Rotation(1));
+            let item = Item::new(1, codec)
+                .with_properties(vec![ispe(640, 480), rotation])
+                .with_payload(vec![0; 8]);
+            assert_probes(&container(brand, 1, vec![item]), format, 640, 480);
+        }
+    }
+
+    #[test]
+    fn probe_isobmff_refuses_a_container_without_a_primary_size() {
+        for (_, brand, codec) in ISOBMFF {
+            let sized = Item::new(1, codec)
+                .with_properties(vec![ispe(640, 480)])
+                .with_payload(vec![0; 8]);
+            let unsized_item = Item::new(2, codec).with_payload(vec![0; 8]);
+            let bytes = container(brand, 2, vec![sized, unsized_item])
+                .to_bytes()
+                .unwrap();
+            let err = probe_standard_image(&bytes).unwrap_err();
+            assert!(err.to_string().contains("no `ispe`"), "got: {err}");
+
+            // `pitm` names an item that `iinf` does not list.
+            let mut dangling = bytes.clone();
+            let pitm = dangling.windows(4).position(|w| w == b"pitm").unwrap();
+            dangling[pitm + 9] = 9;
+            let err = probe_standard_image(&dangling).unwrap_err();
+            assert!(err.to_string().contains("does not exist"), "got: {err}");
+
+            let err = probe_standard_image(&bytes[..bytes.len() - 1]).unwrap_err();
+            assert!(matches!(err, RawError::Format(_)), "got: {err}");
+        }
+    }
 
     #[test]
     fn probe_png_reads_ihdr() {
