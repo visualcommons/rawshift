@@ -1,0 +1,29 @@
+[package]
+name = "raw-measure"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Measures the sizes and the noise of the pinned camera files (docs/RAW_COMPRESSION.md)"
+# Not part of the release: no crate that is published may depend on this one.
+publish = false
+
+[dependencies]
+rawshift-image = { workspace = true, optional = true }
+serde_json = { version = "1.0", optional = true }
+zstd = { version = "0.14", default-features = false, optional = true }
+
+[features]
+# Reading the camera files. Off by default, because a member that always asked for the RAW
+# decoders would turn them on in every `--workspace` build, and `mise run test:default` and
+# `lint:quick` exist to build without them.
+measure = ["dep:rawshift-image", "rawshift-image/experimental", "dep:serde_json", "dep:zstd"]
+
+[[bin]]
+name = "raw-measure"
+required-features = ["measure"]
+
+[[test]]
+name = "camera_files"
+required-features = ["measure"]

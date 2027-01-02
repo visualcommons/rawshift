@@ -35,6 +35,8 @@ members = [
     "crates/rawshift-video-mxf",
     "crates/rawshift-video-hwdec",
     "crates/rawshift-video-libav",
+    # Never published, and no published crate depends on it. See its Cargo.toml.
+    "tools/raw-measure",
 ]
 # `examples/gallery` is deliberately NOT a member. It is a `publish = false`
 # demonstration GUI, and a member would put iced, wgpu, and winit into the
