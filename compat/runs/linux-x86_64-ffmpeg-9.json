@@ -1,8 +1,8 @@
 {
   "arch": "x86_64",
-  "commit": "dc27dc17c91ecb01dddeb00815a18ea9d279e0d8",
+  "commit": "ffb47e9a52b479a98c126724c79a65e98fcc4742",
   "device": null,
-  "finished_at": 1798865218,
+  "finished_at": 1798867014,
   "hevc_decoder": "FFmpeg, libavcodec 63.1.103",
   "modified": false,
   "os": "linux",
@@ -194,16 +194,16 @@
       "status": "exact"
     },
     {
-      "detail": "Unsupported: failed to parse HEIC container: unsupported: ISOBMFF: uri items not modelled [origin: gamut-isobmff]",
+      "detail": "5712x4284",
       "file": "IMG_7523.HEIC",
       "sha256": "b746b703da9ac72fb37c651a0b6895056264c6144ba3498dcbb7d4eb7d989d49",
-      "status": "unsupported"
+      "status": "exact"
     },
     {
-      "detail": "Unsupported: failed to parse HEIC container: unsupported: ISOBMFF: uri items not modelled [origin: gamut-isobmff]",
+      "detail": "5712x4284",
       "file": "iphone17-pro-max-udr.heic",
       "sha256": "89fb47c50bd9d283bd316fc32e600f71b6efd6c49418693482f0c149265cfe2a",
-      "status": "unsupported"
+      "status": "exact"
     },
     {
       "detail": "3024x4032",
