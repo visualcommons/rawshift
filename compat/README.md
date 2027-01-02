@@ -20,12 +20,13 @@ the other.
 
 ```sh
 # Linux with FFmpeg 7, 8, or 9
-mise run compat libav --out compat/runs/linux-ffmpeg.json
+mise run compat libav --device "Fedora 45 PC" --out compat/runs/fedora-pc-ffmpeg.json
 
 # A GPU. Name it and its driver
 mise run compat hw --device "Radeon RX 7900 XT, Mesa 26.2.3" --out compat/runs/radeon-rx-7900-xt.json
 ```
 
+Always name the device: without a name, the page could not tell your run from one of CI.
 Run it on a clean checkout, because the page shows the commit. Commit the file under
 `runs/`, one for each device, and replace it on the next run.
 
