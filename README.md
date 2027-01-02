@@ -145,17 +145,20 @@ them here would duplicate state that drifts. See each crate's README:
 
 > Compatibility is verified against the decoder named for each format in the [`rawshift-image` support table](./crates/rawshift-image/README.md#format-support).
 
-> This list predates v0.2.0, which replaced most decoders. For RAW files, [docs/SUPPORT.md](./docs/SUPPORT.md#camera-raw) lists every supported variant and the camera file that proves it. What else v0.2.0 was tested on is [below that](./docs/SUPPORT.md#what-v020-was-tested-on).
+> The list holds phones and Sony cameras. Canon, Nikon, and Fujifilm are in [docs/SUPPORT.md](./docs/SUPPORT.md#camera-raw), with every supported variant and the camera file that proves it. The [compatibility page](https://visualcommons.github.io/rawshift/) shows which file was tested on which platform.
+
+> HEIC photos of the iPhone 17 Pro do not open yet: see [iPhone HEIC](./docs/SUPPORT.md#iphone-heic).
 
 > The **Image Formats** column lists formats with verified decode support. The **Video Formats** column lists formats produced by the device — none is verified on a file from the device, and only part of them decodes (see [Video](#video)).
 
 | Device                 | Image Formats   | Video Formats         | Notes |
 | ---------------------- | --------------- | --------------------- | ----- |
-| Sony A7RV (ILCE-7RM5)  | ARW, JPEG, HEIC | XAVC HS, XAVC S       |       |
-| Sony A7IV (ILCE-7M4)   | ARW, JPEG, HEIC | XAVC HS, XAVC S       |       |
-| Sony a6700 (ILCE-6700) | ARW, JPEG, HEIC | XAVC HS, XAVC S       |       |
-| iPhone 13 Pro (Max)    | DNG, HEIC, JPEG | HEVC, H.264, ProRes   |       |
-| iPhone 16 Pro (Max)    | DNG, HEIC, JXL  | HEVC, H.264, ProRes   |       |
+| Sony A7IV (ILCE-7M4)   | ARW             | XAVC HS, XAVC S       |       |
+| Sony a6700 (ILCE-6700) | ARW             | XAVC HS, XAVC S       |       |
+| iPhone 11 Pro Max      | HEIC            | HEVC, H.264           | HEIC checked by hand through FFmpeg |
+| iPhone 12 Pro          | DNG             | HEVC, H.264, ProRes   |       |
+| iPhone 13 Pro Max      | HEIC            | HEVC, H.264, ProRes   | HEIC checked by hand through FFmpeg |
+| Samsung SM-S901E       | DNG             | HEVC, H.264           |       |
 
 ## MSRV
 

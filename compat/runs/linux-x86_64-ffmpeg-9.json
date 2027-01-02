@@ -1,0 +1,216 @@
+{
+  "arch": "x86_64",
+  "commit": "dc27dc17c91ecb01dddeb00815a18ea9d279e0d8",
+  "device": null,
+  "finished_at": 1798865218,
+  "hevc_decoder": "FFmpeg, libavcodec 63.1.103",
+  "modified": false,
+  "os": "linux",
+  "results": [
+    {
+      "detail": "4032x3024",
+      "file": "iPhone_12_Pro.DNG",
+      "sha256": "e060a988f6a73784e0ef24afe61ab8d00158ae3c45a6675f0d1992ba2e22eb21",
+      "status": "exact"
+    },
+    {
+      "detail": "3152x2068",
+      "file": "EOS_10D_table2.CRW",
+      "sha256": "07f8431f30498a0d1fc92518949543ce870b6660b17e0d5c45ed3393656eb1cc",
+      "status": "exact"
+    },
+    {
+      "detail": "5792x3804",
+      "file": "EOS_5D_Mark_II_RAW.CR2",
+      "sha256": "3a40c4decdcd0ca977bfdd222b4ce57a563dc500b4a12f3c3b52407fdf487bca",
+      "status": "exact"
+    },
+    {
+      "detail": "Unsupported: CR2 sRaw or mRaw (YCbCr)",
+      "file": "EOS_5D_Mark_II_sRAW1.CR2",
+      "sha256": "abea7a0a3848a5f1e922f2484485c3317174e747fb152ced7ae96c4eadc1309b",
+      "status": "unsupported"
+    },
+    {
+      "detail": "6288x4056",
+      "file": "EOS_80D_RAW.CR2",
+      "sha256": "c034db2f1304e6b4652b73a04632783417c0416ab9ed8a086a0aa4588a4767e7",
+      "status": "exact"
+    },
+    {
+      "detail": "2224x1456",
+      "file": "EOS_D30.CRW",
+      "sha256": "ce5d8df1c729d9fa43c8c375794ec4a64be81d7fcf6d23dc8cc5f82cb616e351",
+      "status": "exact"
+    },
+    {
+      "detail": "6288x4056",
+      "file": "EOS_M50_CRAW.CR3",
+      "sha256": "d71f664f8116b9c6018cf488916cd0e7df4e0d5430ee8ffa83fe4163d1041df4",
+      "status": "exact"
+    },
+    {
+      "detail": "6288x4056",
+      "file": "EOS_M50_RAW.CR3",
+      "sha256": "aef85e549242697afc24b99d8eb098fac9df55748a049d0ae5d9a1391f31578a",
+      "status": "exact"
+    },
+    {
+      "detail": "3584x2386",
+      "file": "EOS_R6_CRAW_crop.CR3",
+      "sha256": "089e624cb019c9aeeabd37a88c8b9b239b4ae989a5005b9ac6860b2d5f638aa5",
+      "status": "exact"
+    },
+    {
+      "detail": "5568x3708",
+      "file": "EOS_R6_RAW.CR3",
+      "sha256": "cee69308e8c63ba42d8a57cc50dd1f0a6c51523169bbafbf4165e802ec0fb37a",
+      "status": "exact"
+    },
+    {
+      "detail": "2672x1968",
+      "file": "PowerShot_G5.CRW",
+      "sha256": "48cbb0f3e41dd15d8ac718c6888933e0aa5df83904269d8a8e0e8af484fe717b",
+      "status": "exact"
+    },
+    {
+      "detail": "3160x2344",
+      "file": "PowerShot_G6.CRW",
+      "sha256": "4dc61db9366ecf3dcca4e91cb430e554fda7b6a8099ade4cec06bb9fad25e7d0",
+      "status": "exact"
+    },
+    {
+      "detail": "5120x3288",
+      "file": "X-A1_12bit_uncompressed.RAF",
+      "sha256": "80cc09f82035842ac513589ea2e045c8f70667916abaa9f5e05cc5268954562a",
+      "status": "exact"
+    },
+    {
+      "detail": "6048x4038",
+      "file": "X-T2_lossless.RAF",
+      "sha256": "40607322ea8b064312318c0b2636cf2261cbe2fbbeee6da5a4fbf7b244021a56",
+      "status": "exact"
+    },
+    {
+      "detail": "6160x4032",
+      "file": "X-T2_uncompressed.RAF",
+      "sha256": "156b0f06ad77bcd02ef6b38018cb0695e19347e373d5b5bb5304f7edbd4bcbe1",
+      "status": "exact"
+    },
+    {
+      "detail": "6384x4182",
+      "file": "X-T4_lossless.RAF",
+      "sha256": "10bcf8c7f2c819c34febe377ce88905ee0ee3e27ff602b0a780fab1018c8135e",
+      "status": "exact"
+    },
+    {
+      "detail": "6384x4182",
+      "file": "X-T4_lossy.RAF",
+      "sha256": "4324bc918af6342cc3e9055b4f6d1450e1a6c0eeeb700c53c5150693ec730800",
+      "status": "exact"
+    },
+    {
+      "detail": "4352x2868",
+      "file": "D300_12bit_lossless.NEF",
+      "sha256": "feb448679fdecfc5fbcf97bed1db2956a13f8dbf13d4315784ab9e5d797b9cbe",
+      "status": "exact"
+    },
+    {
+      "detail": "4352x2868",
+      "file": "D300_12bit_lossy.NEF",
+      "sha256": "f30b150182fccd8a878a911d2602f39b7d96be405f3928f854cf7b2b274f1858",
+      "status": "exact"
+    },
+    {
+      "detail": "4352x2868",
+      "file": "D300_12bit_uncompressed.NEF",
+      "sha256": "ff2f29c3b8d868d74aab68366a550f586aaf891dd17f43d879a5fd7f68bb0006",
+      "status": "exact"
+    },
+    {
+      "detail": "4352x2868",
+      "file": "D300_14bit_lossless.NEF",
+      "sha256": "3287147d73547399df29967dd064e0fa2bf664f19da34e807a44713adecb5dd9",
+      "status": "exact"
+    },
+    {
+      "detail": "4352x2868",
+      "file": "D300_14bit_lossy.NEF",
+      "sha256": "2ffdac03c16b1fbe57ba5fd54a56a99ce8e44b2e063ac19e9e63acf538cbd4fd",
+      "status": "exact"
+    },
+    {
+      "detail": "4352x2868",
+      "file": "D300_14bit_uncompressed.NEF",
+      "sha256": "590b4ba768ddf7446cc007db941a61bb9b18133eea3309dd68b77b0d841cf208",
+      "status": "exact"
+    },
+    {
+      "detail": "6064x4040",
+      "file": "Z_6_14bit_lossless.NEF",
+      "sha256": "60f97a4d321aa87f93acf3ece6826419cbea3d1208ae23ebc38f59c68690eb26",
+      "status": "exact"
+    },
+    {
+      "detail": "6064x4040",
+      "file": "Z_6_14bit_uncompressed.NEF",
+      "sha256": "2aae8cf2942c1f3611e5e9d19197a063f263fdbba38f407033b714011a3be132",
+      "status": "exact"
+    },
+    {
+      "detail": "4000x3000",
+      "file": "SM-S901E_JXL.DNG",
+      "sha256": "f65674147737f304ed2c817e88c1eb8fb734a03cf45812d6d54a8a7873e19835",
+      "status": "exact"
+    },
+    {
+      "detail": "6656x4608",
+      "file": "_JIC7790.ARW",
+      "sha256": "55775ac2780ec3780873d114820c5bd4e62c6182a5068a6a3999eaf6f176d000",
+      "status": "exact"
+    },
+    {
+      "detail": "6656x4608",
+      "file": "_JIC7792.ARW",
+      "sha256": "9696ca2adfb2478b883fa5d5fc70452a471faad75925e9e717b5c4dd75c4ccce",
+      "status": "exact"
+    },
+    {
+      "detail": "4736x3132",
+      "file": "ILCE-7M4_DSC06678.ARW",
+      "sha256": "bc0089c821a3711ebbeec3844cde5e5c247ac7cf9ca8ad9ae03a977b232216b2",
+      "status": "exact"
+    },
+    {
+      "detail": "4736x3132",
+      "file": "ILCE-7M4_DSC06681.ARW",
+      "sha256": "639a6d4db881f1359e3ea7e1137b314e59417d24e6d4d862b7202111a2c823b2",
+      "status": "exact"
+    },
+    {
+      "detail": "2566x3313",
+      "file": "IMG_5195.HEIC",
+      "sha256": "d9b9ebe21c4127080414f2b86f6ecb900dc2ca902be82b39be93b61ccb622680",
+      "status": "exact"
+    },
+    {
+      "detail": "Unsupported: failed to parse HEIC container: unsupported: ISOBMFF: uri items not modelled [origin: gamut-isobmff]",
+      "file": "IMG_7523.HEIC",
+      "sha256": "b746b703da9ac72fb37c651a0b6895056264c6144ba3498dcbb7d4eb7d989d49",
+      "status": "unsupported"
+    },
+    {
+      "detail": "Unsupported: failed to parse HEIC container: unsupported: ISOBMFF: uri items not modelled [origin: gamut-isobmff]",
+      "file": "iphone17-pro-max-udr.heic",
+      "sha256": "89fb47c50bd9d283bd316fc32e600f71b6efd6c49418693482f0c149265cfe2a",
+      "status": "unsupported"
+    },
+    {
+      "detail": "3024x4032",
+      "file": "iphone_13_pro_max.HEIC",
+      "sha256": "e760c80eed310e4f27c092d5487693ca8e104e7cc01d25ba4828deb28f679676",
+      "status": "exact"
+    }
+  ],
+  "schema": 1
+}

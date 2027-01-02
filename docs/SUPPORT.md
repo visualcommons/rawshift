@@ -420,13 +420,50 @@ setting "Custom" without a number on those PowerShots, and are reported as absen
 [rawshift-test-fixtures]: https://github.com/visualcommons/rawshift-test-fixtures
 [#177]: https://github.com/visualcommons/rawshift/issues/177
 
+## iPhone HEIC
+
+HEIC needs the `heic` feature, which is not a default one, and an HEVC decoder: a GPU with `hw`,
+or an installed FFmpeg with `libav` (Linux only). On Windows and Android, no HEIC decodes.
+
+These original files were checked. None is among the fixtures, because their licenses do not
+allow it. [compat/samples.json](../compat/samples.json) has their hashes and sources.
+
+| Camera | Picture | FFmpeg 9, x86_64 Linux | VAAPI |
+| --- | --- | --- | --- |
+| iPhone 17 Pro Max, two files | 24 MP, 45 tiles, gain map, Photographic Styles | **Refused**: [gamut#1527](https://github.com/visualcommons/gamut/issues/1527) | The same |
+| iPhone 15 Plus | 45 tiles, gain map | Not run | The tiles and the thumbnail are exact, on an AMD GPU. It refuses the gain map |
+| iPhone 13 Pro Max | 12 MP, gain map, turned | Exact | Not run |
+| iPhone 11 Pro Max | 8.5 MP | Exact | Not run |
+
+"Exact" means that no 8-bit sample differs from libheif's by more than 1. Not tested: 48 MP files,
+burst and Live Photo stills from an iPhone 14 or 16, and any iPhone file through VideoToolbox.
+
+### Whose fault is a HEIC that does not open?
+
+Run the file through rawshift alone, on the same machine and with the features the app uses:
+
+```sh
+cargo run --example heic_inspect -p rawshift-image --features heic,libav -- photo.heic
+```
+
+| Result | Cause |
+| --- | --- |
+| It decodes | The app: its rawshift version, its features, its sandbox, or how it handles the picture |
+| `HwDecoderUnavailable`, "built without" | The app did not turn on `hw` or `libav` |
+| `HwDecoderUnavailable`, another reason | The system has no HEVC decoder that takes the file. Fedora's own FFmpeg has none, and RPM Fusion's has. A Flatpak may not see the FFmpeg of the host |
+| `Unsupported` | rawshift or gamut. The message names what is missing |
+| `Format` | A damaged file, or a bug in rawshift or gamut |
+
+`HeicFile::metadata`, `read_heic_metadata`, and `probe_heic_color` report no error. For a file that
+does not open, the last two return empty or unspecified values.
+
 ## What v0.2.0 was tested on
 
 | Area | Evidence |
 | --- | --- |
 | ARW, CR2, CR3, CRW, DNG, NEF, RAF | Camera files, compared with an independent decoder. [Camera RAW](#camera-raw) lists each one |
 | JPEG, PNG, WebP, TIFF, AVIF, JPEG XL | Files the tests write themselves, mostly with gamut's encoders. No corpus from other encoders |
-| HEIC | Container, metadata, and auxiliary images, on synthetic files. Pixels through FFmpeg 7, 8, and 9, equal to what its command line decodes: single images and grids, 8 and 10 bits, 4:2:0 and 4:2:2, with and without scaling lists, all encoded by libx265. No camera file. The row "VAAPI stills" has what ran on a GPU |
+| HEIC | Container, metadata, and auxiliary images, on synthetic files. Pixels through FFmpeg 7, 8, and 9, equal to what its command line decodes: single images and grids, 8 and 10 bits, 4:2:0 and 4:2:2, with and without scaling lists, all encoded by libx265. Camera files by hand only: see [iPhone HEIC](#iphone-heic). The row "VAAPI stills" has what ran on a GPU |
 | VAAPI stills | Unit tests, and a stand-in decoder behind AVIF and HEIC. On an AMD Radeon RX 7900 XT with Mesa 26.2.3, one 64x64 picture each of HEVC Main, HEVC Main 10, and AV1 decodes to a picture that is not blank. Of an iPhone 15 Plus HEIC, all 45 tiles and the thumbnail have every sample of FFmpeg's. Its monochrome gain map did not, so VAAPI refuses monochrome HEVC. That GPU has no HEVC Main 4:2:2 10 and reports it as unavailable. **4:2:2 was not run on a device**, nor any still on Intel or NVIDIA |
 | Video containers | MP4, MOV, MKV, WebM, AVI, and MXF files that the tests build in memory. Further MP4 and MOV tests, fragmented files among them, and one of the rotation and colour of MKV and WebM, generate their files with `ffmpeg`, and skip where it is not installed. No camera file |
 | Video decode through FFmpeg 7, 8, and 9 | Every sample and display time, compared with its command line. HEVC and H.264 at 8 and 10 bits, 4:2:0 and 4:2:2: intra only, and closed and open groups of pictures with B-frames, and interlaced H.264. The same in AVI, and H.264 in MXF, with AVC-Intra 100. `ffmpeg` cannot write HEVC into MXF, so the test puts such a stream behind the header of an H.264 file, and compares it with the same stream in Matroska. AV1 and VP9 likewise, with one structure. Seeking to every frame, also with the default settings of x264 and x265, past scene cuts, gradual refreshes, and AV1 intra-only and switch frames, a stream that changes its colour, edit lists, files cut and joined at H.264 recovery points, changing sizes, and damaged packets, at 8-bit 4:2:0. H.264 streams that do not state their reordering, with seeks and damage, and the base view of H.264 streams with the units of a second view added. ProRes in all six profiles, progressive and in both field orders, with and without alpha, at odd sizes, with cut and changed frames, and slices without their alpha. Encoded by libx264, libx265, libaom, SVT-AV1, libvpx, and FFmpeg's `prores_ks` and `prores_aw`. No camera file, and no ProRes file from an Apple encoder |

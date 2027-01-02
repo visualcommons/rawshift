@@ -1,0 +1,73 @@
+{
+  "schema": 1,
+  "samples": {
+    "e060a988f6a73784e0ef24afe61ab8d00158ae3c45a6675f0d1992ba2e22eb21": {
+      "decoded": {
+        "decoder": "LibRaw 0.22.3",
+        "width": 4032,
+        "height": 3024,
+        "sha256_u16le": "a0b3e0b5c2b1014e1b6c370ed6989918eb5a75a7777f9f3277dfc1a8707dcdfb"
+      }
+    },
+    "b746b703da9ac72fb37c651a0b6895056264c6144ba3498dcbb7d4eb7d989d49": {
+      "file": "IMG_7523.HEIC",
+      "camera": "Apple iPhone 17 Pro Max",
+      "variant": "24 MP, 45 tiles, gain map, Photographic Styles",
+      "source_url": "https://github.com/Tom94/tev/issues/474",
+      "license": null,
+      "decoded": {
+        "decoder": "rawshift with FFmpeg 9.0.3, within 1/255 of libheif",
+        "width": 5712,
+        "height": 4284,
+        "sha256_u16le": "2ce65c91f29edab4f88b2228e5451d19eff60cc201fd9f38ab76e408dd0e1abc"
+      }
+    },
+    "89fb47c50bd9d283bd316fc32e600f71b6efd6c49418693482f0c149265cfe2a": {
+      "file": "iphone17-pro-max-udr.heic",
+      "camera": "Apple iPhone 17 Pro Max",
+      "variant": "24 MP, 45 tiles, gain map, mattes, Photographic Styles",
+      "source_url": "https://github.com/keeratita/heic-converter/blob/main/test/fixtures/iphone17-pro-max-udr.heic",
+      "license": "MIT",
+      "decoded": {
+        "decoder": "rawshift with FFmpeg 9.0.3, within 1/255 of libheif",
+        "width": 5712,
+        "height": 4284,
+        "sha256_u16le": "34f827006abdd7bed28c576fa4860d4d427fb982b8f8bb92162e85d035cdfcfd"
+      }
+    },
+    "e760c80eed310e4f27c092d5487693ca8e104e7cc01d25ba4828deb28f679676": {
+      "file": "iphone_13_pro_max.HEIC",
+      "camera": "Apple iPhone 13 Pro Max",
+      "variant": "12 MP, tiles, gain map, rotated",
+      "source_url": "https://github.com/ianare/exif-samples/blob/master/heic/mobile/iphone_13_pro_max.HEIC",
+      "license": null,
+      "decoded": {
+        "decoder": "rawshift with FFmpeg 9.0.3, within 1/255 of libheif",
+        "width": 3024,
+        "height": 4032,
+        "sha256_u16le": "b3b55ca9b50421b1d0c013afbbd68747212e30bbd0f955d309838f24be64a3ae"
+      }
+    },
+    "d9b9ebe21c4127080414f2b86f6ecb900dc2ca902be82b39be93b61ccb622680": {
+      "file": "IMG_5195.HEIC",
+      "camera": "Apple iPhone 11 Pro Max",
+      "variant": "8.5 MP, tiles",
+      "source_url": "https://github.com/ianare/exif-samples/blob/master/heic/IMG_5195.HEIC",
+      "license": null,
+      "decoded": {
+        "decoder": "rawshift with FFmpeg 9.0.3, within 1/255 of libheif",
+        "width": 2566,
+        "height": 3313,
+        "sha256_u16le": "68f1778489e814d9cb8bfe55e22e929366c40931c8717b760d91409bf8780f40"
+      }
+    },
+    "f65674147737f304ed2c817e88c1eb8fb734a03cf45812d6d54a8a7873e19835": {
+      "decoded": {
+        "decoder": "libjxl djxl 0.11.2",
+        "width": 4000,
+        "height": 3000,
+        "sha256_u16le": "58cd5a2fb508844b69cada01180bfdea03c4a14036a0281df7d3556fb2916c4d"
+      }
+    }
+  }
+}

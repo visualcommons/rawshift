@@ -48,7 +48,7 @@ STANDARD_DECODERS = [
     {"format": "svg",  "label": "SVG",  "impl": "gated",       "ext": ["svg"]},
     {"format": "jxl",  "label": "JXL",  "impl": "full",        "ext": ["jxl"]},
     {"format": "avif", "label": "AVIF", "impl": "full",        "ext": ["avif"]},
-    {"format": "heic", "label": "HEIC", "impl": "detect-only", "ext": ["heic", "heif"]},
+    {"format": "heic", "label": "HEIC", "impl": "gated", "ext": ["heic", "heif"]},
     {"format": "apv",  "label": "APV",  "impl": "detect-only", "ext": ["apv"]},
 ]
 

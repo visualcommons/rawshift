@@ -103,6 +103,7 @@ jobs:
           key: fixtures-${{ runner.os }}-${{ hashFiles('fixtures.json') }}
       # Fetches and generates the fixtures first, and fails if one is missing.
       - run: mise run test
+      - run: mise run fixtures:docs-check
       # Reads the fixtures and test sources; builds nothing.
       - name: Print coverage report
         run: mise run coverage-report

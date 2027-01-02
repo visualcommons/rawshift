@@ -13,9 +13,9 @@
 //!   `libav` feature. This works on 64-bit linux-gnu only.
 //!
 //! With both, the GPU is offered each coded picture first, and FFmpeg gets those the
-//! GPU does not take or fails on. A picture other than 8- or 10-bit 4:2:0, or one coded
-//! with scaling lists, as those of many phones and cameras are, goes to FFmpeg first,
-//! because rawshift has never run such a stream on a real GPU.
+//! GPU does not take or fails on. A picture other than 8- or 10-bit 4:2:0, such as the
+//! monochrome gain map of an iPhone, goes to FFmpeg first, because no real GPU has
+//! decoded such a stream correctly for rawshift.
 //!
 //! **Container parsing, metadata, and auxiliary-image enumeration always work
 //! with no decoder at all.** Only pixel decode

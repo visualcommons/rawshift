@@ -163,15 +163,49 @@ sample that proves it. `raw_decode_fixtures` compares the decoded samples with t
 `decoded` block of `expected.json`: the size and the sha256 of the samples, from an
 independent decoder. A RAW format joins the `raw-stabilizing` feature once its samples pass.
 
-| Family | Pinned devices |
-|--------|----------------|
-| ARW    | Sony ILCE-6700, ILCE-7M4 |
-| CR2    | Canon EOS 5D Mark II, EOS 80D |
-| CR3    | Canon EOS M50, EOS R6 |
-| CRW    | Canon EOS D30, EOS 10D, PowerShot G5, PowerShot G6 |
-| DNG    | Apple iPhone 12 Pro, Samsung SM-S901E |
-| NEF    | Nikon D300, Z 6 |
-| RAF    | Fujifilm X-A1, X-T2, X-T4 |
+Every pinned file:
+
+<!-- fixtures:begin (mise run fixtures:docs) -->
+| Camera | File | Sensor data | License | Compared with |
+| --- | --- | --- | --- | --- |
+| Apple iPhone 12 Pro | [`iPhone_12_Pro.DNG`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/apple-iphone-12-pro/v1) | 4032x3024, 12 bits | CC0-1.0 | LibRaw 0.22.3 |
+| Canon EOS 10D | [`EOS_10D_table2.CRW`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/canon-canon-eos-10d/v1) | 3152x2068, 12 bits | CC0-1.0 | LibRaw 0.22.3 |
+| Canon EOS 5D Mark II | [`EOS_5D_Mark_II_RAW.CR2`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/canon-canon-eos-5d-mark-ii/v1) | 5792x3804, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| Canon EOS 5D Mark II | [`EOS_5D_Mark_II_sRAW1.CR2`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/canon-canon-eos-5d-mark-ii/v1) | 3866x2574, 15 bits | CC0-1.0 | nothing: it is refused, or only its size is checked |
+| Canon EOS 80D | [`EOS_80D_RAW.CR2`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/canon-canon-eos-80d/v1) | 6288x4056, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| Canon EOS D30 | [`EOS_D30.CRW`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/canon-canon-eos-d30/v1) | 2224x1456, 12 bits | CC0-1.0 | LibRaw 0.22.3 |
+| Canon EOS M50 | [`EOS_M50_CRAW.CR3`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/canon-canon-eos-m50/v1) | 6288x4056, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| Canon EOS M50 | [`EOS_M50_RAW.CR3`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/canon-canon-eos-m50/v1) | 6288x4056, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| Canon EOS R6 | [`EOS_R6_CRAW_crop.CR3`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/canon-canon-eos-r6/v1) | 3584x2386, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| Canon EOS R6 | [`EOS_R6_RAW.CR3`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/canon-canon-eos-r6/v1) | 5568x3708, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| Canon PowerShot G5 | [`PowerShot_G5.CRW`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/canon-canon-powershot-g5/v1) | 2672x1968, 12 bits | CC0-1.0 | LibRaw 0.22.3 |
+| Canon PowerShot G6 | [`PowerShot_G6.CRW`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/canon-canon-powershot-g6/v1) | 3160x2344, 12 bits | CC0-1.0 | LibRaw 0.22.3 |
+| FUJIFILM X-A1 | [`X-A1_12bit_uncompressed.RAF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/fujifilm-x-a1/v1) | 5120x3288, 12 bits | CC0-1.0 | LibRaw 0.22.3 |
+| FUJIFILM X-T2 | [`X-T2_lossless.RAF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/fujifilm-x-t2/v1) | 6048x4038, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| FUJIFILM X-T2 | [`X-T2_uncompressed.RAF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/fujifilm-x-t2/v1) | 6160x4032, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| FUJIFILM X-T4 | [`X-T4_lossless.RAF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/fujifilm-x-t4/v1) | 6384x4182, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| FUJIFILM X-T4 | [`X-T4_lossy.RAF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/fujifilm-x-t4/v1) | 6384x4182, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| NIKON D300 | [`D300_12bit_lossless.NEF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/nikon-corporation-nikon-d300/v1) | 4352x2868, 12 bits | CC0-1.0 | LibRaw 0.22.3 |
+| NIKON D300 | [`D300_12bit_lossy.NEF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/nikon-corporation-nikon-d300/v1) | 4352x2868, 12 bits | CC0-1.0 | LibRaw 0.22.3 |
+| NIKON D300 | [`D300_12bit_uncompressed.NEF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/nikon-corporation-nikon-d300/v1) | 4352x2868, 12 bits | CC0-1.0 | LibRaw 0.22.3 |
+| NIKON D300 | [`D300_14bit_lossless.NEF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/nikon-corporation-nikon-d300/v1) | 4352x2868, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| NIKON D300 | [`D300_14bit_lossy.NEF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/nikon-corporation-nikon-d300/v1) | 4352x2868, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| NIKON D300 | [`D300_14bit_uncompressed.NEF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/nikon-corporation-nikon-d300/v1) | 4352x2868, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| NIKON Z 6 | [`Z_6_14bit_lossless.NEF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/nikon-corporation-nikon-z-6/v1) | 6064x4040, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| NIKON Z 6 | [`Z_6_14bit_uncompressed.NEF`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/nikon-corporation-nikon-z-6/v1) | 6064x4040, 14 bits | CC0-1.0 | LibRaw 0.22.3 |
+| samsung SM-S901E | [`SM-S901E_JXL.DNG`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/samsung-sm-s901e/v1) | 4000x3000, 16 bits | CC0-1.0 | libjxl djxl 0.11.2 |
+| SONY ILCE-6700 | [`_JIC7790.ARW`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/sony-ilce-6700/v2) | 6656x4608, 14 bits | CC0-1.0 | LibRaw 0.22.2 |
+| SONY ILCE-6700 | [`_JIC7792.ARW`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/sony-ilce-6700/v2) | 6656x4608, 14 bits | CC0-1.0 | LibRaw 0.22.2 |
+| SONY ILCE-7M4 | [`ILCE-7M4_DSC06678.ARW`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/sony-ilce-7m4/v1) | 4736x3132, 14 bits | CC0-1.0 | LibRaw 0.22.2 |
+| SONY ILCE-7M4 | [`ILCE-7M4_DSC06681.ARW`](https://github.com/visualcommons/rawshift-test-fixtures/releases/tag/device/sony-ilce-7m4/v1) | 4736x3132, 14 bits | CC0-1.0 | LibRaw 0.22.2 |
+<!-- fixtures:end -->
+
+CI decodes all of them on Linux, macOS, and Windows. The
+[compatibility page](https://visualcommons.github.io/rawshift/) shows the result of each file on
+each platform, and [compat/README.md](compat/README.md) how to add a machine.
+
+**No HEIC is pinned yet.** Real iPhone files were checked by hand:
+[docs/SUPPORT.md](docs/SUPPORT.md#iphone-heic) lists them.
 
 ---
 
@@ -187,7 +221,7 @@ independent decoder. A RAW format joins the `raw-stabilizing` feature once its s
 | SVG    | Complete | None (not raster metadata)          |
 | AVIF   | Complete | EXIF + ICC + XMP                    |
 | JXL    | Complete | EXIF + ICC + XMP                    |
-| HEIC   | Feature  | Read-only EXIF/ICC/XMP (`heic`)     |
+| HEIC   | By hand  | None. `heif-enc` writes the file, and CI has none; `heic_libav_decode` builds its own |
 | APV    | N/A      | Detection only (no decode)          |
 
 ---
@@ -250,6 +284,7 @@ opens is logged as `opened fixture <path>`.
 - [ ] End-to-end validation: pack → upload → fetch → test cycle
 
 ### Test data gaps
+- [ ] An original HEIC from an iPhone 16 or later that is CC0 or CC-BY
 - [ ] DNG with JPEG XL data from an iPhone 16 or later (ProRAW) — the published ProRAW
       sample is lossless JPEG, and the JPEG XL one is from a Samsung SM-S901E
 - [ ] NEF and RAF storage variants without a sample

@@ -1,0 +1,36 @@
+[package]
+name = "compat-report"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Records which sample files this build decodes on this machine (compat/README.md)"
+# Not part of the release: no crate that is published may depend on this one.
+publish = false
+
+[dependencies]
+rawshift-image = { workspace = true, optional = true }
+rawshift-hwdec = { workspace = true, optional = true }
+rawshift-libav = { workspace = true, optional = true }
+serde_json = { version = "1.0", optional = true }
+sha2 = { version = "0.10", optional = true }
+
+[features]
+# Off by default for the reason that tools/raw-measure gives: a member that always asked for
+# the decoders would turn them on in every `--workspace` build.
+report = [
+    "dep:rawshift-image",
+    "rawshift-image/experimental",
+    "rawshift-image/heic",
+    "dep:serde_json",
+    "dep:sha2",
+]
+# One of these at a time, so that a report says which decoder worked. With both, one could
+# hide the failure of the other.
+hw = ["report", "rawshift-image/hw", "dep:rawshift-hwdec", "rawshift-hwdec/hw"]
+libav = ["report", "rawshift-image/libav", "dep:rawshift-libav"]
+
+[[bin]]
+name = "compat-report"
+required-features = ["report"]
