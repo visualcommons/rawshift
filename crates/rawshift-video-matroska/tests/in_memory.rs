@@ -538,7 +538,7 @@ fn a_roll_of_a_quarter_turn_is_the_rotation_the_other_way_round() {
         (f64::INFINITY, Rotation::None),
     ] {
         assert_eq!(rotation(&[float(&ROLL, roll)]), expected, "{roll}");
-        // As FFmpeg writes it.
+        // With the other elements that FFmpeg writes, and the shorter kind of float.
         let children = [
             uint(&PROJECTION_TYPE, 0),
             float(&YAW, 0.0),
