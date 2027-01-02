@@ -64,11 +64,11 @@ run = "cargo clippy --workspace --all-targets -- -D warnings"
 # exclusive, so enabling them together is a compile_error! on every target.
 [tasks.lint]
 description = "Clippy with rawshift-image/full"
-run = "cargo clippy --workspace --all-targets --features rawshift-image/full,raw-measure/measure -- -D warnings"
+run = "cargo clippy --workspace --all-targets --features rawshift-image/full,raw-measure/measure,compat-report/report -- -D warnings"
 
 [tasks."lint:fix"]
 description = "Auto-fix Clippy lints"
-run = "cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features rawshift-image/full,raw-measure/measure -- -D warnings"
+run = "cargo clippy --fix --allow-dirty --allow-staged --workspace --all-targets --features rawshift-image/full,raw-measure/measure,compat-report/report -- -D warnings"
 
 # ── Tests and fixtures ───────────────────────────────────────────────────────
 # RAWSHIFT_REQUIRE_FIXTURES makes a test fail, not skip, when a camera file that
@@ -97,7 +97,7 @@ description = "Test the workspace with rawshift-image/full"
 env = { RAWSHIFT_REQUIRE_FIXTURES = "1" }
 run = [
   { task = "fixtures" },
-  "cargo test --workspace --features rawshift-image/full,raw-measure/measure",
+  "cargo test --workspace --features rawshift-image/full,raw-measure/measure,compat-report/report",
 ]
 
 [tasks."test:default"]
@@ -138,6 +138,33 @@ run = [
   "cargo test -p rawshift-video-libav --features h264,hevc,av1,vp9,prores",
   "cargo test -p rawshift-video --features full",
 ]
+
+# Extra arguments name the decoder and go on to the tool, e.g.
+# `mise run compat hw --device "..." --out compat/runs/x.json`. See compat/README.md.
+[tasks.compat]
+description = "Record which sample files decode on this machine: `mise run compat [hw|libav] [options]`"
+run = """
+#!/usr/bin/env bash
+set -euo pipefail
+features=report
+case "${1:-}" in
+  hw | libav) features="$1"; shift ;;
+esac
+bash scripts/fetch_test_fixtures.sh
+cargo run --profile test -p compat-report --features "$features" -- "$@"
+"""
+
+[tasks."compat:page"]
+description = "Build the compatibility page from compat/runs into target/compat-page"
+run = [{ task = "fixtures:fetch" }, "python3 scripts/compat_page.py page target/compat-page"]
+
+[tasks."fixtures:docs"]
+description = "Write the table of pinned files in TEST_FIXTURES.md"
+run = [{ task = "fixtures:fetch" }, "python3 scripts/compat_page.py table"]
+
+[tasks."fixtures:docs-check"]
+description = "Check that the table of pinned files in TEST_FIXTURES.md is current"
+run = [{ task = "fixtures:fetch" }, "python3 scripts/compat_page.py table --check"]
 
 [tasks."coverage-report"]
 description = "Show which decoders have fixtures and tests"

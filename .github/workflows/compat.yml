@@ -1,0 +1,116 @@
+name: Compatibility
+
+# Decodes every sample file on each platform, and publishes the page that shows the results
+# (compat/README.md). It reports and gates nothing: ci.yml holds the tests. Publishing needs
+# GitHub Pages with "GitHub Actions" as its source.
+
+on:
+  push:
+    branches: [master]
+  # Builds the reports and the page, and publishes nothing.
+  pull_request:
+    paths: [compat/**, tools/compat-report/**, scripts/compat_page.py, .github/workflows/compat.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  MISE_TASK_RUN_AUTO_INSTALL: false
+
+jobs:
+  report:
+    name: Report (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.image }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-latest }
+          - { name: linux-arm, os: ubuntu-24.04-arm }
+          - { name: windows, os: windows-latest }
+          - { name: macos, os: macos-latest, decoder: hw, device: GitHub runner }
+          # The images of the `libav` job in ci.yml.
+          - { name: ffmpeg-7, os: ubuntu-latest, image: "debian:trixie", decoder: libav }
+          - { name: ffmpeg-8, os: ubuntu-latest, image: "ubuntu:26.04", decoder: libav }
+          - { name: ffmpeg-9, os: ubuntu-latest, image: "registry.fedoraproject.org/fedora:45", decoder: libav }
+    steps:
+      - name: Install FFmpeg and build tools (apt)
+        if: matrix.name == 'ffmpeg-7' || matrix.name == 'ffmpeg-8'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl ffmpeg gcc git libc6-dev python3
+      - name: Install FFmpeg and build tools (dnf)
+        if: matrix.name == 'ffmpeg-9'
+        run: |
+          dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-45.noarch.rpm
+          dnf install -y --setopt=install_weak_deps=False curl ffmpeg gcc git gzip python3 tar
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v5
+        with:
+          version: 2026.12.16
+          install: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: compat-${{ matrix.name }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/rawshift-fixtures
+          key: fixtures-${{ runner.os }}-${{ hashFiles('fixtures.json') }}
+      - run: mise run compat ${{ matrix.decoder }} ${{ matrix.device && format('--device "{0}"', matrix.device) }} --out report.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: compat-${{ matrix.name }}
+          path: report.json
+
+  page:
+    name: Page
+    needs: report
+    # One platform that failed to report does not hide the others.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/rawshift-fixtures
+          key: fixtures-${{ runner.os }}-${{ hashFiles('fixtures.json') }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: compat-*
+          path: reports
+      - run: bash scripts/fetch_test_fixtures.sh
+      - run: python3 scripts/compat_page.py page site compat/runs reports
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  publish:
+    name: Publish
+    needs: page
+    if: ${{ !cancelled() && needs.page.result == 'success' && github.ref == 'refs/heads/master' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

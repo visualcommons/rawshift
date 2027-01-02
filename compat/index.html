@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>rawshift: what was tested where</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#d0d0d0, #444); --back: light-dark(#fff, #181818); }
+  body { font: 15px/1.45 system-ui, sans-serif; margin: 1.5rem; background: var(--back); }
+  .filters { display: flex; flex-wrap: wrap; gap: .75rem; margin: 1rem 0; }
+  input, select { font: inherit; padding: .3rem .5rem; }
+  .scroll { overflow: auto; max-height: 80vh; border: 1px solid var(--line); }
+  table { border-collapse: separate; border-spacing: 0; }
+  th, td { border-bottom: 1px solid var(--line); padding: .4rem .6rem; text-align: left; vertical-align: top; }
+  thead th { position: sticky; top: 0; background: var(--back); min-width: 9rem; z-index: 1; }
+  small { display: block; opacity: .75; font-weight: normal; }
+  td.status { white-space: nowrap; }
+  .exact { background: light-dark(#d7f0dc, #17452a); }
+  .decoded { background: light-dark(#e3ecfa, #1e3357); }
+  .unsupported { background: light-dark(#fbedc8, #57430f); }
+  .mismatch, .error { background: light-dark(#f9d5d3, #66211d); }
+  .never { opacity: .55; }
+</style>
+<h1>rawshift: what was tested where</h1>
+<p>Each row is a real camera file, and each column the latest run on one platform. Point at a
+result, or select it, for its details.</p>
+<ul>
+  <li><b>Exact</b>: every sample equals the reference. <b>Decoded</b>: there is no reference to compare with.</li>
+  <li><b>Unsupported</b>: refused, because the build, the machine, or rawshift lacks something.
+    <b>Mismatch</b> and <b>error</b> are defects.</li>
+  <li><b>Never run</b>: nothing is known about this file there.</li>
+</ul>
+<div class="filters">
+  <input id="text" type="search" placeholder="Camera or file" aria-label="Camera or file">
+  <select id="format" aria-label="Format"><option value="">All formats</option></select>
+  <select id="status" aria-label="Result"><option value="">All results</option>
+    <option value="exact">Exact</option><option value="decoded">Decoded</option>
+    <option value="unsupported">Unsupported</option><option value="mismatch">Mismatch</option>
+    <option value="error">Error</option><option value="never">Never run</option></select>
+  <select id="platform" aria-label="Platform"><option value="">All platforms</option></select>
+</div>
+<p id="count" role="status">Loading</p>
+<div class="scroll"><table><thead></thead><tbody></tbody></table></div>
+<p id="detail" role="status"></p>
+<p><a href="database.json">Download the data</a></p>
+<script type="module">
+const LABELS = { exact: "Exact", decoded: "Decoded", unsupported: "Unsupported",
+  mismatch: "Mismatch", error: "Error", never: "Never run" };
+const $ = (selector) => document.querySelector(selector);
+const element = (name, text, className) => {
+  const made = document.createElement(name);
+  if (text) made.textContent = text;
+  if (className) made.className = className;
+  return made;
+};
+const link = (text, url) => {
+  const made = element("a", text);
+  made.href = url;
+  return made;
+};
+const { samples, platforms } = await (await fetch("database.json")).json();
+for (const format of [...new Set(samples.map((s) => s.format))].sort()) {
+  $("#format").append(new Option(format));
+}
+for (const platform of platforms) $("#platform").append(new Option(platform.name));
+
+function render() {
+  const text = $("#text").value.toLowerCase();
+  const [format, status, chosen] = ["#format", "#status", "#platform"].map((id) => $(id).value);
+  const shown = platforms.filter((platform) => !chosen || platform.name === chosen);
+  const result = (platform, sample) => platform.results[sample.sha256] ?? { status: "never", detail: "" };
+
+  const head = element("tr");
+  head.append(element("th", "Sample"));
+  for (const platform of shown) {
+    const cell = element("th", platform.name);
+    const days = Math.floor((Date.now() / 1000 - platform.finished_at) / 86400);
+    const age = days < 1 ? "today" : days === 1 ? "1 day ago" : `${days} days ago`;
+    const commit = (platform.commit ?? "unknown commit").slice(0, 8);
+    cell.append(element("small", `${commit}${platform.modified ? " with changes" : ""}, ${age}`));
+    cell.title = platform.hevc_decoder;
+    head.append(cell);
+  }
+  $("thead").replaceChildren(head);
+
+  const rows = samples.filter((sample) =>
+    `${sample.camera} ${sample.file}`.toLowerCase().includes(text)
+    && (!format || sample.format === format)
+    && (!status || shown.some((platform) => result(platform, sample).status === status)));
+  $("tbody").replaceChildren(...rows.map((sample) => {
+    const row = element("tr");
+    const name = element("td", sample.camera);
+    name.append(element("small", `${sample.file}: ${sample.variant}`));
+    name.append(element("small", `SHA-256 ${sample.sha256.slice(0, 12)}`));
+    const origin = element("small", sample.release ? "" : "Not in the fixtures. ");
+    if (sample.release) origin.append(link("Release", sample.release), " ");
+    if (sample.source_url) origin.append(link("Source", sample.source_url), " ");
+    origin.append(sample.license ?? "No license stated");
+    name.append(origin);
+    name.title = sample.sha256;
+    row.append(name);
+    for (const platform of shown) {
+      const { status, detail } = result(platform, sample);
+      const cell = element("td", LABELS[status], `status ${status}`);
+      cell.title = detail;
+      cell.tabIndex = 0;
+      const explain = () => {
+        $("#detail").textContent = `${sample.file} on ${platform.name}: ${LABELS[status]}. ${detail}`;
+      };
+      cell.addEventListener("focus", explain);
+      cell.addEventListener("click", explain);
+      row.append(cell);
+    }
+    return row;
+  }));
+  $("#count").textContent = `${rows.length} of ${samples.length} samples, ${shown.length} platforms`;
+}
+for (const id of ["#text", "#format", "#status", "#platform"]) $(id).addEventListener("input", render);
+render();
+</script>
+</html>
