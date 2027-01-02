@@ -880,20 +880,29 @@ mod tests {
     #[cfg(not(feature = "heic-decode"))]
     #[test]
     fn heic_returns_unsupported_without_feature() {
+        use gamut_isobmff::{IsoBmffImage, Item, Property, PropertyKind};
+
         use crate::core::Dimensions;
         use crate::formats::standard::probe_standard_image;
 
-        // An `ftyp` box, then an `ispe` box holding 640 x 480.
-        let data = b"\0\0\0\x10ftypheic\0\0\0\0\
-            \0\0\0\x14ispe\0\0\0\0\0\0\x02\x80\0\0\x01\xe0";
-        let format = detect_standard_format(data).unwrap();
+        let size = PropertyKind::ImageSpatialExtents {
+            width: 640,
+            height: 480,
+        };
+        let item = Item::new(1, *b"hvc1")
+            .with_properties(vec![Property::new(false, size)])
+            .with_payload(vec![0; 8]);
+        let data = IsoBmffImage::new(*b"heic", vec![*b"heic", *b"mif1"], 1, vec![item])
+            .to_bytes()
+            .unwrap();
+        let format = detect_standard_format(&data).unwrap();
         assert_eq!(format, StandardFormat::Heic);
-        // The probe reads the header only, so it works without the feature.
-        let probe = probe_standard_image(data).unwrap();
+        // The probe reads the container only, so it works without the feature.
+        let probe = probe_standard_image(&data).unwrap();
         assert_eq!(probe.format, StandardFormat::Heic);
         assert_eq!(probe.size, Dimensions::new(640, 480).unwrap());
         assert!(matches!(
-            decode_standard_image(data, format),
+            decode_standard_image(&data, format),
             Err(RawError::Unsupported(_))
         ));
     }
