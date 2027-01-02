@@ -261,6 +261,14 @@ mod tests {
         height: HEIGHT,
     };
     const WHITE: u16 = 16383;
+    const XTRANS: [[u8; 6]; 6] = [
+        [1, 1, 0, 1, 1, 2],
+        [1, 1, 2, 1, 1, 0],
+        [2, 0, 1, 0, 2, 1],
+        [1, 1, 2, 1, 1, 0],
+        [1, 1, 0, 1, 1, 2],
+        [0, 2, 1, 2, 0, 1],
+    ];
 
     /// Normal random numbers, the same ones on every run.
     struct Random(u64);
@@ -317,15 +325,7 @@ mod tests {
     /// The distance between the colours is not noise, for any mosaic.
     #[test]
     fn white_noise_over_a_mosaic() {
-        let cells = [
-            [1, 1, 0, 1, 1, 2],
-            [1, 1, 2, 1, 1, 0],
-            [2, 0, 1, 0, 2, 1],
-            [1, 1, 2, 1, 1, 0],
-            [1, 1, 0, 1, 1, 2],
-            [0, 2, 1, 2, 0, 1],
-        ];
-        for mosaic in [Mosaic::bayer(), Mosaic::rgb(), Mosaic::xtrans(&cells)] {
+        for mosaic in [Mosaic::bayer(), Mosaic::rgb(), Mosaic::xtrans(&XTRANS)] {
             let samples = picture(|x, y| {
                 let tile = y % mosaic.height * mosaic.width + x % mosaic.width;
                 (2000.0 + 1500.0 * f64::from(mosaic.colours[tile]), 10.0)
@@ -430,6 +430,26 @@ mod tests {
         };
         let noise = estimate(&samples, WIDTH, area, &Mosaic::bayer(), WHITE);
         assert_noise(noise, 10.0, bits(10.0));
+    }
+
+    /// The colours repeat from the first sample, not from the area's corner. They are equally
+    /// bright here, so only their noise shows if they are mixed up.
+    #[test]
+    fn colours_do_not_shift_with_the_area() {
+        let sigmas = [5.0, 10.0, 20.0];
+        let samples = picture(|x, y| (3000.0, sigmas[usize::from(XTRANS[y % 6][x % 6])]));
+        // 8 of the 36 positions are red, 20 green, and 8 blue.
+        let expected = (8.0 * bits(5.0) + 20.0 * bits(10.0) + 8.0 * bits(20.0)) / 36.0;
+        for (left, top) in [(16, 21), (6, 13), (16, 0)] {
+            let area = Area {
+                left,
+                top,
+                width: WIDTH - left,
+                height: HEIGHT - top,
+            };
+            let noise = estimate(&samples, WIDTH, area, &Mosaic::xtrans(&XTRANS), WHITE);
+            assert_noise(noise, 10.0, expected);
+        }
     }
 
     #[test]
