@@ -136,6 +136,11 @@ into the `rawshift` facade behind a new `video` feature. Eight crates make it up
   atom, is in `VideoTrack::clean_aperture`. So is the one of a Matroska or WebM track, from its
   `PixelCrop` elements. Decoded frames keep the whole picture, as before, where the `ffmpeg` command
   line crops them. The other containers report none.
+- **Rotation and colour of Matroska and WebM tracks** — `VideoTrack::rotation` and
+  `VideoTrack::color` report what the `Projection` and `Colour` elements of the track state, where
+  they were always `Rotation::None` and `CicpColor::UNSPECIFIED`. Decoded frames now take their
+  range and matrix from there where the stream states none. A mirrored or spherical picture, and a
+  roll that is not a quarter turn, report no rotation.
 - **Damaged MP4 and MOV files** — a file of a few hundred bytes could make the process abort,
   through atoms that rawshift does not use: a false count in `sgpd`, `iloc`, or `trun`, or atoms
   or `esds` descriptors nested thousands deep. The box layer no longer gets to see such atoms. So

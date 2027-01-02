@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rawshift_video_core::{
     ChromaSubsampling, CicpColor, ContainerId, Demuxer, Rotation, SeekMode, SeekTo, TrackId,
-    VideoCodecId, VideoError,
+    VideoCodecId, VideoError, VideoTrack,
 };
 use rawshift_video_matroska::{MatroskaDemuxer, detect};
 
@@ -275,7 +275,7 @@ fn opening_reads_the_container_and_its_tracks() {
     );
     assert_eq!(video.bit_depth.map(|d| d.bits()), Some(10));
     assert_eq!(video.chroma, Some(ChromaSubsampling::Cs420));
-    // The backend surfaces neither of these.
+    // The file states neither of these.
     assert_eq!(video.rotation, Rotation::None);
     assert_eq!(video.color, CicpColor::UNSPECIFIED);
 }
@@ -319,10 +319,10 @@ fn crop(edges: [u64; 4]) -> Vec<Vec<u8>> {
     ids.iter().zip(edges).map(|(id, n)| uint(id, n)).collect()
 }
 
-/// The clean aperture of a track with these `Video` elements, as its position and size.
+/// A track with these `Video` elements, the last one of a picture of 128x96.
 ///
 /// The rest of the file has to be read as it is without them.
-fn clean_aperture(videos: &[Vec<u8>]) -> Option<(u32, u32, u32, u32)> {
+fn video_track(videos: &[Vec<u8>]) -> VideoTrack {
     let entry = track(VIDEO, "V_VP9", None, &[]);
     // Without its `Audio` element.
     let audio = element(&[0xb5], &[0; 8]).len() + uint(&[0x9f], 2).len() + 5;
@@ -337,14 +337,19 @@ fn clean_aperture(videos: &[Vec<u8>]) -> Option<(u32, u32, u32, u32)> {
     ));
     assert_eq!(demuxer.tracks().len(), 2);
     let video = demuxer.tracks()[0].as_video().expect("a video track");
+    let video = video.clone();
     let size = video.dimensions.map(|d| (d.width(), d.height()));
     assert_eq!(size, Some((128, 96)));
-    let clean = video
-        .clean_aperture
-        .map(|r| (r.origin.x, r.origin.y, r.size.width(), r.size.height()));
     let packets = [(VIDEO, 0, 0, true), (AUDIO, 5, 1, false)];
     assert_eq!(drain(&mut demuxer), packets);
-    clean
+    video
+}
+
+/// The clean aperture of a track with these `Video` elements, as its position and size.
+fn clean_aperture(videos: &[Vec<u8>]) -> Option<(u32, u32, u32, u32)> {
+    video_track(videos)
+        .clean_aperture
+        .map(|r| (r.origin.x, r.origin.y, r.size.width(), r.size.height()))
 }
 
 #[test]
@@ -427,6 +432,209 @@ fn the_cropping_is_that_of_the_last_video_element() {
         expected
     );
     assert_eq!(clean_aperture(&[other(&good), video(&[])]), None);
+}
+
+const COLOUR: [u8; 2] = [0x55, 0xb0];
+const MATRIX: [u8; 2] = [0x55, 0xb1];
+const RANGE: [u8; 2] = [0x55, 0xb9];
+const TRANSFER: [u8; 2] = [0x55, 0xba];
+const PRIMARIES: [u8; 2] = [0x55, 0xbb];
+const PROJECTION: [u8; 2] = [0x76, 0x70];
+const PROJECTION_TYPE: [u8; 2] = [0x76, 0x71];
+const YAW: [u8; 2] = [0x76, 0x73];
+const PITCH: [u8; 2] = [0x76, 0x74];
+const ROLL: [u8; 2] = [0x76, 0x75];
+
+fn float(id: &[u8], value: f64) -> Vec<u8> {
+    element(id, &value.to_be_bytes())
+}
+
+/// The colour of a track whose `Colour` element has these children.
+fn color(children: &[Vec<u8>]) -> CicpColor {
+    video_track(&[video(&[element(&COLOUR, &children.concat())])]).color
+}
+
+/// The rotation of a track whose `Projection` element has these children.
+fn rotation(children: &[Vec<u8>]) -> Rotation {
+    video_track(&[video(&[element(&PROJECTION, &children.concat())])]).rotation
+}
+
+#[test]
+fn each_part_of_the_colour_is_that_of_the_file() {
+    let none = CicpColor::UNSPECIFIED;
+    let all = CicpColor {
+        primaries: 9,
+        transfer: 16,
+        matrix: 10,
+        full_range: true,
+    };
+    let mut children = vec![
+        uint(&MATRIX, 10),
+        uint(&RANGE, 2),
+        uint(&TRANSFER, 16),
+        uint(&PRIMARIES, 9),
+    ];
+    assert_eq!(color(&children), all);
+    // In another order, and next to one that is not read.
+    children.push(uint(&[0x55, 0xbc], 1000));
+    children.reverse();
+    assert_eq!(color(&children), all);
+
+    let primaries = CicpColor {
+        primaries: 9,
+        ..none
+    };
+    let transfer = CicpColor {
+        transfer: 16,
+        ..none
+    };
+    let matrix = CicpColor { matrix: 10, ..none };
+    let full = CicpColor {
+        full_range: true,
+        ..none
+    };
+    for (what, child, expected) in [
+        ("primaries", uint(&PRIMARIES, 9), primaries),
+        ("transfer", uint(&TRANSFER, 16), transfer),
+        ("matrix", uint(&MATRIX, 10), matrix),
+        ("RGB", uint(&MATRIX, 0), CicpColor { matrix: 0, ..none }),
+        ("full range", uint(&RANGE, 2), full),
+        ("limited range", uint(&RANGE, 1), none),
+        ("unspecified range", uint(&RANGE, 0), none),
+        ("range of the matrix", uint(&RANGE, 3), none),
+        (
+            "a code point too large",
+            uint(&PRIMARIES, 1 << 16 | 9),
+            none,
+        ),
+        // An empty element has the default of the specification.
+        ("empty primaries", element(&PRIMARIES, &[]), none),
+        ("empty transfer", element(&TRANSFER, &[]), none),
+        ("empty matrix", element(&MATRIX, &[]), none),
+        ("empty range", element(&RANGE, &[]), none),
+    ] {
+        assert_eq!(color(&[child]), expected, "{what}");
+    }
+}
+
+#[test]
+fn a_roll_of_a_quarter_turn_is_the_rotation_the_other_way_round() {
+    use Rotation::{Clockwise90, Clockwise180, Clockwise270};
+    for (roll, expected) in [
+        (0.0, Rotation::None),
+        (-90.0, Clockwise90),
+        (90.0, Clockwise270),
+        (180.0, Clockwise180),
+        (-180.0, Clockwise180),
+        // Rounded by the writer.
+        (-89.98, Clockwise90),
+        (90.02, Clockwise270),
+        // Any other angle has none.
+        (-89.5, Rotation::None),
+        (-45.0, Rotation::None),
+        (60.0, Rotation::None),
+        (135.0, Rotation::None),
+        (f64::NAN, Rotation::None),
+        (f64::INFINITY, Rotation::None),
+    ] {
+        assert_eq!(rotation(&[float(&ROLL, roll)]), expected, "{roll}");
+        // As FFmpeg writes it.
+        let children = [
+            uint(&PROJECTION_TYPE, 0),
+            float(&YAW, 0.0),
+            float(&PITCH, 0.0),
+            element(&ROLL, &(roll as f32).to_be_bytes()),
+        ];
+        assert_eq!(rotation(&children), expected, "{roll} in four bytes");
+    }
+    assert_eq!(rotation(&[element(&ROLL, &[])]), Rotation::None);
+}
+
+#[test]
+fn a_projection_that_is_more_than_a_turn_of_the_picture_is_no_rotation() {
+    let roll = float(&ROLL, -90.0);
+    for (what, child) in [
+        ("equirectangular", uint(&PROJECTION_TYPE, 1)),
+        ("a cube map", uint(&PROJECTION_TYPE, 2)),
+        ("a mesh", uint(&PROJECTION_TYPE, 3)),
+        ("mirrored", float(&YAW, 180.0)),
+        ("a yaw", float(&YAW, 30.0)),
+        ("a pitch", float(&PITCH, 30.0)),
+    ] {
+        assert_eq!(rotation(&[child, roll.clone()]), Rotation::None, "{what}");
+    }
+}
+
+#[test]
+fn a_track_without_colour_and_projection_has_neither() {
+    let track = video_track(&[video(&[])]);
+    assert_eq!(track.color, CicpColor::UNSPECIFIED);
+    assert_eq!(track.rotation, Rotation::None);
+}
+
+/// Damage inside one of the two takes nothing from the other one or from the cropping.
+#[test]
+fn a_damaged_colour_or_projection_loses_itself_alone() {
+    let colour = |children: &[u8]| element(&COLOUR, children);
+    let projection = |children: &[u8]| element(&PROJECTION, children);
+    let primaries = uint(&PRIMARIES, 9);
+    let roll = float(&ROLL, -90.0);
+    // What is read of a track with both elements in front of the cropping.
+    let read = |colour: &[u8], projection: &[u8]| {
+        let children = [colour, projection, &crop([8, 20, 12, 4]).concat()].concat();
+        let track = video_track(&[video(&[children])]);
+        let cropped = track.clean_aperture.is_some();
+        (track.color.primaries, track.rotation, cropped)
+    };
+    let (good_colour, good_projection) = (colour(&primaries), projection(&roll));
+    let turned = Rotation::Clockwise90;
+    assert_eq!(read(&good_colour, &good_projection), (9, turned, true));
+
+    for (what, damage) in [
+        ("nine bytes", element(&[], &[0; 9])),
+        ("past its parent", vec![0x84, 0]),
+        ("an open size", vec![0xff]),
+        ("half an element", vec![]),
+        ("no element", vec![0x80, 0, 0, 0]),
+    ] {
+        let damaged = |good: &[u8], id: [u8; 2]| [good, &id, &damage].concat();
+        let bad = colour(&damaged(&primaries, MATRIX));
+        assert_eq!(read(&bad, &good_projection), (2, turned, true), "{what}");
+        let bad = projection(&damaged(&roll, YAW));
+        let expected = (9, Rotation::None, true);
+        assert_eq!(read(&good_colour, &bad), expected, "{what}");
+    }
+    // A float has four or eight bytes.
+    let bad = projection(&[roll.clone(), element(&PITCH, &[0; 5])].concat());
+    assert_eq!(read(&good_colour, &bad), (9, Rotation::None, true));
+
+    // Nothing tells where an element without a size ends, so all of the `Video` is lost. The
+    // backend refuses the file when such an element has children.
+    let nothing = (2, Rotation::None, false);
+    let open = |id: [u8; 2]| [&id[..], &[0xff]].concat();
+    assert_eq!(read(&open(COLOUR), &good_projection), nothing);
+    assert_eq!(read(&good_colour, &open(PROJECTION)), nothing);
+}
+
+#[test]
+fn the_last_colour_and_projection_count() {
+    let colour = |n| element(&COLOUR, &uint(&PRIMARIES, n));
+    let projection = |roll| element(&PROJECTION, &float(&ROLL, roll));
+    let both = |n, roll| video(&[colour(n), projection(roll)]);
+    let read = |videos: &[Vec<u8>]| {
+        let track = video_track(videos);
+        (track.color.primaries, track.rotation)
+    };
+    let last = (9, Rotation::Clockwise90);
+    assert_eq!(read(&[both(1, 180.0), both(9, -90.0)]), last);
+    let children = [colour(1), projection(180.0), colour(9), projection(-90.0)];
+    assert_eq!(read(&[video(&children)]), last);
+    let none = (2, Rotation::None);
+    assert_eq!(read(&[both(9, -90.0), video(&[])]), none);
+    // An empty one replaces the one before, too.
+    let empty = [element(&COLOUR, &[]), element(&PROJECTION, &[])];
+    let children = [&children[..], &empty].concat();
+    assert_eq!(read(&[video(&children)]), none);
 }
 
 #[test]

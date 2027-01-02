@@ -14,7 +14,8 @@
 //! so nothing there is taken for an element unless a seek leads to it.
 //!
 //! The same walk collects the `DefaultDuration` and the `CodecID` of the tracks, which the
-//! backend reads but does not tell, and the `PixelCrop` elements, which it does not read.
+//! backend reads but does not tell, and the cropping, colour, and projection of the `Video`
+//! elements, which it does not tell either.
 //! Damage within the tracks loses these at most: the search for the cues goes on after them.
 
 use std::collections::HashMap;
@@ -40,6 +41,16 @@ const PIXEL_CROP_BOTTOM: u32 = 0x54aa;
 const PIXEL_CROP_TOP: u32 = 0x54bb;
 const PIXEL_CROP_LEFT: u32 = 0x54cc;
 const PIXEL_CROP_RIGHT: u32 = 0x54dd;
+const COLOUR: u32 = 0x55b0;
+const MATRIX_COEFFICIENTS: u32 = 0x55b1;
+const RANGE: u32 = 0x55b9;
+const TRANSFER_CHARACTERISTICS: u32 = 0x55ba;
+const PRIMARIES: u32 = 0x55bb;
+const PROJECTION: u32 = 0x7670;
+const PROJECTION_TYPE: u32 = 0x7671;
+const PROJECTION_POSE_YAW: u32 = 0x7673;
+const PROJECTION_POSE_PITCH: u32 = 0x7674;
+const PROJECTION_POSE_ROLL: u32 = 0x7675;
 const CUES: u32 = 0x1c53_bb6b;
 const CUE_POINT: u32 = 0xbb;
 const CUE_TRACK_POSITIONS: u32 = 0xb7;
@@ -78,9 +89,17 @@ pub struct Found {
     /// The `CodecID` by the number of the track, for the tracks where it is text. The last
     /// one of a number counts, so there is none when that one is not text.
     pub codec_ids: HashMap<u64, String>,
-    /// The cropping by the number of the track, for the tracks with a `Video` element. The
-    /// last one of a number counts.
-    pub pixel_crops: HashMap<u64, PixelCrop>,
+    /// What the `Video` element states by the number of the track, for the tracks with one.
+    /// The last one of a number counts.
+    pub videos: HashMap<u64, Video>,
+}
+
+/// What a `Video` element states. Each part is its default when the element is damaged.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Video {
+    pub crop: PixelCrop,
+    pub colour: Colour,
+    pub projection: Projection,
 }
 
 /// How many pixels to cut off each edge of the picture, as the file states it. All zero when
@@ -93,6 +112,41 @@ pub struct PixelCrop {
     pub bottom: u64,
 }
 
+/// The colour of a picture, as the file states it. The default when the file states nothing, or
+/// when the `Colour` element is damaged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Colour {
+    /// These three are the code points of ITU-T H.273. 2 is unspecified.
+    pub primaries: u64,
+    pub transfer: u64,
+    pub matrix: u64,
+    /// 0 is unspecified, 1 limited, 2 full, and 3 up to the transfer and the matrix.
+    pub range: u64,
+}
+
+impl Default for Colour {
+    fn default() -> Self {
+        Self {
+            primaries: 2,
+            transfer: 2,
+            matrix: 2,
+            range: 0,
+        }
+    }
+}
+
+/// How to project a picture for display, as the file states it. All zero, which changes
+/// nothing, when the file states nothing, or when the `Projection` element is damaged.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Projection {
+    /// 0 is a flat picture. The others are spherical.
+    pub kind: u64,
+    /// Turns in degrees, counter-clockwise for the yaw and the roll.
+    pub yaw: f64,
+    pub pitch: f64,
+    pub roll: f64,
+}
+
 /// Find what [`Found`] lists in `source`.
 ///
 /// This looks where the backend does; see the [module](self). A malformed file ends the
@@ -101,7 +155,7 @@ pub struct PixelCrop {
 /// # Errors
 ///
 /// Any failure of the reader, except that the file ends or that it refuses an offset, and
-/// except one within a `Video` element, which only loses its cropping.
+/// except one within a `Video` element, which only loses what that element states.
 pub fn find<R: Read + Seek>(source: R) -> Result<Found> {
     let mut walk = Walk {
         reader: BufReader::new(source),
@@ -146,8 +200,8 @@ struct Header {
 struct Walk<R> {
     reader: BufReader<R>,
     position: u64,
-    /// Where [`Walk::byte`] stops as at the end of the file: the end of a `Video` element while
-    /// the walk reads its children, and [`u64::MAX`] otherwise.
+    /// Where [`Walk::byte`] stops as at the end of the file: the end of a `Video` element, or of
+    /// one in it, while the walk reads its children, and [`u64::MAX`] otherwise.
     limit: u64,
     /// The `SeekPosition` values seen, which count from the segment's body.
     seeks: Vec<u64>,
@@ -167,7 +221,7 @@ struct TrackEntry {
     /// `None` until it is read, and `Some(None)` when it is not text.
     codec_id: Option<Option<String>>,
     /// `None` until a `Video` element starts.
-    pixel_crop: Option<PixelCrop>,
+    video: Option<Video>,
 }
 
 impl<R: Read + Seek> Walk<R> {
@@ -392,13 +446,13 @@ impl<R: Read + Seek> Walk<R> {
                 (CODEC_ID, Some(size)) => self.track.codec_id = Some(self.text(size)?),
                 (VIDEO, size) => {
                     // This element replaces an earlier one, also when it is damaged.
-                    self.track.pixel_crop = Some(PixelCrop::default());
+                    self.track.video = Some(Video::default());
                     if let Some(size) = size {
                         let body = self.position;
                         self.limit = body_end;
                         // The walk goes on as if it had not read the children, also after an
                         // error. A reader that keeps failing is reported by what follows.
-                        self.track.pixel_crop = Some(self.pixel_crop().unwrap_or_default());
+                        self.track.video = Some(self.video().unwrap_or_default());
                         self.limit = u64::MAX;
                         self.go_to(body)?;
                         self.skip(size)?;
@@ -432,47 +486,113 @@ impl<R: Read + Seek> Walk<R> {
             }
             None => {}
         }
-        if let Some(crop) = track.pixel_crop {
-            self.found.pixel_crops.insert(track.number, crop);
+        if let Some(video) = track.video {
+            self.found.videos.insert(track.number, video);
         }
     }
 
-    /// Read the body of a `Video` element that ends at the limit, for its cropping. That is
-    /// all zero when a child is not an element, has an open size, or ends after the limit, and
-    /// when a value has more than eight bytes. A header across the limit is an error, like one
-    /// across the end of the file. The place this stops at means nothing.
-    fn pixel_crop(&mut self) -> Result<PixelCrop> {
-        let end = self.limit;
-        let mut crop = PixelCrop::default();
+    /// Read the body of a `Video` element that ends at the limit. An error means that it is
+    /// damaged, and then the place this stops at means nothing.
+    fn video(&mut self) -> Result<Video> {
+        let mut video = Video::default();
+        while let Some((id, size)) = self.child()? {
+            match id {
+                PIXEL_CROP_LEFT => video.crop.left = self.number(size, 0)?,
+                PIXEL_CROP_RIGHT => video.crop.right = self.number(size, 0)?,
+                PIXEL_CROP_TOP => video.crop.top = self.number(size, 0)?,
+                PIXEL_CROP_BOTTOM => video.crop.bottom = self.number(size, 0)?,
+                COLOUR => video.colour = self.within(size, Self::colour)?,
+                PROJECTION => video.projection = self.within(size, Self::projection)?,
+                _ => self.skip(size)?,
+            }
+        }
+        Ok(video)
+    }
+
+    /// Like [`Walk::video`], for a `Colour` element.
+    fn colour(&mut self) -> Result<Colour> {
+        let none = Colour::default();
+        let mut colour = none;
+        while let Some((id, size)) = self.child()? {
+            match id {
+                PRIMARIES => colour.primaries = self.number(size, none.primaries)?,
+                TRANSFER_CHARACTERISTICS => colour.transfer = self.number(size, none.transfer)?,
+                MATRIX_COEFFICIENTS => colour.matrix = self.number(size, none.matrix)?,
+                RANGE => colour.range = self.number(size, none.range)?,
+                _ => self.skip(size)?,
+            }
+        }
+        Ok(colour)
+    }
+
+    /// Like [`Walk::video`], for a `Projection` element.
+    fn projection(&mut self) -> Result<Projection> {
+        let mut projection = Projection::default();
+        while let Some((id, size)) = self.child()? {
+            match id {
+                PROJECTION_TYPE => projection.kind = self.number(size, 0)?,
+                PROJECTION_POSE_YAW => projection.yaw = self.float(size)?,
+                PROJECTION_POSE_PITCH => projection.pitch = self.float(size)?,
+                PROJECTION_POSE_ROLL => projection.roll = self.float(size)?,
+                _ => self.skip(size)?,
+            }
+        }
+        Ok(projection)
+    }
+
+    /// Read an element of `size` bytes, which ends before the limit, with `read`. It is the
+    /// default when it is damaged, and the walk goes on after it either way.
+    fn within<T: Default>(
+        &mut self,
+        size: u64,
+        read: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let end = self.position + size;
+        let outer = std::mem::replace(&mut self.limit, end);
+        let value = read(self).unwrap_or_default();
+        self.limit = outer;
+        self.go_to(end)?;
+        Ok(value)
+    }
+
+    /// The id and the size of the next child of an element that ends at the limit, or `None`
+    /// at its end. It is an error when the child is not an element, has an open size, or ends
+    /// after the limit. A header across the limit is one too, like one across the end of the
+    /// file.
+    fn child(&mut self) -> Result<Option<(u32, u64)>> {
         // The backend ignores what is too short for an element.
-        while end - self.position >= 2 {
-            let Some(Header {
+        if self.limit - self.position < 2 {
+            return Ok(None);
+        }
+        match self.header()? {
+            Some(Header {
                 id,
                 size: Some(size),
                 ..
-            }) = self.header()?
-            else {
-                return Ok(PixelCrop::default());
-            };
-            if self.position.saturating_add(size) > end {
-                return Ok(PixelCrop::default());
-            }
-            let edge = match id {
-                PIXEL_CROP_LEFT => &mut crop.left,
-                PIXEL_CROP_RIGHT => &mut crop.right,
-                PIXEL_CROP_TOP => &mut crop.top,
-                PIXEL_CROP_BOTTOM => &mut crop.bottom,
-                _ => {
-                    self.skip(size)?;
-                    continue;
-                }
-            };
-            if size > 8 {
-                return Ok(PixelCrop::default());
-            }
-            *edge = self.uint(0, size)?;
+            }) if self.position.saturating_add(size) <= self.limit => Ok(Some((id, size))),
+            _ => Err(ErrorKind::InvalidData.into()),
         }
-        Ok(crop)
+    }
+
+    /// The value of an integer element, which is `default` when it is empty. One of more than
+    /// eight bytes is an error.
+    fn number(&mut self, size: u64, default: u64) -> Result<u64> {
+        match size {
+            0 => Ok(default),
+            1..=8 => self.uint(0, size),
+            _ => Err(ErrorKind::InvalidData.into()),
+        }
+    }
+
+    /// The value of a float element, which is zero when it is empty. One that has neither four
+    /// nor eight bytes is an error.
+    fn float(&mut self, size: u64) -> Result<f64> {
+        match size {
+            0 => Ok(0.0),
+            4 => Ok(f32::from_bits(self.uint(0, size)? as u32).into()),
+            8 => Ok(f64::from_bits(self.uint(0, size)?)),
+            _ => Err(ErrorKind::InvalidData.into()),
+        }
     }
 
     /// Read a string of `size` bytes, up to the first zero, as the backend does. `None` when
@@ -811,7 +931,7 @@ mod tests {
                 assert_eq!(found.relative_positions, [at], "{what}");
                 let durations = HashMap::from([(1, 40), (2, 50)]);
                 assert_eq!(found.default_durations, durations, "{what}");
-                let crop = |number| found.pixel_crops.get(&number).map(|crop| crop.left);
+                let crop = |number| found.videos.get(&number).map(|video| video.crop.left);
                 assert_eq!((crop(1), crop(2)), (left, Some(8)), "{what}");
             }
         }
@@ -822,7 +942,7 @@ mod tests {
         let video = |left| element(&[0xe0], &[0x54, 0xcc, 0x81, left, 0x54, 0xdd, 0x81, 1]);
         let entry = element(&[0xae], &[&NUMBER[..], &video(8), &video(9)].concat());
         let file = [&FILE[..10], &element(&TRACKS_ID, &entry)].concat();
-        let left = |file: &[u8]| find(Cursor::new(file)).unwrap().pixel_crops[&1].left;
+        let left = |file: &[u8]| find(Cursor::new(file)).unwrap().videos[&1].crop.left;
         assert_eq!(left(&file), 9);
         assert_eq!(left(&file[..file.len() - 1]), 0);
         // Not even the header of the second one is there.
@@ -851,7 +971,7 @@ mod tests {
             assert_eq!(found.codec_ids, ids, "{tail:x?}");
             let durations = HashMap::from([(1, 40)]);
             assert_eq!(found.default_durations, durations, "{tail:x?}");
-            assert_eq!(found.pixel_crops[&1].left, left, "{tail:x?}");
+            assert_eq!(found.videos[&1].crop.left, left, "{tail:x?}");
         }
     }
 
@@ -884,7 +1004,7 @@ mod tests {
             ),
         ] {
             let (found, _) = with_cues_after(&element(&TRACKS_ID, &entries.concat()));
-            assert_eq!(found.pixel_crops[&1].left, left, "{what}");
+            assert_eq!(found.videos[&1].crop.left, left, "{what}");
         }
     }
 
@@ -1603,8 +1723,23 @@ mod tests {
             let source = FailsOnce(Cursor::new(file.clone()), at, Rc::clone(&failed));
             let found = find(source).unwrap();
             assert!(failed.get(), "at {at}");
-            assert_eq!(found.pixel_crops[&1], PixelCrop::default(), "at {at}");
+            assert_eq!(found.videos[&1], Video::default(), "at {at}");
             assert_eq!(found.default_durations, HashMap::from([(1, 40)]));
+            assert_eq!(found.relative_positions, [file.len() as u64 - 2]);
+        }
+
+        // Within an element in it, it loses that one alone.
+        let colour = element(&[0x55, 0xb0], &[0x55, 0xbb, 0x81, 9]);
+        let video = element(&[0xe0], &[&[0x54, 0xcc, 0x81, 8], &colour[..]].concat());
+        let entry = track_entry(&[&video, &NUMBER, &DURATION]);
+        let file = [&FILE[..10], &element(&TRACKS_ID, &entry), &FILE[31..]].concat();
+        for at in body + 7..body + 11 {
+            let failed = Rc::new(Cell::new(false));
+            let source = FailsOnce(Cursor::new(file.clone()), at, Rc::clone(&failed));
+            let found = find(source).unwrap();
+            assert!(failed.get(), "at {at}");
+            assert_eq!(found.videos[&1].colour, Colour::default(), "at {at}");
+            assert_eq!(found.videos[&1].crop.left, 8, "at {at}");
             assert_eq!(found.relative_positions, [file.len() as u64 - 2]);
         }
 
