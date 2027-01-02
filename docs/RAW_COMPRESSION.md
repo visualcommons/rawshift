@@ -153,9 +153,14 @@ Limits:
 - **It does not describe lossy files.** Their error counts as noise. Both C-RAW files
   (`EOS_M50_CRAW.CR3` and `EOS_R6_CRAW_crop.CR3`) hold fewer bits per sample than the estimate,
   which could not be if it were information that the file stores.
-- **It is too low if a sensor clips below the white level,** because clipped blocks then pass
-  for smooth ones. `EOS_10D_table2.CRW` has about 90,000 samples near 4004, below its white
-  level of 4095. Leaving those blocks out changes its noise from 5.69 to 5.50 bits.
+- **It is too low where a sensor clips below the white level** and a tenth or more of a level's
+  blocks are clipped throughout, because they then pass for smooth ones. No pinned file is known to
+  show this. `EOS_10D_table2.CRW` does clip early, with about 91,000 samples at 4002 to 4005
+  below its white level of 4095, but only 11 of its 24,576 blocks are clipped throughout.
+  Leaving out every block that holds such a sample does lower its noise, from 5.69 to 5.50
+  bits, but not because of that error. Those blocks are the brightest 9%, where noise is
+  strongest, at 7.37 bits on average. The other blocks alone average 5.53 bits before any
+  level is estimated again.
 - **It is not a lower bound for a whole file.** Detail and the cost of a real code come on top.
 
 [immerkaer]: https://doi.org/10.1006/cviu.1996.0060
